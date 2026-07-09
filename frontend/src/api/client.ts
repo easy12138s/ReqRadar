@@ -20,9 +20,12 @@ client.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 client.interceptors.response.use(
   (response) => response,
   (error: AxiosError<ApiError>) => {
-    if (error.response?.status === 401) {
+    // 401 时清除 token 并跳转登录页
+    // 排除 /auth/login 请求本身（登录失败不应触发跳转，由调用方处理错误）
+    const isLoginRequest = error.config?.url?.includes('/auth/login');
+    if (error.response?.status === 401 && !isLoginRequest) {
       localStorage.removeItem('access_token');
-      window.location.href = '/app/v2/login';
+      window.location.href = '/login';
     }
     return Promise.reject(error);
   },

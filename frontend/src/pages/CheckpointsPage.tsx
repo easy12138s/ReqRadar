@@ -1,27 +1,160 @@
-import { useParams, useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Card, Typography, Button, Space, Table, Tag, Timeline, Empty, Spin, Tooltip } from 'antd';
-import { ArrowLeftOutlined, ReloadOutlined, HistoryOutlined } from '@ant-design/icons';
-import client from '@/api/client';
-import type { CheckpointRecord, CheckpointType } from '@/types';
+import { useState } from 'react';
+import { useParams } from 'react-router-dom';
+import { useQuery, useMutation } from '@tanstack/react-query';
+import { Spin, Empty, message } from 'antd';
+import { RotateCcw } from 'lucide-react';
+import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
+import { checkpointTypeConfig } from '@/constants/statusMappings';
+import type { CheckpointRecord } from '@/types';
+import { formatDateTime } from '@/utils/format';
+import PageHeader from '@/components/ui/PageHeader';
+import Button from '@/components/ui/Button';
 
-async function getCheckpoints(sessionId: string): Promise<{ items: CheckpointRecord[] }> {
-  const { data } = await client.get(`/sessions/${sessionId}/checkpoints`);
-  return data;
+/**
+ * 将 #RRGGBB 颜色附加 10% 透明度，生成类型标签的浅色背景
+ * checkpointTypeConfig 仅提供 color，背景需据此派生以保持色调一致
+ */
+function tintBackground(color: string): string {
+  return `${color}1A`;
 }
 
-const checkpointColors: Record<CheckpointType, string> = {
-  STEP_COMPLETE: 'blue',
-  TOOL_PRE: 'cyan',
-  TOOL_POST: 'green',
-  MANUAL: 'gold',
-  PERIODIC: 'purple',
-  CHATBACK_SNAPSHOT: 'magenta',
-};
+/** 格式化状态摘要的值：对象/数组转 JSON 字符串，其他转字符串 */
+function formatStateValue(value: unknown): string {
+  if (value === null || value === undefined) return '-';
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
 
+/* ===================== 检查点节点 ===================== */
+
+interface CheckpointNodeProps {
+  checkpoint: CheckpointRecord;
+  isLatest: boolean;
+  isLast: boolean;
+  onRestore: (version: number) => void;
+  restoring: boolean;
+}
+
+function CheckpointNode({ checkpoint, isLatest, isLast, onRestore, restoring }: CheckpointNodeProps) {
+  const typeCfg = checkpointTypeConfig[checkpoint.checkpoint_type];
+  const entries = Object.entries(checkpoint.state_summary ?? {});
+
+  return (
+    <div style={{ marginBottom: isLast ? 0 : '24px', position: 'relative' }}>
+      {/* 节点圆点（覆盖在垂直连接线上） */}
+      <div
+        style={{
+          position: 'absolute',
+          left: '-36px',
+          top: '4px',
+          width: '14px',
+          height: '14px',
+          borderRadius: '50%',
+          background: 'var(--color-surface)',
+          border: `2px solid ${typeCfg.color}`,
+          zIndex: 1,
+        }}
+      />
+
+      {/* 头部：版本号 + 类型标签 + 最新标记 + 时间 */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px', flexWrap: 'wrap' }}>
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
+          v{checkpoint.version}
+        </span>
+        <span
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            fontSize: 'var(--text-xs)',
+            fontWeight: 'var(--weight-medium)',
+            padding: '2px 8px',
+            borderRadius: 'var(--radius-xs)',
+            color: typeCfg.color,
+            background: tintBackground(typeCfg.color),
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {typeCfg.label}
+        </span>
+        {isLatest && (
+          <span
+            style={{
+              fontSize: 'var(--text-xs)',
+              color: 'var(--state-success)',
+              fontWeight: 'var(--weight-medium)',
+            }}
+          >
+            最新
+          </span>
+        )}
+        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginLeft: 'auto' }}>
+          {formatDateTime(checkpoint.created_at)}
+        </span>
+      </div>
+
+      {/* 状态摘要：JSON 展开为 key-value 列表 */}
+      <div
+        style={{
+          background: 'var(--color-bg)',
+          border: '1px solid var(--color-divider)',
+          borderRadius: 'var(--radius-md)',
+          padding: '12px 14px',
+        }}
+      >
+        {entries.length === 0 ? (
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>无状态摘要</span>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '8px 16px' }}>
+            {entries.map(([key, value]) => (
+              <div key={key} style={{ display: 'flex', gap: '8px', fontSize: 'var(--text-xs)', minWidth: 0 }}>
+                <span style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }}>{key}:</span>
+                <span
+                  title={formatStateValue(value)}
+                  style={{
+                    color: 'var(--color-text-primary)',
+                    fontFamily: 'var(--font-mono)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                >
+                  {formatStateValue(value)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 恢复按钮：仅对非最新版本显示 */}
+      {!isLatest && (
+        <div style={{ marginTop: '10px' }}>
+          <Button
+            variant="ghost"
+            size="small"
+            icon={<RotateCcw size={13} />}
+            disabled={restoring}
+            onClick={() => onRestore(checkpoint.version)}
+          >
+            {restoring ? '恢复中...' : '恢复到此版本'}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ===================== 主组件 ===================== */
+
+/**
+ * 检查点历史页
+ * 路由：/sessions/:sessionId/checkpoints
+ * 以垂直时间线展示会话的所有检查点，支持恢复到指定历史版本
+ */
 export default function CheckpointsPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const navigate = useNavigate();
+  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ['checkpoints', sessionId],
@@ -29,82 +162,93 @@ export default function CheckpointsPage() {
     enabled: !!sessionId,
   });
 
+  const restoreMutation = useMutation({
+    mutationFn: (version: number) => restoreCheckpoint(sessionId!, version),
+    onSuccess: (_res, version) => {
+      message.success(`已恢复到 v${version}`);
+      setRestoringVersion(null);
+      void refetch();
+    },
+    onError: (err: unknown) => {
+      message.error(err instanceof Error ? err.message : '恢复失败，请重试');
+      setRestoringVersion(null);
+    },
+  });
+
   const checkpoints = data?.items ?? [];
+  // 按 version 升序展示（旧 → 新），最新版本为最大 version
+  const sorted = [...checkpoints].sort((a, b) => a.version - b.version);
+  const latestVersion = sorted.length > 0 ? sorted[sorted.length - 1].version : -1;
 
-  if (isLoading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
+  const handleRestore = (version: number) => {
+    setRestoringVersion(version);
+    restoreMutation.mutate(version);
+  };
 
-  const columns = [
-    {
-      title: '版本',
-      dataIndex: 'version',
-      key: 'version',
-      width: 80,
-      render: (v: number) => <Tag>v{v}</Tag>,
-    },
-    {
-      title: '类型',
-      dataIndex: 'checkpoint_type',
-      key: 'type',
-      render: (t: CheckpointType) => <Tag color={checkpointColors[t]}>{t}</Tag>,
-    },
-    {
-      title: '状态摘要',
-      dataIndex: 'state_summary',
-      key: 'summary',
-      ellipsis: true,
-      render: (s: Record<string, unknown>) => (
-        <Typography.Text code style={{ fontSize: 11 }}>{JSON.stringify(s).slice(0, 150)}</Typography.Text>
-      ),
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
-      width: 180,
-      render: (t: string) => new Date(t).toLocaleString('zh-CN'),
-    },
-  ];
+  if (isLoading) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '400px' }}>
+        <Spin size="large" />
+      </div>
+    );
+  }
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
-        <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(`/sessions/${sessionId}`)}>返回</Button>
-          <Typography.Title level={4} style={{ margin: 0 }}>检查点时间线</Typography.Title>
-        </Space>
-        <Button icon={<ReloadOutlined />} onClick={() => refetch()}>刷新</Button>
-      </div>
+      <PageHeader
+        title="检查点历史"
+        subtitle={sessionId ? `会话 ${sessionId}` : undefined}
+        back
+        backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'}
+      />
 
-      {checkpoints.length === 0 ? (
-        <Card><Empty description="暂无检查点" /></Card>
+      {sorted.length === 0 ? (
+        <div style={emptyBoxStyle}>
+          <Empty description="暂无检查点" />
+        </div>
       ) : (
-        <Space direction="vertical" style={{ width: '100%' }} size="large">
-          <Card title={<><HistoryOutlined /> 版本链时间线</>}>
-            <Timeline
-              items={checkpoints.map((cp) => ({
-                color: checkpointColors[cp.checkpoint_type] ?? 'gray',
-                children: (
-                  <div>
-                    <Space>
-                      <Tag>v{cp.version}</Tag>
-                      <Tag color={checkpointColors[cp.checkpoint_type]}>{cp.checkpoint_type}</Tag>
-                      <Typography.Text type="secondary">{new Date(cp.created_at).toLocaleString('zh-CN')}</Typography.Text>
-                    </Space>
-                    <Tooltip title={JSON.stringify(cp.state_summary, null, 2)}>
-                      <Typography.Paragraph ellipsis={{ rows: 1 }} type="secondary" style={{ marginTop: 4, marginBottom: 0, fontSize: 12 }}>
-                        {JSON.stringify(cp.state_summary).slice(0, 100)}
-                      </Typography.Paragraph>
-                    </Tooltip>
-                  </div>
-                ),
-              }))}
+        <div style={timelineBoxStyle}>
+          <div style={{ position: 'relative', paddingLeft: '36px' }}>
+            {/* 左侧垂直连接线 */}
+            <div
+              style={{
+                position: 'absolute',
+                left: '15px',
+                top: '8px',
+                bottom: '8px',
+                width: '1px',
+                background: 'var(--color-border)',
+              }}
             />
-          </Card>
-          <Card title="检查点列表">
-            <Table dataSource={checkpoints} columns={columns} rowKey="checkpoint_id" size="small" pagination={false} />
-          </Card>
-        </Space>
+            {sorted.map((cp, idx) => (
+              <CheckpointNode
+                key={cp.checkpoint_id}
+                checkpoint={cp}
+                isLatest={cp.version === latestVersion}
+                isLast={idx === sorted.length - 1}
+                onRestore={handleRestore}
+                restoring={restoringVersion === cp.version}
+              />
+            ))}
+          </div>
+        </div>
       )}
     </div>
   );
 }
+
+/* ===================== 共享样式 ===================== */
+
+const timelineBoxStyle = {
+  background: 'var(--color-surface)',
+  border: '1px solid var(--color-border)',
+  borderRadius: 'var(--radius-lg)',
+  padding: '24px',
+} as const;
+
+const emptyBoxStyle = {
+  background: 'var(--color-surface)',
+  border: '1px solid var(--color-border)',
+  borderRadius: 'var(--radius-lg)',
+  padding: '48px 0',
+} as const;

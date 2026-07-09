@@ -84,6 +84,12 @@ reports/*
 
 # Frontend build output
 src/reqradar/web/static/
+frontend/dist/
+frontend/node_modules/
+
+# 设计稿文件夹（V2 重构 / Landing 页设计源文件，不入版本控制）
+reqradar-system/
+reqradar-landing/
 
 # Frontend Testing - Vitest & Testing Library
 frontend/src/**/__tests__/

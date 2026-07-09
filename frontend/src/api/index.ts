@@ -3,3 +3,8 @@ export * as authApi from './auth';
 export * as sessionsApi from './sessions';
 export * as evidenceApi from './evidence';
 export * as knowledgeApi from './knowledge';
+export * as reportsApi from './reports';
+export * as checkpointsApi from './checkpoints';
+export * as projectsApi from './projects';
+export * as mcpApi from './mcp';
+export * as releasesApi from './releases';

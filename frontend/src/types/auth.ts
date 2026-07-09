@@ -17,3 +17,8 @@ export interface UserProfile {
   is_active: boolean;
   is_superuser: boolean;
 }
+
+export interface VerifyTokenResponse {
+  valid: boolean;
+  user: UserProfile | null;
+}

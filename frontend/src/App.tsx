@@ -13,6 +13,15 @@ const ReportPage = lazy(() => import('@/pages/ReportPage'));
 const KnowledgeDashboard = lazy(() => import('@/pages/KnowledgeDashboard'));
 const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
 
+// 新增页面（Phase 6 实现，当前为占位）
+const ProjectsPage = lazy(() => import('@/pages/ProjectsPage'));
+const ProjectProfilePage = lazy(() => import('@/pages/ProjectProfilePage'));
+const KnowledgeManagePage = lazy(() => import('@/pages/KnowledgeManagePage'));
+const ReleaseControlPage = lazy(() => import('@/pages/ReleaseControlPage'));
+const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
+const McpPage = lazy(() => import('@/pages/McpPage'));
+const SessionListPage = lazy(() => import('@/pages/SessionListPage'));
+
 const PageSpinner = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
     <Spin size="large" />
@@ -32,12 +41,19 @@ export default function App() {
                 <Routes>
                   <Route path="/" element={<Navigate to="/dashboard" replace />} />
                   <Route path="/dashboard" element={<DashboardPage />} />
+                  <Route path="/sessions" element={<SessionListPage />} />
                   <Route path="/analysis/new" element={<AnalysisCreatePage />} />
                   <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
                   <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
                   <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
+                  <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                   <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
                   <Route path="/knowledge/:projectId" element={<KnowledgeDashboard />} />
+                  <Route path="/knowledge/:projectId/manage" element={<KnowledgeManagePage />} />
+                  <Route path="/projects" element={<ProjectsPage />} />
+                  <Route path="/projects/:projectId/profile" element={<ProjectProfilePage />} />
+                  <Route path="/settings" element={<SettingsPage />} />
+                  <Route path="/settings/mcp" element={<McpPage />} />
                   <Route path="*" element={<Navigate to="/dashboard" replace />} />
                 </Routes>
               </AppLayout>

@@ -1,2 +1,284 @@
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+/* ============================================
+   ReqRadar System UI Design System
+   AI-Native Developer Tool Interface
+   极简克制 — border-first, AI accent #7C3AED
+   ============================================ */
+
+:root {
+  /* ── Brand Colors ── */
+  --color-primary: #0A0A0A;
+  --color-primary-rgb: 10, 10, 10;
+  --color-primary-tint: #1a1a1a;
+  --color-primary-hover: #333333;
+
+  --color-bg: #F8F8F8;
+  --color-bg-secondary: #F2F2F2;
+  --color-bg-tertiary: #ECECEC;
+  --color-surface: #FFFFFF;
+  --color-surface-hover: #FAFAFA;
+
+  --color-text-primary: #111111;
+  --color-text-secondary: #555555;
+  --color-text-tertiary: #888888;
+  --color-text-quaternary: #AAAAAA;
+  --color-text-inverse: #FFFFFF;
+
+  --color-border: #E2E2E2;
+  --color-border-light: #EBEBEB;
+  --color-divider: #F0F0F0;
+
+  /* ── Sidebar ── */
+  --sidebar-bg: #111111;
+  --sidebar-text: #AAAAAA;
+  --sidebar-text-active: #FFFFFF;
+  --sidebar-hover: #1E1E1E;
+  --sidebar-active: #252525;
+  --sidebar-border: #2A2A2A;
+  --sidebar-width: 240px;
+  --sidebar-collapsed-width: 64px;
+
+  /* ── AI Accent ── */
+  --rr-accent: #7C3AED;
+  --rr-accent-bg: #FAF5FF;
+  --rr-accent-border: #DDD6FE;
+  --rr-accent-tint: rgba(124, 58, 237, 0.1);
+
+  /* ── State Colors (semantic) ── */
+  --state-success: #16A34A;
+  --state-success-bg: #F0FDF4;
+  --state-success-border: #BBF7D0;
+
+  --state-warning: #CA8A04;
+  --state-warning-bg: #FEFCE8;
+  --state-warning-border: #FEF08A;
+
+  --state-error: #DC2626;
+  --state-error-bg: #FEF2F2;
+  --state-error-border: #FECACA;
+
+  --state-info: #2563EB;
+  --state-info-bg: #EFF6FF;
+  --state-info-border: #BFDBFE;
+
+  --state-processing: #7C3AED;
+  --state-processing-bg: #FAF5FF;
+  --state-processing-border: #DDD6FE;
+
+  /* ── Session Status ── */
+  --status-created: #94A3B8;
+  --status-ready: #3B82F6;
+  --status-running: #7C3AED;
+  --status-checkpointing: #F59E0B;
+  --status-completed: #16A34A;
+  --status-failed: #DC2626;
+  --status-cancelling: #F97316;
+  --status-cancelled: #94A3B8;
+  --status-timeout: #DC2626;
+  --status-aborted: #DC2626;
+  --status-waiting-input: #CA8A04;
+
+  /* ── Dimension Status ── */
+  --dim-pending: #D1D5DB;
+  --dim-in-progress: #7C3AED;
+  --dim-sufficient: #16A34A;
+  --dim-insufficient: #DC2626;
+
+  /* ── Knowledge Freshness ── */
+  --fresh-active: #16A34A;
+  --fresh-historical: #3B82F6;
+  --fresh-superseded: #6B7280;
+  --fresh-deprecated: #F97316;
+  --fresh-stale: #DC2626;
+  --fresh-conflicted: #CA8A04;
+
+  /* ── Typography ── */
+  --font-display: 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', 'Consolas', monospace;
+
+  --text-xs: 0.6875rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.125rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 1.875rem;
+
+  --leading-tight: 1.25;
+  --leading-snug: 1.375;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.625;
+
+  --tracking-tight: -0.01em;
+  --tracking-normal: 0;
+  --tracking-wide: 0.02em;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* ── Spacing ── */
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 20px;
+  --space-7: 24px;
+  --space-8: 32px;
+  --space-9: 40px;
+  --space-10: 48px;
+
+  /* ── Radius ── */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* ── Shadows ── */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 4px 16px rgba(0, 0, 0, 0.08);
+
+  /* ── Transitions ── */
+  --transition-fast: 120ms ease;
+  --transition-normal: 200ms ease;
+
+  /* ── Layout ── */
+  --header-height: 56px;
+  --topbar-height: 56px;
+}
+
+/* ── Reset & Base ── */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--font-body);
+  background: var(--color-bg);
+  color: var(--color-text-primary);
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-quaternary);
+}
+
+/* ── Utility Classes ── */
+.mono {
+  font-family: var(--font-mono);
+}
+
+.text-xs { font-size: var(--text-xs); }
+.text-sm { font-size: var(--text-sm); }
+.text-base { font-size: var(--text-base); }
+.text-lg { font-size: var(--text-lg); }
+.text-xl { font-size: var(--text-xl); }
+.text-2xl { font-size: var(--text-2xl); }
+
+.text-secondary { color: var(--color-text-secondary); }
+.text-tertiary { color: var(--color-text-tertiary); }
+.text-quaternary { color: var(--color-text-quaternary); }
+
+/* ── Animations ── */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+@keyframes typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); }
+  30% { transform: translateY(-4px); }
+}
+
+@keyframes progress-fill {
+  from { width: 0; }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: fade-in var(--transition-normal);
+}
+
+/* ── Ant Design Overrides ── */
+/* 覆盖 antd 默认蓝色，统一使用设计系统 */
+.ant-btn-primary {
+  background: var(--color-primary) !important;
+  border-color: var(--color-primary) !important;
+}
+.ant-btn-primary:hover {
+  background: var(--color-primary-hover) !important;
+  border-color: var(--color-primary-hover) !important;
+}
+
+/* antd Table 样式覆盖：无垂直边框，行间水平分隔 */
+.ant-table-wrapper .ant-table {
+  background: var(--color-surface);
+}
+.ant-table-wrapper .ant-table-thead > tr > th {
+  background: var(--color-surface) !important;
+  border-bottom: 1px solid var(--color-border) !important;
+  font-size: var(--text-xs) !important;
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-wide);
+  color: var(--color-text-tertiary) !important;
+  font-weight: var(--weight-semibold) !important;
+}
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--color-divider) !important;
+}
+.ant-table-wrapper .ant-table-tbody > tr:hover > td {
+  background: var(--color-surface-hover) !important;
+}
+
+/* antd Input 样式覆盖 */
+.ant-input,
+.ant-input-affix-wrapper {
+  border-color: var(--color-border) !important;
+  border-radius: var(--radius-sm) !important;
+}
+.ant-input:focus,
+.ant-input-focused,
+.ant-input-affix-wrapper:focus,
+.ant-input-affix-wrapper-focused {
+  border-color: var(--rr-accent) !important;
+  box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.1) !important;
+}
+
+/* antd Select 样式覆盖 */
+.ant-select .ant-select-selector {
+  border-color: var(--color-border) !important;
+  border-radius: var(--radius-sm) !important;
+}
+.ant-select-focused .ant-select-selector {
+  border-color: var(--rr-accent) !important;
+  box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.1) !important;
+}
+
+/* antd Modal 样式覆盖 */
+.ant-modal .ant-modal-content {
+  border-radius: var(--radius-md) !important;
+}

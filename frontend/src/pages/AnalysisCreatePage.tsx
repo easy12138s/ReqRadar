@@ -1,91 +1,564 @@
-import { useState } from 'react';
+import { useState, useRef, useEffect } from 'react';
+import type { ReactNode, ChangeEvent, DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useMutation } from '@tanstack/react-query';
-import { Card, Form, Input, Button, Typography, message, Select, Divider, Space } from 'antd';
-import { PlayCircleOutlined } from '@ant-design/icons';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { message } from 'antd';
+import { Sparkles, Upload, FileText, BookMarked, GitBranch, ChevronDown, Check } from 'lucide-react';
 import { createSession, startSession } from '@/api/sessions';
+import { listProjects } from '@/api/projects';
+import type { ProjectResponse } from '@/api/projects';
+import Button from '@/components/ui/Button';
 
-export default function AnalysisCreatePage() {
-  const navigate = useNavigate();
-  const [form] = Form.useForm();
-  const [createdSessionId, setCreatedSessionId] = useState<string | null>(null);
+type AnalysisDepth = 'quick' | 'standard' | 'deep';
 
-  const createMutation = useMutation({
-    mutationFn: createSession,
-    onSuccess: (session) => {
-      setCreatedSessionId(session.session_id);
-      message.success('Session 创建成功');
-    },
-    onError: () => message.error('创建失败'),
-  });
+interface DepthOption {
+  value: AnalysisDepth;
+  label: string;
+  recommended?: boolean;
+}
 
-  const startMutation = useMutation({
-    mutationFn: (sessionId: string) => startSession(sessionId),
-    onSuccess: (session) => {
-      message.success('分析已启动');
-      navigate(`/sessions/${session.session_id}`);
-    },
-    onError: () => message.error('启动失败'),
-  });
+interface Suggestion {
+  icon: ReactNode;
+  type: string;
+  title: string;
+  source: string;
+}
 
-  const handleCreate = async () => {
-    const values = await form.validateFields();
-    createMutation.mutate({
-      project_id: values.project_id || 'default',
-      requirement_text: values.requirement_text,
-      config: values.depth ? { depth: values.depth } : undefined,
-    });
+const depthOptions: DepthOption[] = [
+  { value: 'quick', label: '快速扫描' },
+  { value: 'standard', label: '标准分析', recommended: true },
+  { value: 'deep', label: '深度分析' },
+];
+
+const suggestions: Suggestion[] = [
+  { icon: <BookMarked size={14} />, type: '术语', title: 'OAuth 2.0', source: '项目知识库' },
+  { icon: <FileText size={14} />, type: '模块', title: 'auth/login.py', source: '代码索引' },
+  { icon: <GitBranch size={14} />, type: '决策', title: 'JWT vs Session', source: '决策记录' },
+];
+
+/** 表单字段包装器：统一 label + required 星号 + 间距 */
+function FormField({ label, required, children }: { label: string; required?: boolean; children: ReactNode }) {
+  return (
+    <div style={{ marginBottom: '20px' }}>
+      <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)', marginBottom: '8px' }}>
+        {label}
+        {required && <span style={{ color: '#DC2626', marginLeft: '2px' }}>*</span>}
+      </label>
+      {children}
+    </div>
+  );
+}
+
+interface ProjectSelectProps {
+  projects: ProjectResponse[];
+  selected: ProjectResponse | null;
+  onSelect: (p: ProjectResponse) => void;
+  open: boolean;
+  onToggle: () => void;
+}
+
+/** 自定义项目下拉选择器：点击展开 + 点击外部关闭 */
+function ProjectSelect({ projects, selected, onSelect, open, onToggle }: ProjectSelectProps) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  // 下拉展开时监听文档点击，点击外部关闭
+  useEffect(() => {
+    if (!open) return;
+    function handleClickOutside(e: MouseEvent) {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        onToggle();
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [open, onToggle]);
+
+  return (
+    <div ref={ref} style={{ position: 'relative' }}>
+      <button
+        type="button"
+        onClick={onToggle}
+        style={{
+          width: '100%',
+          height: '38px',
+          padding: '0 12px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          background: 'var(--color-surface)',
+          border: `1px solid ${open ? '#7C3AED' : 'var(--color-border)'}`,
+          borderRadius: 'var(--radius-sm)',
+          cursor: 'pointer',
+          fontSize: 'var(--text-sm)',
+          color: selected ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
+          transition: 'border-color var(--transition-fast)',
+          boxSizing: 'border-box',
+        }}
+      >
+        <span>{selected ? selected.name : '请选择项目'}</span>
+        <ChevronDown size={16} style={{ color: 'var(--color-text-tertiary)' }} />
+      </button>
+
+      {open && (
+        <div style={{
+          position: 'absolute',
+          top: 'calc(100% + 4px)',
+          left: 0,
+          right: 0,
+          background: 'var(--color-surface)',
+          border: '1px solid var(--color-border)',
+          borderRadius: 'var(--radius-sm)',
+          boxShadow: '0 4px 12px rgba(0, 0, 0, 0.08)',
+          zIndex: 10,
+          maxHeight: '240px',
+          overflowY: 'auto',
+        }}>
+          {projects.length === 0 ? (
+            <div style={{ padding: '12px', textAlign: 'center', color: 'var(--color-text-tertiary)', fontSize: 'var(--text-sm)' }}>
+              暂无项目
+            </div>
+          ) : (
+            projects.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onSelect(p)}
+                style={{
+                  width: '100%',
+                  padding: '10px 12px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  background: 'transparent',
+                  border: 'none',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>
+                    {p.name}
+                  </div>
+                  {p.description && (
+                    <div style={{
+                      fontSize: 'var(--text-xs)',
+                      color: 'var(--color-text-tertiary)',
+                      marginTop: '2px',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}>
+                      {p.description}
+                    </div>
+                  )}
+                </div>
+                {selected?.id === p.id && <Check size={16} style={{ color: '#7C3AED', flexShrink: 0 }} />}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface SegmentedControlProps {
+  value: AnalysisDepth;
+  onChange: (v: AnalysisDepth) => void;
+  options: DepthOption[];
+}
+
+/** 分段控件：选中项 inset 紫色边框 + 浅紫背景 */
+function SegmentedControl({ value, onChange, options }: SegmentedControlProps) {
+  return (
+    <div style={{ display: 'flex', gap: '8px' }} role="radiogroup" aria-label="分析深度">
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            onClick={() => onChange(opt.value)}
+            style={{
+              flex: 1,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '6px',
+              height: '40px',
+              padding: '0 12px',
+              border: '1px solid transparent',
+              borderRadius: 'var(--radius-sm)',
+              background: active ? '#FAF5FF' : 'var(--color-surface)',
+              color: active ? '#6D28D9' : 'var(--color-text-primary)',
+              fontSize: 'var(--text-sm)',
+              fontWeight: 500,
+              cursor: 'pointer',
+              boxShadow: active ? 'inset 0 0 0 2px #7C3AED' : 'inset 0 0 0 1px var(--color-border)',
+              transition: 'all var(--transition-fast)',
+            }}
+          >
+            <span>{opt.label}</span>
+            {opt.recommended && (
+              <span style={{
+                marginLeft: '4px',
+                padding: '1px 6px',
+                borderRadius: '999px',
+                background: '#EDE9FE',
+                color: '#6D28D9',
+                fontSize: '10px',
+                fontWeight: 600,
+              }}>
+                推荐
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 拖拽上传区：虚线边框，hover 变紫色实线 */
+function UploadZone() {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [hovered, setHovered] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
+
+  const handleClick = () => {
+    inputRef.current?.click();
   };
 
-  const handleStart = () => {
-    if (createdSessionId) {
-      startMutation.mutate(createdSessionId);
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const newFiles = Array.from(e.target.files ?? []);
+    if (newFiles.length > 0) {
+      setFiles((prev) => [...prev, ...newFiles]);
     }
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    const droppedFiles = Array.from(e.dataTransfer.files);
+    if (droppedFiles.length > 0) {
+      setFiles((prev) => [...prev, ...droppedFiles]);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent) => {
+    e.preventDefault();
+  };
+
+  const removeFile = (idx: number) => {
+    setFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
   return (
     <div>
-      <Typography.Title level={4}>新建分析</Typography.Title>
-      <Card style={{ maxWidth: 800 }}>
-        <Form form={form} layout="vertical" initialValues={{ depth: 'standard' }}>
-          <Form.Item name="project_id" label="项目 ID" rules={[{ required: true, message: '请输入项目 ID' }]}>
-            <Input placeholder="项目 UUID" />
-          </Form.Item>
-          <Form.Item name="requirement_text" label="需求文本" rules={[{ required: true, message: '请输入需求描述' }]}>
-            <Input.TextArea rows={8} placeholder="粘贴需求文档内容或描述分析目标..." />
-          </Form.Item>
-          <Form.Item name="depth" label="分析深度">
-            <Select
-              options={[
-                { value: 'quick', label: '快速扫描' },
-                { value: 'standard', label: '标准分析' },
-                { value: 'deep', label: '深度分析' },
-              ]}
-            />
-          </Form.Item>
-          <Divider />
-          <Space>
-            <Button
-              type="primary"
-              onClick={handleCreate}
-              loading={createMutation.isPending}
-              disabled={!!createdSessionId}
-            >
-              创建 Session
-            </Button>
-            {createdSessionId && (
-              <Button
-                type="primary"
-                icon={<PlayCircleOutlined />}
-                onClick={handleStart}
-                loading={startMutation.isPending}
+      <div
+        onClick={handleClick}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onDrop={handleDrop}
+        onDragOver={handleDragOver}
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '8px',
+          minHeight: '120px',
+          padding: '20px',
+          border: `2px ${hovered ? 'solid' : 'dashed'} ${hovered ? '#7C3AED' : '#E2E2E2'}`,
+          borderRadius: 'var(--radius-md)',
+          background: hovered ? '#FAF5FF' : 'var(--color-surface)',
+          color: 'var(--color-text-tertiary)',
+          fontSize: 'var(--text-sm)',
+          cursor: 'pointer',
+          transition: 'border-color var(--transition-fast), background var(--transition-fast)',
+        }}
+      >
+        <Upload size={22} style={{ color: hovered ? '#7C3AED' : 'var(--color-text-tertiary)' }} />
+        <div>拖拽文件到此处或点击上传</div>
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+          支持 .md、.txt、.pdf 等格式
+        </div>
+      </div>
+
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        onChange={handleFileChange}
+        style={{ display: 'none' }}
+      />
+
+      {files.length > 0 && (
+        <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+          {files.map((f, idx) => (
+            <div key={`${f.name}-${idx}`} style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '6px 10px',
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              borderRadius: 'var(--radius-sm)',
+              fontSize: 'var(--text-xs)',
+            }}>
+              <span style={{ color: 'var(--color-text-primary)' }}>{f.name}</span>
+              <button
+                type="button"
+                onClick={() => removeFile(idx)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--color-text-tertiary)',
+                  cursor: 'pointer',
+                  fontSize: 'var(--text-xs)',
+                }}
               >
-                启动分析
-              </Button>
-            )}
-          </Space>
-        </Form>
-      </Card>
+                移除
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** AI 建议面板：浅紫背景 + 3 条建议链接 */
+function AiSuggestionsPanel() {
+  return (
+    <div style={{
+      background: '#FAF5FF',
+      border: '1px solid #DDD6FE',
+      borderRadius: 'var(--radius-md)',
+      padding: '16px',
+      marginBottom: '20px',
+    }}>
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        fontSize: 'var(--text-sm)',
+        fontWeight: 600,
+        color: '#6D28D9',
+        marginBottom: '12px',
+      }}>
+        <Sparkles size={14} />
+        <span>AI 建议</span>
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        {suggestions.map((s) => (
+          <a
+            key={s.title}
+            href="#"
+            onClick={(e) => e.preventDefault()}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '10px 14px',
+              background: 'var(--color-surface)',
+              border: '1px solid #EDE9FE',
+              borderRadius: '999px',
+              textDecoration: 'none',
+              cursor: 'pointer',
+              transition: 'all var(--transition-fast)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', color: '#7C3AED' }}>{s.icon}</span>
+            <span style={{
+              fontSize: 'var(--text-xs)',
+              fontWeight: 600,
+              color: '#6D28D9',
+              background: '#EDE9FE',
+              padding: '2px 8px',
+              borderRadius: '999px',
+            }}>
+              {s.type}
+            </span>
+            <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)' }}>
+              {s.title}
+            </span>
+            <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+              {s.source}
+            </span>
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function AnalysisCreatePage() {
+  const navigate = useNavigate();
+  const [projectId, setProjectId] = useState('');
+  const [requirementText, setRequirementText] = useState('');
+  const [depth, setDepth] = useState<AnalysisDepth>('standard');
+  const [projectDropdownOpen, setProjectDropdownOpen] = useState(false);
+  const [selectedProject, setSelectedProject] = useState<ProjectResponse | null>(null);
+
+  // 获取项目列表
+  const { data: projectsData } = useQuery({
+    queryKey: ['projects'],
+    queryFn: () => listProjects({ limit: 100 }),
+  });
+  const projects = projectsData?.items ?? [];
+
+  // 创建会话
+  const createMutation = useMutation({
+    mutationFn: createSession,
+    onError: (err) => {
+      console.error('创建会话失败:', err);
+      message.error('创建会话失败，请重试');
+    },
+  });
+
+  // 启动会话
+  const startMutation = useMutation({
+    mutationFn: (sessionId: string) => startSession(sessionId),
+    onError: (err) => {
+      console.error('启动会话失败:', err);
+      message.error('启动分析失败，请重试');
+    },
+  });
+
+  const handleSubmit = async () => {
+    // 输入校验
+    if (!projectId.trim()) {
+      message.warning('请选择项目');
+      return;
+    }
+    if (!requirementText.trim() || requirementText.trim().length < 10) {
+      message.warning('请输入需求描述（至少 10 个字符）');
+      return;
+    }
+
+    try {
+      const session = await createMutation.mutateAsync({
+        project_id: projectId,
+        requirement_text: requirementText,
+        config: { depth },
+      });
+      message.success('会话创建成功，正在启动分析...');
+      await startMutation.mutateAsync(session.session_id);
+      navigate(`/sessions/${session.session_id}`);
+    } catch {
+      // 错误已在 mutation onError 中处理
+    }
+  };
+
+  const isLoading = createMutation.isPending || startMutation.isPending;
+
+  return (
+    <div style={{ maxWidth: '800px', margin: '0 auto' }}>
+      {/* 页头 */}
+      <div style={{ marginBottom: '24px' }}>
+        <h1 style={{ fontSize: 'var(--text-xl)', fontWeight: 600, color: 'var(--color-text-primary)', margin: '0 0 4px 0' }}>
+          新建分析
+        </h1>
+        <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)', margin: 0 }}>
+          描述你的需求，AI 将自动分析并生成结构化报告
+        </p>
+      </div>
+
+      {/* 表单卡 */}
+      <div style={{
+        background: 'var(--color-surface)',
+        border: '1px solid var(--color-border)',
+        borderRadius: 'var(--radius-md)',
+        padding: '24px',
+        marginBottom: '20px',
+      }}>
+        {/* 选择项目 - 自定义下拉 */}
+        <FormField label="选择项目" required>
+          <ProjectSelect
+            projects={projects}
+            selected={selectedProject}
+            onSelect={(p) => {
+              setSelectedProject(p);
+              setProjectId(p.id);
+              setProjectDropdownOpen(false);
+            }}
+            open={projectDropdownOpen}
+            onToggle={() => setProjectDropdownOpen(!projectDropdownOpen)}
+          />
+        </FormField>
+
+        {/* 需求描述 */}
+        <FormField label="需求描述" required>
+          <textarea
+            value={requirementText}
+            onChange={(e) => setRequirementText(e.target.value)}
+            placeholder={'粘贴需求文档内容或描述分析目标...\n例如：用户登录功能需要支持 OAuth 2.0 和 JWT Token 两种认证方式...'}
+            style={{
+              width: '100%',
+              minHeight: '200px',
+              padding: '12px 14px',
+              fontSize: 'var(--text-sm)',
+              fontFamily: 'inherit',
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              borderRadius: 'var(--radius-sm)',
+              outline: 'none',
+              color: 'var(--color-text-primary)',
+              resize: 'vertical',
+              boxSizing: 'border-box',
+              transition: 'border-color var(--transition-fast), box-shadow var(--transition-fast)',
+            }}
+            onFocus={(e) => {
+              e.target.style.borderColor = '#7C3AED';
+              e.target.style.boxShadow = '0 0 0 3px rgba(124, 58, 237, 0.08)';
+            }}
+            onBlur={(e) => {
+              e.target.style.borderColor = 'var(--color-border)';
+              e.target.style.boxShadow = 'none';
+            }}
+          />
+        </FormField>
+
+        {/* 分析深度 - 分段控件 */}
+        <FormField label="分析深度">
+          <SegmentedControl
+            value={depth}
+            onChange={setDepth}
+            options={depthOptions}
+          />
+        </FormField>
+
+        {/* 附加文件 - 拖拽上传区 */}
+        <FormField label="附加文件">
+          <UploadZone />
+        </FormField>
+      </div>
+
+      {/* AI 建议面板 */}
+      <AiSuggestionsPanel />
+
+      {/* 提交区 */}
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        padding: '16px 0',
+      }}>
+        <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', margin: 0 }}>
+          提交后 AI 将自动开始分析，过程中可随时查看推理进度
+        </p>
+        <Button
+          variant="primary"
+          icon={<Sparkles size={16} />}
+          onClick={handleSubmit}
+          disabled={isLoading}
+        >
+          {isLoading ? '正在创建...' : '提交并开始分析'}
+        </Button>
+      </div>
     </div>
   );
 }
