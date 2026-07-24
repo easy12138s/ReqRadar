@@ -5,7 +5,9 @@ WORKDIR /app
 COPY reqradar/ reqradar/
 COPY services/index/ services/index/
 
-RUN pip install --no-cache-dir --break-system-packages --timeout 300 fastapi uvicorn httpx sqlalchemy aiosqlite asyncpg pydantic
+RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    fastapi uvicorn httpx sqlalchemy aiosqlite asyncpg psycopg2-binary pydantic
 
 EXPOSE 8003
 

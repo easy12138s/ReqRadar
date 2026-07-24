@@ -53,6 +53,14 @@ http:
       middlewares:
         - internal-only
 
+    # ── Frontend SPA（兜底路由，优先级最低）──────────────
+    frontend:
+      rule: "PathPrefix(`/`)"
+      service: frontend
+      entryPoints:
+        - web
+      priority: 1
+
   middlewares:
     # WebSocket 升级 Header
     ws-headers:
@@ -80,3 +88,8 @@ http:
       loadBalancer:
         servers:
           - url: "http://api-service:8000"
+
+    frontend:
+      loadBalancer:
+        servers:
+          - url: "http://reqradar-frontend:80"

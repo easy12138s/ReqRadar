@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { Spin } from 'antd';
+import { AuthProvider } from '@/context/AuthContext';
 import AuthGuard from '@/components/AuthGuard';
 import AppLayout from '@/components/AppLayout';
 
@@ -30,37 +31,39 @@ const PageSpinner = () => (
 
 export default function App() {
   return (
-    <Suspense fallback={<PageSpinner />}>
-      <Routes>
-        <Route path="/login" element={<LoginPage />} />
-        <Route
-          path="/*"
-          element={
-            <AuthGuard>
-              <AppLayout>
-                <Routes>
-                  <Route path="/" element={<Navigate to="/dashboard" replace />} />
-                  <Route path="/dashboard" element={<DashboardPage />} />
-                  <Route path="/sessions" element={<SessionListPage />} />
-                  <Route path="/analysis/new" element={<AnalysisCreatePage />} />
-                  <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
-                  <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
-                  <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
-                  <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
-                  <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
-                  <Route path="/knowledge/:projectId" element={<KnowledgeDashboard />} />
-                  <Route path="/knowledge/:projectId/manage" element={<KnowledgeManagePage />} />
-                  <Route path="/projects" element={<ProjectsPage />} />
-                  <Route path="/projects/:projectId/profile" element={<ProjectProfilePage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route path="/settings/mcp" element={<McpPage />} />
-                  <Route path="*" element={<Navigate to="/dashboard" replace />} />
-                </Routes>
-              </AppLayout>
-            </AuthGuard>
-          }
-        />
-      </Routes>
-    </Suspense>
+    <AuthProvider>
+      <Suspense fallback={<PageSpinner />}>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route
+            path="/*"
+            element={
+              <AuthGuard>
+                <AppLayout>
+                  <Routes>
+                    <Route path="/" element={<Navigate to="/dashboard" replace />} />
+                    <Route path="/dashboard" element={<DashboardPage />} />
+                    <Route path="/sessions" element={<SessionListPage />} />
+                    <Route path="/analysis/new" element={<AnalysisCreatePage />} />
+                    <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
+                    <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
+                    <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
+                    <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
+                    <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
+                    <Route path="/knowledge/:projectId" element={<KnowledgeDashboard />} />
+                    <Route path="/knowledge/:projectId/manage" element={<KnowledgeManagePage />} />
+                    <Route path="/projects" element={<ProjectsPage />} />
+                    <Route path="/projects/:projectId/profile" element={<ProjectProfilePage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                    <Route path="/settings/mcp" element={<McpPage />} />
+                    <Route path="*" element={<Navigate to="/dashboard" replace />} />
+                  </Routes>
+                </AppLayout>
+              </AuthGuard>
+            }
+          />
+        </Routes>
+      </Suspense>
+    </AuthProvider>
   );
 }

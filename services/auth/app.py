@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from fastapi import FastAPI, HTTPException, Request
+import bcrypt
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -16,6 +17,16 @@ from reqradar.kernel.database import Base, create_engine, create_session_factory
 from reqradar.kernel.models import User
 
 logger = logging.getLogger(__name__)
+
+
+def _hash_password(password: str) -> str:
+    """使用 bcrypt 对密码进行哈希。"""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def _verify_password(password: str, hashed: str) -> bool:
+    """校验明文密码与 bcrypt 哈希是否匹配。"""
+    return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
 
 _start_time: float = 0.0
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
@@ -50,6 +61,13 @@ class CheckPermissionRequest(BaseModel):
     action: str = Field(description="操作类型")
 
 
+class LoginRequest(BaseModel):
+    """用户登录请求。"""
+
+    username: str = Field(description="用户名")
+    password: str = Field(description="密码")
+
+
 def _str_to_uuid(s: str) -> UUID:
     """将字符串转换为 UUID，非 UUID 格式时使用 uuid5 生成确定性 UUID。"""
     try:
@@ -70,6 +88,24 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
     app.state.db_session_factory = session_factory
     app.state.db_engine = engine
+
+    # 种子默认 admin 用户（首次启动时创建）
+    async with session_factory() as session:
+        existing = await session.get(User, uuid5(NAMESPACE_DNS, "admin"))
+        if existing is None:
+            session.add(
+                User(
+                    id=uuid5(NAMESPACE_DNS, "admin"),
+                    username="admin",
+                    email="admin@reqradar.local",
+                    hashed_password=_hash_password("admin123"),
+                    is_active=True,
+                    is_superuser=True,
+                )
+            )
+            await session.commit()
+            logger.info("已创建默认管理员用户: admin / admin123")
+
     yield
     await engine.dispose()
     logger.info("Auth Service 关闭")
@@ -85,7 +121,12 @@ app = FastAPI(
 @app.middleware("http")
 async def verify_internal_api_key(request, call_next):
     """校验入站请求的 X-Internal-API-Key 头。"""
-    if request.url.path in ("/health", "/docs", "/openapi.json", "/redoc"):
+    # 公开端点：健康检查、API 文档、前端登录与 Token 验证
+    public_paths = (
+        "/health", "/docs", "/openapi.json", "/redoc",
+        "/api/v2/auth/login", "/api/v2/auth/verify",
+    )
+    if request.url.path in public_paths:
         return await call_next(request)
     api_key = request.headers.get("X-Internal-API-Key", "")
     if api_key != INTERNAL_API_KEY:
@@ -99,6 +140,75 @@ async def verify_internal_api_key(request, call_next):
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "auth", "uptime_seconds": int(time.time() - _start_time)}
+
+
+@app.post("/api/v2/auth/login")
+async def login(req: LoginRequest):
+    """用户登录：校验用户名密码，签发 JWT Token。"""
+    from reqradar.infrastructure.auth import create_jwt_token
+
+    async with app.state.db_session_factory() as session:
+        # 通过 username 查询用户（username 有唯一约束）
+        result = await session.execute(
+            User.__table__.select().where(User.username == req.username)
+        )
+        row = result.first()
+
+    if row is None or not row.is_active:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": "AUTH_FAILED", "message": "用户名或密码错误"}},
+        )
+
+    # 校验密码（bcrypt 哈希比对）
+    if not _verify_password(req.password, row.hashed_password):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": "AUTH_FAILED", "message": "用户名或密码错误"}},
+        )
+
+    token = create_jwt_token(
+        user_id=str(row.id),
+        username=row.username,
+        secret=JWT_SECRET,
+    )
+    return {"access_token": token, "token_type": "bearer", "expires_in": 7200}
+
+
+@app.get("/api/v2/auth/verify")
+async def verify_token_public(request: Request):
+    """前端 Token 验证：通过 Bearer header 验证 JWT，返回用户信息。"""
+    from reqradar.infrastructure.auth import decode_jwt_token
+
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return {"valid": False, "user": None}
+
+    token = auth_header[7:]
+    try:
+        payload = decode_jwt_token(token, JWT_SECRET)
+    except Exception:
+        return {"valid": False, "user": None}
+
+    user_id = payload.get("sub", "")
+    async with app.state.db_session_factory() as session:
+        uid = _str_to_uuid(user_id)
+        user = await session.get(User, uid)
+
+    if user is None or not user.is_active:
+        return {"valid": False, "user": None}
+
+    return {
+        "valid": True,
+        "user": {
+            "user_id": str(user.id),
+            "username": user.username,
+            "email": user.email,
+            "role": "admin" if user.is_superuser else "user",
+            "is_active": user.is_active,
+            "is_superuser": user.is_superuser,
+        },
+    }
 
 
 @app.post("/internal/v2/auth/verify")

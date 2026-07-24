@@ -143,3 +143,6 @@ docs/
 /test_req.md
 /tmp_create_project.json
 /docker-model-cache/
+
+# GitNexus 索引缓存（工具产物）
+.gitnexus/

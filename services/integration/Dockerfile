@@ -7,7 +7,9 @@ COPY reqradar/index_svc/ reqradar/index_svc/
 COPY reqradar/infrastructure/ reqradar/infrastructure/
 COPY services/integration/ services/integration/
 
-RUN pip install --no-cache-dir --break-system-packages fastapi uvicorn httpx fastmcp sqlalchemy aiosqlite
+RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    fastapi uvicorn httpx fastmcp sqlalchemy aiosqlite
 
 EXPOSE 8005
 
