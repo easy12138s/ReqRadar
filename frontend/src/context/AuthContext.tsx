@@ -42,6 +42,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const res = await apiLogin({ username, password });
     localStorage.setItem('access_token', res.access_token);
     setToken(res.access_token);
+    // 立即验证 token 获取用户信息，避免 navigate 时 user 仍为 null 被守卫弹回登录页
+    const verifyRes = await verifyToken(res.access_token);
+    if (verifyRes.valid && verifyRes.user) {
+      setUser(verifyRes.user);
+    } else {
+      throw new Error('Token 验证失败');
+    }
   }, []);
 
   const logout = useCallback(() => {

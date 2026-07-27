@@ -8,7 +8,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -16,6 +16,8 @@ from uuid import uuid4
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from reqradar.kernel.enums import TaskStatus
 
@@ -99,7 +101,7 @@ class LatestReportResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# 内存任务存储
+# 任务存储（PG 主存储 + 内存缓存）
 # ---------------------------------------------------------------------------
 
 
@@ -121,12 +123,20 @@ class ReportTask:
 
 
 class TaskStore:
-    """任务存储（内存模式，P2 后迁移到 PG）。"""
+    """任务存储 — PG 主存储 + 内存缓存层。
+
+    内存字典 ``_tasks`` / ``_session_tasks`` 作为读缓存，PG 为持久化主存储。
+    启动时从 PG 回填缓存；运行时写操作同时更新缓存与 PG。
+    """
 
     def __init__(self, db_session_factory: object | None = None) -> None:
         self._db_session_factory = db_session_factory
         self._tasks: dict[str, ReportTask] = {}
         self._session_tasks: dict[str, list[str]] = {}
+
+    def set_session_factory(self, factory: object) -> None:
+        """注入同步 DB 会话工厂，启用 PG 持久化。"""
+        self._db_session_factory = factory
 
     def clear(self) -> None:
         self._tasks.clear()
@@ -146,14 +156,13 @@ class TaskStore:
             self._session_tasks[session_id] = []
         self._session_tasks[session_id].append(task.task_id)
 
-        # PG 持久化
+        # PG 持久化（异步，不阻塞返回）
         if self._db_session_factory:
             try:
                 loop = asyncio.get_running_loop()
-                task_coro = self._persist_to_pg(task)
-                bg_task = loop.create_task(task_coro)
+                bg_task = loop.create_task(self.update(task))
                 # 防止 task 被垃圾回收
-                if not hasattr(self, '_background_tasks'):
+                if not hasattr(self, "_background_tasks"):
                     self._background_tasks: set[asyncio.Task] = set()
                 self._background_tasks.add(bg_task)
                 bg_task.add_done_callback(self._background_tasks.discard)
@@ -162,24 +171,105 @@ class TaskStore:
 
         return task
 
-    async def _persist_to_pg(self, task: ReportTask) -> None:
-        """将任务持久化到 PostgreSQL。"""
-        try:
-            from reqradar.kernel.models import OutputTask
+    def _save_to_pg_sync(self, task: ReportTask) -> None:
+        """同步保存任务到 PG（INSERT 或 UPDATE，使用 merge 全字段覆盖）。
 
-            async with self._db_session_factory() as db_session:
-                db_session.add(
-                    OutputTask(
-                        task_id=task.task_id,
-                        session_id=task.session_id,
-                        status=task.status,
-                        output_format=task.output_format,
-                        template_id=task.template_id,
-                    )
+        Args:
+            task: 报告任务对象，字段映射到 OutputTask ORM 行。
+        """
+        if not self._db_session_factory:
+            return
+        from reqradar.kernel.models import OutputTask
+
+        session = None
+        try:
+            session = self._db_session_factory()
+            session.merge(
+                OutputTask(
+                    task_id=task.task_id,
+                    session_id=task.session_id,
+                    status=task.status,
+                    output_format=task.output_format,
+                    template_id=task.template_id,
+                    output_uri=task.output_uri,
+                    content=task.content,
+                    size_bytes=task.size_bytes,
+                    error=task.error,
+                    created_at=task.created_at,
+                    completed_at=task.completed_at,
                 )
-                await db_session.commit()
+            )
+            session.commit()
         except Exception as e:
             logger.warning("OutputTask PG 持久化失败: %s", e, exc_info=True)
+        finally:
+            if session:
+                session.close()
+
+    async def update(self, task: ReportTask) -> None:
+        """异步更新任务到 PG（全字段 merge）。
+
+        使用 asyncio.to_thread 包装同步 session 操作，避免阻塞事件循环。
+        """
+        await asyncio.to_thread(self._save_to_pg_sync, task)
+
+    def _load_from_pg_sync(self) -> list[ReportTask]:
+        """同步查询 PG 中最近 7 天的 OutputTask 记录。
+
+        Returns:
+            ReportTask 列表（按 created_at 升序），查询失败时返回空列表。
+        """
+        if not self._db_session_factory:
+            return []
+        from reqradar.kernel.models import OutputTask
+
+        session = None
+        try:
+            session = self._db_session_factory()
+            cutoff = datetime.now(UTC) - timedelta(days=7)
+            rows = (
+                session.query(OutputTask)
+                .filter(OutputTask.created_at >= cutoff)
+                .order_by(OutputTask.created_at.asc())
+                .all()
+            )
+            return [
+                ReportTask(
+                    task_id=r.task_id,
+                    session_id=r.session_id,
+                    status=r.status,
+                    output_format=r.output_format,
+                    template_id=r.template_id,
+                    output_uri=r.output_uri,
+                    content=r.content or "",
+                    size_bytes=r.size_bytes,
+                    error=r.error or "",
+                    created_at=r.created_at,
+                    completed_at=r.completed_at,
+                )
+                for r in rows
+            ]
+        except Exception as e:
+            logger.warning("OutputTask PG 加载失败: %s", e, exc_info=True)
+            return []
+        finally:
+            if session:
+                session.close()
+
+    async def load_from_pg(self) -> None:
+        """启动时从 PG 加载最近 7 天的任务到内存缓存。
+
+        回填 ``_tasks`` 和 ``_session_tasks``，保证重启后状态可恢复。
+        """
+        tasks = await asyncio.to_thread(self._load_from_pg_sync)
+        for task in tasks:
+            self._tasks[task.task_id] = task
+            if task.session_id not in self._session_tasks:
+                self._session_tasks[task.session_id] = []
+            if task.task_id not in self._session_tasks[task.session_id]:
+                self._session_tasks[task.session_id].append(task.task_id)
+        if tasks:
+            logger.info("从 PG 加载 %d 个 OutputTask 到内存缓存", len(tasks))
 
     def get(self, task_id: str) -> ReportTask | None:
         return self._tasks.get(task_id)
@@ -388,6 +478,15 @@ async def lifespan(app: FastAPI):
     _start_time = time.time()
     _task_store.clear()
 
+    # 初始化同步 DB 会话工厂（与 integration/index 服务一致的模式）
+    database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
+    sync_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
+    sync_db_session_factory = sessionmaker(create_engine(sync_url))
+    _task_store.set_session_factory(sync_db_session_factory)
+
+    # 从 PG 加载最近 7 天的历史任务到内存缓存
+    await _task_store.load_from_pg()
+
     llm_client = _OutputLLMClient()
     _report_generator = ReportGenerator(
         template_dir=Path(__file__).parent / "templates",
@@ -426,6 +525,7 @@ async def verify_internal_api_key(request, call_next):
 
 async def _run_generation(task: ReportTask) -> None:
     task.status = TaskStatus.RUNNING.value
+    await _task_store.update(task)
     await asyncio.sleep(_generate_sleep_sec)
     try:
         if _report_generator is None:
@@ -444,6 +544,8 @@ async def _run_generation(task: ReportTask) -> None:
         task.status = TaskStatus.FAILED.value
         task.error = str(e)
         logger.error("报告生成失败: %s", e)
+    # 无论成功/失败，同步最终状态到 PG
+    await _task_store.update(task)
 
 
 @app.get("/health")

@@ -339,6 +339,34 @@ class ServiceClient:
         )
         return resp.json()
 
+    async def get_recent_knowledge(
+        self,
+        params: dict | None = None,
+        jwt: str | None = None,
+    ) -> dict:
+        """查询最近更新的 L3 知识（Dashboard 用）。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._index_url}/internal/v2/knowledge/recent",
+            params=params or {},
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_knowledge_topics(
+        self,
+        params: dict | None = None,
+        jwt: str | None = None,
+    ) -> dict:
+        """查询热门知识领域（Dashboard 用）。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._index_url}/internal/v2/knowledge/topics",
+            params=params or {},
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
     async def get_graph_neighbors(
         self,
         project_id: str,

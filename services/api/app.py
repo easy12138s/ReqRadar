@@ -679,6 +679,36 @@ async def get_knowledge_changelog(
         raise await _proxy_error(exc) from exc
 
 
+@app.get("/api/v2/knowledge/recent")
+async def get_recent_knowledge(
+    request: Request,
+    user: CurrentUser,
+    limit: int = Query(default=4, ge=1, le=50, description="返回条数上限"),
+):
+    """查询最近更新的 L3 知识（Dashboard 用）。"""
+    jwt = _extract_jwt(request)
+    params: dict = {"limit": limit}
+    try:
+        return await service_client.get_recent_knowledge(params, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.get("/api/v2/knowledge/topics")
+async def get_knowledge_topics(
+    request: Request,
+    user: CurrentUser,
+    limit: int = Query(default=10, ge=1, le=50, description="返回条数上限"),
+):
+    """查询热门知识领域（Dashboard 用）。"""
+    jwt = _extract_jwt(request)
+    params: dict = {"limit": limit}
+    try:
+        return await service_client.get_knowledge_topics(params, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Graph 路由（C-04 §4.6）
 # ---------------------------------------------------------------------------
@@ -1175,6 +1205,57 @@ async def get_project(
     return _project_to_response(project)
 
 
+@app.get("/api/v2/projects/{project_id}/stats")
+async def get_project_stats(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """获取项目统计信息 — 会话数、知识数、发布数。
+
+    三次 COUNT 查询分别命中 cognitive_sessions / l3_knowledge / requirement_releases，
+    均按 project_id 过滤。项目不存在时返回全 0，避免额外存在性校验开销。
+    """
+    from uuid import UUID
+
+    from reqradar.kernel.models import CognitiveSession, L3Knowledge, RequirementRelease
+
+    # 校验 project_id 格式，非法 UUID 直接 400
+    try:
+        project_uuid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"无效的项目 ID: {project_id}"
+        ) from exc
+
+    # 三次独立 COUNT 查询（AsyncSession 单连接不可并发，顺序执行）
+    session_count_stmt = (
+        select(func.count())
+        .select_from(CognitiveSession)
+        .where(CognitiveSession.project_id == project_uuid)
+    )
+    knowledge_count_stmt = (
+        select(func.count())
+        .select_from(L3Knowledge)
+        .where(L3Knowledge.project_id == project_uuid)
+    )
+    release_count_stmt = (
+        select(func.count())
+        .select_from(RequirementRelease)
+        .where(RequirementRelease.project_id == project_uuid)
+    )
+
+    session_count = (await session.execute(session_count_stmt)).scalar() or 0
+    knowledge_count = (await session.execute(knowledge_count_stmt)).scalar() or 0
+    release_count = (await session.execute(release_count_stmt)).scalar() or 0
+
+    return {
+        "session_count": session_count,
+        "knowledge_count": knowledge_count,
+        "release_count": release_count,
+    }
+
+
 @app.put("/api/v2/projects/{project_id}")
 async def update_project(
     project_id: str,
@@ -1541,3 +1622,72 @@ async def api_get_mcp_config(
         return await service_client.get_mcp_config(jwt=jwt)
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# Settings 路由
+# ---------------------------------------------------------------------------
+
+
+class TestLlmConnectionRequest(BaseModel):
+    """测试 LLM 连接请求。"""
+
+    provider: str = Field(description="LLM 提供商: openai/anthropic/azure/custom")
+    base_url: str = Field(description="API 基础 URL，如 https://api.openai.com/v1")
+    api_key: str = Field(description="API Key")
+    model: str = Field(description="模型名，如 gpt-4")
+
+
+@app.post("/api/v2/settings/llm/test")
+async def test_llm_connection(
+    req: TestLlmConnectionRequest,
+    user: CurrentUser,
+):
+    """测试 LLM 服务连通性 — 向 base_url 发送一个简单的 chat completions 请求。
+
+    使用 OpenAI 兼容协议（POST {base_url}/chat/completions），
+    覆盖 openai/azure/custom 等兼容场景；Anthropic 等非兼容协议需用户自行配置代理。
+    仅 JWT 认证，不需要 X-Internal-API-Key。
+    """
+    # 拼接 chat completions 端点（避免重复斜杠）
+    base = req.base_url.rstrip("/")
+    url = f"{base}/chat/completions"
+
+    headers = {
+        "Authorization": f"Bearer {req.api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": req.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 5,
+    }
+
+    start = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as http_client:
+            resp = await http_client.post(url, json=payload, headers=headers)
+    except httpx.TimeoutException:
+        return {"ok": False, "message": "连接超时"}
+    except httpx.ConnectError:
+        return {"ok": False, "message": "无法连接到目标服务"}
+    except httpx.HTTPError as exc:
+        logger.warning("LLM 连接测试失败: url=%s, error=%s", url, exc)
+        return {"ok": False, "message": f"连接失败: {exc}"}
+
+    latency_ms = int((time.perf_counter() - start) * 1000)
+
+    # 401/403 视为认证失败
+    if resp.status_code in (401, 403):
+        return {"ok": False, "message": "API Key 无效"}
+
+    # 其他 4xx/5xx：提取下游错误信息（截断防止过长）
+    if resp.status_code >= 400:
+        try:
+            err_body = resp.json()
+            err_msg = err_body.get("error", {}).get("message", "") or resp.text
+        except Exception:
+            err_msg = resp.text
+        return {"ok": False, "message": f"下游返回 {resp.status_code}: {err_msg[:200]}"}
+
+    return {"ok": True, "message": "连接成功", "latency_ms": latency_ms}

@@ -463,7 +463,9 @@ class MCPAccessKey(Base):
     __tablename__ = "mcp_access_keys"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    # 业务主键 — 16 字符 hex 串，用于 generate/revoke/verify 的外部引用
+    key_id: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     key_prefix: Mapped[str] = mapped_column(String(12), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), server_default="", nullable=False)
@@ -473,7 +475,7 @@ class MCPAccessKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
 
-    user: Mapped[User] = relationship()
+    user: Mapped[User | None] = relationship()
 
 
 class RequirementRelease(Base):
@@ -773,6 +775,9 @@ class L3Knowledge(Base):
     confidence_data: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
     source_session_ids: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     superseded_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # 知识业务内容与证据引用 — 从内存字典迁移到 PG 持久化
+    payload: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    evidence_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )

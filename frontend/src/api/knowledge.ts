@@ -13,3 +13,30 @@ export async function getProjectKnowledge(projectId: string, types?: string): Pr
   });
   return data;
 }
+
+/** 最近知识更新条目（Dashboard 卡片用） */
+export interface RecentKnowledgeItem {
+  id: string;
+  knowledge_type: string;
+  freshness: string;
+  updated_at: string;
+  payload: Record<string, unknown>;
+}
+
+/** 热门领域标签（Dashboard 标签云用） */
+export interface HotTopic {
+  topic: string;
+  count: number;
+}
+
+/** 查询最近更新的 L3 知识（Dashboard "最近知识更新" 卡片用） */
+export async function getRecentKnowledge(limit = 4): Promise<RecentKnowledgeItem[]> {
+  const { data } = await client.get(`/knowledge/recent`, { params: { limit } });
+  return data.items;
+}
+
+/** 查询热门知识领域（Dashboard "热门领域标签云" 用） */
+export async function getHotTopics(limit = 10): Promise<HotTopic[]> {
+  const { data } = await client.get(`/knowledge/topics`, { params: { limit } });
+  return data.items;
+}

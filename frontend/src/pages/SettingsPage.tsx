@@ -2,9 +2,11 @@ import { useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronRight, RotateCw } from 'lucide-react';
+import { message } from 'antd';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
+import { testLlmConnection } from '@/api/settings';
 
 type SectionId = 'basic' | 'llm' | 'mcp' | 'audit';
 
@@ -229,9 +231,38 @@ function LlmConfigCard() {
   const [provider, setProvider] = useState('openai');
   const [modelName, setModelName] = useState('gpt-4');
   const [apiBaseUrl, setApiBaseUrl] = useState('https://api.openai.com/v1');
-  const [apiKey] = useState('sk-************************');
+  const [apiKey, setApiKey] = useState('');
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(4096);
+  const [testing, setTesting] = useState(false);
+
+  /** 测试连接：调用后端验证 LLM 服务连通性，展示成功/失败提示 */
+  const handleTestConnection = async () => {
+    if (!apiBaseUrl || !apiKey || !modelName) {
+      message.warning('请先填写 Base URL、API Key 和模型名');
+      return;
+    }
+    setTesting(true);
+    try {
+      const result = await testLlmConnection({
+        provider,
+        base_url: apiBaseUrl,
+        api_key: apiKey,
+        model: modelName,
+      });
+      if (result.ok) {
+        message.success(result.latency_ms != null ? `连接成功（${result.latency_ms} ms）` : result.message);
+      } else {
+        message.error(result.message);
+      }
+    } catch (err) {
+      // 网络/认证错误：axios 已拦截 401 跳转登录，其他错误展示原始信息
+      const errMsg = err instanceof Error ? err.message : '测试连接失败';
+      message.error(errMsg);
+    } finally {
+      setTesting(false);
+    }
+  };
 
   return (
     <CardShell title="LLM 配置" description="AI 推理服务的接入参数">
@@ -260,8 +291,14 @@ function LlmConfigCard() {
           style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
         />
       </Field>
-      <Field label="API Key" hint="密钥由后端托管，前端仅展示占位，不可编辑">
-        <input type="text" value={apiKey} disabled style={{ ...inputStyle, color: 'var(--color-text-tertiary)', cursor: 'not-allowed' }} />
+      <Field label="API Key" hint="仅用于测试连接，不会持久化存储">
+        <input
+          type="password"
+          value={apiKey}
+          onChange={(e) => setApiKey(e.target.value)}
+          placeholder="sk-..."
+          style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
+        />
       </Field>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
         <Field label="Temperature">
@@ -286,8 +323,9 @@ function LlmConfigCard() {
         </Field>
       </div>
       <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
-        {/* 后端尚未提供测试连接接口，暂为占位按钮 */}
-        <Button variant="ghost">测试连接</Button>
+        <Button variant="ghost" disabled={testing} onClick={handleTestConnection}>
+          {testing ? '测试中...' : '测试连接'}
+        </Button>
       </div>
     </CardShell>
   );

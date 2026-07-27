@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Spin, Empty, message, Input } from 'antd';
+import { Table, Spin, Empty, message, Input, Modal } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Rocket, Eye, Send, AlertCircle } from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
 import { getSession } from '@/api/sessions';
 import { listReleases, createRelease, publishRelease } from '@/api/releases';
 import type { ReleaseRecord } from '@/api/releases';
@@ -47,6 +48,12 @@ export default function ReleaseControlPage() {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
+
+  // 详情弹窗状态：record 为 null 时表示弹窗关闭
+  const [viewModal, setViewModal] = useState<{ open: boolean; record: ReleaseRecord | null }>({
+    open: false,
+    record: null,
+  });
 
   // 先通过 session 拿到 project_id，再拉取发布列表
   const { data: session, isLoading: sessionLoading, isError: sessionError } = useQuery({
@@ -109,6 +116,9 @@ export default function ReleaseControlPage() {
   };
 
   const canSubmit = !!projectId && title.trim().length > 0 && !publishMutation.isPending;
+
+  // 详情弹窗当前记录的状态展示配置（record 为空时给 null，渲染时跳过）
+  const viewStatusCfg = viewModal.record ? getReleaseStatusCfg(viewModal.record.status) : null;
 
   /* ===================== 表格列定义 ===================== */
 
@@ -182,7 +192,7 @@ export default function ReleaseControlPage() {
               variant="ghost"
               size="small"
               icon={<Eye size={13} />}
-              onClick={() => message.info(`查看 ${record.release_code}（待实现）`)}
+              onClick={() => setViewModal({ open: true, record })}
             >
               查看
             </Button>
@@ -345,6 +355,72 @@ export default function ReleaseControlPage() {
           </div>
         </div>
       </section>
+
+      {/* 发布详情弹窗：点击"查看"按钮时展示该 release 的完整信息 */}
+      <Modal
+        title={viewModal.record ? `发布详情 - ${viewModal.record.release_code}` : '发布详情'}
+        open={viewModal.open}
+        onCancel={() => setViewModal({ open: false, record: null })}
+        footer={[
+          <Button key="ok" variant="primary" onClick={() => setViewModal({ open: false, record: null })}>
+            确定
+          </Button>,
+        ]}
+        width={680}
+      >
+        {viewModal.record && viewStatusCfg && (
+          <div>
+            {/* 元信息网格 */}
+            <div style={detailGridStyle}>
+              <div>
+                <div style={detailLabelStyle}>Release Code</div>
+                <div style={detailMonoValueStyle}>{viewModal.record.release_code}</div>
+              </div>
+              <div>
+                <div style={detailLabelStyle}>版本</div>
+                <div style={detailMonoValueStyle}>v{viewModal.record.version}</div>
+              </div>
+              <div>
+                <div style={detailLabelStyle}>状态</div>
+                <div>
+                  <StatusTag
+                    color={viewStatusCfg.color}
+                    bg={viewStatusCfg.bg}
+                    label={viewStatusCfg.label}
+                    size="small"
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={detailLabelStyle}>创建时间</div>
+                <div style={detailValueStyle}>{formatDateTime(viewModal.record.created_at)}</div>
+              </div>
+              <div>
+                <div style={detailLabelStyle}>发布时间</div>
+                <div style={detailValueStyle}>{formatDateTime(viewModal.record.published_at)}</div>
+              </div>
+            </div>
+
+            {/* 标题 */}
+            <div style={detailSectionStyle}>
+              <div style={detailLabelStyle}>标题</div>
+              <div style={detailValueStyle}>{viewModal.record.title || '-'}</div>
+            </div>
+
+            {/* 发布说明：content 为 Markdown 文本，使用 ReactMarkdown 渲染；空内容给出占位提示 */}
+            <div style={detailSectionStyle}>
+              <div style={detailLabelStyle}>发布说明</div>
+              {viewModal.record.content ? (
+                <div className="markdown-body" style={markdownBoxStyle}>
+                  <ReactMarkdown>{viewModal.record.content}</ReactMarkdown>
+                </div>
+              ) : (
+                <div style={emptyContentStyle}>暂无发布说明</div>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
@@ -442,4 +518,52 @@ const errorTextStyle = {
   fontSize: 'var(--text-xs)',
   color: 'var(--state-error)',
   marginRight: 'auto',
+} as const;
+
+/* ===================== 详情弹窗样式 ===================== */
+
+const detailGridStyle = {
+  display: 'grid',
+  gridTemplateColumns: '1fr 1fr',
+  gap: '16px',
+  marginBottom: '20px',
+} as const;
+
+const detailLabelStyle = {
+  fontSize: 'var(--text-xs)',
+  fontWeight: 500,
+  color: 'var(--color-text-tertiary)',
+  marginBottom: '4px',
+} as const;
+
+const detailValueStyle = {
+  fontSize: 'var(--text-sm)',
+  color: 'var(--color-text-primary)',
+} as const;
+
+const detailMonoValueStyle = {
+  fontFamily: 'var(--font-mono)',
+  fontSize: 'var(--text-sm)',
+  color: 'var(--color-text-primary)',
+} as const;
+
+const detailSectionStyle = {
+  marginBottom: '16px',
+} as const;
+
+const markdownBoxStyle = {
+  background: 'var(--color-bg-secondary)',
+  border: '1px solid var(--color-border)',
+  borderRadius: 'var(--radius-sm)',
+  padding: '16px',
+  fontSize: 'var(--text-sm)',
+  lineHeight: 1.625,
+  maxHeight: '400px',
+  overflow: 'auto',
+} as const;
+
+const emptyContentStyle = {
+  fontSize: 'var(--text-sm)',
+  color: 'var(--color-text-tertiary)',
+  fontStyle: 'italic',
 } as const;

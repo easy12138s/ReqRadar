@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type CSSProperties } from 'react';
+import { useState, useEffect, type FormEvent, type CSSProperties } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { isAxiosError } from 'axios';
 import { message } from 'antd';
@@ -16,6 +16,15 @@ export default function LoginPage() {
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
   const [focusedField, setFocusedField] = useState<'username' | 'password' | null>(null);
+
+  // 加载时回填已记住的用户名
+  useEffect(() => {
+    const saved = localStorage.getItem('remembered_username');
+    if (saved) {
+      setUsername(saved);
+      setRememberMe(true);
+    }
+  }, []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -35,6 +44,12 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login(username, password);
+      // 登录成功后根据勾选状态保存/清除用户名
+      if (rememberMe) {
+        localStorage.setItem('remembered_username', username.trim());
+      } else {
+        localStorage.removeItem('remembered_username');
+      }
       message.success('登录成功');
       navigate('/dashboard');
     } catch (err) {

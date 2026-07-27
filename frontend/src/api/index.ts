@@ -8,3 +8,4 @@ export * as checkpointsApi from './checkpoints';
 export * as projectsApi from './projects';
 export * as mcpApi from './mcp';
 export * as releasesApi from './releases';
+export * as settingsApi from './settings';

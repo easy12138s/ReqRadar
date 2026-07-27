@@ -36,6 +36,18 @@ export async function getProject(projectId: string): Promise<ProjectResponse> {
   return data;
 }
 
+/** 项目统计信息：会话数 / 知识数 / 发布数 */
+export interface ProjectStats {
+  session_count: number;
+  knowledge_count: number;
+  release_count: number;
+}
+
+export async function getProjectStats(projectId: string): Promise<ProjectStats> {
+  const { data } = await client.get<ProjectStats>(`/projects/${projectId}/stats`);
+  return data;
+}
+
 export async function createProject(req: CreateProjectRequest): Promise<ProjectResponse> {
   const { data } = await client.post<ProjectResponse>('/projects', req);
   return data;

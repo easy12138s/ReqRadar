@@ -1,16 +1,54 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Table, Empty } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Plus, Sparkles, BookMarked, GitBranch, FileCheck, AlertTriangle, ChevronRight } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
+import { getRecentKnowledge, getHotTopics } from '@/api/knowledge';
 import type { SessionResponse, SessionStatus } from '@/types';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import { formatTimeAgo, truncateId, formatNumber } from '@/utils/format';
 import StatCard from '@/components/ui/StatCard';
 import StatusTag from '@/components/ui/StatusTag';
 import Button from '@/components/ui/Button';
+
+/** 知识类型 → 图标/配色/中文标签 映射（Dashboard 卡片用） */
+interface KnowledgeTypeStyle {
+  icon: ReactNode;
+  iconBg: string;
+  iconColor: string;
+  label: string;
+}
+
+const knowledgeTypeConfig: Record<string, KnowledgeTypeStyle> = {
+  glossary: { icon: <BookMarked size={14} />, iconBg: '#FAF5FF', iconColor: '#7C3AED', label: '术语' },
+  decision: { icon: <GitBranch size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '决策' },
+  constraint: { icon: <FileCheck size={14} />, iconBg: '#F0FDF4', iconColor: '#16A34A', label: '规范' },
+  risk: { icon: <AlertTriangle size={14} />, iconBg: '#FEF2F2', iconColor: '#DC2626', label: '风险' },
+  requirement: { icon: <FileCheck size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '需求' },
+  module_profile: { icon: <BookMarked size={14} />, iconBg: '#FFF7ED', iconColor: '#EA580C', label: '模块' },
+  incident: { icon: <AlertTriangle size={14} />, iconBg: '#FEF2F2', iconColor: '#DC2626', label: '事件' },
+  pattern: { icon: <Sparkles size={14} />, iconBg: '#F5F3FF', iconColor: '#7C3AED', label: '模式' },
+};
+
+const defaultKnowledgeStyle: KnowledgeTypeStyle = {
+  icon: <BookMarked size={14} />,
+  iconBg: '#F2F2F2',
+  iconColor: '#555555',
+  label: '知识',
+};
+
+/** 从 payload 中提取展示标题（各知识类型 payload 结构不一，按常见字段降级匹配） */
+function extractKnowledgeTitle(payload: Record<string, unknown> | undefined): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const candidates = ['title', 'name', 'term', 'summary', 'description', 'content'];
+  for (const key of candidates) {
+    const val = payload[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
 
 export default function DashboardPage() {
   const navigate = useNavigate();
@@ -205,14 +243,16 @@ export default function DashboardPage() {
   );
 }
 
-/** 最近知识更新卡片（暂用静态占位，后续接入 API） */
+/** 最近知识更新卡片（接入 /api/v2/knowledge/recent） */
 function KnowledgeUpdatesCard() {
-  const items = [
-    { icon: <BookMarked size={14} />, iconBg: '#FAF5FF', iconColor: '#7C3AED', title: '术语: OAuth 2.0', time: '30 分钟前' },
-    { icon: <GitBranch size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', title: '决策: JWT vs Session', time: '1 小时前' },
-    { icon: <FileCheck size={14} />, iconBg: '#F0FDF4', iconColor: '#16A34A', title: '规范: RESTful API 命名', time: '3 小时前' },
-    { icon: <AlertTriangle size={14} />, iconBg: '#FEF2F2', iconColor: '#DC2626', title: '冲突: 支付回调超时策略', time: '5 小时前' },
-  ];
+  const { data, isLoading } = useQuery({
+    queryKey: ['knowledge', 'recent'],
+    queryFn: () => getRecentKnowledge(4),
+    refetchInterval: 60_000,
+  });
+
+  // 查询失败或加载中均降级为空数组，UI 显示空状态而非报错
+  const items = data ?? [];
 
   return (
     <div
@@ -227,56 +267,73 @@ function KnowledgeUpdatesCard() {
         最近知识更新
       </h3>
       <div>
-        {items.map((item, i) => (
-          <div
-            key={i}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '10px',
-              padding: '8px 0',
-              borderBottom: i < items.length - 1 ? '1px solid var(--color-divider)' : 'none',
-            }}
-          >
-            <div
-              style={{
-                width: '28px',
-                height: '28px',
-                minWidth: '28px',
-                borderRadius: 'var(--radius-sm)',
-                background: item.iconBg,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: item.iconColor,
-              }}
-            >
-              {item.icon}
-            </div>
-            <div style={{ minWidth: 0, flex: 1 }}>
+        {!isLoading && items.length === 0 ? (
+          <Empty description="暂无知识更新" style={{ padding: '20px 0' }} />
+        ) : (
+          items.map((item, i) => {
+            const cfg = knowledgeTypeConfig[item.knowledge_type] ?? defaultKnowledgeStyle;
+            const title = extractKnowledgeTitle(item.payload);
+            return (
               <div
+                key={item.id}
                 style={{
-                  fontSize: 'var(--text-sm)',
-                  color: 'var(--color-text-primary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  padding: '8px 0',
+                  borderBottom: i < items.length - 1 ? '1px solid var(--color-divider)' : 'none',
                 }}
               >
-                {item.title}
+                <div
+                  style={{
+                    width: '28px',
+                    height: '28px',
+                    minWidth: '28px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: cfg.iconBg,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: cfg.iconColor,
+                  }}
+                >
+                  {cfg.icon}
+                </div>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: 'var(--text-sm)',
+                      color: 'var(--color-text-primary)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {title ? `${cfg.label}: ${title}` : cfg.label}
+                  </div>
+                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+                    {formatTimeAgo(item.updated_at)}
+                  </div>
+                </div>
               </div>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>{item.time}</div>
-            </div>
-          </div>
-        ))}
+            );
+          })
+        )}
       </div>
     </div>
   );
 }
 
-/** 热门领域标签云（暂用静态占位） */
+/** 热门领域标签云（接入 /api/v2/knowledge/topics） */
 function HotTopicsCard() {
-  const tags = ['认证', '支付', '用户管理', 'API 网关', '权限控制', '数据导出', '限流策略', '日志审计', '消息队列', '缓存策略'];
+  const { data, isLoading } = useQuery({
+    queryKey: ['knowledge', 'topics'],
+    queryFn: () => getHotTopics(10),
+    refetchInterval: 60_000,
+  });
+
+  // 查询失败或加载中均降级为空数组，UI 显示空状态而非报错
+  const tags = data ?? [];
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   return (
@@ -292,28 +349,35 @@ function HotTopicsCard() {
         热门领域
       </h3>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-        {tags.map((tag, i) => (
-          <span
-            key={tag}
-            onMouseEnter={() => setHoveredIndex(i)}
-            onMouseLeave={() => setHoveredIndex(null)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              padding: '4px 12px',
-              borderRadius: '9999px',
-              fontSize: 'var(--text-xs)',
-              fontWeight: 500,
-              whiteSpace: 'nowrap',
-              background: hoveredIndex === i ? '#E2E2E2' : '#F2F2F2',
-              color: hoveredIndex === i ? '#333333' : '#555555',
-              transition: 'background var(--transition-fast), color var(--transition-fast)',
-              cursor: 'default',
-            }}
-          >
-            {tag}
-          </span>
-        ))}
+        {!isLoading && tags.length === 0 ? (
+          <Empty description="暂无热门领域" style={{ padding: '20px 0', width: '100%' }} />
+        ) : (
+          tags.map((tag, i) => {
+            const label = knowledgeTypeConfig[tag.topic]?.label ?? tag.topic;
+            return (
+              <span
+                key={tag.topic}
+                onMouseEnter={() => setHoveredIndex(i)}
+                onMouseLeave={() => setHoveredIndex(null)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  padding: '4px 12px',
+                  borderRadius: '9999px',
+                  fontSize: 'var(--text-xs)',
+                  fontWeight: 500,
+                  whiteSpace: 'nowrap',
+                  background: hoveredIndex === i ? '#E2E2E2' : '#F2F2F2',
+                  color: hoveredIndex === i ? '#333333' : '#555555',
+                  transition: 'background var(--transition-fast), color var(--transition-fast)',
+                  cursor: 'default',
+                }}
+              >
+                {label} · {tag.count}
+              </span>
+            );
+          })
+        )}
       </div>
     </div>
   );

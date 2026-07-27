@@ -6,7 +6,7 @@ import {
   Plus, MessageSquare, BookOpen, Rocket, Clock,
   Settings, UserCircle, Database, AlertCircle,
 } from 'lucide-react';
-import { listProjects } from '@/api/projects';
+import { listProjects, getProjectStats } from '@/api/projects';
 import type { ProjectResponse } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
@@ -122,11 +122,21 @@ interface ProjectCardProps {
 function ProjectCard({ project }: ProjectCardProps) {
   const navigate = useNavigate();
 
-  // 统计信息暂用占位（ProjectResponse 不含会话/知识/发布计数）
+  // 拉取项目统计信息（会话/知识/发布计数）；加载中或失败回退显示 '-'
+  const { data: statsData } = useQuery({
+    queryKey: ['project-stats', project.id],
+    queryFn: () => getProjectStats(project.id),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const formatStat = (n: number | undefined): string =>
+    n != null ? String(n) : '-';
+
   const stats = [
-    { icon: <MessageSquare size={14} />, value: '-', label: '会话' },
-    { icon: <BookOpen size={14} />, value: '-', label: '知识' },
-    { icon: <Rocket size={14} />, value: '-', label: '发布' },
+    { icon: <MessageSquare size={14} />, value: formatStat(statsData?.session_count), label: '会话' },
+    { icon: <BookOpen size={14} />, value: formatStat(statsData?.knowledge_count), label: '知识' },
+    { icon: <Rocket size={14} />, value: formatStat(statsData?.release_count), label: '发布' },
   ];
 
   return (

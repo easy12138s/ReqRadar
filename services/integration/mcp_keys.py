@@ -40,7 +40,7 @@ class AccessKey:
 
 
 class KeyManager:
-    """MCP 密钥管理器 — 内存模式，P3 后迁移到 PG。"""
+    """MCP 密钥管理器 — PG 为主存储，内存字典作为缓存层。"""
 
     def __init__(self) -> None:
         self._keys: dict[str, AccessKey] = {}
@@ -58,8 +58,21 @@ class KeyManager:
             return bcrypt.hashpw(raw_key.encode(), bcrypt.gensalt()).decode()
         return hashlib.sha256(raw_key.encode()).hexdigest()
 
+    @staticmethod
+    def _match_hash(raw_key: str, key_hash: str) -> bool:
+        """检查原始密钥是否匹配给定哈希。
+
+        bcrypt 不可反查，只能对候选哈希逐个调用 checkpw 比对。
+        """
+        if _HAS_BCRYPT:
+            return bcrypt.checkpw(raw_key.encode(), key_hash.encode())
+        return hashlib.sha256(raw_key.encode()).hexdigest() == key_hash
+
     def generate_key(self, name: str, scopes: list[str] | None = None) -> tuple[str, AccessKey]:
-        """生成新 MCP 访问密钥，返回 (原始密钥, AccessKey 元数据)。"""
+        """生成新 MCP 访问密钥，返回 (原始密钥, AccessKey 元数据)。
+
+        PG 写入失败时回滚内存并抛出异常，保证缓存与主存储一致。
+        """
         token = secrets.token_urlsafe(32)
         raw_key = f"{_KEY_PREFIX}{token}"
         ak = AccessKey(
@@ -78,9 +91,9 @@ class KeyManager:
                 session = self._db_session_factory()
                 session.add(
                     MCPAccessKey(
-                        id=ak.key_id,
-                        user_id="",
-                        key_prefix="rr_mcp_",
+                        key_id=ak.key_id,
+                        user_id=None,
+                        key_prefix=_KEY_PREFIX,
                         key_hash=ak.key_hash,
                         name=ak.name,
                         scopes=ak.scopes,
@@ -89,8 +102,13 @@ class KeyManager:
                     )
                 )
                 session.commit()
-            except Exception as e:
-                logger.warning("MCPKey PG 持久化失败: %s", e)
+            except Exception:
+                # PG 写入失败：回滚事务 + 清理内存缓存，避免缓存与主存储不一致
+                if session:
+                    session.rollback()
+                del self._keys[ak.key_id]
+                logger.error("MCPKey PG 持久化失败: key_id=%s", ak.key_id, exc_info=True)
+                raise
             finally:
                 if session:
                     session.close()
@@ -98,29 +116,60 @@ class KeyManager:
         return raw_key, ak
 
     def verify_key(self, raw_key: str) -> AccessKey | None:
-        """验证原始密钥，返回 AccessKey 或 None。"""
+        """验证原始密钥，返回 AccessKey 或 None。
+
+        优先查内存缓存，miss 时回查 PG（用 key_hash 匹配）。
+        """
         if not raw_key.startswith(_KEY_PREFIX):
             return None
+        # 优先查内存缓存
         for ak in self._keys.values():
             if ak.revoked:
                 continue
-            if _HAS_BCRYPT:
-                if bcrypt.checkpw(raw_key.encode(), ak.key_hash.encode()):
-                    ak.last_used_at = datetime.now(UTC)
-                    return ak
-            else:
-                if hashlib.sha256(raw_key.encode()).hexdigest() == ak.key_hash:
-                    ak.last_used_at = datetime.now(UTC)
-                    return ak
+            if self._match_hash(raw_key, ak.key_hash):
+                ak.last_used_at = datetime.now(UTC)
+                return ak
+        # 内存 miss 时回查 PG
+        if self._db_session_factory:
+            session = None
+            try:
+                from reqradar.kernel.models import MCPAccessKey
+
+                session = self._db_session_factory()
+                # bcrypt 不可反查，只能加载所有 active key 逐个比对哈希
+                pg_keys = session.query(MCPAccessKey).filter_by(is_active=True).all()
+                for pg_key in pg_keys:
+                    if self._match_hash(raw_key, pg_key.key_hash):
+                        ak = AccessKey(
+                            key_id=pg_key.key_id,
+                            name=pg_key.name,
+                            key_hash=pg_key.key_hash,
+                            scopes=pg_key.scopes or [],
+                            status="active",
+                            created_at=pg_key.created_at,
+                            revoked_at=pg_key.revoked_at,
+                            last_used_at=pg_key.last_used_at,
+                        )
+                        ak.last_used_at = datetime.now(UTC)
+                        # 回填内存缓存，后续命中直接走内存
+                        self._keys[ak.key_id] = ak
+                        return ak
+            except Exception as e:
+                # 回查失败不阻断验证流程，仅记日志
+                logger.warning("MCPKey verify PG 回查失败: %s", e)
+            finally:
+                if session:
+                    session.close()
         return None
 
     def revoke_key(self, key_id: str) -> bool:
-        """撤销密钥。返回是否成功。"""
+        """撤销密钥。返回是否成功。
+
+        PG 更新成功后才更新内存状态，保证缓存与主存储一致。
+        """
         ak = self._keys.get(key_id)
         if ak is None or ak.status == "revoked":
             return False
-        ak.status = "revoked"
-        ak.revoked_at = datetime.now(UTC)
         # PG 持久化
         if self._db_session_factory:
             session = None
@@ -128,18 +177,68 @@ class KeyManager:
                 from reqradar.kernel.models import MCPAccessKey
 
                 session = self._db_session_factory()
-                ak_db = session.query(MCPAccessKey).filter_by(id=key_id).first()
-                if ak_db:
-                    ak_db.is_active = False
-                    ak_db.revoked_at = ak.revoked_at
-                    session.commit()
-            except Exception as e:
-                logger.warning("MCPKey revoke PG 持久化失败: %s", e)
+                ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
+                if ak_db is None:
+                    # PG 中没有该 key，视为不存在
+                    return False
+                revoked_at = datetime.now(UTC)
+                ak_db.is_active = False
+                ak_db.revoked_at = revoked_at
+                session.commit()
+                # PG 更新成功后才更新内存状态
+                ak.status = "revoked"
+                ak.revoked_at = revoked_at
+            except Exception:
+                if session:
+                    session.rollback()
+                logger.error("MCPKey revoke PG 持久化失败: key_id=%s", key_id, exc_info=True)
+                raise
             finally:
                 if session:
                     session.close()
+        else:
+            # 无 PG 会话工厂时直接更新内存（兼容纯内存模式，如单元测试）
+            ak.status = "revoked"
+            ak.revoked_at = datetime.now(UTC)
         logger.info("MCP 密钥已撤销: key_id=%s", key_id)
         return True
+
+    def load_from_pg(self) -> None:
+        """从 PG 加载所有 active 密钥到内存缓存。
+
+        供 lifespan 启动时调用。PG 不可用时静默降级（仅记日志），
+        不阻断启动流程——此时缓存为空，verify_key 会在 miss 时回查 PG。
+        """
+        if not self._db_session_factory:
+            return
+        session = None
+        try:
+            from reqradar.kernel.models import MCPAccessKey
+
+            session = self._db_session_factory()
+            pg_keys = session.query(MCPAccessKey).filter_by(is_active=True).all()
+            for pg_key in pg_keys:
+                # 跳过已在缓存中的 key，避免覆盖运行时状态（如 last_used_at）
+                if pg_key.key_id in self._keys:
+                    continue
+                ak = AccessKey(
+                    key_id=pg_key.key_id,
+                    name=pg_key.name,
+                    key_hash=pg_key.key_hash,
+                    scopes=pg_key.scopes or [],
+                    status="active",
+                    created_at=pg_key.created_at,
+                    revoked_at=pg_key.revoked_at,
+                    last_used_at=pg_key.last_used_at,
+                )
+                self._keys[ak.key_id] = ak
+            logger.info("MCPKey 从 PG 加载 %d 条 active 密钥", len(pg_keys))
+        except Exception as e:
+            # PG 不可用时不阻断启动，仅记日志
+            logger.warning("MCPKey load_from_pg 失败: %s", e)
+        finally:
+            if session:
+                session.close()
 
     def list_keys(self) -> list[dict]:
         """列出所有密钥元数据。"""
