@@ -269,6 +269,21 @@ async def create_session(
         raise await _proxy_error(exc) from exc
 
 
+@app.get("/api/v2/sessions")
+async def list_sessions(
+    request: Request,
+    user: CurrentUser,
+    status: str | None = Query(default=None, description="按状态过滤"),
+    limit: int = Query(default=50, ge=1, le=200, description="返回条数上限"),
+):
+    """列出认知会话。"""
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.list_sessions(status=status, limit=limit, jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
 @app.post("/api/v2/sessions/{session_id}/start")
 async def start_session(
     session_id: str,
@@ -1228,21 +1243,22 @@ async def get_project_stats(
             status_code=400, detail=f"无效的项目 ID: {project_id}"
         ) from exc
 
-    # 三次独立 COUNT 查询（AsyncSession 单连接不可并发，顺序执行）
+    # 三次独立 COUNT 查询（使用 str 避免 uuid/varchar 类型不匹配）
+    pid = str(project_uuid)
     session_count_stmt = (
         select(func.count())
         .select_from(CognitiveSession)
-        .where(CognitiveSession.project_id == project_uuid)
+        .where(CognitiveSession.project_id == pid)
     )
     knowledge_count_stmt = (
         select(func.count())
         .select_from(L3Knowledge)
-        .where(L3Knowledge.project_id == project_uuid)
+        .where(L3Knowledge.project_id == pid)
     )
     release_count_stmt = (
         select(func.count())
         .select_from(RequirementRelease)
-        .where(RequirementRelease.project_id == project_uuid)
+        .where(RequirementRelease.project_id == pid)
     )
 
     session_count = (await session.execute(session_count_stmt)).scalar() or 0

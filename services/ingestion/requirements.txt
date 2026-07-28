@@ -4,6 +4,7 @@ httpx>=0.28
 sqlalchemy[asyncio]>=2.0
 aiosqlite>=0.20
 asyncpg>=0.30
+psycopg2-binary>=2.9
 markitdown[pdf,docx,pptx,xlsx,html]>=0.1
 pydantic>=2.10
 python-multipart>=0.0.9

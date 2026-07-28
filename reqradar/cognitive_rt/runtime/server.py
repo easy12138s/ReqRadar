@@ -194,6 +194,16 @@ async def create_session(body: CreateSessionRequest):
     return _info_to_dict(info)
 
 
+@app.get("/internal/v2/sessions")
+async def list_sessions(status: str | None = None, limit: int = 50):
+    """列出所有 Session，可选按状态过滤。"""
+    from reqradar.kernel.enums import SessionStatus
+
+    status_filter = SessionStatus(status) if status else None
+    sessions = _service.list_sessions(status=status_filter)
+    return {"sessions": [_info_to_dict(s) for s in sessions[:limit]]}
+
+
 @app.post("/internal/v2/sessions/{session_id}/start")
 async def start_session(session_id: str, body: StartSessionRequest):
     """启动 Session — 创建 Runner 组件并触发真实推理。"""

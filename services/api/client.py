@@ -75,6 +75,24 @@ class ServiceClient:
         )
         return resp.json()
 
+    async def list_sessions(
+        self,
+        status: str | None = None,
+        limit: int = 50,
+        jwt: str | None = None,
+    ) -> dict:
+        """列出认知会话。"""
+        client = await self._get_client()
+        params = {"limit": limit}
+        if status:
+            params["status"] = status
+        resp = await client.get(
+            f"{self._cognitive_rt_url}/internal/v2/sessions",
+            params=params,
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
     async def get_session(self, session_id: str, jwt: str | None = None) -> dict:
         """查询会话状态。"""
         client = await self._get_client()

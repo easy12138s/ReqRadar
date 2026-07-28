@@ -7,7 +7,7 @@ COPY services/output/ services/output/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn httpx jinja2 pydantic pyyaml sqlalchemy aiosqlite
+    fastapi uvicorn httpx jinja2 pydantic pyyaml sqlalchemy aiosqlite psycopg2-binary asyncpg
 
 EXPOSE 8004
 
