@@ -71,7 +71,8 @@ class InMemoryEventBus:
         """
         if message is None and event_record is not None:
             session_id = getattr(event_record, "session_id", "unknown")
-            channel = f"events:{session_id}"
+            # 去掉 events: 前缀，使 xadd key 为 reqradar:events:{session_id}，与 BFF 订阅端一致
+            channel = f"{session_id}"
             message = BusMessage(
                 channel=channel,
                 data={

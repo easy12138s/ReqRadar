@@ -389,6 +389,58 @@ def build_fallback_report_data(agent: AnalysisAgent) -> dict:
     }
 
 
+def _publish_evidence_added(event_publisher, session_id: str, agent, tool_name: str = "") -> None:
+    """发布 EVIDENCE_ADDED 事件，失败不阻塞主流程。
+
+    Args:
+        event_publisher: 事件发布器，为 None 时跳过
+        session_id: 会话 ID
+        agent: Agent 实例，用于读取当前证据数量
+        tool_name: 触发证据添加的工具名称
+    """
+    if event_publisher is None or not session_id:
+        return
+    try:
+        from reqradar.kernel.enums import EventLevel, EventType
+
+        event_publisher.publish(
+            session_id=session_id,
+            event_type=EventType.EVIDENCE_ADDED,
+            event_level=EventLevel.COGNITIVE,
+            producer="analysis_runner",
+            payload={
+                "tool": tool_name,
+                "evidence_count": len(agent.evidence_collector.evidences),
+            },
+        )
+    except Exception as e:
+        logger.warning("EVIDENCE_ADDED 事件发布失败: %s", e)
+
+
+def _publish_dimension_changed(event_publisher, session_id: str, agent) -> None:
+    """发布 DIMENSION_CHANGED 事件，失败不阻塞主流程。
+
+    Args:
+        event_publisher: 事件发布器，为 None 时跳过
+        session_id: 会话 ID
+        agent: Agent 实例，用于读取当前维度状态
+    """
+    if event_publisher is None or not session_id:
+        return
+    try:
+        from reqradar.kernel.enums import EventLevel, EventType
+
+        event_publisher.publish(
+            session_id=session_id,
+            event_type=EventType.DIMENSION_CHANGED,
+            event_level=EventLevel.COGNITIVE,
+            producer="analysis_runner",
+            payload=agent.dimension_tracker.status_summary(),
+        )
+    except Exception as e:
+        logger.warning("DIMENSION_CHANGED 事件发布失败: %s", e)
+
+
 async def _execute_tool_calls(
     tool_calls: list[dict],
     tool_registry: ToolRegistry,
@@ -397,6 +449,8 @@ async def _execute_tool_calls(
     session: AnalysisSessionLogger | None = None,
     ws_manager=None,
     task_id: int | None = None,
+    event_publisher=None,
+    session_id: str | None = None,
 ) -> list[dict]:
     tool_results = []
     for tc in tool_calls:
@@ -453,9 +507,12 @@ async def _execute_tool_calls(
 
         tracker.track_call(tc_name, tc_args)
 
+        tool_result = None
         try:
             result = await tool_registry.execute_with_permissions(tc_name, **tc_args)
             result_text = result.data if result.success else f"Error: {result.error}"
+            if result.success:
+                tool_result = result  # 仅成功时保留，用于结构化数据回写
         except Exception as e:
             result_text = f"Error executing {tc_name}: {e}"
 
@@ -467,12 +524,28 @@ async def _execute_tool_calls(
                 "content": result_text,
             }
         )
-        try:
-            tool_data = json.loads(result_text)
-            if isinstance(tool_data, dict) and agent is not None:
-                update_agent_from_tool_result(agent, tool_data)
-        except (json.JSONDecodeError, TypeError):
-            pass
+        agent_updated = False
+        # 优先使用工具返回的结构化数据回写 Agent
+        tool_data = None
+        if tool_result is not None and getattr(tool_result, "structured_data", None):
+            tool_data = tool_result.structured_data
+        else:
+            # fallback：尝试从文本解析 JSON（兼容未来工具）
+            try:
+                parsed = json.loads(result_text)
+                if isinstance(parsed, dict):
+                    tool_data = parsed
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        if tool_data and agent is not None:
+            update_agent_from_tool_result(agent, tool_data)
+            agent_updated = True
+
+        # 工具结果更新 Agent 后，补发 EVIDENCE_ADDED 和 DIMENSION_CHANGED 事件
+        if agent_updated:
+            _publish_evidence_added(event_publisher, session_id or "", agent, tc_name)
+            _publish_dimension_changed(event_publisher, session_id or "", agent)
 
         if session is not None:
             session.tool_call(tracker.call_count, tc_name, tc_args, len(result_text))
@@ -593,6 +666,7 @@ async def run_react_analysis(
                             project_id=str(agent.project_id),
                             query=agent.requirement_text[:500],
                             context_budget=128000,
+                            event_publisher=event_publisher,
                         )
                         # 缓存结果
                         agent._pipeline_cache = {
@@ -649,6 +723,7 @@ async def run_react_analysis(
                 result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
                 if result:
                     update_agent_from_step_result(agent, result)
+                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
                 if agent.should_terminate():
                     break
                 await asyncio.sleep(0)
@@ -707,6 +782,7 @@ async def run_react_analysis(
                 try:
                     parsed = _parse_json_response(response["content"])
                     update_agent_from_step_result(agent, parsed)
+                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
 
                     if len(parsed.get("key_findings", [])) == 0:
                         agent._consecutive_empty_steps += 1

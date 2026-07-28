@@ -34,4 +34,17 @@ class GetTerminologyTool(BaseTool):
                 line += f" [{t['domain']}]"
             lines.append(line)
 
-        return ToolResult(success=True, data="\n".join(lines))
+        return ToolResult(
+            success=True,
+            data="\n".join(lines),
+            structured_data={
+                "terms": [
+                    {
+                        "term": t.get("term", ""),
+                        "definition": t.get("definition", ""),
+                        "domain": t.get("domain", ""),
+                    }
+                    for t in terms
+                ]
+            },
+        )

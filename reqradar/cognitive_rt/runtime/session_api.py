@@ -51,6 +51,7 @@ class SessionService:
         checkpoint_manager: CheckpointManager | None = None,
         checkpoint_storage: CheckpointStorage | None = None,
         db_session_factory: object | None = None,
+        sync_db_session_factory: object | None = None,
     ) -> None:
         """初始化服务。
 
@@ -58,18 +59,24 @@ class SessionService:
             event_publisher: 事件发布器
             checkpoint_manager: Checkpoint 管理器
             checkpoint_storage: Checkpoint 存储
-            db_session_factory: 可选的数据库会话工厂（PG 持久化）
+            db_session_factory: 可选的异步数据库会话工厂（PG 持久化）
+            sync_db_session_factory: 可选的同步数据库会话工厂（同步 PG 查询/状态更新）
         """
         self._publisher = event_publisher or EventPublisher()
         self._checkpoint_mgr = checkpoint_manager or CheckpointManager()
         self._checkpoint_storage = checkpoint_storage or CheckpointStorage()
         self._db_session_factory = db_session_factory
+        self._sync_db_session_factory = sync_db_session_factory
         self._sessions: dict[str, SessionStateMachine] = {}
         self._background_tasks: set[asyncio.Task] = set()
 
     def set_db_session_factory(self, factory: object) -> None:
-        """设置数据库会话工厂。"""
+        """设置异步数据库会话工厂。"""
         self._db_session_factory = factory
+
+    def set_sync_db_session_factory(self, factory: object) -> None:
+        """设置同步数据库会话工厂（用于线程池中执行的同步 PG 查询）。"""
+        self._sync_db_session_factory = factory
 
     def create(
         self,
@@ -152,7 +159,7 @@ class SessionService:
             KeyError: Session 不存在
             IllegalTransitionError: 非法转换
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         sm.transition(SessionStatus.RUNNING)
 
         self._publisher.publish(
@@ -184,7 +191,7 @@ class SessionService:
 
         return self._to_info(sm)
 
-    def cancel(self, session_id: str) -> SessionInfo:
+    async def cancel(self, session_id: str) -> SessionInfo:
         """取消 Session。
 
         Args:
@@ -193,7 +200,7 @@ class SessionService:
         Returns:
             Session 信息
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         current = sm.status
 
         if current == SessionStatus.RUNNING:
@@ -216,15 +223,15 @@ class SessionService:
 
         logger.info("Session 取消: %s", session_id)
 
-        # 更新 PG 状态
-        self._update_pg_status_sync(session_id, SessionStatus.CANCELLED)
+        # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
+        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.CANCELLED)
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
 
         return self._to_info(sm)
 
-    def wait_for_input(self, session_id: str) -> SessionInfo:
+    async def wait_for_input(self, session_id: str) -> SessionInfo:
         """将 Session 转换为等待用户输入状态。
 
         Args:
@@ -237,7 +244,7 @@ class SessionService:
             KeyError: Session 不存在
             IllegalTransitionError: 非法转换（当前状态非 RUNNING）
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         sm.transition(SessionStatus.WAITING_INPUT)
 
         self._publisher.publish(
@@ -250,7 +257,7 @@ class SessionService:
         logger.info("Session 等待用户输入: %s", session_id)
         return self._to_info(sm)
 
-    def complete(self, session_id: str) -> SessionInfo:
+    async def complete(self, session_id: str) -> SessionInfo:
         """完成 Session。
 
         Args:
@@ -259,7 +266,7 @@ class SessionService:
         Returns:
             Session 信息
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         sm.transition(SessionStatus.COMPLETED)
 
         self._publisher.publish(
@@ -271,15 +278,15 @@ class SessionService:
 
         logger.info("Session 完成: %s", session_id)
 
-        # 更新 PG 状态
-        self._update_pg_status_sync(session_id, SessionStatus.COMPLETED)
+        # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
+        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.COMPLETED)
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
 
         return self._to_info(sm)
 
-    def fail(self, session_id: str, error_message: str, error_type: str = "unknown") -> SessionInfo:
+    async def fail(self, session_id: str, error_message: str, error_type: str = "unknown") -> SessionInfo:
         """标记 Session 失败。
 
         Args:
@@ -290,7 +297,7 @@ class SessionService:
         Returns:
             Session 信息
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         sm.transition(SessionStatus.FAILED, error_message=error_message, error_type=error_type)
 
         self._publisher.publish(
@@ -303,15 +310,15 @@ class SessionService:
 
         logger.info("Session 失败: %s, error=%s", session_id, error_message)
 
-        # 更新 PG 状态
-        self._update_pg_status_sync(session_id, SessionStatus.FAILED)
+        # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
+        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.FAILED)
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
 
         return self._to_info(sm)
 
-    def checkpoint(
+    async def checkpoint(
         self,
         session_id: str,
         checkpoint_type: CheckpointType = CheckpointType.STEP_COMPLETE,
@@ -331,7 +338,7 @@ class SessionService:
         Returns:
             Checkpoint ID
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
 
         # 转换到 CHECKPOINTING
         if sm.status == SessionStatus.RUNNING:
@@ -368,9 +375,9 @@ class SessionService:
 
         return record.checkpoint_id
 
-    def get(self, session_id: str) -> SessionInfo:
+    async def get(self, session_id: str) -> SessionInfo:
         """获取 Session 信息。"""
-        return self._to_info(self._get(session_id))
+        return self._to_info(await self._get(session_id))
 
     def list_sessions(self, status: SessionStatus | None = None) -> list[SessionInfo]:
         """列出所有 Session。"""
@@ -384,7 +391,7 @@ class SessionService:
         """获取 Session 的事件列表。"""
         return self._publisher.get_events(session_id)
 
-    def get_evidence(
+    async def get_evidence(
         self,
         session_id: str,
         evidence_type: str | None = None,
@@ -394,7 +401,7 @@ class SessionService:
 
         从 EventPublisher 的事件历史中提取 EVIDENCE_ADDED 事件。
         """
-        self._get(session_id)
+        await self._get(session_id)
         events = self._publisher.get_events(session_id)
         evidence = []
         for evt in events:
@@ -405,12 +412,12 @@ class SessionService:
                 evidence.append(payload)
         return evidence[-limit:]
 
-    def get_dimensions(self, session_id: str) -> dict:
+    async def get_dimensions(self, session_id: str) -> dict:
         """获取 Session 的维度状态。
 
         从最新的 CHECKPOINTED 事件中提取维度状态。
         """
-        sm = self._get(session_id)
+        sm = await self._get(session_id)
         events = self._publisher.get_events(session_id)
         for evt in reversed(events):
             payload = evt.payload or {}
@@ -455,21 +462,21 @@ class SessionService:
         except Exception as e:
             logger.error("Runner 执行异常: %s", e)
             try:
-                self.fail(session_id, str(e))
+                await self.fail(session_id, str(e))
             except Exception as e:
                 logger.error("Session fail 转换也失败: session=%s", session_id, exc_info=True)
 
     async def _on_analysis_complete(self, session_id: str) -> None:
         """Runner 完成回调。"""
         try:
-            self.complete(session_id)
+            await self.complete(session_id)
         except Exception as e:
             logger.error("Session complete 转换失败: session=%s, error=%s", session_id, e)
 
     async def _on_analysis_fail(self, session_id: str, error_message: str) -> None:
         """Runner 失败回调。"""
         try:
-            self.fail(session_id, error_message)
+            await self.fail(session_id, error_message)
         except Exception as e:
             logger.error("Session fail 转换失败: session=%s, error=%s", session_id, e)
 
@@ -481,7 +488,7 @@ class SessionService:
     ) -> None:
         """Runner Checkpoint 回调 — 驱动 RUNNING → CHECKPOINTING → RUNNING 转换。"""
         try:
-            sm = self._get(session_id)
+            sm = await self._get(session_id)
             if sm.status == SessionStatus.RUNNING:
                 sm.transition(SessionStatus.CHECKPOINTING)
                 sm.state.last_checkpoint_version = version
@@ -501,18 +508,18 @@ class SessionService:
         except Exception as e:
             logger.error("Checkpoint 回调状态转换失败: session=%s, error=%s", session_id, e)
 
-    def _get(self, session_id: str) -> SessionStateMachine:
+    async def _get(self, session_id: str) -> SessionStateMachine:
         """获取 Session 状态机。
 
-        先查内存缓存，未找到则从 PG 加载。
+        先查内存缓存，未找到则从 PG 异步加载。
         """
         if session_id in self._sessions:
             return self._sessions[session_id]
 
-        # 尝试从 PG 同步加载
-        if self._db_session_factory:
+        # 尝试从 PG 异步加载（在线程池中执行同步查询，避免阻塞事件循环）
+        if self._sync_db_session_factory:
             try:
-                sm = self._load_from_pg_sync(session_id)
+                sm = await self._load_from_pg(session_id)
                 if sm:
                     self._sessions[session_id] = sm
                     return sm
@@ -521,34 +528,24 @@ class SessionService:
 
         raise KeyError(f"Session 不存在: {session_id}")
 
-    def _load_from_pg_sync(self, session_id: str) -> SessionStateMachine | None:
-        """同步从 PG 加载 Session（用于 get 查询）。"""
-        try:
-            import asyncio
+    async def _load_from_pg(self, session_id: str) -> SessionStateMachine | None:
+        """异步从 PG 加载 Session（用于 get 查询）。
 
-            # 如果有运行中的事件循环，使用线程池执行同步查询
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as pool:
-                    future = pool.submit(
-                        self._pg_query_sync,
-                        session_id,
-                    )
-                    return future.result(timeout=5)
-            else:
-                return self._pg_query_sync(session_id)
+        使用 asyncio.to_thread 将同步 PG 查询放到线程池中执行，
+        避免阻塞 asyncio 事件循环。
+        """
+        try:
+            return await asyncio.to_thread(self._pg_query_sync, session_id)
         except Exception as e:
-            logger.debug("PG 同步加载失败: %s", e)
+            logger.debug("PG 异步加载失败: %s", e)
             return None
 
     def _pg_query_sync(self, session_id: str) -> SessionStateMachine | None:
-        """在新线程中执行 PG 查询。"""
+        """在线程中执行同步 PG 查询（由 asyncio.to_thread 调度）。"""
+        if not self._sync_db_session_factory:
+            return None
         try:
-            import os
-
-            from sqlalchemy import create_engine, select
-            from sqlalchemy.orm import Session as DBSession
+            from sqlalchemy import select
 
             from reqradar.cognitive_rt.runtime.session import (
                 RuntimeState,
@@ -556,14 +553,8 @@ class SessionService:
             )
             from reqradar.kernel.models import CognitiveSession
 
-            # 创建同步引擎（需将异步驱动替换为同步驱动）
-            database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
-            sync_url = database_url.replace("sqlite+aiosqlite", "sqlite").replace(
-                "postgresql+asyncpg", "postgresql+psycopg2"
-            )
-
-            engine = create_engine(sync_url)
-            with DBSession(engine) as db_session:
+            # 复用注入的同步会话工厂，避免每次查询都新建 engine
+            with self._sync_db_session_factory() as db_session:
                 result = db_session.execute(
                     select(CognitiveSession).where(
                         CognitiveSession.session_id == session_id
@@ -590,23 +581,16 @@ class SessionService:
             return None
 
     def _update_pg_status_sync(self, session_id: str, status: SessionStatus) -> None:
-        """同步更新 PG 中的 Session 状态（终态转换时调用）。"""
+        """同步更新 PG 中的 Session 状态（终态转换时调用，由 asyncio.to_thread 调度）。"""
+        if not self._sync_db_session_factory:
+            return
         try:
-            import os
-            from datetime import UTC, datetime
-
-            from sqlalchemy import create_engine, update
-            from sqlalchemy.orm import Session as DBSession
+            from sqlalchemy import update
 
             from reqradar.kernel.models import CognitiveSession
 
-            database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
-            sync_url = database_url.replace("sqlite+aiosqlite", "sqlite").replace(
-                "postgresql+asyncpg", "postgresql+psycopg2"
-            )
-
-            engine = create_engine(sync_url)
-            with DBSession(engine) as db_session:
+            # 复用注入的同步会话工厂，避免每次更新都新建 engine
+            with self._sync_db_session_factory() as db_session:
                 now = datetime.now(UTC)
                 values: dict = {"status": status.value, "updated_at": now}
                 if status == SessionStatus.COMPLETED:

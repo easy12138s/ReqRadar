@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy.orm import sessionmaker as sync_sessionmaker
 
 from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
 from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager
@@ -92,6 +94,23 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
+    # 创建同步引擎和会话工厂（用于 asyncio.to_thread 线程中的同步 PG 查询/状态更新）
+    sync_database_url = DATABASE_URL.replace("sqlite+aiosqlite", "sqlite").replace(
+        "postgresql+asyncpg", "postgresql+psycopg2"
+    )
+    sync_engine_kwargs: dict = {"echo": False}
+    if sync_database_url.startswith("sqlite"):
+        # SQLite 需允许跨线程访问（asyncio.to_thread 会在不同线程中调用）
+        sync_engine_kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        sync_engine_kwargs["pool_size"] = 5
+        sync_engine_kwargs["max_overflow"] = 10
+        sync_engine_kwargs["pool_pre_ping"] = True
+    sync_engine = create_sync_engine(sync_database_url, **sync_engine_kwargs)
+    app.state.sync_db_session_factory = sync_sessionmaker(
+        bind=sync_engine, expire_on_commit=False
+    )
+
     app.state.llm_client = LiteLLMClient()
 
     # 注入 EventBus（Redis Stream 模式，降级为内存模式）
@@ -104,6 +123,7 @@ async def lifespan(app: FastAPI):
     _publisher.set_db_session_factory(app.state.db_session_factory)
     _checkpoint_storage.set_db_session_factory(app.state.db_session_factory)
     _service.set_db_session_factory(app.state.db_session_factory)
+    _service.set_sync_db_session_factory(app.state.sync_db_session_factory)
 
     # 从 PG 恢复活跃 Session
     loaded_count = await _service.load_active_sessions()
@@ -114,6 +134,7 @@ async def lifespan(app: FastAPI):
 
     await _event_bus.close()
     await engine.dispose()
+    sync_engine.dispose()
     logger.info("Cognitive-RT Service 关闭")
 
 
@@ -177,7 +198,7 @@ async def create_session(body: CreateSessionRequest):
 async def start_session(session_id: str, body: StartSessionRequest):
     """启动 Session — 创建 Runner 组件并触发真实推理。"""
     try:
-        info = _service.get(session_id)
+        info = await _service.get(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -219,7 +240,7 @@ async def start_session(session_id: str, body: StartSessionRequest):
 async def get_session(session_id: str):
     """查询 Session。"""
     try:
-        info = _service.get(session_id)
+        info = await _service.get(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -231,7 +252,7 @@ async def get_session(session_id: str):
 async def cancel_session(session_id: str):
     """取消 Session。"""
     try:
-        info = _service.cancel(session_id)
+        info = await _service.cancel(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -247,7 +268,7 @@ async def cancel_session(session_id: str):
 async def create_checkpoint(session_id: str):
     """手动创建 Checkpoint。"""
     try:
-        cp_id = _service.checkpoint(session_id)
+        cp_id = await _service.checkpoint(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -271,7 +292,7 @@ async def get_events(session_id: str, limit: int = 100):
 async def get_evidence(session_id: str, type: str | None = None, limit: int = 50):
     """获取 Session 的证据列表 (I-01 §6.5)。"""
     try:
-        items = _service.get_evidence(session_id, evidence_type=type, limit=limit)
+        items = await _service.get_evidence(session_id, evidence_type=type, limit=limit)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -283,7 +304,7 @@ async def get_evidence(session_id: str, type: str | None = None, limit: int = 50
 async def get_dimensions(session_id: str):
     """获取 Session 的七维度状态 (I-01 §6.6)。"""
     try:
-        data = _service.get_dimensions(session_id)
+        data = await _service.get_dimensions(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
@@ -295,7 +316,7 @@ async def get_dimensions(session_id: str):
 async def get_trace(session_id: str):
     """查询推理链 Trace。"""
     try:
-        _service.get(session_id)
+        await _service.get(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}

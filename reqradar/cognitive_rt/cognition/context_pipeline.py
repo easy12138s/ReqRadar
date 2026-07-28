@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
+from reqradar.kernel.enums import EventLevel, EventType
 from reqradar.kernel.exceptions import ContextBudgetExceededException
 from reqradar.kernel.types import ContextKind
 
@@ -734,12 +735,36 @@ class ContextPipeline:
         self.token_counter = token_counter or TokenCounter()
         self.quality_gate = quality_gate or QualityGate()
 
+    @staticmethod
+    def _publish_event(event_publisher, session_id: str, event_type, payload: dict) -> None:
+        """发布 Pipeline 事件，失败不阻塞主流程。
+
+        Args:
+            event_publisher: 事件发布器，为 None 时跳过
+            session_id: 会话 ID
+            event_type: 事件类型（EventType 枚举值）
+            payload: 事件载荷
+        """
+        if event_publisher is None:
+            return
+        try:
+            event_publisher.publish(
+                session_id=session_id,
+                event_type=event_type,
+                event_level=EventLevel.COGNITIVE,
+                producer="context_pipeline",
+                payload=payload,
+            )
+        except Exception as e:
+            logger.warning("Pipeline 事件发布失败 (%s): %s", event_type, e)
+
     async def execute(
         self,
         session_id: str,
         project_id: str,
         query: str,
         context_budget: int,
+        event_publisher=None,
     ) -> PipelineResult:
         """执行完整的五阶段流水线。
 
@@ -748,6 +773,7 @@ class ContextPipeline:
             project_id: 项目 ID
             query: 当前推理步骤的查询意图
             context_budget: Token 预算上限
+            event_publisher: 事件发布器，用于发布 CONTEXT_COLLECTED/CONTEXT_SCORED 事件
 
         Returns:
             PipelineResult 包含组装后的上下文和元信息
@@ -767,6 +793,14 @@ class ContextPipeline:
             self.quality_gate.thresholds = quality_gate_thresholds
 
         collected = await self._collect(session_id, project_id, query)
+
+        # Collect 阶段完成后，发布 CONTEXT_COLLECTED 事件
+        self._publish_event(
+            event_publisher, session_id,
+            EventType.CONTEXT_COLLECTED,
+            {"collected_count": len(collected)},
+        )
+
         collected_dicts = [
             item if isinstance(item, dict) else _dataclass_to_dict(item) for item in collected
         ]
@@ -775,6 +809,18 @@ class ContextPipeline:
 
         # 使用策略的权重进行评分
         scored = score_items(collected, weights=strategy_weights, now=datetime.now(UTC))
+
+        # Score 阶段完成后，发布 CONTEXT_SCORED 事件
+        score_summary = {
+            "total_items": len(scored),
+            "avg_score": sum(s.composite_score for s in scored) / len(scored) if scored else 0.0,
+            "max_score": max((s.composite_score for s in scored), default=0.0),
+        }
+        self._publish_event(
+            event_publisher, session_id,
+            EventType.CONTEXT_SCORED,
+            score_summary,
+        )
 
         # 使用策略的最低得分阈值
         effective_min_score = select_min_score

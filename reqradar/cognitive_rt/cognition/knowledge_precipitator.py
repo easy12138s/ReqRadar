@@ -136,7 +136,7 @@ class KnowledgePrecipitator:
             elif evidence.get("type") == "analysis":
                 # 提取风险相关知识
                 content = evidence.get("content", "")
-                if any(keyword in content.lower() for keyword in ["risk", "danger", "warning", "caution"]):
+                if any(keyword in content.lower() for keyword in ["risk", "danger", "warning", "caution", "风险", "隐患", "警告", "注意", "谨慎", "危险", "警惕"]):
                     items.append({
                         "type": "risk_pattern",
                         "content": content,
@@ -145,8 +145,17 @@ class KnowledgePrecipitator:
                     })
 
         # 提取维度状态知识
+        # to_snapshot() 可能返回两种格式：
+        #   1. {"risk": "sufficient"}               — 旧格式（字符串）
+        #   2. {"risk": {"status": "sufficient", ...}} — 新格式（嵌套字典）
         dimension_status = agent_data.get("dimension_status", {})
-        if dimension_status.get("risk") == "sufficient":
+        risk_dim = dimension_status.get("risk", {})
+        risk_sufficient = False
+        if isinstance(risk_dim, dict):
+            risk_sufficient = risk_dim.get("status") == "sufficient"
+        elif isinstance(risk_dim, str):
+            risk_sufficient = risk_dim == "sufficient"
+        if risk_sufficient:
             # 提取风险维度的证据
             risk_evidences = [
                 e for e in evidence_list

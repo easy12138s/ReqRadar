@@ -36,13 +36,15 @@ http:
         - web
 
     # ── WebSocket 路由 ───────────────────────────────────
+    # 匹配 /api/v2/sessions/{sessionId}/ws 路径，优先级高于 api-sessions
     ws-sessions:
-      rule: "PathPrefix(`/api/v2/ws/sessions`)"
+      rule: "PathPrefix(`/api/v2/sessions`) && PathRegexp(`/ws$`)"
       service: api-service
       entryPoints:
         - web
       middlewares:
         - ws-headers
+      priority: 100
 
     # ── 内部 API（仅 Docker 内部网络）────────────────────
     internal-api:

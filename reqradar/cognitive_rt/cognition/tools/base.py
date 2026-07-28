@@ -10,6 +10,8 @@ class ToolResult:
     data: str
     error: str = ""
     truncated: bool = False
+    # 结构化数据字段：供 runner 回写 Agent 使用，与 data（LLM 可读文本）解耦
+    structured_data: dict | None = None
 
 
 class BaseTool(ABC):

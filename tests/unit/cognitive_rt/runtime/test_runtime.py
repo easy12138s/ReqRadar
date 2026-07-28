@@ -371,7 +371,7 @@ class TestInMemoryEventBus:
         mock_event.payload = {}
 
         await event_bus.publish(event_record=mock_event)
-        channel = f"events:{SESSION_ID}"
+        channel = f"{SESSION_ID}"
         messages = event_bus.get_messages(channel)
 
         assert len(messages) == 1
@@ -382,7 +382,7 @@ class TestInMemoryEventBus:
     async def test_max_len_truncation(self) -> None:
         """消息数超过 max_len 时应被截断。"""
         bus = InMemoryEventBus(max_len=3)
-        channel = f"events:{SESSION_ID}"
+        channel = f"{SESSION_ID}"
 
         for i in range(5):
             mock_event = MagicMock()
@@ -403,7 +403,7 @@ class TestInMemoryEventBus:
         """订阅者应收到消息通知。"""
         subscriber = MagicMock()
         subscriber.on_message = MagicMock()
-        channel = f"events:{SESSION_ID}"
+        channel = f"{SESSION_ID}"
         event_bus.subscribe(channel, subscriber)
 
         mock_event = MagicMock()

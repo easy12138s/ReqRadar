@@ -20,7 +20,7 @@ export function useSessionWebSocket({ sessionId, enabled = true, onEvent }: UseS
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host;
-    const url = `${protocol}//${host}/ws/sessions/${sessionId}`;
+    const url = `${protocol}//${host}/api/v2/sessions/${sessionId}/ws`;
 
     try {
       const ws = new WebSocket(url);
