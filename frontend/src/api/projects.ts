@@ -17,6 +17,7 @@ export interface ProjectResponse {
 export interface ProjectListResponse {
   items: ProjectResponse[];
   total: number;
+  stats?: Record<string, ProjectStats>;
 }
 
 export interface CreateProjectRequest {

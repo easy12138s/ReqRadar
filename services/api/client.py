@@ -13,6 +13,16 @@ _DEFAULT_TIMEOUT = 30.0
 _REPORT_TIMEOUT = 120.0
 
 
+async def _raise_for_status(response: httpx.Response) -> None:
+    """httpx event hook：非 2xx 响应抛出 HTTPStatusError。
+
+    先 aread() 确保响应体已读取到内存，使 _proxy_error 能访问 resp.text/resp.json()。
+    """
+    if response.status_code >= 400:
+        await response.aread()
+        response.raise_for_status()
+
+
 class ServiceClient:
     """下游服务 HTTP 客户端。"""
 
@@ -26,11 +36,16 @@ class ServiceClient:
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
-        """获取或创建 HTTP 客户端单例。"""
+        """获取或创建 HTTP 客户端单例。
+
+        通过 event_hooks 自动对非 2xx 响应调用 raise_for_status()，
+        使 BFF 路由的 except httpx.HTTPStatusError 能正确捕获下游错误。
+        """
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 timeout=_DEFAULT_TIMEOUT,
                 headers={"X-Internal-API-Key": self._internal_key},
+                event_hooks={"response": [_raise_for_status]},
             )
         return self._client
 

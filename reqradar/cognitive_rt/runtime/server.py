@@ -12,6 +12,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy.orm import sessionmaker as sync_sessionmaker
 
+# 日志配置：uvicorn 只配置自身 logger，需显式配置应用 logger 以输出 INFO 日志
+_log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=_log_level,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logging.getLogger("reqradar").setLevel(_log_level)
+
 from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
 from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager
 from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
@@ -124,6 +132,7 @@ async def lifespan(app: FastAPI):
     _checkpoint_storage.set_db_session_factory(app.state.db_session_factory)
     _service.set_db_session_factory(app.state.db_session_factory)
     _service.set_sync_db_session_factory(app.state.sync_db_session_factory)
+    _service.set_llm_client(app.state.llm_client)
 
     # 从 PG 恢复活跃 Session
     loaded_count = await _service.load_active_sessions()
@@ -190,7 +199,15 @@ async def health():
 @app.post("/internal/v2/sessions", status_code=201)
 async def create_session(body: CreateSessionRequest):
     """创建 Session。"""
-    info = _service.create(project_id=body.project_id, user_id=body.user_id, config=body.config)
+    from reqradar.cognitive_rt.cognition.llm_client import LLMError
+
+    try:
+        info = await _service.create(project_id=body.project_id, user_id=body.user_id, config=body.config)
+    except LLMError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "LLM_NOT_CONFIGURED", "message": str(e)}},
+        ) from e
     return _info_to_dict(info)
 
 
@@ -239,8 +256,11 @@ async def start_session(session_id: str, body: StartSessionRequest):
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
     except Exception as e:
+        # LLMError 等：返回 400 而非 409，因为这不是状态冲突而是配置缺失
+        error_code = "LLM_NOT_CONFIGURED" if "LLM_API_KEY" in str(e) else "SESSION_INVALID_STATE"
+        status_code = 400 if error_code == "LLM_NOT_CONFIGURED" else 409
         raise HTTPException(
-            status_code=409, detail={"error": {"code": "SESSION_INVALID_STATE", "message": str(e)}}
+            status_code=status_code, detail={"error": {"code": error_code, "message": str(e)}}
         ) from e
 
     return _info_to_dict(info)

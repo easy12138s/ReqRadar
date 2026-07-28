@@ -103,7 +103,7 @@ class EventPublisher:
         # 推送到外部总线（兼容同步/异步 bus）
         if self._bus is not None:
             try:
-                result = self._bus.publish(record)
+                result = self._bus.publish(event_record=record)
                 if asyncio.iscoroutine(result):
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(result)

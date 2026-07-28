@@ -67,6 +67,7 @@ class SessionService:
         self._checkpoint_storage = checkpoint_storage or CheckpointStorage()
         self._db_session_factory = db_session_factory
         self._sync_db_session_factory = sync_db_session_factory
+        self._llm_client: object | None = None
         self._sessions: dict[str, SessionStateMachine] = {}
         self._background_tasks: set[asyncio.Task] = set()
 
@@ -74,17 +75,23 @@ class SessionService:
         """设置异步数据库会话工厂。"""
         self._db_session_factory = factory
 
+    def set_llm_client(self, llm_client: object) -> None:
+        """设置 LLM 客户端引用（用于 create 阶段预检 LLM 是否配置）。"""
+        self._llm_client = llm_client
+
     def set_sync_db_session_factory(self, factory: object) -> None:
         """设置同步数据库会话工厂（用于线程池中执行的同步 PG 查询）。"""
         self._sync_db_session_factory = factory
 
-    def create(
+    async def create(
         self,
         project_id: str,
         user_id: str,
         config: dict | None = None,
     ) -> SessionInfo:
         """创建新 Session。
+
+        先将 Session 写入 PG，再发布事件，避免事件持久化时外键约束失败。
 
         Args:
             project_id: 项目 ID
@@ -93,7 +100,18 @@ class SessionService:
 
         Returns:
             Session 信息
+
+        Raises:
+            LLMError: LLM 未配置，拒绝创建分析任务
         """
+        # LLM 预检：未配置 LLM 时直接拒绝创建，避免产生无法启动的垃圾 Session
+        from reqradar.cognitive_rt.cognition.llm_client import LLMError
+
+        if self._llm_client is not None:
+            api_key = getattr(self._llm_client, "_api_key", "")
+            if not api_key:
+                raise LLMError("LLM_API_KEY 未配置，无法创建分析任务。请在设置页面配置 LLM 后重试。")
+
         session_id = str(uuid4())
         sm = create_session(session_id, project_id, user_id, config)
 
@@ -103,7 +121,11 @@ class SessionService:
 
         self._sessions[session_id] = sm
 
-        # 发布事件
+        # 先持久化 Session 到 PG，确保事件持久化时外键约束不失败
+        if self._db_session_factory:
+            await self._persist_session_to_pg(session_id, project_id, user_id, sm.status, config)
+
+        # Session 写入 PG 后再发布事件
         self._publisher.publish(
             session_id=session_id,
             event_type=EventType.SESSION_CREATED,
@@ -113,17 +135,6 @@ class SessionService:
         )
 
         logger.info("Session 创建: %s", session_id)
-
-        if self._db_session_factory:
-            try:
-                loop = asyncio.get_running_loop()
-                task = loop.create_task(
-                    self._persist_session_to_pg(session_id, project_id, user_id, sm.status, config)
-                )
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
-            except RuntimeError:
-                logger.debug("无运行事件循环，跳过 Session PG 持久化")
 
         return self._to_info(sm)
 
@@ -158,7 +169,16 @@ class SessionService:
         Raises:
             KeyError: Session 不存在
             IllegalTransitionError: 非法转换
+            LLMError: LLM 未配置（当需要启动分析时）
         """
+        # LLM 可用性预检：若需启动分析但 LLM 未配置，直接拒绝，避免进入死循环
+        if agent is not None and llm_client is not None and tool_registry is not None:
+            from reqradar.cognitive_rt.cognition.llm_client import LLMError
+
+            api_key = getattr(llm_client, "_api_key", "")
+            if not api_key:
+                raise LLMError("LLM_API_KEY 未配置，无法启动分析。请在设置页面配置 LLM 后重试。")
+
         sm = await self._get(session_id)
         sm.transition(SessionStatus.RUNNING)
 
@@ -469,6 +489,11 @@ class SessionService:
     async def _on_analysis_complete(self, session_id: str) -> None:
         """Runner 完成回调。"""
         try:
+            sm = await self._get(session_id)
+            # 若 Session 已处于终态（CANCELLED/FAILED），不再转换
+            if sm.status in (SessionStatus.CANCELLED, SessionStatus.FAILED):
+                logger.info("Session 已处于终态 %s，跳过 complete 转换: %s", sm.status.value, session_id)
+                return
             await self.complete(session_id)
         except Exception as e:
             logger.error("Session complete 转换失败: session=%s, error=%s", session_id, e)

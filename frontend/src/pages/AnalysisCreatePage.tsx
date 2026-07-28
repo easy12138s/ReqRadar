@@ -3,11 +3,21 @@ import type { ReactNode, ChangeEvent, DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { message } from 'antd';
+import type { AxiosError } from 'axios';
 import { Sparkles, Upload, FileText, BookMarked, GitBranch, ChevronDown, Check } from 'lucide-react';
-import { createSession, startSession } from '@/api/sessions';
+import { createSession, startSession, cancelSession } from '@/api/sessions';
 import { listProjects } from '@/api/projects';
 import type { ProjectResponse } from '@/api/projects';
+import type { ApiError } from '@/types';
 import Button from '@/components/ui/Button';
+
+/** 从 axios 错误中提取后端返回的错误消息 */
+function extractErrorMessage(err: unknown, fallback: string): string {
+  const axiosErr = err as AxiosError<ApiError>;
+  const detail = axiosErr?.response?.data as { detail?: ApiError; error?: { message?: string } } | undefined;
+  const msg = detail?.detail?.error?.message ?? detail?.error?.message;
+  return msg ?? fallback;
+}
 
 type AnalysisDepth = 'quick' | 'standard' | 'deep';
 
@@ -414,8 +424,8 @@ export default function AnalysisCreatePage() {
   const createMutation = useMutation({
     mutationFn: createSession,
     onError: (err) => {
-      console.error('创建会话失败:', err);
-      message.error('创建会话失败，请重试');
+      const errMsg = extractErrorMessage(err, '创建会话失败，请重试');
+      message.error(errMsg);
     },
   });
 
@@ -423,8 +433,8 @@ export default function AnalysisCreatePage() {
   const startMutation = useMutation({
     mutationFn: (sessionId: string) => startSession(sessionId),
     onError: (err) => {
-      console.error('启动会话失败:', err);
-      message.error('启动分析失败，请重试');
+      const errMsg = extractErrorMessage(err, '启动分析失败，请重试');
+      message.error(errMsg);
     },
   });
 
@@ -445,11 +455,20 @@ export default function AnalysisCreatePage() {
         requirement_text: requirementText,
         config: { depth },
       });
-      message.success('会话创建成功，正在启动分析...');
-      await startMutation.mutateAsync(session.session_id);
-      navigate(`/sessions/${session.session_id}`);
+      // 创建成功后立即启动；start 失败时 cancel 清理残留 session
+      try {
+        await startMutation.mutateAsync(session.session_id);
+        navigate(`/sessions/${session.session_id}`);
+      } catch {
+        // start 失败：取消已创建的 session，避免残留 READY 状态
+        try {
+          await cancelSession(session.session_id);
+        } catch {
+          // 取消失败不额外提示，主错误已在 onError 中展示
+        }
+      }
     } catch {
-      // 错误已在 mutation onError 中处理
+      // create 失败：错误已在 onError 中展示，无残留 session 需清理
     }
   };
 

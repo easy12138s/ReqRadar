@@ -1,16 +1,49 @@
+import { useState, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Spin, Empty } from 'antd';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Spin, Empty, Modal, Input, Upload, message } from 'antd';
 import {
   Plus, MessageSquare, BookOpen, Rocket, Clock,
   Settings, UserCircle, Database, AlertCircle,
+  FolderOpen, GitBranch, Upload as UploadIcon,
 } from 'lucide-react';
-import { listProjects, getProjectStats } from '@/api/projects';
-import type { ProjectResponse } from '@/api/projects';
+import { listProjects, createProject, createProjectUpload } from '@/api/projects';
+import type { ProjectResponse, ProjectStats } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import { formatTimeAgo } from '@/utils/format';
+
+/** 新建项目来源类型 */
+type CreateSourceType = 'local' | 'git' | 'upload';
+
+interface CreateSourceOption {
+  value: CreateSourceType;
+  label: string;
+  description: string;
+  icon: ReactNode;
+}
+
+const createSourceOptions: CreateSourceOption[] = [
+  {
+    value: 'local',
+    label: '本地目录',
+    description: '指定服务器本地项目路径',
+    icon: <FolderOpen size={18} />,
+  },
+  {
+    value: 'git',
+    label: 'Git 仓库',
+    description: '从 Git 仓库克隆',
+    icon: <GitBranch size={18} />,
+  },
+  {
+    value: 'upload',
+    label: '压缩包上传',
+    description: '上传 ZIP 压缩包',
+    icon: <UploadIcon size={18} />,
+  },
+];
 
 /** 项目状态徽章配置 */
 interface BadgeConfig {
@@ -116,27 +149,20 @@ function ActionLink({ icon, label, onClick }: { icon: ReactNode; label: string; 
 
 interface ProjectCardProps {
   project: ProjectResponse;
+  stats?: ProjectStats;
 }
 
 /** 项目卡片：展示项目名称、状态、描述、统计与操作 */
-function ProjectCard({ project }: ProjectCardProps) {
+function ProjectCard({ project, stats }: ProjectCardProps) {
   const navigate = useNavigate();
-
-  // 拉取项目统计信息（会话/知识/发布计数）；加载中或失败回退显示 '-'
-  const { data: statsData } = useQuery({
-    queryKey: ['project-stats', project.id],
-    queryFn: () => getProjectStats(project.id),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
 
   const formatStat = (n: number | undefined): string =>
     n != null ? String(n) : '-';
 
-  const stats = [
-    { icon: <MessageSquare size={14} />, value: formatStat(statsData?.session_count), label: '会话' },
-    { icon: <BookOpen size={14} />, value: formatStat(statsData?.knowledge_count), label: '知识' },
-    { icon: <Rocket size={14} />, value: formatStat(statsData?.release_count), label: '发布' },
+  const statsItems = [
+    { icon: <MessageSquare size={14} />, value: formatStat(stats?.session_count), label: '会话' },
+    { icon: <BookOpen size={14} />, value: formatStat(stats?.knowledge_count), label: '知识' },
+    { icon: <Rocket size={14} />, value: formatStat(stats?.release_count), label: '发布' },
   ];
 
   return (
@@ -214,7 +240,7 @@ function ProjectCard({ project }: ProjectCardProps) {
           flexWrap: 'wrap',
         }}
       >
-        {stats.map((s, i) => (
+        {statsItems.map((s, i) => (
           <StatItem key={i} icon={s.icon} value={s.value} label={s.label} />
         ))}
         <StatItem icon={<Clock size={14} />} value={formatTimeAgo(project.updated_at)} label="" />
@@ -275,12 +301,94 @@ function ProjectCard({ project }: ProjectCardProps) {
 }
 
 export default function ProjectsPage() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createSource, setCreateSource] = useState<CreateSourceType>('local');
+  const [formName, setFormName] = useState('');
+  const [formDesc, setFormDesc] = useState('');
+  const [formGitUrl, setFormGitUrl] = useState('');
+  const [formGitBranch, setFormGitBranch] = useState('');
+  const [formLocalPath, setFormLocalPath] = useState('');
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const submittingRef = useRef(false);
+
   const { data, isLoading, isError } = useQuery({
     queryKey: ['projects'],
     queryFn: () => listProjects({ limit: 100 }),
   });
 
   const projects = data?.items ?? [];
+  const statsMap = data?.stats;
+
+  const createMutation = useMutation({
+    mutationFn: async () => {
+      const description = formDesc || undefined;
+      if (createSource === 'upload') {
+        if (!uploadFile) throw new Error('请选择 ZIP 文件');
+        return createProjectUpload(formName, formDesc || '', uploadFile);
+      }
+      if (createSource === 'git') {
+        return createProject({
+          name: formName,
+          description,
+          source_type: 'git',
+          source_config: { git_url: formGitUrl, branch: formGitBranch || undefined },
+        });
+      }
+      // local
+      return createProject({
+        name: formName,
+        description,
+        source_type: 'local',
+        source_config: { local_path: formLocalPath },
+      });
+    },
+    onSuccess: (project) => {
+      submittingRef.current = false;
+      message.success('项目创建成功');
+      closeCreateModal();
+      queryClient.invalidateQueries({ queryKey: ['projects'] });
+      navigate(`/projects/${project.id}/profile`);
+    },
+    onError: () => {
+      submittingRef.current = false;
+      message.error('创建项目失败，请重试');
+    },
+  });
+
+  const closeCreateModal = () => {
+    if (submittingRef.current) return;
+    setCreateModalOpen(false);
+    setCreateSource('local');
+    setFormName('');
+    setFormDesc('');
+    setFormGitUrl('');
+    setFormGitBranch('');
+    setFormLocalPath('');
+    setUploadFile(null);
+  };
+
+  const handleCreate = () => {
+    if (!formName.trim()) {
+      message.warning('请输入项目名称');
+      return;
+    }
+    if (createSource === 'git' && !formGitUrl.trim()) {
+      message.warning('请输入 Git 仓库地址');
+      return;
+    }
+    if (createSource === 'local' && !formLocalPath.trim()) {
+      message.warning('请输入本地路径');
+      return;
+    }
+    if (createSource === 'upload' && !uploadFile) {
+      message.warning('请选择 ZIP 文件');
+      return;
+    }
+    submittingRef.current = true;
+    createMutation.mutate();
+  };
 
   return (
     <div>
@@ -288,7 +396,11 @@ export default function ProjectsPage() {
         title="项目管理"
         subtitle="管理你的分析项目和数据源"
         actions={
-          <Button variant="primary" icon={<Plus size={16} />}>
+          <Button
+            variant="primary"
+            icon={<Plus size={16} />}
+            onClick={() => setCreateModalOpen(true)}
+          >
             新建项目
           </Button>
         }
@@ -350,10 +462,151 @@ export default function ProjectsPage() {
           }}
         >
           {projects.map((p) => (
-            <ProjectCard key={p.id} project={p} />
+            <ProjectCard key={p.id} project={p} stats={statsMap?.[p.id]} />
           ))}
         </div>
       )}
+
+      <Modal
+        title="新建项目"
+        open={createModalOpen}
+        onCancel={closeCreateModal}
+        onOk={handleCreate}
+        confirmLoading={createMutation.isPending}
+        okText="创建"
+        cancelText="取消"
+        maskClosable={!createMutation.isPending}
+        width={520}
+        destroyOnClose
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingTop: '8px' }}>
+          {/* 来源类型选择 */}
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '8px' }}>
+              来源类型 <span style={{ color: '#DC2626' }}>*</span>
+            </label>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+              {createSourceOptions.map((opt) => {
+                const active = createSource === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setCreateSource(opt.value)}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '6px',
+                      padding: '12px 8px',
+                      border: `1px solid ${active ? '#7C3AED' : 'var(--color-border)'}`,
+                      borderRadius: 'var(--radius-sm)',
+                      background: active ? '#FAF5FF' : 'var(--color-surface)',
+                      color: active ? '#6D28D9' : 'var(--color-text-primary)',
+                      cursor: 'pointer',
+                      transition: 'all var(--transition-fast)',
+                    }}
+                  >
+                    {opt.icon}
+                    <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>{opt.label}</span>
+                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', textAlign: 'center' }}>
+                      {opt.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 项目名称 */}
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+              项目名称 <span style={{ color: '#DC2626' }}>*</span>
+            </label>
+            <Input
+              value={formName}
+              onChange={(e) => setFormName(e.target.value)}
+              placeholder="my-project"
+              maxLength={64}
+            />
+          </div>
+
+          {/* 项目描述 */}
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+              项目描述
+            </label>
+            <Input.TextArea
+              value={formDesc}
+              onChange={(e) => setFormDesc(e.target.value)}
+              placeholder="简要描述项目（可选）"
+              rows={2}
+              maxLength={500}
+            />
+          </div>
+
+          {/* 来源配置 - 根据类型显示 */}
+          {createSource === 'local' && (
+            <div>
+              <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+                本地路径 <span style={{ color: '#DC2626' }}>*</span>
+              </label>
+              <Input
+                value={formLocalPath}
+                onChange={(e) => setFormLocalPath(e.target.value)}
+                placeholder="/path/to/your/project"
+              />
+            </div>
+          )}
+
+          {createSource === 'git' && (
+            <>
+              <div>
+                <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+                  Git 仓库地址 <span style={{ color: '#DC2626' }}>*</span>
+                </label>
+                <Input
+                  value={formGitUrl}
+                  onChange={(e) => setFormGitUrl(e.target.value)}
+                  placeholder="https://github.com/user/repo.git"
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+                  分支（可选）
+                </label>
+                <Input
+                  value={formGitBranch}
+                  onChange={(e) => setFormGitBranch(e.target.value)}
+                  placeholder="main"
+                />
+              </div>
+            </>
+          )}
+
+          {createSource === 'upload' && (
+            <div>
+              <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+                ZIP 文件 <span style={{ color: '#DC2626' }}>*</span>
+              </label>
+              <Upload
+                beforeUpload={(file) => {
+                  setUploadFile(file);
+                  return false;
+                }}
+                accept=".zip"
+                maxCount={1}
+                onRemove={() => setUploadFile(null)}
+                fileList={uploadFile ? [{ uid: '-1', name: uploadFile.name, status: 'done' }] : []}
+              >
+                <Button variant="ghost" icon={<UploadIcon size={14} />}>
+                  选择 ZIP 文件
+                </Button>
+              </Upload>
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

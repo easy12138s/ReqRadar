@@ -123,6 +123,7 @@ class ProjectListResponse(BaseModel):
 
     items: list[ProjectResponse] = Field(description="项目列表")
     total: int = Field(description="总数")
+    stats: dict[str, dict] | None = Field(default=None, description="项目统计映射 {project_id: {session_count, knowledge_count, release_count}}")
 
 
 # ---------------------------------------------------------------------------
@@ -169,12 +170,18 @@ def _extract_jwt(request: Request) -> str | None:
 
 
 async def _proxy_error(exc: httpx.HTTPStatusError) -> HTTPException:
-    """将下游 HTTP 错误转换为统一格式的 HTTPException。"""
+    """将下游 HTTP 错误转换为统一格式的 HTTPException。
+
+    下游 FastAPI 错误格式为 {"detail": {...}}，提取内层 detail 避免双重嵌套。
+    """
     resp = exc.response
     try:
         body = resp.json()
     except Exception as e:
         body = {"error": {"code": "DOWNSTREAM_ERROR", "message": resp.text, "detail": str(e)}}
+    # 下游 FastAPI HTTPException 会把 detail 包装在 {"detail": ...} 中，提取内层避免嵌套
+    if isinstance(body, dict) and "detail" in body and isinstance(body["detail"], (dict, str)):
+        body = body["detail"]
     return HTTPException(status_code=resp.status_code, detail=body)
 
 
@@ -1179,8 +1186,11 @@ async def list_projects(
     offset: int = Query(default=0, description="偏移量"),
     status: str | None = Query(default=None, description="按状态过滤"),
 ):
-    """列出项目。"""
-    from reqradar.kernel.models import Project
+    """列出项目，附带批量统计信息（会话数/知识数/发布数）。
+
+    用 3 次 GROUP BY 查询替代前端 N 次 stats 请求，避免 N+1 问题。
+    """
+    from reqradar.kernel.models import CognitiveSession, L3Knowledge, Project, RequirementRelease
 
     stmt = select(Project).where(Project.is_active == True)  # noqa: E712
     if status:
@@ -1195,9 +1205,45 @@ async def list_projects(
     result = await session.execute(stmt)
     projects = result.scalars().all()
 
+    # 批量查询统计：3 次 GROUP BY，避免前端 N+1 请求
+    project_ids = [p.id for p in projects]
+    stats_map: dict[str, dict] = {}
+    if project_ids:
+        # 会话数
+        session_rows = await session.execute(
+            select(CognitiveSession.project_id, func.count())
+            .where(CognitiveSession.project_id.in_(project_ids))
+            .group_by(CognitiveSession.project_id)
+        )
+        session_counts = {row[0]: row[1] for row in session_rows}
+
+        # 知识数
+        knowledge_rows = await session.execute(
+            select(L3Knowledge.project_id, func.count())
+            .where(L3Knowledge.project_id.in_(project_ids))
+            .group_by(L3Knowledge.project_id)
+        )
+        knowledge_counts = {row[0]: row[1] for row in knowledge_rows}
+
+        # 发布数
+        release_rows = await session.execute(
+            select(RequirementRelease.project_id, func.count())
+            .where(RequirementRelease.project_id.in_(project_ids))
+            .group_by(RequirementRelease.project_id)
+        )
+        release_counts = {row[0]: row[1] for row in release_rows}
+
+        for pid in project_ids:
+            stats_map[str(pid)] = {
+                "session_count": session_counts.get(pid, 0),
+                "knowledge_count": knowledge_counts.get(pid, 0),
+                "release_count": release_counts.get(pid, 0),
+            }
+
     return ProjectListResponse(
         items=[_project_to_response(p) for p in projects],
         total=total,
+        stats=stats_map,
     )
 
 
@@ -1243,22 +1289,21 @@ async def get_project_stats(
             status_code=400, detail=f"无效的项目 ID: {project_id}"
         ) from exc
 
-    # 三次独立 COUNT 查询（使用 str 避免 uuid/varchar 类型不匹配）
-    pid = str(project_uuid)
+    # 三次独立 COUNT 查询（使用 UUID 对象匹配 PG 的 uuid 列类型）
     session_count_stmt = (
         select(func.count())
         .select_from(CognitiveSession)
-        .where(CognitiveSession.project_id == pid)
+        .where(CognitiveSession.project_id == project_uuid)
     )
     knowledge_count_stmt = (
         select(func.count())
         .select_from(L3Knowledge)
-        .where(L3Knowledge.project_id == pid)
+        .where(L3Knowledge.project_id == project_uuid)
     )
     release_count_stmt = (
         select(func.count())
         .select_from(RequirementRelease)
-        .where(RequirementRelease.project_id == pid)
+        .where(RequirementRelease.project_id == project_uuid)
     )
 
     session_count = (await session.execute(session_count_stmt)).scalar() or 0
