@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from reqradar.cognitive_rt.runtime.ws import ConnectionManager
 
 from reqradar.cognitive_rt.cognition.analysis_agent import AgentState, AnalysisAgent
+from reqradar.cognitive_rt.cognition.llm_client import LLMError
 from reqradar.cognitive_rt.cognition.llm_utils import (
     _call_llm_structured,
     _complete_with_tools,
@@ -619,6 +620,10 @@ async def run_react_analysis(
         agent.state = AgentState.ANALYZING
         session.phase("analyze")
 
+        # LLM 可用性预检：未配置 api_key 时直接失败，避免死循环
+        if not getattr(llm_client, "_api_key", ""):
+            raise LLMError("LLM_API_KEY 未配置，无法执行分析。请在设置页面配置 LLM 后重试。")
+
         while True:
             agent.step_count += 1
             session.round_start(agent.step_count)
@@ -724,6 +729,8 @@ async def run_react_analysis(
                 if result:
                     update_agent_from_step_result(agent, result)
                     _publish_dimension_changed(event_publisher, effective_session_id, agent)
+                else:
+                    agent._consecutive_failures += 1
                 if agent.should_terminate():
                     break
                 await asyncio.sleep(0)
@@ -734,6 +741,8 @@ async def run_react_analysis(
                 result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
                 if result:
                     update_agent_from_step_result(agent, result)
+                else:
+                    agent._consecutive_failures += 1
                 if agent.should_terminate():
                     break
                 await asyncio.sleep(0)
