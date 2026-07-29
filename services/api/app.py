@@ -374,6 +374,21 @@ async def get_events(
         raise await _proxy_error(exc) from exc
 
 
+def _validate_last_event_id(raw: str) -> str:
+    """校验 last_event_id 格式，非法则回退为 "0"。
+
+    Redis Stream entry_id 格式为 ``<milliseconds>-<sequence>``，
+    也接受特殊值 "0"（从头回放）和 "$"（仅新事件）。
+    非法值会导致 xread 报错，必须先过滤。
+    """
+    if raw in ("0", "$"):
+        return raw
+    parts = raw.split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        return raw
+    return "0"
+
+
 @app.websocket("/api/v2/sessions/{session_id}/ws")
 async def session_ws(websocket: WebSocket, session_id: str):
     """WebSocket 实时事件推送 — 订阅 Redis Stream。"""
@@ -410,7 +425,12 @@ async def session_ws(websocket: WebSocket, session_id: str):
 
         redis = aioredis.from_url(redis_url, decode_responses=True)
         stream_key = "reqradar:events:%s" % session_id
-        last_id = "0"
+
+        # 读取前端传入的 last_event_id（Redis Stream entry_id），支持断线重连续读。
+        # 格式：<milliseconds>-<sequence>，或 "0"（从头回放）/"$"（仅新事件）。
+        # 首次连接不传该参数，默认 "0" 回放近期历史；重连时由前端传入上次最后一条事件的 id。
+        last_event_id_raw = websocket.query_params.get("last_event_id", "0")
+        last_id = _validate_last_event_id(last_event_id_raw)
 
         try:
             while True:
@@ -427,6 +447,10 @@ async def session_ws(websocket: WebSocket, session_id: str):
                             # 解包为扁平 WsEvent 结构，与前端 WsEvent 类型对齐
                             raw = data.get("data", "{}")
                             event_obj = json.loads(raw) if isinstance(raw, str) else raw
+                            # 注入 Redis entry_id 作为 id 字段，
+                            # 前端保存后用于断线重连时从该 id 之后续读，避免历史回放
+                            if isinstance(event_obj, dict):
+                                event_obj["id"] = entry_id
                             await websocket.send_json(event_obj)
         except Exception as e:
             logger.warning("WebSocket Redis 订阅异常: session_id=%s, error=%s", session_id, e)

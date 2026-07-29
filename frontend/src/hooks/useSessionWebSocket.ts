@@ -11,6 +11,10 @@ interface UseSessionWebSocketOptions {
 export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent }: UseSessionWebSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 重连退避计数：每次重连递增，成功后归零
+  const reconnectAttempts = useRef(0);
+  // 最后一条事件的 Redis Stream entry_id，重连时作为 last_event_id 传给后端续读
+  const lastEventIdRef = useRef<string | null>(null);
   const [state, setState] = useState<WsConnectionState>({ connected: false, reconnecting: false, error: null });
   const [events, setEvents] = useState<WsEvent[]>([]);
   const onEventRef = useRef(onEvent);
@@ -21,19 +25,29 @@ export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent 
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host;
-    const url = `${protocol}//${host}/api/v2/sessions/${sessionId}/ws?token=${encodeURIComponent(token)}`;
+    // 拼接 token 和 last_event_id（重连续读，避免历史回放）
+    const params = new URLSearchParams({ token });
+    if (lastEventIdRef.current) {
+      params.set('last_event_id', lastEventIdRef.current);
+    }
+    const url = `${protocol}//${host}/api/v2/sessions/${sessionId}/ws?${params.toString()}`;
 
     try {
       const ws = new WebSocket(url);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        reconnectAttempts.current = 0;
         setState({ connected: true, reconnecting: false, error: null });
       };
 
       ws.onmessage = (msg) => {
         try {
           const event: WsEvent = JSON.parse(msg.data);
+          // 保存最后一条事件的 Redis entry_id，用于断线重连时从该 id 之后续读
+          if (event.id) {
+            lastEventIdRef.current = event.id;
+          }
           setEvents((prev) => [...prev.slice(-499), event]);
           onEventRef.current?.(event);
         } catch {
@@ -45,7 +59,10 @@ export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent 
         setState((prev) => ({ ...prev, connected: false }));
         if (evt.code !== 1000 && enabled) {
           setState((prev) => ({ ...prev, reconnecting: true }));
-          reconnectTimer.current = setTimeout(() => connect(), 3000);
+          // 指数退避：1s, 2s, 4s, 8s, ... 最大 30s，避免服务端压力雪崩
+          const delay = Math.min(1000 * Math.pow(2, reconnectAttempts.current), 30000);
+          reconnectAttempts.current += 1;
+          reconnectTimer.current = setTimeout(() => connect(), delay);
         }
       };
 
@@ -67,6 +84,12 @@ export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent 
       }
     };
   }, [connect]);
+
+  // 切换会话时重置续读状态：避免用上个会话的 entry_id 续读新会话的 stream
+  useEffect(() => {
+    lastEventIdRef.current = null;
+    reconnectAttempts.current = 0;
+  }, [sessionId]);
 
   const clearEvents = useCallback(() => setEvents([]), []);
 
