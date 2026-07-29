@@ -110,11 +110,11 @@ export interface DimensionDef {
 }
 
 export const dimensionDefs: DimensionDef[] = [
-  { id: 'requirement_understanding', name: '需求理解', description: '需求是否清晰、完整、无歧义' },
-  { id: 'impact_analysis', name: '影响分析', description: '对现有代码和模块的影响范围' },
-  { id: 'risk_assessment', name: '风险评估', description: '安全、性能、依赖等潜在风险' },
-  { id: 'change_management', name: '变更管理', description: '数据库变更、API 变更、配置变更' },
-  { id: 'decision_support', name: '决策支持', description: '技术选型、架构决策、方案对比' },
-  { id: 'evidence_sufficiency', name: '证据充分性', description: '支撑结论的证据是否充分' },
-  { id: 'verification_coverage', name: '验证覆盖', description: '测试覆盖和验证方案完整性' },
+  { id: 'understanding', name: '需求理解', description: '需求是否清晰、完整、无歧义' },
+  { id: 'impact', name: '影响分析', description: '对现有代码和模块的影响范围' },
+  { id: 'risk', name: '风险评估', description: '安全、性能、依赖等潜在风险' },
+  { id: 'change', name: '变更管理', description: '数据库变更、API 变更、配置变更' },
+  { id: 'decision', name: '决策支持', description: '技术选型、架构决策、方案对比' },
+  { id: 'evidence', name: '证据充分性', description: '支撑结论的证据是否充分' },
+  { id: 'verification', name: '验证覆盖', description: '测试覆盖和验证方案完整性' },
 ];

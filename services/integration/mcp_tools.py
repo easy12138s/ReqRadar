@@ -22,13 +22,22 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
         try:
             result = await service_client.query_memory(project_id, query, top_k=limit)
             duration_ms = int((time.monotonic() - start) * 1000)
+            # 后端 /internal/v2/memory/query 返回按知识类型分组的字典：
+            # {"project_id": "...", "glossary": [...], "module_profile": [...], ...}
+            # 这里展平为扁平列表，便于上层消费
+            items = [
+                item
+                for k, v in result.items()
+                if k != "project_id" and isinstance(v, list)
+                for item in v
+            ]
             audit_log.record(
                 tool_name="search_requirements",
                 arguments={"project_id": project_id, "query": query, "limit": limit},
-                result_summary=f"Found {len(result.get('items', []))} results",
+                result_summary=f"Found {len(items)} results",
                 duration_ms=duration_ms,
             )
-            return result.get("items", [])
+            return items
         except Exception as e:
             duration_ms = int((time.monotonic() - start) * 1000)
             audit_log.record(
@@ -183,6 +192,15 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                 top_k=top_k,
             )
             duration_ms = int((time.monotonic() - start) * 1000)
+            # 后端 /internal/v2/memory/query 返回按知识类型分组的字典：
+            # {"project_id": "...", "glossary": [...], "module_profile": [...], ...}
+            # 这里展平为扁平列表，便于上层消费
+            items = [
+                item
+                for k, v in result.items()
+                if k != "project_id" and isinstance(v, list)
+                for item in v
+            ]
             audit_log.record(
                 tool_name="search_knowledge",
                 arguments={
@@ -191,10 +209,10 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                     "knowledge_types": knowledge_types,
                     "top_k": top_k,
                 },
-                result_summary=f"Found {len(result.get('items', []))} results",
+                result_summary=f"Found {len(items)} results",
                 duration_ms=duration_ms,
             )
-            return result.get("items", [])
+            return items
         except Exception as e:
             duration_ms = int((time.monotonic() - start) * 1000)
             audit_log.record(

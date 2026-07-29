@@ -3,11 +3,12 @@ import type { WsEvent, WsConnectionState } from '@/types';
 
 interface UseSessionWebSocketOptions {
   sessionId: string;
+  token: string;
   enabled?: boolean;
   onEvent?: (event: WsEvent) => void;
 }
 
-export function useSessionWebSocket({ sessionId, enabled = true, onEvent }: UseSessionWebSocketOptions) {
+export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent }: UseSessionWebSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [state, setState] = useState<WsConnectionState>({ connected: false, reconnecting: false, error: null });
@@ -16,11 +17,11 @@ export function useSessionWebSocket({ sessionId, enabled = true, onEvent }: UseS
   onEventRef.current = onEvent;
 
   const connect = useCallback(() => {
-    if (!enabled || !sessionId) return;
+    if (!enabled || !sessionId || !token) return;
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host;
-    const url = `${protocol}//${host}/api/v2/sessions/${sessionId}/ws`;
+    const url = `${protocol}//${host}/api/v2/sessions/${sessionId}/ws?token=${encodeURIComponent(token)}`;
 
     try {
       const ws = new WebSocket(url);
@@ -54,7 +55,7 @@ export function useSessionWebSocket({ sessionId, enabled = true, onEvent }: UseS
     } catch (err) {
       setState((prev) => ({ ...prev, error: String(err) }));
     }
-  }, [sessionId, enabled]);
+  }, [sessionId, token, enabled]);
 
   useEffect(() => {
     connect();

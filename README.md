@@ -37,9 +37,9 @@ reqradar serve
 |------|------|
 | Web UI | http://localhost:8000/app/ |
 | API 文档 | http://localhost:8000/docs |
-| MCP Server | http://localhost:8765/mcp |
+| MCP Server | http://localhost:9000/mcp |
 
-**默认账号**：`admin@reqradar.io` / `Admin12138%`
+**默认账号**：`admin` / `admin123`（生产环境请通过环境变量 `REQRADAR_DEFAULT_ADMIN_EMAIL` / `REQRADAR_DEFAULT_ADMIN_PASSWORD` 覆盖）
 
 ---
 
@@ -79,7 +79,7 @@ ReqRadar 内置 MCP Server，启动后即可被 Trae / Cursor / Windsurf / Claud
 reqradar serve
 
 # 方式二：CLI 单独启动
-reqradar mcp serve --host 0.0.0.0 --port 8765
+reqradar mcp serve --host 0.0.0.0 --port 9000
 ```
 
 MCP 服务与 Web 服务共享数据库和文件存储，无需额外配置。
@@ -104,7 +104,7 @@ MCP 工具只能读取 Web 端**已发布**的需求版本，草稿和未完成�
 {
   "mcpServers": {
     "reqradar": {
-      "url": "http://localhost:8765/mcp",
+      "url": "http://localhost:9000/mcp",
       "headers": {
         "Authorization": "Bearer rr_mcp_xxxxx"
       }
@@ -121,7 +121,7 @@ MCP 工具只能读取 Web 端**已发布**的需求版本，草稿和未完成�
 {
   "mcpServers": {
     "reqradar": {
-      "url": "http://localhost:8765/mcp",
+      "url": "http://localhost:9000/mcp",
       "headers": {
         "Authorization": "Bearer rr_mcp_xxxxx"
       }

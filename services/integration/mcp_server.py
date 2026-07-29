@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 
@@ -14,6 +15,65 @@ _MCP_PORT = int(os.environ.get("MCP_PORT", "9000"))
 _MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
 
 
+class MCPAuthMiddleware:
+    """ASGI 中间件：校验 MCP 请求的 Bearer Access Key。
+
+    纯 ASGI 实现，不依赖 Starlette，兼容 FastMCP 各版本。
+    验证通过后将 AccessKey 存入 scope["state"] 供审计日志使用。
+    """
+
+    def __init__(self, app, key_manager) -> None:
+        self.app = app
+        self.key_manager = key_manager
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+
+        # 健康检查路径跳过鉴权
+        path = scope.get("path", "")
+        if path.endswith("/health") or path == "/":
+            return await self.app(scope, receive, send)
+
+        # 提取 Authorization: Bearer <key>
+        headers = dict(scope.get("headers", []))
+        auth = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
+
+        if not auth.startswith("Bearer "):
+            return await self._send_unauthorized(send, "缺少 Bearer token")
+
+        raw_key = auth[7:]
+        access_key = None
+        if self.key_manager is not None:
+            access_key = self.key_manager.verify_key(raw_key)
+
+        if access_key is None:
+            return await self._send_unauthorized(send, "Access Key 无效或已撤销")
+
+        # 将 AccessKey 存入 scope state，供后续审计日志使用
+        if "state" not in scope:
+            scope["state"] = {}
+        scope["state"]["access_key"] = access_key
+
+        return await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _send_unauthorized(send, message: str) -> None:
+        """返回 401 JSON 响应。"""
+        body = json.dumps(
+            {"error": {"code": "UNAUTHORIZED", "message": message}}
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                [b"content-type", b"application/json"],
+                [b"content-length", str(len(body)).encode("ascii")],
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
 class MCPServerManager:
     """MCP Server 生命周期管理器。"""
 
@@ -21,9 +81,17 @@ class MCPServerManager:
         self._mcp = None
         self._task: asyncio.Task | None = None
         self._started = False
+        self._key_manager = None
 
-    def create_server(self, instructions: str = "") -> object:
-        """创建 FastMCP 实例。"""
+    def create_server(
+        self, instructions: str = "", key_manager=None
+    ) -> object:
+        """创建 FastMCP 实例。
+
+        Args:
+            key_manager: MCP 密钥管理器，传入后启用 Bearer token 鉴权中间件。
+        """
+        self._key_manager = key_manager
         try:
             from fastmcp import FastMCP
 
@@ -35,14 +103,21 @@ class MCPServerManager:
                     "所有工具均为只读。"
                 ),
             )
-            logger.info("FastMCP 实例创建成功")
+            logger.info(
+                "FastMCP 实例创建成功, auth=%s",
+                "enabled" if key_manager else "disabled",
+            )
             return self._mcp
         except ImportError:
             logger.warning("FastMCP 未安装，MCP Server 不可用")
             return None
 
     async def start(self, host: str | None = None, port: int | None = None) -> bool:
-        """启动 MCP Server（后台任务）。"""
+        """启动 MCP Server（后台任务）。
+
+        若 key_manager 已注入，则用 MCPAuthMiddleware 包裹 ASGI app，
+        通过 uvicorn 直接运行；否则回退到 FastMCP 原生 run_http_async。
+        """
         if self._mcp is None:
             logger.warning("FastMCP 实例未创建，无法启动")
             return False
@@ -56,12 +131,15 @@ class MCPServerManager:
 
         async def _run():
             try:
-                await self._mcp.run_http_async(
-                    host=_host,
-                    port=_port,
-                    path=_MCP_PATH,
-                    show_banner=False,
-                )
+                if self._key_manager is not None:
+                    await self._run_with_auth(_host, _port)
+                else:
+                    await self._mcp.run_http_async(
+                        host=_host,
+                        port=_port,
+                        path=_MCP_PATH,
+                        show_banner=False,
+                    )
             except OSError as e:
                 if "Address already in use" in str(e) or "EADDRINUSE" in str(e):
                     logger.error("MCP Server 端口 %d 已被占用", _port)
@@ -74,6 +152,53 @@ class MCPServerManager:
         self._started = True
         logger.info("MCP Server 启动: host=%s, port=%d, path=%s", _host, _port, _MCP_PATH)
         return True
+
+    async def _run_with_auth(self, host: str, port: int) -> None:
+        """用 MCPAuthMiddleware 包裹 FastMCP ASGI app，通过 uvicorn 运行。
+
+        尝试多种方法名获取 ASGI app，兼容不同 FastMCP 版本。
+        """
+        import uvicorn
+
+        # 尝试获取 FastMCP 的 ASGI app（方法名因版本而异）
+        mcp_app = None
+        for method_name in ("streamable_http_app", "http_app", "sse_app"):
+            method = getattr(self._mcp, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                mcp_app = method(path=_MCP_PATH)
+                logger.debug("通过 %s() 获取 ASGI app", method_name)
+                break
+            except TypeError:
+                # 某些方法不接受 path 参数
+                try:
+                    mcp_app = method()
+                    logger.debug("通过 %s() 获取 ASGI app (无 path)", method_name)
+                    break
+                except Exception:
+                    continue
+            except Exception as e:
+                logger.debug("%s() 调用失败: %s", method_name, e)
+                continue
+
+        if mcp_app is None:
+            logger.warning(
+                "无法获取 FastMCP ASGI app，回退到无鉴权模式。"
+                "请检查 FastMCP 版本是否支持 http_app/streamable_http_app。"
+            )
+            await self._mcp.run_http_async(
+                host=host, port=port, path=_MCP_PATH, show_banner=False
+            )
+            return
+
+        # 用鉴权中间件包裹
+        wrapped_app = MCPAuthMiddleware(mcp_app, self._key_manager)
+        config = uvicorn.Config(
+            wrapped_app, host=host, port=port, log_level="info"
+        )
+        server = uvicorn.Server(config)
+        await server.serve()
 
     async def stop(self) -> None:
         """停止 MCP Server。"""

@@ -137,8 +137,8 @@ export default function LoginPage() {
               </div>
             </div>
 
-            {/* 记住我 + 忘记密码 */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '24px' }}>
+            {/* 记住我 */}
+            <div style={{ marginBottom: '24px' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
                 <input
                   type="checkbox"
@@ -148,9 +148,6 @@ export default function LoginPage() {
                 />
                 记住我
               </label>
-              <a href="#" style={{ fontSize: 'var(--text-sm)', color: '#7C3AED', textDecoration: 'none', fontWeight: 500 }}>
-                忘记密码?
-              </a>
             </div>
 
             {/* 登录按钮 */}

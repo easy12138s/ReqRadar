@@ -405,6 +405,7 @@ async def session_ws(websocket: WebSocket, session_id: str):
         return
 
     try:
+        import json
         import redis.asyncio as aioredis
 
         redis = aioredis.from_url(redis_url, decode_responses=True)
@@ -422,9 +423,11 @@ async def session_ws(websocket: WebSocket, session_id: str):
                     for _stream, entries in messages:
                         for entry_id, data in entries:
                             last_id = entry_id
-                            await websocket.send_json(
-                                {"type": "event", "data": data, "id": entry_id}
-                            )
+                            # Redis entry 形如 {"data": "<json string>"}
+                            # 解包为扁平 WsEvent 结构，与前端 WsEvent 类型对齐
+                            raw = data.get("data", "{}")
+                            event_obj = json.loads(raw) if isinstance(raw, str) else raw
+                            await websocket.send_json(event_obj)
         except Exception as e:
             logger.warning("WebSocket Redis 订阅异常: session_id=%s, error=%s", session_id, e)
         finally:
@@ -970,7 +973,8 @@ async def create_project(
     from reqradar.kernel.models import Project
 
     project_id = uuid4()
-    data_dir = Path("data/projects") / str(project_id)
+    # 从环境变量派生绝对路径，避免依赖 cwd；与 ingestion-service 共享 project-data 卷
+    data_dir = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(project_id)
     source_path: str | None = None
 
     # ── 场景分流 ──
@@ -979,7 +983,7 @@ async def create_project(
             data_dir, req.source_config or {}
         )
     elif req.source_type == "local":
-        source_path = _create_from_local(req.source_config or {})
+        source_path = _create_from_local(data_dir, req.source_config or {})
     elif req.source_type == "upload":
         # upload 场景需要 UploadFile，由单独的端点处理
         raise HTTPException(
@@ -1026,7 +1030,7 @@ async def create_project_upload(
         raise HTTPException(status_code=400, detail="请上传压缩包文件")
 
     project_id = uuid4()
-    data_dir = Path("data/projects") / str(project_id)
+    data_dir = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(project_id)
 
     source_path = await _create_from_upload(data_dir, file)
 
@@ -1065,6 +1069,13 @@ async def _create_from_git(
     if not git_url:
         raise HTTPException(status_code=400, detail="source_config.git_url 为必填项")
 
+    # 安全防护：拒绝 file:// 协议，避免读取宿主机任意路径
+    if git_url.startswith("file://") or git_url.startswith("/"):
+        raise HTTPException(
+            status_code=400,
+            detail="不支持 file:// 或本地绝对路径的 git_url",
+        )
+
     data_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = ["git", "clone"]
@@ -1088,8 +1099,10 @@ async def _create_from_git(
     return str(data_dir / "source")
 
 
-def _create_from_local(source_config: dict) -> str:
-    """本地目录场景 — 校验存在性和可读性。"""
+def _create_from_local(data_dir: Path, source_config: dict) -> str:
+    """本地目录场景 — 复制内容到共享卷 data_dir/source，确保 ingestion-service 可访问。"""
+    import shutil
+
     local_path = source_config.get("local_path", "")
 
     if not local_path:
@@ -1107,7 +1120,12 @@ def _create_from_local(source_config: dict) -> str:
     except PermissionError:
         raise HTTPException(status_code=400, detail=f"目录不可读: {local_path}") from None
 
-    return str(path)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    dest = data_dir / "source"
+
+    # 复制到共享卷；symlinks=False 解引用软链，避免指向源树外的敏感文件
+    shutil.copytree(path, dest, symlinks=False, dirs_exist_ok=True)
+    return str(dest)
 
 
 async def _create_from_upload(
@@ -1381,6 +1399,204 @@ def _project_to_response(project) -> ProjectResponse:
         created_at=project.created_at.isoformat() if project.created_at else "",
         updated_at=project.updated_at.isoformat() if project.updated_at else "",
     )
+
+
+# ---------------------------------------------------------------------------
+# Release 路由（直连 PG）
+# ---------------------------------------------------------------------------
+
+
+class CreateReleaseRequest(BaseModel):
+    """创建发布记录请求。"""
+
+    project_id: str = Field(description="关联项目 ID")
+    release_code: str = Field(description="发布编码")
+    version: int = Field(default=1, description="版本号")
+    title: str = Field(default="", description="标题")
+    content: str = Field(default="", description="发布内容")
+
+
+def _release_to_dict(release) -> dict:
+    """将 RequirementRelease ORM 对象转换为字典。"""
+    return {
+        "id": release.id,
+        "project_id": str(release.project_id),
+        "release_code": release.release_code,
+        "version": release.version,
+        "title": release.title,
+        "content": release.content,
+        "status": release.status,
+        "published_at": release.published_at.isoformat() if release.published_at else None,
+        "archived_at": release.archived_at.isoformat() if release.archived_at else None,
+        "created_at": release.created_at.isoformat() if release.created_at else "",
+        "updated_at": release.updated_at.isoformat() if release.updated_at else "",
+    }
+
+
+@app.get("/api/v2/projects/{project_id}/releases")
+async def list_releases(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """列出项目的发布记录。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import RequirementRelease
+
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+
+    result = await session.execute(
+        select(RequirementRelease)
+        .where(RequirementRelease.project_id == pid)
+        .order_by(RequirementRelease.version.desc())
+    )
+    rows = result.scalars().all()
+    return {"items": [_release_to_dict(r) for r in rows]}
+
+
+@app.post("/api/v2/releases", status_code=201)
+async def create_release(
+    req: CreateReleaseRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """创建发布记录（草稿状态）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.enums import ReleaseStatus
+    from reqradar.kernel.models import RequirementRelease
+
+    user_id_raw = user.get("user_id") if user else None
+    if not user_id_raw:
+        raise HTTPException(status_code=401, detail="无法识别当前用户")
+
+    try:
+        pid = UUID(req.project_id)
+        uid = UUID(str(user_id_raw))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的 project_id 或 user_id") from exc
+
+    release = RequirementRelease(
+        project_id=pid,
+        user_id=uid,
+        release_code=req.release_code,
+        version=req.version,
+        title=req.title,
+        content=req.content,
+        status=ReleaseStatus.DRAFT,
+    )
+    session.add(release)
+    await session.commit()
+    await session.refresh(release)
+    return _release_to_dict(release)
+
+
+# diff 路由必须在 /releases/{release_id} 之前注册，避免路径参数捕获
+@app.get("/api/v2/releases/diff")
+async def get_release_diff(
+    session: DBSession,
+    user: CurrentUser,
+    from_release_id: int = Query(alias="from", description="起始 release ID"),
+    to_release_id: int = Query(alias="to", description="目标 release ID"),
+):
+    """对比两个发布版本的内容差异。
+
+    返回行级差异列表，标记新增(+)/删除(-)/不变( )。
+    """
+    from reqradar.kernel.models import RequirementRelease
+
+    result = await session.execute(
+        select(RequirementRelease).where(RequirementRelease.id == from_release_id)
+    )
+    from_release = result.scalar_one_or_none()
+    result = await session.execute(
+        select(RequirementRelease).where(RequirementRelease.id == to_release_id)
+    )
+    to_release = result.scalar_one_or_none()
+
+    if not from_release or not to_release:
+        raise HTTPException(status_code=404, detail="release 不存在")
+
+    import difflib
+
+    from_lines = from_release.content.splitlines()
+    to_lines = to_release.content.splitlines()
+    diff = list(difflib.unified_diff(
+        from_lines, to_lines,
+        fromfile=f"v{from_release.version}",
+        tofile=f"v{to_release.version}",
+        lineterm="",
+    ))
+    return {"diff": diff}
+
+
+@app.post("/api/v2/releases/{release_id}/publish")
+async def publish_release(
+    release_id: int,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """发布指定版本：状态转为 published。"""
+    from datetime import UTC, datetime
+
+    from reqradar.kernel.enums import ReleaseStatus
+    from reqradar.kernel.models import RequirementRelease
+
+    result = await session.execute(
+        select(RequirementRelease).where(RequirementRelease.id == release_id)
+    )
+    release = result.scalar_one_or_none()
+    if not release:
+        raise HTTPException(status_code=404, detail="release 不存在")
+
+    if release.status == ReleaseStatus.PUBLISHED:
+        raise HTTPException(status_code=409, detail="该版本已发布")
+
+    release.status = ReleaseStatus.PUBLISHED
+    release.published_at = datetime.now(UTC)
+    await session.commit()
+    await session.refresh(release)
+    return _release_to_dict(release)
+
+
+@app.get("/api/v2/releases/{release_id}/changelog")
+async def get_release_changelog(
+    release_id: int,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """获取发布版本的变更日志。
+
+    返回同项目下所有发布记录的摘要列表。
+    """
+    from reqradar.kernel.models import RequirementRelease
+
+    result = await session.execute(
+        select(RequirementRelease).where(RequirementRelease.id == release_id)
+    )
+    release = result.scalar_one_or_none()
+    if not release:
+        raise HTTPException(status_code=404, detail="release 不存在")
+
+    result = await session.execute(
+        select(RequirementRelease)
+        .where(RequirementRelease.project_id == release.project_id)
+        .order_by(RequirementRelease.version.asc())
+    )
+    rows = result.scalars().all()
+    items = [
+        {
+            "version": str(r.version),
+            "description": r.title or r.content[:100] if r.content else "",
+            "created_at": r.created_at.isoformat() if r.created_at else "",
+        }
+        for r in rows
+    ]
+    return {"items": items}
 
 
 # ---------------------------------------------------------------------------

@@ -1210,7 +1210,25 @@ async def memory_query(
         if types_list:
             all_knowledge = [k for k in all_knowledge if k.knowledge_type.value in types_list]
 
-        # 简单的内存查询：返回所有符合条件的知识
+        # 基于 query 文本匹配重排：
+        # 原实现直接截取前 top_k 条，与查询内容无关，导致 /memory/query 形同虚设。
+        # 这里按 query 分词后在 topic/content 中的命中数排序，命中越多越靠前；
+        # 无命中的记录因得分为 0 自然排到末尾。query 为空时保留原顺序。
+        query_lower = query.strip().lower()
+        if query_lower:
+            query_terms = query_lower.split()
+
+            def _match_score(record):
+                # 防御性读取：topic/content 可能为 None 或属性缺失
+                topic = getattr(record, "topic", None) or ""
+                content = getattr(record, "content", None) or ""
+                text = (topic + " " + content).lower()
+                return sum(1 for term in query_terms if term in text)
+
+            # 使用 sorted 返回新列表，避免改动 writer 返回的内部对象顺序
+            all_knowledge = sorted(all_knowledge, key=_match_score, reverse=True)
+
+        # 截取前 top_k 条返回
         results = all_knowledge[:top_k]
 
         items = []

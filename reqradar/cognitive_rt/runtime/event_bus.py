@@ -78,6 +78,9 @@ class InMemoryEventBus:
                 data={
                     "event_id": getattr(event_record, "event_id", ""),
                     "event_type": str(getattr(event_record, "event_type", "")),
+                    "level": str(getattr(event_record, "event_level", "")),
+                    "session_id": str(session_id),
+                    "producer": getattr(event_record, "producer", ""),
                     "sequence": getattr(event_record, "sequence", 0),
                     "timestamp": str(getattr(event_record, "timestamp", "")),
                     "payload": getattr(event_record, "payload", {}),

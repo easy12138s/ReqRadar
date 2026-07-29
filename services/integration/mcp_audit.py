@@ -76,6 +76,8 @@ class AuditLog:
         duration_ms: int,
         key_id: str = "",
         key_name: str = "",
+        success: bool = True,
+        error: str = "",
     ) -> AuditEntry:
         """记录一次工具调用。"""
         import secrets
@@ -90,6 +92,8 @@ class AuditLog:
             key_name=key_name,
         )
         self._entries.append(entry)
+        if len(self._entries) > self._max_entries:
+            self._entries = self._entries[-self._max_entries :]
         # PG 持久化
         if self._db_session_factory:
             session = None
@@ -97,15 +101,16 @@ class AuditLog:
                 from reqradar.kernel.models import MCPToolCall
 
                 session = self._db_session_factory()
+                # id 为自增主键，不要手动设置；access_key_id 为 Integer FK，
+                # 暂传 None（key_id 是字符串业务键，不是 Integer id）
                 session.add(
                     MCPToolCall(
-                        id=entry.entry_id,
-                        access_key_id=entry.key_id or "",
                         tool_name=entry.tool_name,
                         arguments_json=entry.sanitized_arguments,
                         result_summary=entry.result_summary[:500],
                         duration_ms=entry.duration_ms,
-                        success=True,
+                        success=success,
+                        error_message=error[:500] if error else None,
                     )
                 )
                 session.commit()
@@ -123,7 +128,80 @@ class AuditLog:
         key_id: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
-        """查询审计日志。"""
+        """查询审计日志。
+
+        优先从 PG 读取（含 MCPAccessKey LEFT JOIN 获取 key_name），
+        PG 不可用时回退到内存模式。
+        """
+        if self._db_session_factory:
+            return self._query_from_pg(tool_name, key_id, limit)
+        return self._query_from_memory(tool_name, key_id, limit)
+
+    def _query_from_pg(
+        self,
+        tool_name: str | None,
+        key_id: str | None,
+        limit: int,
+    ) -> list[dict]:
+        """从 PG 查询审计日志（按 created_at 倒序）。"""
+        session = None
+        try:
+            from sqlalchemy import select
+
+            from reqradar.kernel.models import MCPAccessKey, MCPToolCall
+
+            session = self._db_session_factory()
+            stmt = (
+                select(
+                    MCPToolCall.id,
+                    MCPToolCall.tool_name,
+                    MCPToolCall.arguments_json,
+                    MCPToolCall.result_summary,
+                    MCPToolCall.duration_ms,
+                    MCPToolCall.success,
+                    MCPToolCall.error_message,
+                    MCPToolCall.created_at,
+                    MCPAccessKey.key_id.label("ak_key_id"),
+                    MCPAccessKey.name.label("ak_name"),
+                )
+                .outerjoin(MCPAccessKey, MCPToolCall.access_key_id == MCPAccessKey.id)
+                .order_by(MCPToolCall.created_at.desc())
+                .limit(limit)
+            )
+            if tool_name is not None:
+                stmt = stmt.where(MCPToolCall.tool_name == tool_name)
+            if key_id is not None:
+                stmt = stmt.where(MCPAccessKey.key_id == key_id)
+
+            result = session.execute(stmt)
+            rows = result.all()
+            return [
+                {
+                    "entry_id": str(row.id),
+                    "tool_name": row.tool_name,
+                    "sanitized_arguments": row.arguments_json or {},
+                    "result_summary": row.result_summary,
+                    "duration_ms": row.duration_ms,
+                    "timestamp": row.created_at.isoformat() if row.created_at else "",
+                    "key_id": row.ak_key_id or "",
+                    "key_name": row.ak_name or "",
+                }
+                for row in rows
+            ]
+        except Exception as e:
+            logger.warning("MCP audit PG 查询失败，回退内存: %s", e)
+            return self._query_from_memory(tool_name, key_id, limit)
+        finally:
+            if session:
+                session.close()
+
+    def _query_from_memory(
+        self,
+        tool_name: str | None,
+        key_id: str | None,
+        limit: int,
+    ) -> list[dict]:
+        """从内存查询审计日志（fallback）。"""
         filtered = self._entries
         if tool_name is not None:
             filtered = [e for e in filtered if e.tool_name == tool_name]
@@ -146,6 +224,8 @@ class AuditLog:
     def cleanup(self, retention_hours: int | float | None = None) -> int:
         """清理过期审计日志。
 
+        同时清理内存和 PG 中 created_at < cutoff 的记录。
+
         Args:
             retention_hours: 保留时间（小时），None 使用默认值
 
@@ -154,9 +234,32 @@ class AuditLog:
         """
         hours = retention_hours if retention_hours is not None else self._retention_hours
         cutoff = datetime.now(UTC) - timedelta(hours=hours)
+
+        # 清理内存
         before = len(self._entries)
         self._entries = [e for e in self._entries if e.timestamp >= cutoff]
         removed = before - len(self._entries)
+
+        # 清理 PG
+        if self._db_session_factory:
+            session = None
+            try:
+                from sqlalchemy import delete
+
+                from reqradar.kernel.models import MCPToolCall
+
+                session = self._db_session_factory()
+                result = session.execute(
+                    delete(MCPToolCall).where(MCPToolCall.created_at < cutoff)
+                )
+                session.commit()
+                removed += result.rowcount or 0
+            except Exception as e:
+                logger.warning("MCP audit PG 清理失败: %s", e)
+            finally:
+                if session:
+                    session.close()
+
         if removed > 0:
             logger.info("审计日志清理: 删除 %d 条过期记录", removed)
         return removed

@@ -234,12 +234,16 @@ async def start_session(session_id: str, body: StartSessionRequest):
     project_id = info.project_id if hasattr(info, "project_id") else "default"
     user_id = info.user_id if hasattr(info, "user_id") else "system"
 
+    # 查询项目源码路径，注入到 ReAct 工具（ReadFileTool / SearchCodeTool）
+    repo_path = await _service.get_project_repo_path(str(project_id))
+
     agent, llm_client, tool_registry = create_runner_components(
         session_id=session_id,
         requirement_text=body.requirement_text,
         project_id=str(project_id),
         user_id=str(user_id),
         config=body.config,
+        repo_path=repo_path,
     )
 
     try:

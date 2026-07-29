@@ -7,9 +7,10 @@ import {
   XCircle, FileText, Activity, ListOrdered, Clock,
   Cpu, FileCheck, AlertTriangle, Lightbulb, ChevronRight,
 } from 'lucide-react';
-import { getSession, getSessionEvents, cancelSession } from '@/api/sessions';
+import { getSession, getSessionEvents, cancelSession, getDimensions } from '@/api/sessions';
 import { getSessionEvidence } from '@/api/evidence';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
+import { useAuth } from '@/context/AuthContext';
 import type { SessionResponse, EventRecord, WsEvent, DimensionState } from '@/types';
 import type { EventType } from '@/types';
 import { sessionStatusConfig, dimensionStatusConfig, dimensionDefs } from '@/constants/statusMappings';
@@ -183,6 +184,7 @@ export default function SessionDetailPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { token } = useAuth();
 
   // 获取 session 数据（运行中时定时刷新）
   const { data: session, isLoading } = useQuery({
@@ -210,8 +212,37 @@ export default function SessionDetailPage() {
     enabled: !!sessionId,
   });
 
+  // REST 拉取初始维度状态（WS 事件覆盖之前提供兜底）
+  const { data: dimensionsData } = useQuery({
+    queryKey: ['session-dimensions', sessionId],
+    queryFn: () => getDimensions(sessionId!),
+    enabled: !!sessionId,
+  });
+
   const wsEventsRef = useRef<WsEvent[]>([]);
   const [dimensions, setDimensions] = useState<Record<string, DimensionState>>({});
+
+  // 从 REST 响应初始化维度状态（仅在没有 WS 数据时填充）
+  useEffect(() => {
+    if (!dimensionsData?.dimensions) return;
+    const dims = dimensionsData.dimensions as Record<string, unknown>;
+    // 跳过 {"status": "no_data"} 等无维度数据的响应
+    if (typeof dims.status === 'string') return;
+    setDimensions((prev) => {
+      const next = { ...prev };
+      for (const [dimId, val] of Object.entries(dims)) {
+        if (!next[dimId] && typeof val === 'string') {
+          next[dimId] = {
+            dimension_id: dimId,
+            status: val as DimensionState['status'],
+            evidence_count: 0,
+            draft_content: null,
+          };
+        }
+      }
+      return next;
+    });
+  }, [dimensionsData]);
 
   /** 处理 WS 实时事件：更新维度面板 & 触发事件列表重新获取 */
   const handleWsEvent = useCallback((event: WsEvent) => {
@@ -232,6 +263,7 @@ export default function SessionDetailPage() {
 
   useSessionWebSocket({
     sessionId: sessionId ?? '',
+    token: token ?? '',
     enabled: !!sessionId && (session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING'),
     onEvent: handleWsEvent,
   });

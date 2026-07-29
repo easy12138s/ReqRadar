@@ -79,6 +79,13 @@ class ReqRadarEmbeddingFunction:
             else int(_getenv("EMBEDDING__DIMENSIONS", "384"))
         )
 
+        # fail-fast：未配置 API key 时立即报错，避免静默降级导致数据质量不可见
+        if not self.api_key:
+            raise ValueError(
+                "EMBEDDING__API_KEY 未配置，无法初始化 embedding 客户端。"
+                "请在 .env 中设置 EMBEDDING_API_KEY。"
+            )
+
         self._name = f"reqradar-{self.provider}-{self.model}"
 
     def name(self) -> str:
@@ -140,4 +147,7 @@ class ReqRadarEmbeddingFunction:
         logger.error(
             "Embedding API 调用全部失败 (%d 次): %s", _MAX_RETRIES, last_error
         )
-        return []
+        # 抛出异常而非静默返回空列表，让上层感知到 embedding 失败
+        raise RuntimeError(
+            f"Embedding API 调用失败，已重试 {_MAX_RETRIES} 次: {last_error}"
+        ) from last_error

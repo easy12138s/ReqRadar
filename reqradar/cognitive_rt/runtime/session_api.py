@@ -605,6 +605,36 @@ class SessionService:
             logger.debug("PG 同步查询失败: %s", e)
             return None
 
+    async def get_project_repo_path(self, project_id: str) -> str | None:
+        """异步查询项目仓库路径（用于 Runner 工具注入）。
+
+        在线程池中执行同步 PG 查询，避免阻塞事件循环。
+        """
+        if not self._sync_db_session_factory or not project_id:
+            return None
+        try:
+            return await asyncio.to_thread(self._query_project_repo_path_sync, project_id)
+        except Exception as e:
+            logger.debug("查询 Project.repo_path 失败: %s", e)
+            return None
+
+    def _query_project_repo_path_sync(self, project_id: str) -> str | None:
+        """同步查询 Project.repo_path（由 asyncio.to_thread 调度）。"""
+        try:
+            from sqlalchemy import select
+
+            from reqradar.kernel.models import Project
+
+            with self._sync_db_session_factory() as db_session:
+                result = db_session.execute(
+                    select(Project.repo_path).where(Project.id == project_id)
+                )
+                row = result.one_or_none()
+                return row[0] if row else None
+        except Exception as e:
+            logger.debug("PG 查询 Project.repo_path 失败: %s", e)
+            return None
+
     def _update_pg_status_sync(self, session_id: str, status: SessionStatus) -> None:
         """同步更新 PG 中的 Session 状态（终态转换时调用，由 asyncio.to_thread 调度）。"""
         if not self._sync_db_session_factory:

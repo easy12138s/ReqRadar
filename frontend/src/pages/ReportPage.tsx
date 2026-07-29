@@ -10,8 +10,9 @@ import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
 import { generateReport, getReportStatus } from '@/api/reports';
 import type { ReportTaskResponse } from '@/api/reports';
-import { getSession } from '@/api/sessions';
+import { getSession, getDimensions } from '@/api/sessions';
 import { getSessionEvidence } from '@/api/evidence';
+import { dimensionDefs } from '@/constants/statusMappings';
 import { formatDateTime, truncateId } from '@/utils/format';
 
 /** 报告任务状态展示配置：内联定义（statusMappings 中无对应映射） */
@@ -106,12 +107,32 @@ export default function ReportPage() {
     enabled: !!sessionId,
   });
 
+  // 获取维度状态（用于计算维度完整度）
+  const { data: dimensionsData } = useQuery({
+    queryKey: ['session-dimensions', sessionId],
+    queryFn: () => getDimensions(sessionId!),
+    enabled: !!sessionId,
+  });
+
   const status = reportStatus?.status;
   const statusCfg = status ? reportStatusConfig[status] : null;
   const content = reportStatus?.content ?? null;
   const outputUri = reportStatus?.output_uri ?? null;
   const evidenceCount = evidenceData?.items.length ?? 0;
   const isPolling = status === 'pending' || status === 'processing';
+
+  // 计算维度完整度：已评估（sufficient/insufficient）的维度 / 总维度数
+  const dimensionCompleteness = (() => {
+    const dims = dimensionsData?.dimensions as Record<string, unknown> | undefined;
+    if (!dims || typeof dims.status === 'string') return '-';
+    const total = dimensionDefs.length;
+    let evaluated = 0;
+    for (const def of dimensionDefs) {
+      const val = dims[def.id];
+      if (typeof val === 'string' && val !== 'pending') evaluated++;
+    }
+    return total > 0 ? `${Math.round((evaluated / total) * 100)}%` : '-';
+  })();
 
   /** 渲染左列报告内容：根据状态切换不同视图 */
   function renderReportContent(): ReactNode {
@@ -346,7 +367,7 @@ export default function ReportPage() {
             <MetaRow label="推理步骤数">{session?.total_reasoning_steps ?? '-'}</MetaRow>
             <MetaRow label="证据数量">{evidenceCount > 0 ? `${evidenceCount} 条` : '-'}</MetaRow>
             <MetaRow label="维度完整度" last>
-              -
+              {dimensionCompleteness}
             </MetaRow>
           </div>
         </div>

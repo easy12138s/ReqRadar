@@ -5,6 +5,7 @@ import { Card, Table, Tag, Typography, Button, Space, Select, Badge } from 'antd
 import { ArrowLeftOutlined, ReloadOutlined, WifiOutlined } from '@ant-design/icons';
 import { getSessionEvents } from '@/api/sessions';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
+import { useAuth } from '@/context/AuthContext';
 import type { EventType, EventLevel, EventRecord, WsEvent } from '@/types';
 
 const eventTypeColors: Partial<Record<EventType, string>> = {
@@ -36,6 +37,7 @@ const eventTypeColors: Partial<Record<EventType, string>> = {
 export default function SessionEventsPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
+  const { token } = useAuth();
   const [typeFilter, setTypeFilter] = useState<string | undefined>();
   const [levelFilter, setLevelFilter] = useState<string | undefined>();
 
@@ -47,6 +49,7 @@ export default function SessionEventsPage() {
 
   const { state: wsState, events: wsEvents } = useSessionWebSocket({
     sessionId: sessionId!,
+    token: token ?? '',
     enabled: !!sessionId,
   });
 

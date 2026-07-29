@@ -34,6 +34,9 @@ if not JWT_SECRET:
     logging.getLogger("reqradar.auth").warning("JWT_SECRET 未配置，使用不安全的默认密钥")
     JWT_SECRET = "dev-secret-not-for-production"
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+# 默认管理员账号：可通过环境变量覆盖（首次启动时创建）
+DEFAULT_ADMIN_EMAIL = os.environ.get("REQRADAR_DEFAULT_ADMIN_EMAIL", "admin@reqradar.local")
+DEFAULT_ADMIN_PASSWORD = os.environ.get("REQRADAR_DEFAULT_ADMIN_PASSWORD", "admin123")
 
 
 class VerifyRequest(BaseModel):
@@ -97,14 +100,14 @@ async def lifespan(app: FastAPI):
                 User(
                     id=uuid5(NAMESPACE_DNS, "admin"),
                     username="admin",
-                    email="admin@reqradar.local",
-                    hashed_password=_hash_password("admin123"),
+                    email=DEFAULT_ADMIN_EMAIL,
+                    hashed_password=_hash_password(DEFAULT_ADMIN_PASSWORD),
                     is_active=True,
                     is_superuser=True,
                 )
             )
             await session.commit()
-            logger.info("已创建默认管理员用户: admin / admin123")
+            logger.info("已创建默认管理员用户: admin / %s", DEFAULT_ADMIN_PASSWORD)
 
     yield
     await engine.dispose()

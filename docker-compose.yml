@@ -108,6 +108,8 @@ services:
       - "8000"
     ports:
       - "8000:8000"
+    volumes:
+      - project-data:/app/data
     networks:
       - reqradar-net
     depends_on:
@@ -221,6 +223,10 @@ services:
       - DATABASE_URL=postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       - L0_STORAGE_PATH=/app/data/l0
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
+      - EMBEDDING__API_KEY=${EMBEDDING_API_KEY:-}
+      - EMBEDDING__API_BASE=${EMBEDDING_API_BASE:-https://api.minimax.chat/v1}
+      - EMBEDDING__MODEL=${EMBEDDING_MODEL:-embo-01}
+      - EMBEDDING__DIMENSIONS=${EMBEDDING_DIMENSIONS:-1024}
     volumes:
       - project-data:/app/data
     expose:

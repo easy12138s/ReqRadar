@@ -77,7 +77,7 @@ async def lifespan(app: FastAPI):
     # 从 PG 加载已存在的 active 密钥到内存缓存
     _key_manager.load_from_pg()
     logger.info("Integration Service 启动")
-    mcp = _mcp_manager.create_server()
+    mcp = _mcp_manager.create_server(key_manager=_key_manager)
     if mcp is not None:
         register_tools(mcp, _service_client, _audit_log, _key_manager)
         await _mcp_manager.start(host=MCP_HOST, port=int(MCP_PORT))
