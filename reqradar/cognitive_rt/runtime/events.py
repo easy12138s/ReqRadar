@@ -156,14 +156,6 @@ class EventPublisher:
         """获取指定 Session 的所有事件。"""
         return list(self._events.get(session_id, []))
 
-    def get_events_by_type(self, session_id: str, event_type: EventType) -> list[EventRecord]:
-        """按事件类型过滤。"""
-        return [e for e in self.get_events(session_id) if e.event_type == event_type]
-
-    def get_event_count(self, session_id: str) -> int:
-        """获取指定 Session 的事件数量。"""
-        return len(self._events.get(session_id, []))
-
     def clear(self, session_id: str | None = None) -> None:
         """清除事件记录。"""
         if session_id:
@@ -172,16 +164,3 @@ class EventPublisher:
         else:
             self._events.clear()
             self._sequences.clear()
-
-    async def flush(self) -> None:
-        """等待所有待处理的持久化任务完成。
-
-        在 Session 完成或服务 shutdown 时调用，确保所有事件都已持久化。
-        """
-        if not self._pending_tasks:
-            return
-
-        logger.debug("等待 %d 个事件持久化任务完成", len(self._pending_tasks))
-        tasks = list(self._pending_tasks)
-        await asyncio.gather(*tasks, return_exceptions=True)
-        logger.debug("所有事件持久化任务已完成")

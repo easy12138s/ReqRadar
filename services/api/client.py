@@ -560,15 +560,6 @@ class ServiceClient:
         )
         return resp.json()
 
-    async def cleanup_mcp_audit(self, jwt: str | None = None) -> dict:
-        """清理 MCP 审计日志。"""
-        client = await self._get_client()
-        resp = await client.post(
-            f"{self._integration_url}/internal/v2/mcp/audit/cleanup",
-            headers=self._headers(jwt),
-        )
-        return resp.json()
-
     async def get_mcp_config(self, jwt: str | None = None) -> dict:
         """查询 MCP 运行时配置。"""
         client = await self._get_client()

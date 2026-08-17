@@ -5,13 +5,6 @@ from __future__ import annotations
 __version__ = "2.0.0-alpha"
 
 # 共享类型
-# 配置基类
-from reqradar.kernel.config_base import (
-    ConfigMatrixBase,
-    ConfigResolutionChain,
-    ScopeDomainConfig,
-)
-
 # 数据库基类
 from reqradar.kernel.database import Base, create_engine, create_session_factory
 
@@ -112,8 +105,4 @@ __all__ = [
     "create_session_factory",
     # 嵌入函数
     "ReqRadarEmbeddingFunction",
-    # 配置
-    "ConfigMatrixBase",
-    "ConfigResolutionChain",
-    "ScopeDomainConfig",
 ]

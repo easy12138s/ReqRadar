@@ -37,11 +37,6 @@ logger = logging.getLogger("reqradar.cognitive_rt.cognition.runner")
 
 _RESULT_TRUNCATE_LENGTH = 4000
 
-_EVIDENCE_TYPE_MAP = {
-    "analysis": "inference",
-    "term": "project_context",
-}
-
 
 def create_pipeline(
     strategy_name: str = "RiskAnalysisStrategy",

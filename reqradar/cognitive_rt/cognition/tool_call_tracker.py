@@ -29,9 +29,3 @@ class ToolCallTracker:
 
     def is_tool_over_limit(self, tool_name: str) -> bool:
         return self.tool_counts.get(tool_name, 0) >= self.max_calls_per_tool
-
-    def summary(self) -> str:
-        lines = [f"Total tool calls: {self.call_count}"]
-        for name, count in self.tool_counts.items():
-            lines.append(f"  {name}: {count} calls")
-        return "\n".join(lines)

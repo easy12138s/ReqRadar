@@ -70,16 +70,3 @@ class IngestionVectorizer:
             VectorizeResult(id=inputs[i].id, vector=vectors[i])
             for i in range(len(inputs))
         ]
-
-    def vectorize_chunks(self, chunks: list[VectorizeInput]) -> list[str]:
-        """（兼容接口）向量化 Chunk 并返回 ID 列表。
-
-        返回的 ID 列表与 chunks 输入顺序一致。
-        实际写入由调用方通过 UPDATE embedding 列完成。
-        """
-        results = self.vectorize(chunks)
-        return [r.id for r in results]
-
-    def vectorize_code_modules(self, modules: list[VectorizeInput]) -> list[str]:
-        """（兼容接口）向量化代码模块并返回 ID 列表。"""
-        return self.vectorize_chunks(modules)

@@ -83,7 +83,6 @@ reports/*
 *.db-shm
 
 # Frontend build output
-src/reqradar/web/static/
 frontend/dist/
 frontend/node_modules/
 
@@ -97,18 +96,11 @@ frontend/src/**/*.test.ts
 frontend/src/**/*.test.tsx
 frontend/src/**/*.spec.ts
 frontend/src/**/*.spec.tsx
-frontend/vitest.config.ts
 frontend/.vitest-cache/
 
 # Frontend Testing - Coverage Reports
 frontend/coverage/
 frontend/.coverage*
-
-# Frontend Testing - Playwright E2E
-frontend/e2e/
-frontend/playwright.config.ts
-frontend/playwright-report/
-frontend/test-results/
 
 # Frontend Testing - Test Infrastructure (optional: keep if you want to share)
 # Uncomment the following line to also exclude test utils/mocks

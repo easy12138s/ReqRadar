@@ -69,7 +69,7 @@ class VisionNotConfiguredError(ReqRadarException):
 
 
 class ToolExecutionError(ReqRadarException):
-    """工具执行异常 — V2 ToolRuntime 统一工具错误。"""
+    """工具执行异常 — 工具运行时统一错误。"""
 
 
 class CheckpointException(ReqRadarException):

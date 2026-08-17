@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from reqradar.cognitive_rt.cognition.analysis_agent import AnalysisAgent
 from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
@@ -77,6 +76,7 @@ def _register_builtin_tools(
         ReadFileTool,
         ReadModuleSummaryTool,
         SearchCodeTool,
+        SearchGitHistoryTool,
         SearchRequirementsTool,
     )
 
@@ -94,42 +94,8 @@ def _register_builtin_tools(
         GetContributorsTool(),
         GetProjectProfileTool(),
         GetTerminologyTool(),
+        SearchGitHistoryTool(),
     ]
 
     for tool in tools:
         registry.register(tool)
-
-
-def create_context_sources(
-    index_service_url: str = "",
-    internal_api_key: str = "",
-) -> list:
-    """创建 5 个 ContextSource 实例，注入 index-service 连接配置。
-
-    Returns:
-        5 个 ContextSource 实例列表
-    """
-    from reqradar.cognitive_rt.cognition.context_sources import (
-        CodeGraphSource,
-        GitHistorySource,
-        ProjectMemorySource,
-        UserMemorySource,
-        VectorResultSource,
-    )
-
-    url = index_service_url or os.environ.get("INDEX_SERVICE_URL", "http://localhost:8003")
-    key = internal_api_key or os.environ.get("INTERNAL_API_KEY", "")
-
-    sources = [
-        ProjectMemorySource(),
-        UserMemorySource(),
-        CodeGraphSource(),
-        VectorResultSource(),
-        GitHistorySource(),
-    ]
-
-    for src in sources:
-        src.configure(service_url=url, internal_api_key=key)
-
-    logger.info("Context Sources 创建完成: count=%d, service_url=%s", len(sources), url)
-    return sources

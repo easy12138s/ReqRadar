@@ -62,13 +62,6 @@ _TERMINAL_STATES: frozenset[SessionStatus] = frozenset(
     }
 )
 
-_RUNNING_STATES: frozenset[SessionStatus] = frozenset(
-    {
-        SessionStatus.RUNNING,
-        SessionStatus.CHECKPOINTING,
-    }
-)
-
 
 @dataclass
 class RuntimeState:
@@ -163,14 +156,6 @@ class SessionStateMachine:
             self._state.cancel_requested = True
 
         return self._state
-
-    def is_terminal(self) -> bool:
-        """检查是否处于终态。"""
-        return self._state.status in _TERMINAL_STATES
-
-    def is_running(self) -> bool:
-        """检查是否正在运行。"""
-        return self._state.status in _RUNNING_STATES
 
 
 def create_session(

@@ -39,20 +39,12 @@ class VectorStore(ABC):
     """向量存储基类。"""
 
     @abstractmethod
-    async def add_document(self, doc: Document) -> None:
-        """添加单个文档。"""
-
-    @abstractmethod
     async def add_documents(self, docs: list[Document]) -> list[str]:
         """批量添加文档，返回 ID 列表。"""
 
     @abstractmethod
     async def search(self, query: str, top_k: int = 5) -> list[SearchResult]:
         """搜索相似文档。"""
-
-    @abstractmethod
-    async def persist(self) -> None:
-        """持久化数据到磁盘（pgvector 无需额外操作）。"""
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -104,15 +96,6 @@ class PgVectorStore(VectorStore):
         result = self._embedding_fn([text])
         return result[0] if result else []
 
-    def _is_postgres(self):
-        """检测数据库后端类型。"""
-        try:
-
-            # 无法直接获取 dialect，通过尝试获取连接来判断
-            return False
-        except Exception:
-            return False
-
     async def add_documents(self, docs: list[Document]) -> list[str]:
         if not docs:
             return []
@@ -136,9 +119,6 @@ class PgVectorStore(VectorStore):
             await session.commit()
 
         return ids
-
-    async def add_document(self, doc: Document) -> None:
-        await self.add_documents([doc])
 
     async def search(self, query: str, top_k: int = 5) -> list[SearchResult]:
         """搜索相似文档。
@@ -223,10 +203,3 @@ class PgVectorStore(VectorStore):
 
         scored.sort(key=lambda x: x[0])
         return [sr for _, sr in scored[:top_k]]
-
-    async def persist(self) -> None:
-        logger.info("PgVectorStore: 持久化由 PG 自动管理，无需额外操作")
-
-
-# 保留别名确保向后兼容
-ChromaVectorStore = PgVectorStore

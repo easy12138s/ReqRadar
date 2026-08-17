@@ -119,26 +119,6 @@ class CheckpointManager:
         )
         return record
 
-    def get_latest(self, session_id: str) -> CheckpointRecord | None:
-        """获取最新的 Checkpoint。"""
-        checkpoints = self._checkpoints.get(session_id, [])
-        return checkpoints[-1] if checkpoints else None
-
-    def get_version(self, session_id: str, version: int) -> CheckpointRecord | None:
-        """获取指定版本的 Checkpoint。"""
-        for cp in self._checkpoints.get(session_id, []):
-            if cp.version == version:
-                return cp
-        return None
-
-    def get_all(self, session_id: str) -> list[CheckpointRecord]:
-        """获取所有 Checkpoint。"""
-        return list(self._checkpoints.get(session_id, []))
-
-    def get_version_count(self, session_id: str) -> int:
-        """获取版本数量。"""
-        return len(self._checkpoints.get(session_id, []))
-
     def sync_version(self, session_id: str, version: int) -> None:
         """同步版本计数器（服务重启恢复时使用）。
 

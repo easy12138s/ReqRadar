@@ -47,4 +47,4 @@ addopts = "-q"
 
 [tool.coverage.run]
 source = ["reqradar"]
-omit = ["v1/*", "tests/*"]
+omit = ["tests/*"]

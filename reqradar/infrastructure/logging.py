@@ -21,8 +21,3 @@ def set_log_context(session_id: str) -> None:
 def clear_log_context() -> None:
     """清除日志上下文。"""
     _session_id_ctx.set("")
-
-
-def get_session_id() -> str:
-    """获取当前日志上下文中的 Session ID。"""
-    return _session_id_ctx.get("")
