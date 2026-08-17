@@ -8,7 +8,7 @@
 
 **业务即产品**：统一团队对需求的理解口径，为每位开发者的 AI 编码助手提供一致、准确的项目上下文
 
-[![Version: 0.8.0](https://img.shields.io/badge/version-0.8.0-blue.svg)](https://github.com/easy12138s/reqradar/releases)
+[![Version: 2.0.0-alpha](https://img.shields.io/badge/version-2.0.0--alpha-blue.svg)](https://github.com/easy12138s/reqradar/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
@@ -165,7 +165,7 @@ get_project_memory(project_id=1, topics=["history"])
 
 ## 许可证与贡献
 
-MIT License | [贡献指南](CONTRIBUTING.md) | [问题反馈](https://github.com/easy12138s/reqradar/issues)
+MIT License | [问题反馈](https://github.com/easy12138s/reqradar/issues)
 
 <div align="center">
 
