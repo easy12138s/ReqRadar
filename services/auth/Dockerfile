@@ -7,7 +7,7 @@ COPY services/auth/ services/auth/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn pyjwt sqlalchemy aiosqlite asyncpg pydantic bcrypt
+    fastapi uvicorn pyjwt "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg pydantic bcrypt
 
 EXPOSE 8001
 
