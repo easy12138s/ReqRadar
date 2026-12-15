@@ -207,6 +207,54 @@ def _truncate_result(text: str, max_len: int = _RESULT_TRUNCATE_LENGTH) -> str:
     return text[:max_len] + "\n...(截断)"
 
 
+def _build_atomic_history_groups(history: list[dict]) -> list[list[dict]]:
+    """将消息历史拆分为原子组。
+
+    规则：
+    - assistant(tool_calls) 与其全部 tool 结果消息构成一个原子组；
+    - tool 结果按 assistant.tool_calls 中 tool_call_id 的顺序排列；
+    - 缺少任意 tool 结果的 assistant(tool_calls) 整组丢弃（避免输出缺结果的 tool_calls）；
+    - 没有对应 assistant 的孤儿 tool 消息丢弃。
+    """
+    groups: list[list[dict]] = []
+    i = 0
+    n = len(history)
+
+    while i < n:
+        msg = history[i]
+        role = msg.get("role")
+
+        if role == "assistant" and msg.get("tool_calls"):
+            tool_calls = msg.get("tool_calls") or []
+            tool_call_ids = [
+                tc.get("id") for tc in tool_calls if isinstance(tc, dict) and tc.get("id")
+            ]
+            # 收集紧随其后的 tool 结果消息
+            tool_msgs: dict[str, dict] = {}
+            j = i + 1
+            while j < n and history[j].get("role") == "tool":
+                tid = history[j].get("tool_call_id")
+                if tid in tool_call_ids and tid not in tool_msgs:
+                    tool_msgs[tid] = history[j]
+                j += 1
+
+            # 全部 tool_call 都有结果才保留整组，且结果顺序与 tool_calls 对齐
+            if tool_call_ids and all(tid in tool_msgs for tid in tool_call_ids):
+                groups.append([msg] + [tool_msgs[tid] for tid in tool_call_ids])
+            i = j
+            continue
+
+        if role == "tool":
+            # 孤儿 tool 消息：没有前置 assistant(tool_calls)
+            i += 1
+            continue
+
+        groups.append([msg])
+        i += 1
+
+    return groups
+
+
 def _safe_truncate_history(
     history: list[dict],
     llm_client,
@@ -215,8 +263,8 @@ def _safe_truncate_history(
 ) -> list[dict]:
     """按 token 数截断历史，保持 assistant(tool_calls) + tool 结果原子性。
 
-    如果截断后会留下孤儿 tool 消息（即其对应的 assistant 消息已被截断），
-    则跳过该组，确保 API 不会看到没有匹配 assistant 的 tool 消息。
+    从最新的原子组向前累加，只保留完整组：保证不会出现孤儿 tool 消息，
+    也不会出现缺少结果消息的 tool_calls。
     """
     if not history:
         return history
@@ -225,30 +273,20 @@ def _safe_truncate_history(
     if total_tokens <= max_tokens:
         return history
 
-    # 从旧到新遍历，找到截断点
-    truncated = []
+    groups = _build_atomic_history_groups(history)
+    selected: list[list[dict]] = []
     current_tokens = 0
 
-    for msg in reversed(history):
-        msg_tokens = llm_client.estimate_tokens([msg])
-
-        # 检查是否是 tool 消息且其对应的 assistant 消息已被截断
-        if keep_pairs and msg.get("role") == "tool":
-            tool_call_id = msg.get("tool_call_id")
-            has_parent = any(
-                m.get("role") == "assistant"
-                and any(tc.get("id") == tool_call_id for tc in (m.get("tool_calls") or []))
-                for m in truncated
-            )
-            if not has_parent:
-                continue  # 跳过孤儿 tool 消息
-
-        if current_tokens + msg_tokens > max_tokens:
+    for group in reversed(groups):
+        group_tokens = llm_client.estimate_tokens(group)
+        if current_tokens + group_tokens > max_tokens:
             break
+        selected.append(group)
+        current_tokens += group_tokens
 
-        truncated.insert(0, msg)
-        current_tokens += msg_tokens
-
+    truncated: list[dict] = []
+    for group in reversed(selected):
+        truncated.extend(group)
     return truncated
 
 
