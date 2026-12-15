@@ -133,8 +133,7 @@ class CheckpointStorage:
         self._archive_days = archive_days
         self._delete_days = delete_days
         self._db_session_factory = db_session_factory
-        self._pending_tasks: set[asyncio.Task] = set()
-        self._pending_errors: list[BaseException] = []
+        self._pending_tasks: dict[str, set[asyncio.Task]] = {}
 
     def set_db_session_factory(self, factory: object) -> None:
         """设置数据库会话工厂。"""
@@ -150,17 +149,8 @@ class CheckpointStorage:
             try:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(self._persist_to_pg(checkpoint_record))
-                self._pending_tasks.add(task)
-
-                def _done(done_task: asyncio.Task) -> None:
-                    self._pending_tasks.discard(done_task)
-                    if done_task.cancelled():
-                        return
-                    exc = done_task.exception()
-                    if exc is not None:
-                        self._pending_errors.append(exc)
-
-                task.add_done_callback(_done)
+                record_session_id = str(getattr(checkpoint_record, "session_id", ""))
+                self._pending_tasks.setdefault(record_session_id, set()).add(task)
             except RuntimeError:
                 logger.debug("无运行事件循环，跳过 Checkpoint PG 持久化")
 
@@ -199,16 +189,18 @@ class CheckpointStorage:
             logger.warning("Checkpoint PG 持久化失败: %s", e, exc_info=True)
             raise
 
-    async def drain(self) -> None:
-        """等待所有关键 Checkpoint 持久化任务；首个异常向外抛出。"""
-        pending = list(self._pending_tasks)
-        if pending:
-            results = await asyncio.gather(*pending, return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    self._pending_errors.append(result)
+    async def drain(self, session_id: str | None = None) -> None:
+        """等待关键 Checkpoint 持久化任务；只传播指定 Session 的首个异常。"""
+        session_ids = [session_id] if session_id is not None else list(self._pending_tasks)
 
-        errors, self._pending_errors = self._pending_errors, []
+        errors: list[BaseException] = []
+        for current_session in session_ids:
+            pending = list(self._pending_tasks.pop(current_session, set()))
+            if not pending:
+                continue
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            errors.extend(result for result in results if isinstance(result, BaseException))
+
         if errors:
             raise errors[0]
 
@@ -232,6 +224,6 @@ def _json_safe(value: object) -> object:
         return value.value
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list | tuple):
         return [_json_safe(item) for item in value]
     return value

@@ -1210,6 +1210,7 @@ class TestSessionPersistence:
             requirement_text=DEFAULT_REQUIREMENT_TEXT,
         )
         sm = await service._get(info.session_id)
+        sm.transition(SessionStatus.RUNNING)
         sm.state.last_checkpoint_version = 2
         await service._finalize_completed_session(
             info.session_id, _make_completed_agent(), EXPECTED_REPORT_DATA
@@ -1230,6 +1231,8 @@ class TestSessionPersistence:
         assert restored.total_tool_calls == 1
         assert restored.last_checkpoint_version == 2
         assert restored.error_message is None
+        assert restored.started_at is not None
+        assert restored.finished_at is not None
 
     async def test_drain_failure_prevents_session_completed(
         self, runtime_pg, seed_project, tmp_path, scripted_llm_client, monkeypatch
@@ -1352,3 +1355,313 @@ class TestSessionPersistence:
         )
         with pytest.raises(ValueError):
             await broken_storage.drain()
+
+
+# ===========================================================================
+# TestReviewRegressions — 取消竞态、配置覆盖、按 Session drain、环境隔离
+# ===========================================================================
+
+
+def test_embedding_environment_is_fully_isolated() -> None:
+    import os
+
+    from tests import conftest
+
+    expected = {
+        "EMBEDDING__API_KEY",
+        "EMBEDDING__API_BASE",
+        "EMBEDDING__MODEL",
+        "EMBEDDING__DIMENSIONS",
+        "REQRADAR_EMBEDDING__API_KEY",
+        "REQRADAR_EMBEDDING__API_BASE",
+        "REQRADAR_EMBEDDING__MODEL",
+        "REQRADAR_EMBEDDING__DIMENSIONS",
+    }
+    assert expected <= set(conftest.REAL_LLM_ENV_VARS)
+    assert all(os.environ.get(key) is None for key in conftest.REAL_LLM_ENV_VARS)
+
+
+class TestReviewRegressions:
+    async def test_cancel_during_analysis_keeps_cancelled_and_no_report(
+        self, runtime_pg, seed_project, tmp_path
+    ) -> None:
+        import asyncio
+        from uuid import UUID
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import CognitiveSession
+        from tests.mock_llm import (
+            AUTH_FILE_SENTINEL,
+            DEFAULT_REQUIREMENT_TEXT,
+            ScriptedLLMClient,
+        )
+
+        class BlockingScriptedClient(ScriptedLLMClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+                self._blocked = False
+
+            async def complete_with_tools(self, messages, tools, **kwargs):
+                if not self._blocked:
+                    self._blocked = True
+                    self.started.set()
+                    await self.release.wait()
+                return await super().complete_with_tools(messages, tools, **kwargs)
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="cancel-race")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await service._publisher.drain()
+
+        (tmp_path / "auth.py").write_text(AUTH_FILE_SENTINEL, encoding="utf-8")
+        client = BlockingScriptedClient()
+        agent, _, registry = create_runner_components(
+            session_id=info.session_id,
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=client,
+        )
+
+        await service.start(
+            info.session_id,
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+
+        await asyncio.wait_for(client.started.wait(), timeout=5)
+        cancelled = await service.cancel(info.session_id)
+        assert cancelled.status == SessionStatus.CANCELLED
+
+        client.release.set()
+        await asyncio.gather(*list(service._background_tasks))
+        await service._publisher.drain()
+
+        async with factory() as db:
+            row = (
+                await db.execute(
+                    select(CognitiveSession).where(
+                        CognitiveSession.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            assert row.status == SessionStatus.CANCELLED.value
+            assert "final_report_data" not in (row.state or {})
+
+        event_types = [event.event_type for event in service._publisher.get_events(info.session_id)]
+        assert EventType.SESSION_COMPLETED not in event_types
+
+    async def test_cancel_between_completion_check_and_commit_keeps_cancelled(
+        self, runtime_pg, seed_project, monkeypatch
+    ) -> None:
+        from uuid import UUID
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import (
+            CognitiveSession,
+            DimensionResult,
+            EvidenceRecord,
+        )
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="commit-interleave")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        sm = await service._get(info.session_id)
+        sm.transition(SessionStatus.RUNNING)
+        await service._publisher.drain()
+
+        original_commit = service._commit_completion
+        interleaved = False
+
+        async def cancel_before_completion_commit(session_id, prepared):
+            nonlocal interleaved
+            interleaved = True
+            await service.cancel(session_id)
+            return await original_commit(session_id, prepared)
+
+        monkeypatch.setattr(service, "_commit_completion", cancel_before_completion_commit)
+
+        finalized = await service._finalize_completed_session(
+            info.session_id, _make_completed_agent(), EXPECTED_REPORT_DATA
+        )
+        assert interleaved is True
+        assert finalized is False
+
+        async with factory() as db:
+            row = (
+                await db.execute(
+                    select(CognitiveSession).where(
+                        CognitiveSession.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            assert row.status == SessionStatus.CANCELLED.value
+            assert "final_report_data" not in (row.state or {})
+
+            evidence_rows = (
+                (
+                    await db.execute(
+                        select(EvidenceRecord).where(
+                            EvidenceRecord.session_id == UUID(info.session_id)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            dimension_rows = (
+                (
+                    await db.execute(
+                        select(DimensionResult).where(
+                            DimensionResult.session_id == UUID(info.session_id)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert evidence_rows == []
+            assert dimension_rows == []
+
+        await service._publisher.drain()
+
+    async def test_start_requirement_override_updates_response_and_pg(
+        self, runtime_pg, seed_project, scripted_llm_client, monkeypatch
+    ) -> None:
+        import asyncio
+
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="override-requirement")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text="old requirement",
+        )
+        await service._publisher.drain()
+
+        async def noop_run_analysis(**kwargs):
+            return None
+
+        monkeypatch.setattr(service, "_run_analysis", noop_run_analysis)
+
+        started = await service.start(
+            info.session_id,
+            agent=object(),
+            llm_client=scripted_llm_client,
+            tool_registry=object(),
+            config={"depth": "deep"},
+            requirement_text="new requirement",
+        )
+        assert started.requirement_text == "new requirement"
+        assert started.config["requirement_text"] == "new requirement"
+        assert started.config["depth"] == "deep"
+
+        await asyncio.gather(*list(service._background_tasks))
+        await service._finalize_completed_session(
+            info.session_id, _make_completed_agent(), EXPECTED_REPORT_DATA
+        )
+        await service._publisher.drain()
+        service._sessions.clear()
+
+        restored = await service.get(info.session_id)
+        assert restored.requirement_text == "new requirement"
+        assert restored.config["requirement_text"] == "new requirement"
+        assert restored.config["depth"] == "deep"
+        assert DEFAULT_REQUIREMENT_TEXT
+
+    async def test_drain_errors_are_scoped_to_session(
+        self, runtime_pg, seed_project, monkeypatch
+    ) -> None:
+        from uuid import UUID
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import Event as EventModel
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="drain-scope")
+        session_a = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        session_b = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        publisher = service._publisher
+        await publisher.drain()
+
+        original_persist = publisher._persist_to_pg
+
+        async def flaky_persist(record):
+            if record.session_id == session_a.session_id:
+                raise RuntimeError("session A persistence failed")
+            return await original_persist(record)
+
+        monkeypatch.setattr(publisher, "_persist_to_pg", flaky_persist)
+
+        publisher.publish(
+            session_id=session_a.session_id,
+            event_type=EventType.SESSION_CHECKPOINTED,
+            event_level=EventLevel.SESSION,
+            producer="test",
+            payload={"which": "a"},
+        )
+        publisher.publish(
+            session_id=session_b.session_id,
+            event_type=EventType.SESSION_CHECKPOINTED,
+            event_level=EventLevel.SESSION,
+            producer="test",
+            payload={"which": "b"},
+        )
+
+        with pytest.raises(RuntimeError, match="session A persistence failed"):
+            await publisher.drain(session_a.session_id)
+
+        await publisher.drain(session_b.session_id)
+
+        async with factory() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(EventModel).where(
+                            EventModel.session_id == UUID(session_b.session_id)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert any(row.payload.get("which") == "b" for row in rows)

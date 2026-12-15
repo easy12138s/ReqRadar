@@ -6,21 +6,29 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+REAL_LLM_ENV_VARS = (
+    "LLM_API_KEY",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "EMBEDDING_API_KEY",
+    "EMBEDDING_API_BASE",
+    "EMBEDDING__API_KEY",
+    "EMBEDDING__API_BASE",
+    "EMBEDDING__MODEL",
+    "EMBEDDING__DIMENSIONS",
+    "EMBEDDING__PROVIDER",
+    "REQRADAR_EMBEDDING__API_KEY",
+    "REQRADAR_EMBEDDING__API_BASE",
+    "REQRADAR_EMBEDDING__MODEL",
+    "REQRADAR_EMBEDDING__DIMENSIONS",
+    "REQRADAR_EMBEDDING__PROVIDER",
+)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_real_llm_environment(monkeypatch):
     """默认测试禁止访问真实 LLM/Embedding API 的环境变量泄漏。"""
-    for key in (
-        "LLM_API_KEY",
-        "LLM_BASE_URL",
-        "LLM_MODEL",
-        "EMBEDDING_API_KEY",
-        "EMBEDDING_API_BASE",
-        "REQRADAR_EMBEDDING__API_KEY",
-        "REQRADAR_EMBEDDING__API_BASE",
-        "REQRADAR_EMBEDDING__MODEL",
-        "REQRADAR_EMBEDDING__PROVIDER",
-    ):
+    for key in REAL_LLM_ENV_VARS:
         monkeypatch.delenv(key, raising=False)
 
 
