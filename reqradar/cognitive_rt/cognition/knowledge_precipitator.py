@@ -37,11 +37,17 @@ class KnowledgePrecipitator:
             internal_api_key: 内部 API Key，默认从环境变量获取
             relation_store: 关系存储实例，默认自动创建
         """
-        self._service_url = service_url or os.environ.get(
-            "REQRADAR_INDEX_SERVICE_URL", "http://index-service:8003"
+        self._service_url = (
+            service_url
+            or os.environ.get("REQRADAR_INDEX_SERVICE_URL")
+            or os.environ.get("INDEX_SERVICE_URL")
+            or "http://index-service:8003"
         )
-        self._internal_api_key = internal_api_key or os.environ.get(
-            "REQRADAR_INTERNAL_API_KEY", ""
+        self._internal_api_key = (
+            internal_api_key
+            or os.environ.get("REQRADAR_INTERNAL_API_KEY")
+            or os.environ.get("INTERNAL_API_KEY")
+            or ""
         )
         self._relation_store = relation_store or RelationStore()
 
@@ -138,7 +144,7 @@ class KnowledgePrecipitator:
                 content = evidence.get("content", "")
                 if any(keyword in content.lower() for keyword in ["risk", "danger", "warning", "caution", "风险", "隐患", "警告", "注意", "谨慎", "危险", "警惕"]):
                     items.append({
-                        "type": "risk_pattern",
+                        "type": "risk",
                         "content": content,
                         "topic": "risk_analysis",
                         "confidence": self._confidence_to_float(evidence.get("confidence", "medium")),
@@ -163,7 +169,7 @@ class KnowledgePrecipitator:
             ]
             for ev in risk_evidences[:3]:  # 最多取 3 条
                 items.append({
-                    "type": "risk_pattern",
+                    "type": "risk",
                     "content": ev.get("content", ""),
                     "topic": "dimension_risk",
                     "confidence": self._confidence_to_float(ev.get("confidence", "medium")),
@@ -212,15 +218,24 @@ class KnowledgePrecipitator:
                     json={
                         "project_id": project_id,
                         "knowledge_type": knowledge_type,
-                        "content": content,
-                        "topic": topic,
-                        "source_session_ids": [session_id],
+                        "payload": {
+                            "topic": topic,
+                            "content": content,
+                            "source": "session_precipitation",
+                            "session_id": session_id,
+                        },
+                        "evidence_ref": f"session:{session_id}",
+                        "session_id": session_id,
                         "confidence_score": confidence,
                     },
                     headers={"X-Internal-API-Key": self._internal_api_key},
                 )
                 if resp.status_code not in (200, 201):
-                    logger.warning("写入知识失败: HTTP %d", resp.status_code)
+                    logger.warning(
+                        "写入知识失败: HTTP %d body=%s",
+                        resp.status_code,
+                        resp.text[:300],
+                    )
                     return None
                 data = resp.json()
                 return data.get("id")

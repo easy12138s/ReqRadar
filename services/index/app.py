@@ -151,6 +151,7 @@ class KnowledgeAppendRequest(BaseModel):
     payload: dict = Field(description="知识内容，各类型结构见 M-03")
     evidence_ref: str = Field(description="支撑该知识的 L2 Evidence ID")
     session_id: str = Field(description="触发沉淀的 Session ID")
+    confidence_score: float | None = Field(default=None, description="初始置信度（可选）")
 
 
 class KnowledgeAppendResponse(BaseModel):
@@ -488,7 +489,9 @@ async def lifespan(app: FastAPI):
     _load_all_checkpoints_from_pg(app.state)
 
     # 初始化 L3Writer 并注入 db_session_factory
-    app.state.writer = L3Writer(db_session_factory)
+    app.state.writer = L3Writer(db_session_factory=db_session_factory)
+    # 从 PG 恢复已有 L3 知识到内存缓存（重启后查询/管理可用）
+    _load_knowledge_from_pg(app.state)
 
     # 初始化 PgVectorStore（替代 ChromaDB）
     try:
@@ -918,6 +921,300 @@ async def search_vector(req: VectorSearchRequest, request: Request):
     return VectorSearchResponse(results=items, query_time_ms=elapsed_ms)
 
 
+def _l3_row_to_entry(row) -> dict:
+    """将 L3Knowledge ORM 行转换为前端/API 知识条目契约。"""
+    import json as _json
+
+    payload = dict(row.payload or {})
+    topic = str(
+        payload.get("topic")
+        or payload.get("title")
+        or payload.get("term")
+        or payload.get("name")
+        or row.knowledge_type
+    )
+    content = str(
+        payload.get("content")
+        or payload.get("summary")
+        or payload.get("description")
+        or _json.dumps(payload, ensure_ascii=False)
+    )
+    evidence_ref = row.evidence_ref or ""
+    return {
+        "knowledge_id": row.id,
+        "id": row.id,
+        "project_id": str(row.project_id),
+        "knowledge_type": row.knowledge_type,
+        "topic": topic,
+        "content": content,
+        "confidence": row.confidence_score,
+        "freshness": row.freshness,
+        "evidence_ids": [evidence_ref] if evidence_ref else [],
+        "payload": payload,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+def _load_knowledge_from_pg(app_state) -> None:
+    """启动时从 PG 加载 L3 知识到 writer 内存与 payloads（保证重启后可查询）。"""
+    from reqradar.index_svc.knowledge.models import ConfidenceMetadata
+    from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
+
+    session = None
+    try:
+        session = app_state.sync_db_session_factory()
+        rows = session.execute(select(L3KnowledgeModel)).scalars().all()
+        for row in rows:
+            try:
+                ktype = KnowledgeNodeType(row.knowledge_type)
+                fresh = FreshnessStatus(row.freshness or "active")
+            except ValueError:
+                continue
+            kb = L3KnowledgeBase(
+                id=row.id,
+                project_id=str(row.project_id),
+                knowledge_type=ktype,
+                freshness=fresh,
+                source_session_ids=list(row.source_session_ids or []),
+                superseded_by=row.superseded_by,
+                created_at=row.created_at or datetime.now(UTC),
+                updated_at=row.updated_at or datetime.now(UTC),
+            )
+            kb.confidence = ConfidenceMetadata(
+                confidence_score=float(row.confidence_score or 0.5),
+                verification_count=int((row.confidence_data or {}).get("verification_count", 0)),
+                human_verified=bool((row.confidence_data or {}).get("human_verified", False)),
+                source_session_count=len(kb.source_session_ids),
+            )
+            app_state.writer._store[kb.id] = kb
+            app_state.knowledge_payloads[kb.id] = {
+                "payload": dict(row.payload or {}),
+                "evidence_ref": row.evidence_ref or "",
+            }
+        logger.info("启动加载 L3 知识完成: %d 条", len(rows))
+    except Exception as e:
+        logger.warning("启动加载 L3 知识失败: %s", e)
+    finally:
+        if session:
+            session.close()
+
+
+def _query_knowledge_entries(
+    app_state,
+    project_id: str,
+    freshness: str | None = None,
+    min_confidence: float | None = None,
+    knowledge_types: str | None = None,
+    keyword: str | None = None,
+) -> list[dict]:
+    """从 PG 查询项目 L3 知识列表（真实落库数据）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
+
+    try:
+        pid = UUID(project_id)
+    except ValueError:
+        return []
+
+    session = None
+    try:
+        session = app_state.sync_db_session_factory()
+        stmt = select(L3KnowledgeModel).where(L3KnowledgeModel.project_id == pid)
+        if freshness and freshness != "all":
+            stmt = stmt.where(L3KnowledgeModel.freshness == freshness)
+        if knowledge_types:
+            types = [t.strip() for t in knowledge_types.split(",") if t.strip()]
+            if types:
+                stmt = stmt.where(L3KnowledgeModel.knowledge_type.in_(types))
+        if min_confidence is not None:
+            stmt = stmt.where(L3KnowledgeModel.confidence_score >= min_confidence)
+        stmt = stmt.order_by(L3KnowledgeModel.updated_at.desc())
+        rows = session.execute(stmt).scalars().all()
+        entries = [_l3_row_to_entry(row) for row in rows]
+        if keyword:
+            kw = keyword.lower()
+            entries = [
+                e for e in entries
+                if kw in f"{e['topic']} {e['content']}".lower()
+            ]
+        return entries
+    finally:
+        if session:
+            session.close()
+
+
+# ── 项目维度 L3 知识查询/管理路由（供 BFF / 前端知识库使用）───────
+
+
+@app.get("/internal/v2/projects/{project_id}/knowledge")
+async def list_project_knowledge(
+    project_id: str,
+    request: Request,
+    freshness: str | None = Query(default="all", description="新鲜度过滤，all 表示全部"),
+    min_confidence: float = Query(default=0.0, description="最低置信度"),
+    knowledge_types: str | None = Query(default=None, description="知识类型过滤（逗号分隔）"),
+):
+    """按项目查询 L3 知识（直接读取 PG 持久化数据）。"""
+    items = _query_knowledge_entries(
+        request.app.state,
+        project_id,
+        freshness=freshness,
+        min_confidence=min_confidence,
+        knowledge_types=knowledge_types,
+    )
+    summaries: dict[str, int] = {}
+    for item in items:
+        summaries[item["knowledge_type"]] = summaries.get(item["knowledge_type"], 0) + 1
+    return {
+        "project_id": project_id,
+        "items": items,
+        "total": len(items),
+        "summaries": summaries,
+    }
+
+
+@app.post("/internal/v2/projects/{project_id}/knowledge")
+async def search_project_knowledge(project_id: str, request: Request):
+    """按关键词检索项目 L3 知识（POST /knowledge 语义检索入口）。"""
+    body = await request.json() if await request.body() else {}
+    query = str(body.get("query") or "").strip()
+    knowledge_types = body.get("knowledge_types")
+    if isinstance(knowledge_types, list):
+        knowledge_types = ",".join(str(t) for t in knowledge_types)
+    freshness = body.get("freshness")
+    min_confidence = body.get("min_confidence")
+    top_k = int(body.get("top_k") or 10)
+    items = _query_knowledge_entries(
+        request.app.state,
+        project_id,
+        freshness=freshness if isinstance(freshness, str) else None,
+        min_confidence=float(min_confidence) if isinstance(min_confidence, (int, float)) else None,
+        knowledge_types=knowledge_types if isinstance(knowledge_types, str) else None,
+        keyword=query or None,
+    )
+    return {"project_id": project_id, "items": items[:top_k], "total": len(items)}
+
+
+@app.get("/internal/v2/projects/{project_id}/knowledge/{kid}")
+async def get_project_knowledge_detail(project_id: str, kid: str, request: Request):
+    """查询单条 L3 知识详情。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
+
+    session = None
+    try:
+        session = request.app.state.sync_db_session_factory()
+        try:
+            pid = UUID(project_id)
+        except ValueError:
+            raise _http_error(400, "INVALID_PROJECT_ID", f"无效项目 ID: {project_id}") from None
+        row = (
+            session.query(L3KnowledgeModel)
+            .filter(L3KnowledgeModel.id == kid, L3KnowledgeModel.project_id == pid)
+            .first()
+        )
+        if row is None:
+            raise _http_error(404, "KNOWLEDGE_NOT_FOUND", f"知识 {kid} 不存在")
+        entry = _l3_row_to_entry(row)
+        entry["data"] = entry.get("payload", {})
+        return entry
+    finally:
+        if session:
+            session.close()
+
+
+@app.put("/internal/v2/projects/{project_id}/knowledge/{kid}")
+async def update_project_knowledge(project_id: str, kid: str, request: Request):
+    """更新单条 L3 知识（patch 语义合并 payload）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
+
+    body = await request.json() if await request.body() else {}
+    patch = body.get("patch") or body.get("payload") or {}
+    session = None
+    try:
+        session = request.app.state.sync_db_session_factory()
+        try:
+            pid = UUID(project_id)
+        except ValueError:
+            raise _http_error(400, "INVALID_PROJECT_ID", f"无效项目 ID: {project_id}") from None
+        row = (
+            session.query(L3KnowledgeModel)
+            .filter(L3KnowledgeModel.id == kid, L3KnowledgeModel.project_id == pid)
+            .first()
+        )
+        if row is None:
+            raise _http_error(404, "KNOWLEDGE_NOT_FOUND", f"知识 {kid} 不存在")
+        merged = dict(row.payload or {})
+        if isinstance(patch, dict):
+            merged.update(patch)
+            row.payload = merged
+        if body.get("evidence_ref"):
+            row.evidence_ref = str(body["evidence_ref"])
+        row.updated_at = datetime.now(UTC)
+        session.commit()
+        # 同步内存 writer/payload 缓存（若存在）
+        writer: L3Writer = request.app.state.writer
+        kb = writer.get(kid)
+        if kb is not None:
+            kb.updated_at = row.updated_at
+        payloads = request.app.state.knowledge_payloads
+        payloads[kid] = {"payload": merged, "evidence_ref": row.evidence_ref or ""}
+        entry = _l3_row_to_entry(row)
+        entry["data"] = entry.get("payload", {})
+        return entry
+    finally:
+        if session:
+            session.close()
+
+
+@app.post("/internal/v2/projects/{project_id}/knowledge/{kid}/deprecate")
+async def deprecate_project_knowledge(project_id: str, kid: str, request: Request):
+    """废弃单条 L3 知识。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
+
+    body = await request.json() if await request.body() else {}
+    reason = str(body.get("reason") or "")
+    session = None
+    try:
+        session = request.app.state.sync_db_session_factory()
+        try:
+            pid = UUID(project_id)
+        except ValueError:
+            raise _http_error(400, "INVALID_PROJECT_ID", f"无效项目 ID: {project_id}") from None
+        row = (
+            session.query(L3KnowledgeModel)
+            .filter(L3KnowledgeModel.id == kid, L3KnowledgeModel.project_id == pid)
+            .first()
+        )
+        if row is None:
+            raise _http_error(404, "KNOWLEDGE_NOT_FOUND", f"知识 {kid} 不存在")
+        row.freshness = "deprecated"
+        row.updated_at = datetime.now(UTC)
+        session.commit()
+        writer: L3Writer = request.app.state.writer
+        kb = writer.get(kid)
+        if kb is not None:
+            kb.freshness = FreshnessStatus.DEPRECATED
+            kb.updated_at = row.updated_at
+        return {
+            "id": row.id,
+            "knowledge_id": row.id,
+            "knowledge_type": row.knowledge_type,
+            "freshness": "deprecated",
+            "reason": reason,
+        }
+    finally:
+        if session:
+            session.close()
+
+
 # ── 知识端点 (§3.6-3.10) ────────────────────────────────────────────────
 
 
@@ -933,7 +1230,16 @@ async def knowledge_append(req: KnowledgeAppendRequest, request: Request):
         project_id=req.project_id,
         knowledge_type=knowledge_type,
     )
-    knowledge = writer.append(knowledge, req.session_id)
+    if req.confidence_score is not None:
+        knowledge.confidence.confidence_score = max(0.0, min(1.0, float(req.confidence_score)))
+    knowledge = writer.append(
+        knowledge,
+        req.session_id,
+        payload=req.payload,
+        evidence_ref=req.evidence_ref,
+    )
+    if writer._db_session_factory is not None:
+        await writer.flush()
     payloads[knowledge.id] = {
         "payload": req.payload,
         "evidence_ref": req.evidence_ref,

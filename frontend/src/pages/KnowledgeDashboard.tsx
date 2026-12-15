@@ -1,9 +1,9 @@
 import { useState, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Spin, Empty } from 'antd';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Spin, Empty, message } from 'antd';
 import { Search, Sparkles } from 'lucide-react';
-import { getProjectKnowledge } from '@/api/knowledge';
+import { getProjectKnowledge, rebuildProjectKnowledge } from '@/api/knowledge';
 import { knowledgeTypeConfig, freshnessConfig } from '@/constants/statusMappings';
 import type { KnowledgeType, FreshnessStatus, KnowledgeEntry } from '@/types';
 import { formatTimeAgo, formatConfidence } from '@/utils/format';
@@ -192,13 +192,27 @@ export default function KnowledgeDashboard() {
   // 路由 /knowledge/:projectId；当参数缺失时兜底使用 "default"
   const projectId = projectIdParam ?? 'default';
 
+  const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<KnowledgeType | ''>('');
   const [freshFilter, setFreshFilter] = useState<FreshnessStatus | ''>('');
 
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, isLoading } = useQuery({
     queryKey: ['knowledge', projectId],
     queryFn: () => getProjectKnowledge(projectId),
+  });
+
+  const rebuildMutation = useMutation({
+    mutationFn: () => rebuildProjectKnowledge(projectId),
+    onSuccess: (res) => {
+      message.success(`知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`);
+      void queryClient.invalidateQueries({ queryKey: ['knowledge', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['projects'] });
+    },
+    onError: (err: unknown) => {
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      message.error(typeof detail === 'string' ? detail : '知识库重建失败，请稍后重试');
+    },
   });
 
   const allItems = data?.items ?? [];
@@ -253,10 +267,10 @@ export default function KnowledgeDashboard() {
             variant="accent"
             size="small"
             icon={<Sparkles size={14} />}
-            disabled={isFetching}
-            onClick={() => { void refetch(); }}
+            disabled={rebuildMutation.isPending}
+            onClick={() => rebuildMutation.mutate()}
           >
-            AI 重建
+            {rebuildMutation.isPending ? '重建中...' : 'AI 重建'}
           </Button>
         }
       />

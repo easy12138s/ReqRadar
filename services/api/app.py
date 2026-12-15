@@ -630,8 +630,8 @@ async def get_knowledge(
     project_id: str,
     request: Request,
     user: CurrentUser,
-    freshness: str = Query(default="active", description="新鲜度过滤"),
-    min_confidence: float = Query(default=0.6, description="最低置信度"),
+    freshness: str = Query(default="all", description="新鲜度过滤，all 表示全部"),
+    min_confidence: float = Query(default=0.0, description="最低置信度"),
     knowledge_types: str | None = Query(default=None, description="知识类型过滤（逗号分隔）"),
 ):
     """按项目聚合查询知识。"""
@@ -659,6 +659,139 @@ async def search_knowledge(
         return await service_client.search_knowledge(project_id, body, jwt)
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/rebuild")
+async def rebuild_project_knowledge(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """AI 重建项目知识库：基于项目画像/仓库扫描生成 L3 知识并落库。"""
+    import json
+    from uuid import UUID, uuid4
+
+    from reqradar.kernel.models import L3Knowledge, Project
+
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+
+    project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+
+    profile = dict(project.profile_data or {})
+    if not profile.get("modules") or not profile.get("constraints"):
+        if project.repo_path and Path(project.repo_path).exists():
+            scanned = _scan_project_profile_data(Path(project.repo_path), project.name)
+            # 保留已有 LLM 总结/描述，仅补全缺失的扫描字段
+            for k, v in scanned.items():
+                profile.setdefault(k, v)
+            if not profile.get("modules"):
+                profile["modules"] = scanned.get("modules", [])
+            if not profile.get("constraints"):
+                profile["constraints"] = scanned.get("constraints", [])
+            project.profile_data = profile
+        else:
+            raise HTTPException(status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识")
+
+    candidates: list[dict] = []
+    for mod in profile.get("modules", []) or []:
+        if not isinstance(mod, dict) or not mod.get("name"):
+            continue
+        name = str(mod["name"])
+        desc = str(mod.get("description") or "")
+        code_path = str(mod.get("code_path") or mod.get("path") or "")
+        candidates.append(
+            {
+                "knowledge_type": "module_profile",
+                "topic": name,
+                "content": f"{name}: {desc}" + (f"（{code_path}）" if code_path else ""),
+                "payload": {
+                    "topic": name,
+                    "name": name,
+                    "content": desc,
+                    "code_path": code_path,
+                },
+            }
+        )
+    for c in profile.get("constraints", []) or []:
+        if not isinstance(c, dict):
+            continue
+        text = str(c.get("text") or c.get("description") or "").strip()
+        if not text:
+            continue
+        source = str(c.get("source") or "project_profile")
+        candidates.append(
+            {
+                "knowledge_type": "constraint",
+                "topic": text[:60],
+                "content": text,
+                "payload": {"topic": text[:60], "content": text, "source": source},
+            }
+        )
+    tech_stack = profile.get("tech_stack")
+    if isinstance(tech_stack, dict) and tech_stack:
+        summary = "；".join(
+            f"{k}: {', '.join(str(i) for i in v)}"
+            for k, v in tech_stack.items()
+            if isinstance(v, list) and v
+        )
+        if summary:
+            candidates.append(
+                {
+                    "knowledge_type": "pattern",
+                    "topic": "项目技术栈",
+                    "content": summary,
+                    "payload": {"topic": "项目技术栈", "content": summary},
+                }
+            )
+
+    existing_rows = (
+        await session.execute(select(L3Knowledge).where(L3Knowledge.project_id == pid))
+    ).scalars().all()
+    existing_keys = {
+        (
+            row.knowledge_type,
+            str((row.payload or {}).get("topic") or ""),
+            str((row.payload or {}).get("content") or ""),
+        )
+        for row in existing_rows
+    }
+
+    now = datetime.now(UTC)
+    created = 0
+    for item in candidates:
+        key = (item["knowledge_type"], item["topic"], item["payload"].get("content", ""))
+        if key in existing_keys:
+            continue
+        session.add(
+            L3Knowledge(
+                id=str(uuid4()),
+                project_id=pid,
+                knowledge_type=item["knowledge_type"],
+                freshness="active",
+                confidence_score=0.8,
+                confidence_data={"verification_count": 0, "human_verified": False},
+                source_session_ids=[],
+                payload=item["payload"],
+                evidence_ref="project_profile:rebuild",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        existing_keys.add(key)
+        created += 1
+
+    await session.commit()
+    return {
+        "project_id": project_id,
+        "created": created,
+        "considered": len(candidates),
+        "total": len(existing_rows) + created,
+    }
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/{kid}")

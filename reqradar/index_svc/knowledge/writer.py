@@ -46,9 +46,19 @@ class L3Writer:
         self._relation_store = relation_store or RelationStore()
         self._pending_tasks: set[asyncio.Task] = set()
 
-    def append(self, knowledge: L3KnowledgeBase, session_id: str = "", links: list[KnowledgeRelation] | None = None) -> L3KnowledgeBase:
+    def append(
+        self,
+        knowledge: L3KnowledgeBase,
+        session_id: str = "",
+        links: list[KnowledgeRelation] | None = None,
+        payload: dict | None = None,
+        evidence_ref: str | None = None,
+    ) -> L3KnowledgeBase:
         """新增知识条目。"""
         knowledge.confidence.confidence_score = self._confidence.calculate(knowledge)
+        if session_id and session_id not in knowledge.source_session_ids:
+            knowledge.source_session_ids.append(session_id)
+            knowledge.confidence.source_session_count = len(knowledge.source_session_ids)
         self._store[knowledge.id] = knowledge
         self._changelog.record(
             knowledge_id=knowledge.id,
@@ -61,7 +71,11 @@ class L3Writer:
         if self._db_session_factory:
             try:
                 loop = asyncio.get_running_loop()
-                task = loop.create_task(self._persist_to_pg(knowledge))
+                task = loop.create_task(
+                    self._persist_to_pg(
+                        knowledge, payload=payload, evidence_ref=evidence_ref
+                    )
+                )
                 self._pending_tasks.add(task)
                 task.add_done_callback(self._pending_tasks.discard)
             except RuntimeError:
@@ -162,7 +176,18 @@ class L3Writer:
         """获取所有知识。"""
         return list(self._store.values())
 
-    async def _persist_to_pg(self, knowledge: L3KnowledgeBase) -> None:
+    async def flush(self) -> None:
+        """等待所有待持久化任务完成（确保写入接口返回前已落库）。"""
+        pending = list(self._pending_tasks)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _persist_to_pg(
+        self,
+        knowledge: L3KnowledgeBase,
+        payload: dict | None = None,
+        evidence_ref: str | None = None,
+    ) -> None:
         """将 L3 知识持久化到 PostgreSQL。"""
         try:
             from reqradar.kernel.models import L3Knowledge as L3KnowledgeModel
@@ -195,6 +220,8 @@ class L3Writer:
                         },
                         source_session_ids=knowledge.source_session_ids,
                         superseded_by=knowledge.superseded_by,
+                        payload=payload or {},
+                        evidence_ref=evidence_ref,
                     )
                 )
                 await db_session.commit()

@@ -40,3 +40,28 @@ export async function getHotTopics(limit = 10): Promise<HotTopic[]> {
   const { data } = await client.get(`/knowledge/topics`, { params: { limit } });
   return data.items;
 }
+
+/** AI 重建项目知识库：基于项目画像生成/补充 L3 知识 */
+export async function rebuildProjectKnowledge(projectId: string): Promise<{
+  project_id: string;
+  created: number;
+  considered: number;
+  total: number;
+}> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/rebuild`);
+  return data;
+}
+
+/** 废弃单条知识 */
+export async function deprecateKnowledge(
+  projectId: string,
+  knowledgeId: string,
+  knowledgeType: string,
+  reason: string,
+): Promise<{ id: string; freshness: string }> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/${knowledgeId}/deprecate`, {
+    knowledge_type: knowledgeType,
+    reason,
+  });
+  return data;
+}

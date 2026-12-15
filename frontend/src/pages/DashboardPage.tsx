@@ -166,13 +166,20 @@ export default function DashboardPage() {
               fontWeight: 500,
             }}
           >
-            AI 洞察
+            会话洞察
           </span>
+          <span style={{ fontSize: 11, color: 'var(--color-text-quaternary)' }}>基于最近会话数据实时统计</span>
         </div>
         <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.625, margin: '0 0 12px 0' }}>
-          {runningCount > 0
-            ? `当前有 ${runningCount} 个分析会话正在进行中，AI 正在持续推理和收集证据。`
-            : '暂无进行中的分析会话。点击"新建分析"开始一次 AI 需求分析。'}
+          {sessions.length === 0
+            ? '暂无会话数据。点击"新建分析"开始一次 AI 需求分析。'
+            : (() => {
+                const failedCount = sessions.filter((s) => s.status === 'FAILED' || s.status === 'ABORTED').length;
+                const latest = sessions[0];
+                const latestTitle = latest?.requirement_text ? latest.requirement_text.slice(0, 40) : '未命名会话';
+                const latestStatus = latest ? (sessionStatusConfig[latest.status]?.label ?? latest.status) : '-';
+                return `最近 ${sessions.length} 个会话：已完成 ${completedCount} 个，进行中 ${runningCount} 个，失败 ${failedCount} 个；最新会话「${latestTitle}」当前状态为${latestStatus}（${latest?.total_reasoning_steps ?? 0} 步推理）。`;
+              })()}
         </p>
       </div>
 
