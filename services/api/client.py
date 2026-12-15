@@ -593,3 +593,12 @@ class ServiceClient:
             headers=self._headers(jwt),
         )
         return resp.json()
+
+    async def restart_mcp_server(self, jwt: str | None = None) -> dict:
+        """重启 MCP Server。"""
+        client = await self._get_client()
+        resp = await client.post(
+            f"{self._integration_url}/internal/v2/mcp/restart",
+            headers=self._headers(jwt),
+        )
+        return resp.json()

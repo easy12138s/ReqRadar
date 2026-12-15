@@ -2248,18 +2248,242 @@ async def api_get_mcp_config(
         raise await _proxy_error(exc) from exc
 
 
+@app.post("/api/v2/mcp/restart")
+async def api_restart_mcp_server(
+    request: Request,
+    user: CurrentUser,
+):
+    """重启 MCP Server。"""
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.restart_mcp_server(jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Settings 路由
 # ---------------------------------------------------------------------------
 
 
+class BasicSettings(BaseModel):
+    """基础配置。"""
+
+    system_name: str = Field(default="ReqRadar", min_length=1, max_length=100)
+    data_path: str = Field(default="/app/data", min_length=1, max_length=500)
+    log_level: str = Field(default="INFO", pattern="^(DEBUG|INFO|WARNING|ERROR)$")
+    max_concurrency: int = Field(default=4, ge=1, le=32)
+    auto_save_interval: int = Field(default=300, ge=0)
+
+
+class LlmSettings(BaseModel):
+    """LLM 配置（api_key 仅用于测试连接，不持久化明文）。"""
+
+    provider: str = Field(default="custom", max_length=32)
+    model: str = Field(default="", max_length=100)
+    base_url: str = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    temperature: float = Field(default=0.7, ge=0, le=2)
+    max_tokens: int = Field(default=4096, ge=1, le=131072)
+
+
+class AuditSettings(BaseModel):
+    """审计配置。"""
+
+    retention_days: int = Field(default=30, ge=1, le=3650)
+
+
+class UpdateSettingsRequest(BaseModel):
+    """更新系统设置请求（按分区局部更新）。"""
+
+    basic: BasicSettings | None = None
+    llm: LlmSettings | None = None
+    audit: AuditSettings | None = None
+
+
+_SETTINGS_META: dict[str, tuple[str, str]] = {
+    "basic.system_name": ("ReqRadar", "系统名称"),
+    "basic.data_path": ("/app/data", "数据存储路径"),
+    "basic.log_level": ("INFO", "日志级别"),
+    "basic.max_concurrency": ("4", "最大并发数"),
+    "basic.auto_save_interval": ("300", "自动保存间隔（秒）"),
+    "llm.provider": ("custom", "LLM 提供商"),
+    "llm.model": ("", "LLM 模型"),
+    "llm.base_url": ("", "LLM API Base URL"),
+    "llm.temperature": ("0.7", "LLM Temperature"),
+    "llm.max_tokens": ("4096", "LLM Max Tokens"),
+    "audit.retention_days": ("30", "审计日志保留天数"),
+}
+
+
+def _settings_default(key: str) -> str:
+    """返回配置默认值（LLM 模型/地址默认取环境变量真实配置）。"""
+    if key == "llm.model":
+        return os.environ.get("LLM_MODEL", "")
+    if key == "llm.base_url":
+        return os.environ.get("LLM_BASE_URL", "")
+    return _SETTINGS_META.get(key, ("", ""))[0]
+
+
+def _infer_llm_provider(base_url: str) -> str:
+    base = base_url.lower()
+    if "openai.com" in base:
+        return "openai"
+    if "anthropic" in base:
+        return "anthropic"
+    if "azure" in base:
+        return "azure"
+    return "custom"
+
+
+async def _build_settings_response(session: AsyncSession, jwt: str | None) -> dict:
+    """读取 DB 配置 + 环境变量 + MCP 实时状态，构造设置页响应。"""
+    from reqradar.kernel.models import SystemConfig
+
+    rows = (await session.execute(select(SystemConfig))).scalars().all()
+    stored = {row.config_key: row.config_value for row in rows}
+
+    def get(key: str) -> str:
+        return stored.get(key, _settings_default(key))
+
+    def get_int(key: str, fallback: int) -> int:
+        try:
+            return int(float(get(key)))
+        except (TypeError, ValueError):
+            return fallback
+
+    def get_float(key: str, fallback: float) -> float:
+        try:
+            return float(get(key))
+        except (TypeError, ValueError):
+            return fallback
+
+    base_url = get("llm.base_url")
+    provider = stored.get("llm.provider") or _infer_llm_provider(base_url)
+
+    # MCP 实时状态：调用 integration-service，失败时如实标记不可用
+    mcp_status: dict
+    try:
+        cfg = await service_client.get_mcp_config(jwt=jwt)
+        mcp_status = {
+            "available": True,
+            "mcp_running": bool(cfg.get("mcp_running")),
+            "mcp_host": cfg.get("mcp_host"),
+            "mcp_port": cfg.get("mcp_port"),
+            "mcp_path": cfg.get("mcp_path"),
+            "transport": cfg.get("transport"),
+            "key_count": cfg.get("key_count", 0),
+        }
+    except Exception as exc:
+        logger.warning("读取 MCP 运行状态失败: %s", exc)
+        mcp_status = {
+            "available": False,
+            "mcp_running": False,
+            "mcp_host": None,
+            "mcp_port": None,
+            "mcp_path": None,
+            "transport": None,
+            "key_count": 0,
+            "error": "无法连接 MCP 服务",
+        }
+
+    return {
+        "basic": {
+            "system_name": get("basic.system_name"),
+            "data_path": get("basic.data_path"),
+            "log_level": get("basic.log_level"),
+            "max_concurrency": get_int("basic.max_concurrency", 4),
+            "auto_save_interval": get_int("basic.auto_save_interval", 300),
+        },
+        "llm": {
+            "provider": provider,
+            "model": get("llm.model"),
+            "base_url": base_url,
+            "temperature": get_float("llm.temperature", 0.7),
+            "max_tokens": get_int("llm.max_tokens", 4096),
+            "api_key_configured": bool(os.environ.get("LLM_API_KEY", "")),
+            "api_key_source": "env",
+        },
+        "audit": {
+            "retention_days": get_int("audit.retention_days", 30),
+        },
+        "mcp": mcp_status,
+    }
+
+
+@app.get("/api/v2/settings")
+async def get_settings(
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """读取系统设置（DB 持久化值 + 环境变量真实默认值 + MCP 实时状态）。"""
+    return await _build_settings_response(session, _extract_jwt(request))
+
+
+@app.put("/api/v2/settings")
+async def update_settings(
+    req: UpdateSettingsRequest,
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """保存系统设置到 system_configs 表（重启后仍生效）。"""
+    from reqradar.kernel.models import SystemConfig
+
+    updates: dict[str, object] = {}
+    if req.basic is not None:
+        for key, value in req.basic.model_dump().items():
+            updates[f"basic.{key}"] = value
+    if req.llm is not None:
+        payload = req.llm.model_dump()
+        # API Key 仅用于测试连接，不落库；其他字段持久化
+        payload.pop("api_key", None)
+        for key, value in payload.items():
+            updates[f"llm.{key}"] = value
+    if req.audit is not None:
+        updates["audit.retention_days"] = req.audit.retention_days
+
+    now = datetime.now(UTC)
+    for config_key, value in updates.items():
+        value_type = (
+            "int" if isinstance(value, bool) is False and isinstance(value, int)
+            else "float" if isinstance(value, float)
+            else "string"
+        )
+        str_value = str(value)
+        description = _SETTINGS_META.get(config_key, ("", config_key))[1]
+        row = (
+            await session.execute(
+                select(SystemConfig).where(SystemConfig.config_key == config_key)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            session.add(
+                SystemConfig(
+                    config_key=config_key,
+                    config_value=str_value,
+                    value_type=value_type,
+                    description=description,
+                )
+            )
+        else:
+            row.config_value = str_value
+            row.value_type = value_type
+            row.description = description
+            row.updated_at = now
+
+    await session.commit()
+    return await _build_settings_response(session, _extract_jwt(request))
+
+
 class TestLlmConnectionRequest(BaseModel):
     """测试 LLM 连接请求。"""
 
-    provider: str = Field(description="LLM 提供商: openai/anthropic/azure/custom")
-    base_url: str = Field(description="API 基础 URL，如 https://api.openai.com/v1")
-    api_key: str = Field(description="API Key")
-    model: str = Field(description="模型名，如 gpt-4")
+    provider: str = Field(default="custom", description="LLM 提供商: openai/anthropic/azure/custom")
+    base_url: str = Field(default="", description="API 基础 URL，如 https://api.openai.com/v1")
+    api_key: str = Field(default="", description="API Key（留空时回退环境变量 LLM_API_KEY）")
+    model: str = Field(default="", description="模型名，如 gpt-4")
 
 
 @app.post("/api/v2/settings/llm/test")
@@ -2273,16 +2497,25 @@ async def test_llm_connection(
     覆盖 openai/azure/custom 等兼容场景；Anthropic 等非兼容协议需用户自行配置代理。
     仅 JWT 认证，不需要 X-Internal-API-Key。
     """
+    # 未填写时回退到环境变量中的真实配置
+    base_url = (req.base_url or os.environ.get("LLM_BASE_URL", "")).strip()
+    api_key = (req.api_key or os.environ.get("LLM_API_KEY", "")).strip()
+    model = (req.model or os.environ.get("LLM_MODEL", "")).strip()
+    if not base_url or not model:
+        return {"ok": False, "message": "请先填写 Base URL 和模型名"}
+    if not api_key:
+        return {"ok": False, "message": "未配置 API Key，请填写或配置环境变量 LLM_API_KEY"}
+
     # 拼接 chat completions 端点（避免重复斜杠）
-    base = req.base_url.rstrip("/")
+    base = base_url.rstrip("/")
     url = f"{base}/chat/completions"
 
     headers = {
-        "Authorization": f"Bearer {req.api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": req.model,
+        "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 5,
     }

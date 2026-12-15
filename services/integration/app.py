@@ -201,11 +201,28 @@ async def cleanup_mcp_audit():
 
 @app.get("/internal/v2/mcp/config")
 async def get_mcp_config():
-    """查询 MCP 运行时配置。"""
+    """查询 MCP 运行时配置（真实状态来自 MCPServerManager）。"""
     return {
-        "mcp_running": True,
+        "mcp_running": _mcp_manager.is_running,
         "mcp_host": MCP_HOST,
         "mcp_port": MCP_PORT,
         "mcp_path": MCP_PATH,
+        "transport": "streamable-http",
         "key_count": len(_key_manager.list_keys()),
+    }
+
+
+@app.post("/internal/v2/mcp/restart")
+async def restart_mcp_server():
+    """重启 MCP Server（停止后台任务后重新启动）。"""
+    if _mcp_manager._mcp is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"code": "MCP_UNAVAILABLE", "message": "MCP Server 未初始化"}},
+        )
+    await _mcp_manager.stop()
+    started = await _mcp_manager.start(host=MCP_HOST, port=int(MCP_PORT))
+    return {
+        "restarted": bool(started) and _mcp_manager.is_running,
+        "mcp_running": _mcp_manager.is_running,
     }

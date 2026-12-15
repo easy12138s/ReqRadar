@@ -1,12 +1,21 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ChevronRight, RotateCw } from 'lucide-react';
-import { message } from 'antd';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ChevronRight, RotateCw, CheckCircle2, XCircle, Save } from 'lucide-react';
+import { message, Spin, Empty } from 'antd';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
-import { testLlmConnection } from '@/api/settings';
+import {
+  getSettings,
+  updateSettings,
+  restartMcpServer,
+  testLlmConnection,
+  type SettingsResponse,
+  type UpdateSettingsRequest,
+  type LlmTestResult,
+} from '@/api/settings';
 
 type SectionId = 'basic' | 'llm' | 'mcp' | 'audit';
 
@@ -27,11 +36,10 @@ const LLM_PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
   { value: 'anthropic', label: 'Anthropic' },
   { value: 'azure', label: 'Azure OpenAI' },
-  { value: 'custom', label: '自定义' },
+  { value: 'custom', label: '自定义（OpenAI 兼容）' },
 ];
 const AUDIT_RETENTION_DAYS = [7, 30, 90, 365];
 
-// 共享表单样式：统一使用设计系统 CSS 变量，避免重复定义
 const labelStyle: CSSProperties = {
   display: 'block',
   fontSize: 'var(--text-xs)',
@@ -65,26 +73,93 @@ const hintStyle: CSSProperties = {
   marginTop: '4px',
 };
 
+function extractErrorMessage(err: unknown, fallback: string): string {
+  const data = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  if (typeof data === 'string') return data;
+  if (data && typeof data === 'object' && 'error' in data) {
+    const inner = (data as { error?: { message?: string } }).error;
+    if (inner?.message) return inner.message;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
 export default function SettingsPage() {
   const [activeSection, setActiveSection] = useState<SectionId>('basic');
+  const queryClient = useQueryClient();
+
+  const { data: settings, isLoading, isError, refetch } = useQuery({
+    queryKey: ['settings'],
+    queryFn: getSettings,
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: (payload: UpdateSettingsRequest) => updateSettings(payload),
+    onSuccess: (data) => {
+      queryClient.setQueryData(['settings'], data);
+      message.success('设置已保存');
+    },
+    onError: (err: unknown) => {
+      message.error(extractErrorMessage(err, '保存设置失败'));
+    },
+  });
+
+  const restartMutation = useMutation({
+    mutationFn: restartMcpServer,
+    onSuccess: (res) => {
+      if (res.restarted) {
+        message.success('MCP 服务已重启');
+      } else {
+        message.warning('MCP 重启请求已提交，但服务当前未处于运行状态');
+      }
+      void queryClient.invalidateQueries({ queryKey: ['settings'] });
+    },
+    onError: (err: unknown) => {
+      message.error(extractErrorMessage(err, 'MCP 服务重启失败'));
+    },
+  });
+
+  const handleSave = (payload: UpdateSettingsRequest) => updateMutation.mutate(payload);
 
   return (
     <div>
       <PageHeader title="系统设置" subtitle="管理系统运行参数与集成配置" />
-      <div style={{ display: 'flex', gap: '24px', alignItems: 'flex-start' }}>
-        <SectionNav active={activeSection} onChange={setActiveSection} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          {activeSection === 'basic' && <BasicConfigCard />}
-          {activeSection === 'llm' && <LlmConfigCard />}
-          {activeSection === 'mcp' && <McpServiceCard />}
-          {activeSection === 'audit' && <AuditConfigCard />}
+      {isLoading ? (
+        <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '300px' }}>
+          <Spin size="large" />
         </div>
-      </div>
+      ) : isError || !settings ? (
+        <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 8, padding: '48px 0' }}>
+          <Empty description="加载系统设置失败">
+            <Button variant="ghost" onClick={() => { void refetch(); }}>重试</Button>
+          </Empty>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', gap: '24px', alignItems: 'flex-start' }}>
+          <SectionNav active={activeSection} onChange={setActiveSection} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {activeSection === 'basic' && (
+              <BasicConfigCard settings={settings} saving={updateMutation.isPending} onSave={handleSave} />
+            )}
+            {activeSection === 'llm' && (
+              <LlmConfigCard settings={settings} saving={updateMutation.isPending} onSave={handleSave} />
+            )}
+            {activeSection === 'mcp' && (
+              <McpServiceCard
+                settings={settings}
+                restarting={restartMutation.isPending}
+                onRestart={() => restartMutation.mutate()}
+              />
+            )}
+            {activeSection === 'audit' && (
+              <AuditConfigCard settings={settings} saving={updateMutation.isPending} onSave={handleSave} />
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-/** 左侧 section 导航：sticky 定位，便于长表单滚动时保持可见 */
 function SectionNav({ active, onChange }: { active: SectionId; onChange: (id: SectionId) => void }) {
   return (
     <nav
@@ -132,7 +207,6 @@ function SectionNav({ active, onChange }: { active: SectionId; onChange: (id: Se
   );
 }
 
-/** 卡片外壳：统一标题 + 内容区样式 */
 function CardShell({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
     <div
@@ -158,7 +232,6 @@ function CardShell({ title, description, children }: { title: string; descriptio
   );
 }
 
-/** 字段标签 + 输入控件包装 */
 function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
   return (
     <div style={rowStyle}>
@@ -169,22 +242,55 @@ function Field({ label, children, hint }: { label: string; children: ReactNode; 
   );
 }
 
-function BasicConfigCard() {
-  const [systemName, setSystemName] = useState('ReqRadar');
-  const [dataPath, setDataPath] = useState('/var/lib/reqradar/data');
-  const [logLevel, setLogLevel] = useState('INFO');
-  const [maxConcurrency, setMaxConcurrency] = useState(4);
-  const [autoSaveInterval, setAutoSaveInterval] = useState(300);
+function SaveBar({ saving, onClick, label = '保存配置' }: { saving: boolean; onClick: () => void; label?: string }) {
+  return (
+    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--color-divider)' }}>
+      <Button variant="primary" icon={<Save size={14} />} disabled={saving} onClick={onClick}>
+        {saving ? '保存中...' : label}
+      </Button>
+    </div>
+  );
+}
+
+function BasicConfigCard({ settings, saving, onSave }: {
+  settings: SettingsResponse;
+  saving: boolean;
+  onSave: (payload: UpdateSettingsRequest) => void;
+}) {
+  const [systemName, setSystemName] = useState(settings.basic.system_name);
+  const [dataPath, setDataPath] = useState(settings.basic.data_path);
+  const [logLevel, setLogLevel] = useState(settings.basic.log_level);
+  const [maxConcurrency, setMaxConcurrency] = useState(settings.basic.max_concurrency);
+  const [autoSaveInterval, setAutoSaveInterval] = useState(settings.basic.auto_save_interval);
+
+  useEffect(() => {
+    setSystemName(settings.basic.system_name);
+    setDataPath(settings.basic.data_path);
+    setLogLevel(settings.basic.log_level);
+    setMaxConcurrency(settings.basic.max_concurrency);
+    setAutoSaveInterval(settings.basic.auto_save_interval);
+  }, [settings.basic]);
+
+  const handleSave = () => {
+    if (!systemName.trim()) {
+      message.warning('系统名称不能为空');
+      return;
+    }
+    onSave({
+      basic: {
+        system_name: systemName.trim(),
+        data_path: dataPath.trim(),
+        log_level: logLevel,
+        max_concurrency: maxConcurrency,
+        auto_save_interval: autoSaveInterval,
+      },
+    });
+  };
 
   return (
-    <CardShell title="基础配置" description="系统运行的基础参数">
+    <CardShell title="基础配置" description="系统运行的基础参数（保存后持久化到数据库）">
       <Field label="系统名称">
-        <input
-          type="text"
-          value={systemName}
-          onChange={(e) => setSystemName(e.target.value)}
-          style={inputStyle}
-        />
+        <input type="text" value={systemName} onChange={(e) => setSystemName(e.target.value)} style={inputStyle} />
       </Field>
       <Field label="数据存储路径" hint="分析数据与知识库的持久化目录">
         <input
@@ -223,49 +329,80 @@ function BasicConfigCard() {
           />
         </Field>
       </div>
+      <SaveBar saving={saving} onClick={handleSave} />
     </CardShell>
   );
 }
 
-function LlmConfigCard() {
-  const [provider, setProvider] = useState('openai');
-  const [modelName, setModelName] = useState('gpt-4');
-  const [apiBaseUrl, setApiBaseUrl] = useState('https://api.openai.com/v1');
+function LlmConfigCard({ settings, saving, onSave }: {
+  settings: SettingsResponse;
+  saving: boolean;
+  onSave: (payload: UpdateSettingsRequest) => void;
+}) {
+  const [provider, setProvider] = useState(settings.llm.provider);
+  const [modelName, setModelName] = useState(settings.llm.model);
+  const [apiBaseUrl, setApiBaseUrl] = useState(settings.llm.base_url);
   const [apiKey, setApiKey] = useState('');
-  const [temperature, setTemperature] = useState(0.7);
-  const [maxTokens, setMaxTokens] = useState(4096);
+  const [temperature, setTemperature] = useState(settings.llm.temperature);
+  const [maxTokens, setMaxTokens] = useState(settings.llm.max_tokens);
   const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
 
-  /** 测试连接：调用后端验证 LLM 服务连通性，展示成功/失败提示 */
+  useEffect(() => {
+    setProvider(settings.llm.provider);
+    setModelName(settings.llm.model);
+    setApiBaseUrl(settings.llm.base_url);
+    setTemperature(settings.llm.temperature);
+    setMaxTokens(settings.llm.max_tokens);
+  }, [settings.llm]);
+
   const handleTestConnection = async () => {
-    if (!apiBaseUrl || !apiKey || !modelName) {
-      message.warning('请先填写 Base URL、API Key 和模型名');
+    if (!apiBaseUrl.trim() || !modelName.trim()) {
+      message.warning('请先填写 Base URL 和模型名');
+      return;
+    }
+    if (!apiKey.trim() && !settings.llm.api_key_configured) {
+      message.warning('请先填写 API Key');
       return;
     }
     setTesting(true);
+    setTestResult(null);
     try {
       const result = await testLlmConnection({
         provider,
-        base_url: apiBaseUrl,
-        api_key: apiKey,
-        model: modelName,
+        base_url: apiBaseUrl.trim(),
+        api_key: apiKey.trim(),
+        model: modelName.trim(),
       });
+      setTestResult(result);
       if (result.ok) {
         message.success(result.latency_ms != null ? `连接成功（${result.latency_ms} ms）` : result.message);
       } else {
         message.error(result.message);
       }
     } catch (err) {
-      // 网络/认证错误：axios 已拦截 401 跳转登录，其他错误展示原始信息
-      const errMsg = err instanceof Error ? err.message : '测试连接失败';
-      message.error(errMsg);
+      const msg = extractErrorMessage(err, '测试连接失败');
+      setTestResult({ ok: false, message: msg });
+      message.error(msg);
     } finally {
       setTesting(false);
     }
   };
 
+  const handleSave = () => {
+    onSave({
+      llm: {
+        provider,
+        model: modelName.trim(),
+        base_url: apiBaseUrl.trim(),
+        temperature,
+        max_tokens: maxTokens,
+      },
+    });
+  };
+
   return (
-    <CardShell title="LLM 配置" description="AI 推理服务的接入参数">
+    <CardShell title="LLM 配置" description="AI 推理服务的接入参数（模型/地址保存后持久化）">
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
         <Field label="Provider">
           <select value={provider} onChange={(e) => setProvider(e.target.value)} style={inputStyle}>
@@ -275,12 +412,7 @@ function LlmConfigCard() {
           </select>
         </Field>
         <Field label="模型名">
-          <input
-            type="text"
-            value={modelName}
-            onChange={(e) => setModelName(e.target.value)}
-            style={inputStyle}
-          />
+          <input type="text" value={modelName} onChange={(e) => setModelName(e.target.value)} style={inputStyle} />
         </Field>
       </div>
       <Field label="API Base URL">
@@ -291,12 +423,19 @@ function LlmConfigCard() {
           style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
         />
       </Field>
-      <Field label="API Key" hint="仅用于测试连接，不会持久化存储">
+      <Field
+        label="API Key"
+        hint={
+          settings.llm.api_key_configured
+            ? '环境变量中已配置 API Key；留空则测试连接使用已配置密钥，且密钥不会保存到数据库'
+            : '未检测到环境变量 API Key，请填写用于测试连接（不会保存到数据库）'
+        }
+      >
         <input
           type="password"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
-          placeholder="sk-..."
+          placeholder={settings.llm.api_key_configured ? '已配置（留空沿用当前密钥）' : 'sk-...'}
           style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
         />
       </Field>
@@ -322,20 +461,66 @@ function LlmConfigCard() {
           />
         </Field>
       </div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
-        <Button variant="ghost" disabled={testing} onClick={handleTestConnection}>
+      {testResult && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 12px',
+            marginBottom: '12px',
+            borderRadius: 'var(--radius-sm)',
+            border: `1px solid ${testResult.ok ? 'var(--state-success)' : 'var(--state-error)'}`,
+            background: testResult.ok ? 'var(--state-success-bg)' : 'var(--state-error-bg)',
+            color: testResult.ok ? 'var(--state-success)' : 'var(--state-error)',
+            fontSize: 'var(--text-sm)',
+          }}
+        >
+          {testResult.ok ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
+          <span>
+            {testResult.ok
+              ? `连接成功${testResult.latency_ms != null ? `，延迟 ${testResult.latency_ms} ms` : ''}`
+              : `连接失败：${testResult.message}`}
+          </span>
+        </div>
+      )}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--color-divider)' }}>
+        <Button variant="ghost" disabled={testing || saving} onClick={handleTestConnection}>
           {testing ? '测试中...' : '测试连接'}
+        </Button>
+        <Button variant="primary" icon={<Save size={14} />} disabled={saving} onClick={handleSave}>
+          {saving ? '保存中...' : '保存配置'}
         </Button>
       </div>
     </CardShell>
   );
 }
 
-function McpServiceCard() {
+function McpServiceCard({ settings, restarting, onRestart }: {
+  settings: SettingsResponse;
+  restarting: boolean;
+  onRestart: () => void;
+}) {
   const navigate = useNavigate();
+  const mcp = settings.mcp;
+  const running = mcp.available && mcp.mcp_running;
 
   return (
-    <CardShell title="MCP 服务" description="Model Context Protocol 服务运行状态">
+    <CardShell title="MCP 服务" description="Model Context Protocol 服务真实运行状态">
+      {!mcp.available && (
+        <div
+          style={{
+            padding: '10px 12px',
+            marginBottom: '16px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--state-error-bg)',
+            color: 'var(--state-error)',
+            fontSize: 'var(--text-sm)',
+          }}
+        >
+          {mcp.error || 'MCP 服务不可用，无法读取运行状态'}
+        </div>
+      )}
       <div
         style={{
           display: 'flex',
@@ -349,19 +534,37 @@ function McpServiceCard() {
         }}
       >
         <StatusItem label="服务状态">
-          <StatusTag color="var(--state-success)" bg="var(--state-success-bg)" label="运行中" size="small" />
+          {running ? (
+            <StatusTag color="var(--state-success)" bg="var(--state-success-bg)" label="运行中" size="small" />
+          ) : (
+            <StatusTag color="var(--state-error)" bg="var(--state-error-bg)" label={mcp.available ? '未运行' : '不可用'} size="small" />
+          )}
         </StatusItem>
         <StatusItem label="端口">
           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>
-            8080
+            {mcp.mcp_port ?? '-'}
           </span>
         </StatusItem>
-        <StatusItem label="SSE 通道">
-          <StatusTag color="var(--state-info)" bg="var(--state-info-bg)" label="已启用" size="small" />
+        <StatusItem label="协议路径">
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>
+            {mcp.mcp_path ?? '-'}
+          </span>
+        </StatusItem>
+        <StatusItem label="传输方式">
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>
+            {mcp.transport ?? '-'}
+          </span>
+        </StatusItem>
+        <StatusItem label="访问密钥数">
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>
+            {mcp.key_count ?? 0}
+          </span>
         </StatusItem>
       </div>
       <div style={{ display: 'flex', gap: '8px' }}>
-        <Button variant="ghost" icon={<RotateCw size={14} />}>重启服务</Button>
+        <Button variant="ghost" icon={<RotateCw size={14} />} disabled={restarting || !mcp.available} onClick={onRestart}>
+          {restarting ? '重启中...' : '重启 MCP 服务'}
+        </Button>
         <Button variant="ghost" onClick={() => navigate('/settings/mcp')}>
           MCP 管理
           <ChevronRight size={14} />
@@ -371,7 +574,6 @@ function McpServiceCard() {
   );
 }
 
-/** 状态条单项：标签 + 值的纵向排列 */
 function StatusItem({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -383,8 +585,16 @@ function StatusItem({ label, children }: { label: string; children: ReactNode })
   );
 }
 
-function AuditConfigCard() {
-  const [retentionDays, setRetentionDays] = useState(30);
+function AuditConfigCard({ settings, saving, onSave }: {
+  settings: SettingsResponse;
+  saving: boolean;
+  onSave: (payload: UpdateSettingsRequest) => void;
+}) {
+  const [retentionDays, setRetentionDays] = useState(settings.audit.retention_days);
+
+  useEffect(() => {
+    setRetentionDays(settings.audit.retention_days);
+  }, [settings.audit]);
 
   return (
     <CardShell title="审计日志" description="系统操作审计日志的保留策略">
@@ -394,11 +604,15 @@ function AuditConfigCard() {
           onChange={(e) => setRetentionDays(Number(e.target.value))}
           style={inputStyle}
         >
-          {AUDIT_RETENTION_DAYS.map((d) => (
+          {Array.from(new Set([...AUDIT_RETENTION_DAYS, retentionDays])).sort((a, b) => a - b).map((d) => (
             <option key={d} value={d}>{d} 天</option>
           ))}
         </select>
       </Field>
+      <SaveBar
+        saving={saving}
+        onClick={() => onSave({ audit: { retention_days: retentionDays } })}
+      />
     </CardShell>
   );
 }

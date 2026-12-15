@@ -13,6 +13,7 @@ import {
   createMcpKey,
   revokeMcpKey,
   getMcpAudit,
+  getMcpConfig,
 } from '@/api/mcp';
 import type { McpKey, McpAuditLog } from '@/api/mcp';
 import { formatDateTime, formatTimeAgo } from '@/utils/format';
@@ -40,6 +41,13 @@ const filterInputStyle: CSSProperties = {
 
 export default function McpPage() {
   const [activeTab, setActiveTab] = useState<TabId>('keys');
+  const { data: mcpConfig } = useQuery({
+    queryKey: ['mcp-config'],
+    queryFn: getMcpConfig,
+    refetchInterval: 10000,
+  });
+  const mcpRunning = Boolean(mcpConfig?.mcp_running);
+  const mcpKnown = mcpConfig !== undefined;
 
   return (
     <div>
@@ -50,11 +58,11 @@ export default function McpPage() {
         backTo="/settings"
         actions={
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <PulseDot color="var(--state-success)" size={8} />
+            <PulseDot color={mcpRunning ? 'var(--state-success)' : 'var(--state-error)'} size={8} />
             <StatusTag
-              color="var(--state-success)"
-              bg="var(--state-success-bg)"
-              label="MCP Server 运行中"
+              color={mcpRunning ? 'var(--state-success)' : 'var(--state-error)'}
+              bg={mcpRunning ? 'var(--state-success-bg)' : 'var(--state-error-bg)'}
+              label={!mcpKnown ? 'MCP 状态加载中' : mcpRunning ? 'MCP Server 运行中' : 'MCP Server 未运行'}
               size="small"
             />
           </span>

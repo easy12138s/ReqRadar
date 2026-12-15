@@ -82,6 +82,7 @@ class MCPServerManager:
         self._task: asyncio.Task | None = None
         self._started = False
         self._key_manager = None
+        self._server = None
 
     def create_server(
         self, instructions: str = "", key_manager=None
@@ -140,6 +141,11 @@ class MCPServerManager:
                         path=_MCP_PATH,
                         show_banner=False,
                     )
+            except asyncio.CancelledError:
+                raise
+            except SystemExit as e:
+                # uvicorn 启动失败会抛 SystemExit，在后台任务中不能让它终止整个进程
+                logger.error("MCP Server 启动失败(SystemExit): %s", e)
             except OSError as e:
                 if "Address already in use" in str(e) or "EADDRINUSE" in str(e):
                     logger.error("MCP Server 端口 %d 已被占用", _port)
@@ -150,6 +156,12 @@ class MCPServerManager:
 
         self._task = asyncio.create_task(_run())
         self._started = True
+        # 等待片刻确认启动成功（避免端口占用等异步失败仍报告运行中）
+        await asyncio.sleep(0.4)
+        if self._task.done():
+            self._started = False
+            logger.error("MCP Server 启动后立即退出，端口可能被占用: %d", _port)
+            return False
         logger.info("MCP Server 启动: host=%s, port=%d, path=%s", _host, _port, _MCP_PATH)
         return True
 
@@ -198,15 +210,29 @@ class MCPServerManager:
             wrapped_app, host=host, port=port, log_level="info"
         )
         server = uvicorn.Server(config)
-        await server.serve()
+        self._server = server
+        try:
+            await server.serve()
+        finally:
+            if self._server is server:
+                self._server = None
 
     async def stop(self) -> None:
-        """停止 MCP Server。"""
+        """停止 MCP Server（优雅关闭并等待端口释放）。"""
+        if self._server is not None:
+            self._server.should_exit = True
         if self._task and not self._task.done():
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=5.0)
+            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+                self._task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._task
+        self._task = None
+        self._server = None
         self._started = False
+        # 给操作系统释放监听端口留出时间
+        await asyncio.sleep(0.2)
         logger.info("MCP Server 已停止")
 
     @property

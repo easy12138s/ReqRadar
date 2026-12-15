@@ -105,6 +105,9 @@ services:
       INTEGRATION_SERVICE_URL: http://integration-service:8005
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_MODEL: ${LLM_MODEL:-DeepSeek-Flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.chat/v1}
       LOG_LEVEL: INFO
     expose:
       - "8000"
