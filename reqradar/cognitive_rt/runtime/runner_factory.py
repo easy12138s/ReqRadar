@@ -44,8 +44,16 @@ def create_runner_components(
         depth=depth,
     )
 
-    # 创建 ToolRegistry 并注册所有已导出的内置工具
-    registry = ToolRegistry()
+    # 当前内置工具均为只读工具，显式授予其所需权限；
+    # ToolRegistry 自身默认权限要求保持不变。
+    registry = ToolRegistry(
+        user_permissions={
+            "read:code",
+            "read:memory",
+            "read:git",
+            "read:history",
+        }
+    )
     _register_builtin_tools(registry, repo_path=repo_path)
 
     logger.info(

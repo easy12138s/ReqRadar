@@ -30,7 +30,7 @@ class AnalysisAgent:
         self,
         requirement_text: str,
         project_id: str,
-        user_id: int,
+        user_id: str,
         depth: str = "standard",
         max_steps: int | None = None,
     ):

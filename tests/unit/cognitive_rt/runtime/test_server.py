@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -252,3 +254,79 @@ class TestEvents:
         assert resp.status_code == 200
         data = resp.json()
         assert "events" in data
+
+
+class TestOpenAINormalization:
+    @pytest.mark.anyio
+    async def test_openai_tool_response_is_normalized(self):
+        from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
+        from tests.mock_llm import AUTH_FILE_SENTINEL
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "model": "mock-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_read_auth_file",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": "auth.py"}),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 4,
+                        "total_tokens": 16,
+                    },
+                },
+            )
+
+        client = LiteLLMClient(
+            api_key="test", base_url="http://mock/v1", max_retries=1
+        )
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="http://mock/v1",
+        )
+        try:
+            result = await client.complete_with_tools(
+                [{"role": "user", "content": "步骤 1/10"}],
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "description": "读取文件",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            )
+        finally:
+            await client.close()
+
+        assert result["content"] is None
+        assert len(result["tool_calls"]) == 1
+        tool_call = result["tool_calls"][0]
+        assert tool_call["id"] == "call_read_auth_file"
+        assert tool_call["name"] == "read_file"
+        assert "auth.py" in tool_call["arguments"]
+        assert result["assistant_message"]["tool_calls"][0]["function"]["name"] == "read_file"
+        assert result["tokens"] == 16
+        assert AUTH_FILE_SENTINEL

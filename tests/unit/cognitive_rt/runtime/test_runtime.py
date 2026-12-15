@@ -24,6 +24,7 @@ from reqradar.cognitive_rt.runtime.checkpoint_storage import (
 )
 from reqradar.cognitive_rt.runtime.event_bus import InMemoryEventBus
 from reqradar.cognitive_rt.runtime.events import EventPublisher
+from reqradar.cognitive_rt.runtime.runner_factory import create_runner_components
 from reqradar.cognitive_rt.runtime.session import (
     IllegalTransitionError,
     SessionStateMachine,
@@ -848,3 +849,37 @@ class TestSharedMockScenario:
             assert reset.json()["total"] == 0
             assert (await http.get("/__mock__/calls")).json()["calls"] == []
 
+
+
+# ===========================================================================
+# TestRunnerFactory — Runner 工厂依赖注入
+# ===========================================================================
+
+
+class TestRunnerFactory:
+    async def test_runner_factory_injects_client_and_read_permissions(
+        self, tmp_path, scripted_llm_client
+    ) -> None:
+        from tests.mock_llm import AUTH_FILE_SENTINEL, DEFAULT_REQUIREMENT_TEXT
+
+        (tmp_path / "auth.py").write_text(
+            f"def login():\n    return \"{AUTH_FILE_SENTINEL}\"\n",
+            encoding="utf-8",
+        )
+
+        agent, client, registry = create_runner_components(
+            session_id=SESSION_ID,
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=PROJECT_ID,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=scripted_llm_client,
+        )
+
+        assert client is scripted_llm_client
+        assert agent.user_id == USER_ID
+        result = await registry.execute_with_permissions("read_file", path="auth.py")
+        assert result.success is True, result.error
+        assert AUTH_FILE_SENTINEL in result.data
+        assert "Permission denied" not in result.error
