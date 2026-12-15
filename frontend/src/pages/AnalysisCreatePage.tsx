@@ -1,14 +1,16 @@
 import { useState, useRef, useEffect } from 'react';
 import type { ReactNode, ChangeEvent, DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useMemo } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { message } from 'antd';
 import type { AxiosError } from 'axios';
 import { Sparkles, Upload, FileText, BookMarked, GitBranch, ChevronDown, Check } from 'lucide-react';
 import { createSession, startSession, cancelSession } from '@/api/sessions';
-import { listProjects } from '@/api/projects';
+import { listProjects, getProjectProfile, ingestDocument } from '@/api/projects';
 import type { ProjectResponse } from '@/api/projects';
-import type { ApiError } from '@/types';
+import type { ApiError, KnowledgeEntry } from '@/types';
+import { getProjectKnowledge } from '@/api/knowledge';
 import Button from '@/components/ui/Button';
 
 /** 从 axios 错误中提取后端返回的错误消息 */
@@ -32,6 +34,7 @@ interface Suggestion {
   type: string;
   title: string;
   source: string;
+  fill: string;
 }
 
 const depthOptions: DepthOption[] = [
@@ -40,11 +43,97 @@ const depthOptions: DepthOption[] = [
   { value: 'deep', label: '深度分析' },
 ];
 
-const suggestions: Suggestion[] = [
-  { icon: <BookMarked size={14} />, type: '术语', title: 'OAuth 2.0', source: '项目知识库' },
-  { icon: <FileText size={14} />, type: '模块', title: 'auth/login.py', source: '代码索引' },
-  { icon: <GitBranch size={14} />, type: '决策', title: 'JWT vs Session', source: '决策记录' },
-];
+const knowledgeTypeLabels: Record<string, string> = {
+  glossary: '术语',
+  module_profile: '模块',
+  constraint: '约束',
+  decision: '决策',
+  risk: '风险',
+  requirement: '需求',
+  incident: '事件',
+  pattern: '模式',
+};
+
+/** 根据项目画像与知识条目生成可点击填入的 AI 建议（真实数据，无数据时隐藏） */
+function buildSuggestions(
+  profile: Record<string, unknown> | null | undefined,
+  knowledge: KnowledgeEntry[],
+): Suggestion[] {
+  const result: Suggestion[] = [];
+  const seen = new Set<string>();
+
+  const modules = Array.isArray(profile?.modules) ? (profile.modules as Array<Record<string, unknown>>) : [];
+  for (const mod of modules.slice(0, 2)) {
+    const name = String(mod.name ?? '').trim();
+    if (!name) continue;
+    const codePath = String(mod.code_path ?? mod.path ?? '');
+    const title = codePath ? `${name} (${codePath})` : name;
+    if (seen.has(`module:${name}`)) continue;
+    seen.add(`module:${name}`);
+    result.push({
+      icon: <FileText size={14} />,
+      type: '模块',
+      title,
+      source: '项目画像',
+      fill: `请评估「${name}」模块${codePath ? `（${codePath}）` : ''}的改动影响，并给出风险与验证要点。`,
+    });
+  }
+
+  const constraints = Array.isArray(profile?.constraints) ? (profile.constraints as Array<Record<string, unknown>>) : [];
+  for (const c of constraints.slice(0, 2)) {
+    const text = String(c.text ?? c.description ?? '').trim();
+    if (!text) continue;
+    const source = String(c.source ?? '项目画像');
+    if (seen.has(`constraint:${text}`)) continue;
+    seen.add(`constraint:${text}`);
+    result.push({
+      icon: <GitBranch size={14} />,
+      type: '约束',
+      title: text.slice(0, 40),
+      source,
+      fill: `请校验本次需求是否符合架构约束：${text}（来源：${source}）。`,
+    });
+  }
+
+  for (const item of knowledge.slice(0, 2)) {
+    const topic = String(item.topic ?? '').trim();
+    if (!topic) continue;
+    if (seen.has(`knowledge:${item.knowledge_id}`)) continue;
+    seen.add(`knowledge:${item.knowledge_id}`);
+    const summary = String(item.content ?? '').slice(0, 160);
+    result.push({
+      icon: <BookMarked size={14} />,
+      type: knowledgeTypeLabels[item.knowledge_type] ?? item.knowledge_type,
+      title: topic.slice(0, 40),
+      source: '项目知识库',
+      fill: `参考项目知识「${topic}」：${summary}。请结合该知识分析本次需求。`,
+    });
+  }
+
+  const techStack = (profile?.tech_stack && typeof profile.tech_stack === 'object'
+    ? (profile.tech_stack as Record<string, unknown>)
+    : null);
+  if (result.length < 4 && techStack) {
+    for (const [category, items] of Object.entries(techStack)) {
+      if (!Array.isArray(items) || items.length === 0) continue;
+      const tech = String(items[0] ?? '').trim();
+      if (!tech) continue;
+      const key = `tech:${category}:${tech}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({
+        icon: <Sparkles size={14} />,
+        type: '技术栈',
+        title: `${category}: ${tech}`,
+        source: '项目画像',
+        fill: `请结合项目技术栈 ${tech} 评估本次需求的实现方案与兼容性风险。`,
+      });
+      break;
+    }
+  }
+
+  return result.slice(0, 5);
+}
 
 /** 表单字段包装器：统一 label + required 星号 + 间距 */
 function FormField({ label, required, children }: { label: string; required?: boolean; children: ReactNode }) {
@@ -233,27 +322,33 @@ function SegmentedControl({ value, onChange, options }: SegmentedControlProps) {
 }
 
 /** 拖拽上传区：虚线边框，hover 变紫色实线 */
-function UploadZone() {
+function UploadZone({ files, onChange, disabled }: {
+  files: File[];
+  onChange: (files: File[]) => void;
+  disabled?: boolean;
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [hovered, setHovered] = useState(false);
-  const [files, setFiles] = useState<File[]>([]);
 
   const handleClick = () => {
+    if (disabled) return;
     inputRef.current?.click();
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const newFiles = Array.from(e.target.files ?? []);
     if (newFiles.length > 0) {
-      setFiles((prev) => [...prev, ...newFiles]);
+      onChange([...files, ...newFiles]);
     }
+    e.target.value = '';
   };
 
   const handleDrop = (e: DragEvent) => {
     e.preventDefault();
+    if (disabled) return;
     const droppedFiles = Array.from(e.dataTransfer.files);
     if (droppedFiles.length > 0) {
-      setFiles((prev) => [...prev, ...droppedFiles]);
+      onChange([...files, ...droppedFiles]);
     }
   };
 
@@ -262,7 +357,7 @@ function UploadZone() {
   };
 
   const removeFile = (idx: number) => {
-    setFiles((prev) => prev.filter((_, i) => i !== idx));
+    onChange(files.filter((_, i) => i !== idx));
   };
 
   return (
@@ -281,19 +376,20 @@ function UploadZone() {
           gap: '8px',
           minHeight: '120px',
           padding: '20px',
-          border: `2px ${hovered ? 'solid' : 'dashed'} ${hovered ? '#7C3AED' : '#E2E2E2'}`,
+          border: `2px ${hovered && !disabled ? 'solid' : 'dashed'} ${hovered && !disabled ? '#7C3AED' : '#E2E2E2'}`,
           borderRadius: 'var(--radius-md)',
-          background: hovered ? '#FAF5FF' : 'var(--color-surface)',
-          color: 'var(--color-text-tertiary)',
+          background: hovered && !disabled ? '#FAF5FF' : 'var(--color-surface)',
+          color: disabled ? 'var(--color-text-quaternary)' : 'var(--color-text-tertiary)',
           fontSize: 'var(--text-sm)',
-          cursor: 'pointer',
+          cursor: disabled ? 'not-allowed' : 'pointer',
+          opacity: disabled ? 0.65 : 1,
           transition: 'border-color var(--transition-fast), background var(--transition-fast)',
         }}
       >
-        <Upload size={22} style={{ color: hovered ? '#7C3AED' : 'var(--color-text-tertiary)' }} />
-        <div>拖拽文件到此处或点击上传</div>
+        <Upload size={22} style={{ color: hovered && !disabled ? '#7C3AED' : 'var(--color-text-tertiary)' }} />
+        <div>{disabled ? '请先选择项目再上传附加文件' : '拖拽文件到此处或点击上传'}</div>
         <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-          支持 .md、.txt、.pdf 等格式
+          支持 .md、.txt、.pdf 等格式，提交时自动摄取到所选项目
         </div>
       </div>
 
@@ -301,6 +397,7 @@ function UploadZone() {
         ref={inputRef}
         type="file"
         multiple
+        disabled={disabled}
         onChange={handleFileChange}
         style={{ display: 'none' }}
       />
@@ -340,8 +437,12 @@ function UploadZone() {
   );
 }
 
-/** AI 建议面板：浅紫背景 + 3 条建议链接 */
-function AiSuggestionsPanel() {
+/** AI 建议面板：基于所选项目画像/知识生成，点击填入需求文本 */
+function AiSuggestionsPanel({ suggestions, onPick }: {
+  suggestions: Suggestion[];
+  onPick: (fill: string) => void;
+}) {
+  if (suggestions.length === 0) return null;
   return (
     <div style={{
       background: '#FAF5FF',
@@ -361,13 +462,16 @@ function AiSuggestionsPanel() {
       }}>
         <Sparkles size={14} />
         <span>AI 建议</span>
+        <span style={{ fontSize: 'var(--text-xs)', fontWeight: 400, color: 'var(--color-text-tertiary)' }}>
+          基于所选项目画像与知识生成，点击填入需求描述
+        </span>
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-        {suggestions.map((s) => (
-          <a
-            key={s.title}
-            href="#"
-            onClick={(e) => e.preventDefault()}
+        {suggestions.map((s, idx) => (
+          <button
+            key={`${s.type}-${s.title}-${idx}`}
+            type="button"
+            onClick={() => onPick(s.fill)}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -378,6 +482,7 @@ function AiSuggestionsPanel() {
               borderRadius: '999px',
               textDecoration: 'none',
               cursor: 'pointer',
+              textAlign: 'left',
               transition: 'all var(--transition-fast)',
             }}
           >
@@ -389,16 +494,17 @@ function AiSuggestionsPanel() {
               background: '#EDE9FE',
               padding: '2px 8px',
               borderRadius: '999px',
+              flexShrink: 0,
             }}>
               {s.type}
             </span>
-            <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)' }}>
+            <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {s.title}
             </span>
-            <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+            <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', flexShrink: 0 }}>
               {s.source}
             </span>
-          </a>
+          </button>
         ))}
       </div>
     </div>
@@ -412,6 +518,7 @@ export default function AnalysisCreatePage() {
   const [depth, setDepth] = useState<AnalysisDepth>('standard');
   const [projectDropdownOpen, setProjectDropdownOpen] = useState(false);
   const [selectedProject, setSelectedProject] = useState<ProjectResponse | null>(null);
+  const [attachments, setAttachments] = useState<File[]>([]);
 
   // 获取项目列表
   const { data: projectsData } = useQuery({
@@ -419,6 +526,22 @@ export default function AnalysisCreatePage() {
     queryFn: () => listProjects({ limit: 100 }),
   });
   const projects = projectsData?.items ?? [];
+
+  // 所选项目的画像与知识（用于生成真实 AI 建议）
+  const { data: profileData } = useQuery({
+    queryKey: ['project-profile', projectId],
+    queryFn: () => getProjectProfile(projectId),
+    enabled: !!projectId,
+  });
+  const { data: knowledgeData } = useQuery({
+    queryKey: ['project-knowledge', projectId],
+    queryFn: () => getProjectKnowledge(projectId),
+    enabled: !!projectId,
+  });
+  const suggestions = useMemo(
+    () => buildSuggestions(profileData?.profile_data, knowledgeData?.items ?? []),
+    [profileData, knowledgeData],
+  );
 
   // 创建会话
   const createMutation = useMutation({
@@ -450,6 +573,18 @@ export default function AnalysisCreatePage() {
     }
 
     try {
+      // 附加文件：提交前上传并摄取到所选项目
+      if (attachments.length > 0) {
+        for (const file of attachments) {
+          try {
+            await ingestDocument(projectId, file);
+          } catch (err) {
+            const msg = extractErrorMessage(err, `附件 ${file.name} 上传失败`);
+            message.error(msg);
+            return;
+          }
+        }
+      }
       const session = await createMutation.mutateAsync({
         project_id: projectId,
         requirement_text: requirementText,
@@ -552,12 +687,21 @@ export default function AnalysisCreatePage() {
 
         {/* 附加文件 - 拖拽上传区 */}
         <FormField label="附加文件">
-          <UploadZone />
+          <UploadZone
+            files={attachments}
+            onChange={setAttachments}
+            disabled={!projectId}
+          />
         </FormField>
       </div>
 
-      {/* AI 建议面板 */}
-      <AiSuggestionsPanel />
+      {/* AI 建议面板：根据所选项目画像与知识生成，无数据时隐藏 */}
+      <AiSuggestionsPanel
+        suggestions={suggestions}
+        onPick={(fill) =>
+          setRequirementText((prev) => (prev.trim() ? `${prev.trim()}\n${fill}` : fill))
+        }
+      />
 
       {/* 提交区 */}
       <div style={{
