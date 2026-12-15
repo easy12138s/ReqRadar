@@ -201,6 +201,7 @@ services:
       dockerfile: services/integration/Dockerfile
     container_name: reqradar-integration
     environment:
+      DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       COGNITIVE_RT_URL: http://cognitive-rt:8002
       INDEX_SERVICE_URL: http://index-service:8003
       OUTPUT_SERVICE_URL: http://output-service:8004

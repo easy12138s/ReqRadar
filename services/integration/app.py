@@ -50,7 +50,12 @@ class CreateKeyResponse(BaseModel):
     key_id: str = Field(description="密钥 ID")
     raw_key: str = Field(description="原始密钥（仅此处可见）")
     name: str = Field(description="密钥名称")
+    key_prefix: str = Field(default="", description="密钥前缀")
     scopes: list[str] = Field(description="权限范围")
+    status: str = Field(default="active", description="密钥状态")
+    is_active: bool = Field(default=True, description="是否活跃")
+    created_at: str = Field(default="", description="创建时间")
+    revoked_at: str | None = Field(default=None, description="撤销时间")
 
 
 # ---------------------------------------------------------------------------
@@ -143,14 +148,20 @@ async def create_mcp_key(req: CreateKeyRequest):
         key_id=ak.key_id,
         raw_key=raw_key,
         name=ak.name,
+        key_prefix=ak.key_prefix,
         scopes=ak.scopes,
+        status=ak.status,
+        is_active=ak.status == "active",
+        created_at=ak.created_at.isoformat(),
+        revoked_at=ak.revoked_at.isoformat() if ak.revoked_at else None,
     )
 
 
 @app.get("/internal/v2/mcp/keys")
 async def list_mcp_keys():
     """列出所有 MCP 密钥。"""
-    return {"keys": _key_manager.list_keys()}
+    keys = _key_manager.list_keys()
+    return {"keys": keys, "total": len(keys)}
 
 
 @app.post("/internal/v2/mcp/keys/{key_id}/revoke")

@@ -1,46 +1,51 @@
 import client from './client';
 
 export interface McpKey {
-  id: number;
+  key_id: string;
   name: string;
   key_prefix: string;
   scopes: string[];
+  status: 'active' | 'revoked' | string;
   is_active: boolean;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
-  /** 仅在创建时返回完整密钥 */
-  full_key?: string;
+}
+
+export interface CreateMcpKeyResponse extends McpKey {
+  /** 原始密钥，仅在创建时返回一次 */
+  raw_key: string;
 }
 
 export interface McpAuditLog {
-  id: number;
-  access_key_id: number | null;
+  entry_id: string;
   tool_name: string;
-  arguments_json: Record<string, unknown>;
+  sanitized_arguments: Record<string, unknown>;
   result_summary: string;
   duration_ms: number;
   success: boolean;
   error_message: string | null;
-  created_at: string;
+  timestamp: string;
+  key_id: string;
+  key_name: string;
 }
 
-export async function listMcpKeys(): Promise<{ items: McpKey[] }> {
+export async function listMcpKeys(): Promise<{ keys: McpKey[]; total?: number }> {
   const { data } = await client.get('/mcp/keys');
   return data;
 }
 
-export async function createMcpKey(name: string, scopes: string[] = ['read']): Promise<McpKey> {
-  const { data } = await client.post<McpKey>('/mcp/keys', { name, scopes });
+export async function createMcpKey(name: string, scopes: string[] = ['read']): Promise<CreateMcpKeyResponse> {
+  const { data } = await client.post<CreateMcpKeyResponse>('/mcp/keys', { name, scopes });
   return data;
 }
 
-export async function revokeMcpKey(keyId: number): Promise<{ message: string }> {
+export async function revokeMcpKey(keyId: string): Promise<{ revoked: boolean; key_id: string }> {
   const { data } = await client.post(`/mcp/keys/${keyId}/revoke`);
   return data;
 }
 
-export async function getMcpAudit(params?: { tool_name?: string; key_id?: string; limit?: number }): Promise<{ items: McpAuditLog[]; total: number }> {
+export async function getMcpAudit(params?: { tool_name?: string; key_id?: string; limit?: number }): Promise<{ entries: McpAuditLog[]; total: number }> {
   const { data } = await client.get('/mcp/audit', { params });
   return data;
 }

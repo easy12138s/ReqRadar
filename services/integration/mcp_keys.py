@@ -28,6 +28,7 @@ class AccessKey:
     key_id: str
     name: str
     key_hash: str
+    key_prefix: str = ""
     scopes: list[str] = field(default_factory=lambda: ["read"])
     status: str = "active"
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -79,6 +80,7 @@ class KeyManager:
             key_id=secrets.token_hex(8),
             name=name,
             key_hash=self._hash_key(raw_key),
+            key_prefix=raw_key[:10],
             scopes=scopes or ["read"],
         )
         self._keys[ak.key_id] = ak
@@ -93,7 +95,7 @@ class KeyManager:
                     MCPAccessKey(
                         key_id=ak.key_id,
                         user_id=None,
-                        key_prefix=_KEY_PREFIX,
+                        key_prefix=ak.key_prefix or _KEY_PREFIX,
                         key_hash=ak.key_hash,
                         name=ak.name,
                         scopes=ak.scopes,
@@ -144,6 +146,7 @@ class KeyManager:
                             key_id=pg_key.key_id,
                             name=pg_key.name,
                             key_hash=pg_key.key_hash,
+                            key_prefix=pg_key.key_prefix or _KEY_PREFIX,
                             scopes=pg_key.scopes or [],
                             status="active",
                             created_at=pg_key.created_at,
@@ -216,7 +219,8 @@ class KeyManager:
             from reqradar.kernel.models import MCPAccessKey
 
             session = self._db_session_factory()
-            pg_keys = session.query(MCPAccessKey).filter_by(is_active=True).all()
+            # 加载全部密钥（含已撤销），保证重启后列表与状态一致
+            pg_keys = session.query(MCPAccessKey).all()
             for pg_key in pg_keys:
                 # 跳过已在缓存中的 key，避免覆盖运行时状态（如 last_used_at）
                 if pg_key.key_id in self._keys:
@@ -225,14 +229,15 @@ class KeyManager:
                     key_id=pg_key.key_id,
                     name=pg_key.name,
                     key_hash=pg_key.key_hash,
+                    key_prefix=pg_key.key_prefix or _KEY_PREFIX,
                     scopes=pg_key.scopes or [],
-                    status="active",
+                    status="active" if pg_key.is_active else "revoked",
                     created_at=pg_key.created_at,
                     revoked_at=pg_key.revoked_at,
                     last_used_at=pg_key.last_used_at,
                 )
                 self._keys[ak.key_id] = ak
-            logger.info("MCPKey 从 PG 加载 %d 条 active 密钥", len(pg_keys))
+            logger.info("MCPKey 从 PG 加载 %d 条密钥", len(pg_keys))
         except Exception as e:
             # PG 不可用时不阻断启动，仅记日志
             logger.warning("MCPKey load_from_pg 失败: %s", e)
@@ -246,10 +251,13 @@ class KeyManager:
             {
                 "key_id": ak.key_id,
                 "name": ak.name,
+                "key_prefix": ak.key_prefix or _KEY_PREFIX,
                 "scopes": ak.scopes,
                 "status": ak.status,
+                "is_active": ak.status == "active",
                 "created_at": ak.created_at.isoformat(),
+                "last_used_at": ak.last_used_at.isoformat() if ak.last_used_at else None,
                 "revoked_at": ak.revoked_at.isoformat() if ak.revoked_at else None,
             }
-            for ak in self._keys.values()
+            for ak in sorted(self._keys.values(), key=lambda k: k.created_at, reverse=True)
         ]

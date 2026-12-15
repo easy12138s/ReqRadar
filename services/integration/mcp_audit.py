@@ -51,6 +51,8 @@ class AuditEntry:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     key_id: str = ""
     key_name: str = ""
+    success: bool = True
+    error: str = ""
 
 
 class AuditLog:
@@ -90,6 +92,8 @@ class AuditLog:
             duration_ms=duration_ms,
             key_id=key_id,
             key_name=key_name,
+            success=success,
+            error=error,
         )
         self._entries.append(entry)
         if len(self._entries) > self._max_entries:
@@ -182,6 +186,8 @@ class AuditLog:
                     "sanitized_arguments": row.arguments_json or {},
                     "result_summary": row.result_summary,
                     "duration_ms": row.duration_ms,
+                    "success": bool(row.success),
+                    "error_message": row.error_message,
                     "timestamp": row.created_at.isoformat() if row.created_at else "",
                     "key_id": row.ak_key_id or "",
                     "key_name": row.ak_name or "",
@@ -214,6 +220,8 @@ class AuditLog:
                 "sanitized_arguments": e.sanitized_arguments,
                 "result_summary": e.result_summary,
                 "duration_ms": e.duration_ms,
+                "success": e.success,
+                "error_message": e.error,
                 "timestamp": e.timestamp.isoformat(),
                 "key_id": e.key_id,
                 "key_name": e.key_name,

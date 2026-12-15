@@ -110,46 +110,37 @@ function KeysTab() {
   const queryClient = useQueryClient();
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
+  const [createdKey, setCreatedKey] = useState<string | null>(null);
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['mcp-keys'],
     queryFn: listMcpKeys,
   });
 
-  const keys = data?.items ?? [];
+  const keys = data?.keys ?? [];
 
   const createMutation = useMutation({
     mutationFn: (name: string) => createMcpKey(name),
     onSuccess: (created) => {
       message.success('密钥创建成功');
-      queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
-      // 创建成功后展示完整密钥（仅此一次返回）
-      if (created.full_key) {
-        Modal.info({
-          title: '密钥已创建',
-          content: (
-            <div>
-              <p style={{ marginBottom: 8 }}>请妥善保存以下密钥，关闭后将无法再次查看：</p>
-              <code style={{ display: 'block', padding: 8, background: 'var(--color-bg)', borderRadius: 4, fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
-                {created.full_key}
-              </code>
-            </div>
-          ),
-        });
-      }
+      void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
+      // 创建成功后一次性展示完整密钥（后端仅返回一次 raw_key）
+      setCreatedKey(created.raw_key);
       setCreateModalOpen(false);
       setNewKeyName('');
     },
-    onError: () => {
-      message.error('密钥创建失败，请重试');
+    onError: (err: unknown) => {
+      const msg =
+        (err as { response?: { data?: { detail?: string | { error?: { message?: string } } } } })?.response?.data?.detail;
+      message.error(typeof msg === 'string' ? msg : msg?.error?.message || '密钥创建失败，请重试');
     },
   });
 
   const revokeMutation = useMutation({
-    mutationFn: (keyId: number) => revokeMcpKey(keyId),
+    mutationFn: (keyId: string) => revokeMcpKey(keyId),
     onSuccess: () => {
       message.success('密钥已撤销');
-      queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
     },
     onError: () => {
       message.error('撤销失败，请重试');
@@ -163,8 +154,18 @@ function KeysTab() {
       okText: '撤销',
       okType: 'danger',
       cancelText: '取消',
-      onOk: () => revokeMutation.mutate(key.id),
+      onOk: () => revokeMutation.mutate(key.key_id),
     });
+  };
+
+  const handleCopyCreated = async () => {
+    if (!createdKey) return;
+    try {
+      await navigator.clipboard.writeText(createdKey);
+      message.success('密钥已复制');
+    } catch {
+      message.error('复制失败，请手动选择密钥文本复制');
+    }
   };
 
   const handleExport = () => {
@@ -192,9 +193,10 @@ function KeysTab() {
     createMutation.mutate(name);
   };
 
-  // 统计：活跃 = 未撤销；撤销 = revoked_at 非空
-  const activeCount = keys.filter((k) => k.is_active && !k.revoked_at).length;
-  const revokedCount = keys.filter((k) => k.revoked_at !== null).length;
+  // 统计：活跃 = status 为 active 且未撤销；撤销 = status 为 revoked 或 revoked_at 非空
+  const isRevoked = (k: McpKey) => k.status === 'revoked' || !!k.revoked_at;
+  const activeCount = keys.filter((k) => !isRevoked(k)).length;
+  const revokedCount = keys.filter((k) => isRevoked(k)).length;
 
   const columns: ColumnsType<McpKey> = [
     {
@@ -245,7 +247,7 @@ function KeysTab() {
       key: 'status',
       width: 100,
       render: (_: boolean, record: McpKey) => {
-        if (record.revoked_at) {
+        if (isRevoked(record)) {
           return <StatusTag color="var(--color-text-tertiary)" bg="var(--color-bg-tertiary)" label="已撤销" size="small" />;
         }
         return <StatusTag color="var(--state-success)" bg="var(--state-success-bg)" label="活跃" size="small" />;
@@ -260,7 +262,7 @@ function KeysTab() {
           variant="danger"
           size="small"
           icon={<Ban size={12} />}
-          disabled={record.revoked_at !== null || revokeMutation.isPending}
+          disabled={isRevoked(record) || revokeMutation.isPending}
           onClick={() => handleRevoke(record)}
         >
           撤销
@@ -289,7 +291,7 @@ function KeysTab() {
         <Table<McpKey>
           dataSource={keys}
           columns={columns}
-          rowKey="id"
+          rowKey="key_id"
           size="small"
           pagination={{ pageSize: 10, size: 'small' }}
         />
@@ -316,6 +318,36 @@ function KeysTab() {
           />
         </div>
       </Modal>
+      <Modal
+        title="密钥已创建"
+        open={createdKey !== null}
+        onCancel={() => setCreatedKey(null)}
+        footer={[
+          <Button key="copy" variant="primary" onClick={() => { void handleCopyCreated(); }}>
+            复制密钥
+          </Button>,
+          <Button key="close" variant="ghost" onClick={() => setCreatedKey(null)}>
+            我已保存
+          </Button>,
+        ]}
+      >
+        <p style={{ marginBottom: 8 }}>请妥善保存以下密钥，关闭后将无法再次查看：</p>
+        <code
+          style={{
+            display: 'block',
+            padding: 10,
+            background: 'var(--color-bg)',
+            border: '1px solid var(--color-border)',
+            borderRadius: 4,
+            fontFamily: 'var(--font-mono)',
+            fontSize: 12,
+            wordBreak: 'break-all',
+            userSelect: 'all',
+          }}
+        >
+          {createdKey}
+        </code>
+      </Modal>
     </div>
   );
 }
@@ -333,7 +365,7 @@ function AuditTab() {
   });
 
   // 用 useMemo 稳定 logs 引用，避免 ?? [] 每次渲染产生新数组导致下游 useMemo 失效
-  const logs = useMemo(() => data?.items ?? [], [data]);
+  const logs = useMemo(() => data?.entries ?? [], [data]);
 
   // 工具下拉选项从数据中动态聚合，避免硬编码
   const toolOptions = useMemo(() => {
@@ -360,8 +392,8 @@ function AuditTab() {
   const columns: ColumnsType<McpAuditLog> = [
     {
       title: '时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
+      dataIndex: 'timestamp',
+      key: 'timestamp',
       width: 160,
       render: (t: string) => (
         <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
@@ -371,12 +403,11 @@ function AuditTab() {
     },
     {
       title: '调用者',
-      dataIndex: 'access_key_id',
-      key: 'access_key_id',
-      width: 120,
-      render: (id: number | null) => (
+      key: 'caller',
+      width: 140,
+      render: (_: unknown, record: McpAuditLog) => (
         <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-          {id === null ? '匿名' : `Key #${id}`}
+          {record.key_name || (record.key_id ? record.key_id : '匿名')}
         </span>
       ),
     },
@@ -447,7 +478,7 @@ function AuditTab() {
         <Table<McpAuditLog>
           dataSource={filteredLogs}
           columns={columns}
-          rowKey="id"
+          rowKey="entry_id"
           size="small"
           pagination={{ pageSize: 15, size: 'small' }}
         />
