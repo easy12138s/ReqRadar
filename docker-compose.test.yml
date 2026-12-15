@@ -1,0 +1,80 @@
+# ReqRadar Mock LLM 测试编排 — 仅用于独立 test-runner / mock-llm 容器。
+# 不修改 api-service 生产镜像，也不连接任何真实 LLM/Embedding 供应商。
+
+services:
+  mock-llm:
+    build:
+      context: .
+      dockerfile: tests/Dockerfile
+    container_name: reqradar-mock-llm
+    command: python -m tests.mock_llm
+    expose:
+      - "8000"
+    networks:
+      - reqradar-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: tests/Dockerfile
+    container_name: reqradar-test-runner
+    command: python -m pytest tests/e2e/test_mvp1_smoke.py -v
+    environment:
+      BFF_URL: http://api-service:8000
+      AUTH_SERVICE_URL: http://auth-service:8001
+      COGNITIVE_RT_URL: http://cognitive-rt:8002
+      OUTPUT_SERVICE_URL: http://output-service:8004
+      INGESTION_SERVICE_URL: http://ingestion-service:8007
+      MOCK_LLM_URL: http://mock-llm:8000
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
+    networks:
+      - reqradar-net
+    depends_on:
+      api-service:
+        condition: service_started
+      auth-service:
+        condition: service_started
+      cognitive-rt:
+        condition: service_started
+      output-service:
+        condition: service_started
+      index-service:
+        condition: service_started
+      ingestion-service:
+        condition: service_started
+      mock-llm:
+        condition: service_started
+
+  cognitive-rt:
+    environment:
+      LLM_API_KEY: test-llm-key
+      LLM_MODEL: mock-model
+      LLM_BASE_URL: http://mock-llm:8000/v1
+
+  api-service:
+    # E2E 只走 Compose 内部网络，避免与宿主机其他 8000 服务冲突
+    ports: !reset []
+
+  output-service:
+    environment:
+      LLM_API_KEY: test-llm-key
+      LLM_MODEL: mock-model
+      LLM_BASE_URL: http://mock-llm:8000/v1
+
+  ingestion-service:
+    environment:
+      - EMBEDDING__API_KEY=test-embedding-key
+      - EMBEDDING__API_BASE=http://mock-llm:8000/v1
+      - EMBEDDING__MODEL=mock-embedding
+      - EMBEDDING__DIMENSIONS=384
