@@ -304,27 +304,45 @@ export default function SessionDetailPage() {
     },
   });
 
-  // 获取事件数据
+  const runningStatus = session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING';
+
+  // 获取事件数据（运行中每 5 秒轮询，WS 断开时仍可兜底更新）
   const { data: eventsData } = useQuery({
     queryKey: ['session-events', sessionId],
     queryFn: () => getSessionEvents(sessionId!, 100),
     enabled: !!sessionId,
-    refetchInterval: session?.status === 'RUNNING' ? 5000 : false,
+    refetchInterval: runningStatus ? 5000 : false,
   });
 
-  // 获取证据数据
+  // 获取证据数据（运行中轮询，完成后由下方状态变化统一刷新一次）
   const { data: evidenceData } = useQuery({
     queryKey: ['session-evidence', sessionId],
     queryFn: () => getSessionEvidence(sessionId!),
     enabled: !!sessionId,
+    refetchInterval: runningStatus ? 5000 : false,
   });
 
-  // REST 拉取初始维度状态（WS 事件覆盖之前提供兜底）
+  // REST 拉取维度状态（WS 不可用时的轮询兜底）
   const { data: dimensionsData } = useQuery({
     queryKey: ['session-dimensions', sessionId],
     queryFn: () => getDimensions(sessionId!),
     enabled: !!sessionId,
+    refetchInterval: runningStatus ? 5000 : false,
   });
+
+  // 会话状态发生变化（如 RUNNING → COMPLETED）时立即刷新全部关联数据，无需手动刷新
+  const lastStatusRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const status = session?.status;
+    if (!status) return;
+    const prev = lastStatusRef.current;
+    lastStatusRef.current = status;
+    if (prev !== undefined && prev !== status) {
+      void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-evidence', sessionId] });
+    }
+  }, [session?.status, queryClient, sessionId]);
 
   const [dimensions, setDimensions] = useState<Record<string, DimensionState>>({});
 
@@ -337,16 +355,29 @@ export default function SessionDetailPage() {
     setDimensions((prev) => applyDimensionPayload(dims, prev));
   }, [dimensionsData]);
 
-  /** 处理 WS 实时事件：更新维度面板 & 触发事件列表重新获取 */
+  /** 处理 WS 实时事件：更新维度面板并触发相关查询刷新 */
   const handleWsEvent = useCallback((event: WsEvent) => {
     if (event.event_type === 'DIMENSION_CHANGED') {
       const dimData = (event.payload ?? {}) as Record<string, unknown>;
       setDimensions((prev) => applyDimensionPayload(dimData, prev));
     }
     void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
+    // 会话终态/步骤事件到达时立即刷新会话本身，避免等待下一次轮询
+    if (
+      event.event_type === 'SESSION_COMPLETED' ||
+      event.event_type === 'SESSION_FAILED' ||
+      event.event_type === 'SESSION_CANCELLED' ||
+      event.event_type === 'SESSION_ABORTED' ||
+      event.event_type === 'SESSION_TIMEOUT' ||
+      event.event_type === 'STEP_COMPLETED'
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ['session', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-evidence', sessionId] });
+    }
   }, [queryClient, sessionId]);
 
-  const wsEnabled = !!sessionId && (session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING');
+  const wsEnabled = !!sessionId && runningStatus;
   const { events: wsEvents } = useSessionWebSocket({
     sessionId: sessionId ?? '',
     token: token ?? '',
