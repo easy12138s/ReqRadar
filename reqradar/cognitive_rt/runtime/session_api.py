@@ -56,6 +56,10 @@ def _safe_uuid(value: str | None) -> UUID | None:
         return None
 
 
+class CheckpointNotFoundError(LookupError):
+    """指定会话或版本的检查点不存在。"""
+
+
 @dataclass
 class SessionInfo:
     """Session 信息摘要。"""
@@ -448,10 +452,18 @@ class SessionService:
             dimension_status=dimension_status or {},
         )
 
+        hot_state: dict = {}
+        active_agent = self._active_agents.get(session_id)
+        if active_agent is not None and hasattr(active_agent, "get_context_snapshot"):
+            try:
+                hot_state = {"agent_snapshot": active_agent.get_context_snapshot()}
+            except Exception as e:
+                logger.warning("收集 Agent 快照失败: session=%s error=%s", session_id, e)
         record = self._checkpoint_mgr.create_checkpoint(
             session_id=session_id,
             checkpoint_type=checkpoint_type,
             state_summary=summary,
+            hot_state=hot_state,
         )
         # create_checkpoint 内部已通过 self._storage.save() 持久化
         # 此处不再重复调用 save() 以避免双写导致 PG UNIQUE 冲突
@@ -609,6 +621,268 @@ class SessionService:
         if limit and limit > 0:
             items = items[-limit:]
         return items
+
+    @staticmethod
+    def _checkpoint_to_dict(row) -> dict:
+        """将 Checkpoint ORM 行转换为与前端 CheckpointRecord 对齐的字典。"""
+        created_at = row.created_at.isoformat() if row.created_at else ""
+        cp_type = row.type
+        return {
+            "checkpoint_id": str(row.checkpoint_id),
+            "session_id": str(row.session_id),
+            "version": row.version,
+            "previous_version": row.previous_version,
+            "checkpoint_type": cp_type,
+            # 保留 type 别名兼容旧调用方
+            "type": cp_type,
+            "state_summary": row.state_summary or {},
+            "diff": row.diff or {},
+            "hot_state": row.hot_state or {},
+            "metadata": row.metadata_ or {},
+            "created_by": row.created_by,
+            "created_at": created_at,
+        }
+
+    async def list_checkpoints(
+        self,
+        session_id: str,
+        limit: int = 20,
+        offset: int = 0,
+        checkpoint_type: str | None = None,
+    ) -> dict:
+        """查询会话检查点版本链（直接读 PG，重启后仍可用）。"""
+        from sqlalchemy import func, select
+
+        from reqradar.kernel.models import Checkpoint as CheckpointModel
+
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None or not self._db_session_factory:
+            return {"session_id": session_id, "total": 0, "items": [], "has_more": False}
+
+        filters = [CheckpointModel.session_id == session_uuid]
+        if checkpoint_type:
+            filters.append(CheckpointModel.type == checkpoint_type)
+
+        async with self._db_session_factory() as db_session:
+            total = (
+                await db_session.execute(
+                    select(func.count()).select_from(CheckpointModel).where(*filters)
+                )
+            ).scalar() or 0
+            rows = (
+                (
+                    await db_session.execute(
+                        select(CheckpointModel)
+                        .where(*filters)
+                        .order_by(CheckpointModel.version.desc())
+                        .offset(offset)
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        items = [self._checkpoint_to_dict(row) for row in rows]
+        return {
+            "session_id": session_id,
+            "total": int(total),
+            "items": items,
+            "has_more": offset + limit < int(total),
+        }
+
+    async def _get_checkpoint_row(self, session_id: str, version: int):
+        """按会话与版本读取 Checkpoint ORM 行。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import Checkpoint as CheckpointModel
+
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None or not self._db_session_factory:
+            return None
+        async with self._db_session_factory() as db_session:
+            return (
+                await db_session.execute(
+                    select(CheckpointModel).where(
+                        CheckpointModel.session_id == session_uuid,
+                        CheckpointModel.version == version,
+                    )
+                )
+            ).scalar_one_or_none()
+
+    async def get_checkpoint(self, session_id: str, version: int) -> dict:
+        """查询单个版本的检查点详情。"""
+        row = await self._get_checkpoint_row(session_id, version)
+        if row is None:
+            raise CheckpointNotFoundError(f"Session {session_id} 无版本 {version} 的检查点")
+        return self._checkpoint_to_dict(row)
+
+    async def restore_checkpoint(self, session_id: str, version: int) -> dict:
+        """从指定检查点恢复会话状态（真正生效：回写状态机、PG 与维度）。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import CognitiveSession, DimensionResult
+
+        row = await self._get_checkpoint_row(session_id, version)
+        if row is None:
+            raise CheckpointNotFoundError(f"Session {session_id} 无版本 {version} 的检查点")
+
+        sm = await self._get(session_id)
+        if sm.status in (
+            SessionStatus.RUNNING,
+            SessionStatus.CHECKPOINTING,
+            SessionStatus.CANCELLING,
+        ):
+            raise RuntimeError("会话正在运行或取消中，无法从检查点恢复")
+
+        cp = self._checkpoint_to_dict(row)
+        summary = dict(cp.get("state_summary") or {})
+        hot_state = dict(cp.get("hot_state") or {})
+
+        # 优先使用创建检查点时保存的完整 agent 快照，否则由 state_summary 构造
+        snapshot = hot_state.get("agent_snapshot")
+        if not isinstance(snapshot, dict):
+            raw_dims = summary.get("dimension_status") or {}
+            dims: dict[str, dict] = {}
+            for dim_id, val in raw_dims.items():
+                if isinstance(val, dict):
+                    dims[dim_id] = val
+                else:
+                    dims[dim_id] = {
+                        "status": str(val),
+                        "evidence_ids": [],
+                        "draft_content": None,
+                    }
+            snapshot = {
+                "evidence_list": hot_state.get("evidence_list", []),
+                "dimension_status": dims,
+                "visited_files": hot_state.get("visited_files", []),
+                "tool_calls": hot_state.get("tool_calls", []),
+                "step_count": int(summary.get("current_step", 0) or 0),
+                "_llm_declared_terminal": False,
+                "_consecutive_empty_steps": 0,
+            }
+
+        old_status = sm.status
+        now = datetime.now(UTC)
+        state = dict(sm.state.state or {})
+        state["agent_snapshot"] = snapshot
+        state["resumed_from_checkpoint"] = version
+        # 恢复到旧检查点后，旧的最终报告不再有效
+        state.pop("final_report_data", None)
+
+        sm.state.state = state
+        sm.state.status = SessionStatus.READY
+        sm.state.finished_at = None
+        sm.state.error_message = None
+        sm.state.error_type = None
+        sm.state.last_checkpoint_version = version
+        sm.state.total_reasoning_steps = int(summary.get("current_step", 0) or 0)
+        sm.state.updated_at = now
+        sm.state.status_history = list(sm.state.status_history) + [
+            {
+                "from": old_status.value,
+                "to": SessionStatus.READY.value,
+                "timestamp": now.isoformat(),
+                "reason": f"从检查点 v{version} 恢复",
+            }
+        ]
+
+        session_uuid = UUID(session_id)
+        if self._db_session_factory:
+            async with self._db_session_factory() as db_session:
+                db_row = (
+                    await db_session.execute(
+                        select(CognitiveSession).where(
+                            CognitiveSession.session_id == session_uuid
+                        )
+                    )
+                ).scalar_one_or_none()
+                if db_row is None:
+                    raise CheckpointNotFoundError(f"Session 不存在: {session_id}")
+                db_row.status = SessionStatus.READY.value
+                db_row.state = state
+                db_row.finished_at = None
+                db_row.error_message = None
+                db_row.error_type = None
+                db_row.last_checkpoint_version = version
+                db_row.total_reasoning_steps = int(summary.get("current_step", 0) or 0)
+                db_row.status_history = sm.state.status_history
+                db_row.updated_at = now
+
+                # 同步维度结果表，使恢复后的维度面板立即反映检查点状态
+                dim_map = snapshot.get("dimension_status") or {}
+                existing_dims = {
+                    d.dimension_id: d
+                    for d in (
+                        await db_session.execute(
+                            select(DimensionResult).where(
+                                DimensionResult.session_id == session_uuid
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                }
+                for dim_id, val in dim_map.items():
+                    if isinstance(val, dict):
+                        status = str(val.get("status", "pending"))
+                        ev_ids = val.get("evidence_ids") or []
+                        draft = str(val.get("draft_content") or "")
+                    else:
+                        status = str(val)
+                        ev_ids = []
+                        draft = ""
+                    dim_row = existing_dims.get(dim_id)
+                    if dim_row is None:
+                        db_session.add(
+                            DimensionResult(
+                                session_id=session_uuid,
+                                dimension_id=dim_id,
+                                status=status,
+                                evidence_count=len(ev_ids),
+                                summary=draft,
+                                detail={"evidence_ids": list(ev_ids)},
+                                evaluated_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    else:
+                        dim_row.status = status
+                        dim_row.evidence_count = len(ev_ids)
+                        dim_row.summary = draft
+                        dim_row.detail = {"evidence_ids": list(ev_ids)}
+                        dim_row.evaluated_at = now
+                        dim_row.updated_at = now
+                await db_session.commit()
+
+        self._publisher.publish(
+            session_id=session_id,
+            event_type=EventType.SESSION_RESUMED,
+            event_level=EventLevel.SESSION,
+            producer="session_service",
+            payload={"checkpoint_version": version},
+        )
+
+        return {
+            "message": f"已从检查点 v{version} 恢复",
+            "restored_version": version,
+            "status": SessionStatus.READY.value,
+            "checkpoint": cp,
+            "session": self._to_info(sm),
+        }
+
+    async def get_restore_snapshot(self, session_id: str) -> dict | None:
+        """获取会话中保存的待恢复 agent 快照（仅恢复后的会话返回）。"""
+        try:
+            sm = await self._get(session_id)
+        except KeyError:
+            return None
+        state = sm.state.state or {}
+        if "resumed_from_checkpoint" not in state:
+            return None
+        snapshot = state.get("agent_snapshot")
+        return snapshot if isinstance(snapshot, dict) else None
 
     async def get_evidence(
         self,

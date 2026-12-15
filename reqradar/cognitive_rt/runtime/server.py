@@ -28,7 +28,11 @@ from reqradar.cognitive_rt.runtime.events import EventPublisher
 from reqradar.cognitive_rt.runtime.runner_factory import (
     create_runner_components,
 )
-from reqradar.cognitive_rt.runtime.session_api import SessionInfo, SessionService
+from reqradar.cognitive_rt.runtime.session_api import (
+    CheckpointNotFoundError,
+    SessionInfo,
+    SessionService,
+)
 from reqradar.kernel.database import Base, create_engine, create_session_factory
 
 logger = logging.getLogger(__name__)
@@ -272,6 +276,19 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
         llm_client=getattr(request.app.state, "llm_client", None),
     )
 
+    # 从检查点恢复后再启动时，把检查点快照注入新的 Agent，保证恢复真正生效
+    try:
+        snapshot = await _service.get_restore_snapshot(session_id)
+        if snapshot and hasattr(agent, "restore_from_snapshot"):
+            agent.restore_from_snapshot(snapshot)
+            logger.info(
+                "Session 已注入检查点快照: session=%s resume_from=%s",
+                session_id,
+                body.resume_from,
+            )
+    except Exception as e:
+        logger.warning("注入检查点快照失败: session=%s error=%s", session_id, e)
+
     try:
         info = await _service.start(
             session_id,
@@ -378,6 +395,54 @@ def _normalize_event_for_api(evt) -> dict:
         "timestamp": ts_str,
         "created_at": ts_str,
     }
+
+
+@app.get("/internal/v2/sessions/{session_id}/checkpoints")
+async def list_session_checkpoints(
+    session_id: str,
+    limit: int = 20,
+    offset: int = 0,
+    type: str | None = None,
+):
+    """查询会话检查点版本链（供 BFF / 前端检查点页使用）。"""
+    try:
+        await _service.get(session_id)
+    except KeyError as e:
+        raise HTTPException(
+            status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
+        ) from e
+    return await _service.list_checkpoints(
+        session_id, limit=limit, offset=offset, checkpoint_type=type
+    )
+
+
+@app.get("/internal/v2/sessions/{session_id}/checkpoints/{version}")
+async def get_session_checkpoint(session_id: str, version: int):
+    """查询单个版本的检查点详情。"""
+    try:
+        return await _service.get_checkpoint(session_id, version)
+    except CheckpointNotFoundError as e:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": str(e)}},
+        ) from e
+
+
+@app.post("/internal/v2/sessions/{session_id}/checkpoints/{version}/restore")
+async def restore_session_checkpoint(session_id: str, version: int):
+    """从检查点恢复会话状态。"""
+    try:
+        return await _service.restore_checkpoint(session_id, version)
+    except CheckpointNotFoundError as e:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": str(e)}},
+        ) from e
+    except RuntimeError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": {"code": "SESSION_INVALID_STATE", "message": str(e)}},
+        ) from e
 
 
 @app.get("/internal/v2/sessions/{session_id}/events")

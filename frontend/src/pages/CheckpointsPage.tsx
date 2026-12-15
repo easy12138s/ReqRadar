@@ -1,7 +1,8 @@
+import { useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Spin, Empty } from 'antd';
-import { getCheckpoints } from '@/api/checkpoints';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Spin, Empty, Button, message } from 'antd';
+import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
 import { checkpointTypeConfig } from '@/constants/statusMappings';
 import type { CheckpointRecord } from '@/types';
 import { formatDateTime } from '@/utils/format';
@@ -28,10 +29,14 @@ interface CheckpointNodeProps {
   checkpoint: CheckpointRecord;
   isLatest: boolean;
   isLast: boolean;
+  restoring: boolean;
+  restoreDisabled: boolean;
+  onRestore: (version: number) => void;
 }
 
-function CheckpointNode({ checkpoint, isLatest, isLast }: CheckpointNodeProps) {
-  const typeCfg = checkpointTypeConfig[checkpoint.checkpoint_type];
+function CheckpointNode({ checkpoint, isLatest, isLast, restoring, restoreDisabled, onRestore }: CheckpointNodeProps) {
+  const typeCfg =
+    checkpointTypeConfig[checkpoint.checkpoint_type] ?? { color: '#6B7280', label: checkpoint.checkpoint_type || '未知' };
   const entries = Object.entries(checkpoint.state_summary ?? {});
 
   return (
@@ -85,6 +90,14 @@ function CheckpointNode({ checkpoint, isLatest, isLast }: CheckpointNodeProps) {
         <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginLeft: 'auto' }}>
           {formatDateTime(checkpoint.created_at)}
         </span>
+        <Button
+          size="small"
+          loading={restoring}
+          disabled={restoreDisabled}
+          onClick={() => onRestore(checkpoint.version)}
+        >
+          恢复到此版本
+        </Button>
       </div>
 
       {/* 状态摘要：JSON 展开为 key-value 列表 */}
@@ -135,11 +148,39 @@ function CheckpointNode({ checkpoint, isLatest, isLast }: CheckpointNodeProps) {
  */
 export default function CheckpointsPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
+  const queryClient = useQueryClient();
+  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
   const { data, isLoading } = useQuery({
     queryKey: ['checkpoints', sessionId],
     queryFn: () => getCheckpoints(sessionId!),
     enabled: !!sessionId,
   });
+
+  const handleRestore = async (version: number) => {
+    if (!sessionId || restoringVersion !== null) return;
+    setRestoringVersion(version);
+    try {
+      const res = await restoreCheckpoint(sessionId, version);
+      message.success(res.message || `已恢复到检查点 v${version}`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['checkpoints', sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ['session', sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] }),
+      ]);
+    } catch (err: unknown) {
+      const detail =
+        (err as { response?: { data?: { detail?: { error?: { message?: string } } | string } } })?.response?.data
+          ?.detail;
+      const msg =
+        typeof detail === 'string'
+          ? detail
+          : detail?.error?.message || (err instanceof Error ? err.message : '恢复失败，请稍后重试');
+      message.error(msg);
+    } finally {
+      setRestoringVersion(null);
+    }
+  };
 
   const checkpoints = data?.items ?? [];
   // 按 version 升序展示（旧 → 新），最新版本为最大 version
@@ -187,6 +228,9 @@ export default function CheckpointsPage() {
                 checkpoint={cp}
                 isLatest={cp.version === latestVersion}
                 isLast={idx === sorted.length - 1}
+                restoring={restoringVersion === cp.version}
+                restoreDisabled={restoringVersion !== null}
+                onRestore={handleRestore}
               />
             ))}
           </div>

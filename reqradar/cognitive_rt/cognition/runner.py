@@ -1039,10 +1039,17 @@ async def run_react_analysis(
                             evidence_count=len(agent.evidence_collector.evidences),
                             dimension_status=agent.dimension_tracker.status_summary(),
                         )
+                        hot_state = {}
+                        if hasattr(agent, "get_context_snapshot"):
+                            try:
+                                hot_state = {"agent_snapshot": agent.get_context_snapshot()}
+                            except Exception:
+                                hot_state = {}
                         record = mgr.create_checkpoint(
                             session_id=effective_session_id,
                             checkpoint_type=CheckpointType.STEP_COMPLETE,
                             state_summary=summary,
+                            hot_state=hot_state,
                         )
                         # create_checkpoint 内部已通过 mgr._storage.save() 持久化
                         # 此处不再重复调用 checkpoint_storage.save()
