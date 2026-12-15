@@ -77,6 +77,30 @@ QUICK_MODE_NOTE = """
 > *快速分析模式：聚焦风险最高的2-3个方面，在较少的步骤内产出核心结论。*
 """
 
+STEP_OUTPUT_FORMAT_NOTE = """
+## 输出格式（必须遵守）
+当你不再调用工具、直接给出本轮评估时，必须只输出一个 JSON 对象，不要输出任何额外文字或 Markdown 围栏。
+JSON 字段：
+{
+  "reasoning": "本轮推理摘要，100字以内",
+  "dimension_status": {
+    "understanding": "insufficient | in_progress | sufficient",
+    "impact": "insufficient | in_progress | sufficient",
+    "risk": "insufficient | in_progress | sufficient",
+    "change": "insufficient | in_progress | sufficient",
+    "decision": "insufficient | in_progress | sufficient",
+    "evidence": "insufficient | in_progress | sufficient",
+    "verification": "insufficient | in_progress | sufficient"
+  },
+  "key_findings": [{"dimension": "维度名", "finding": "具体发现，引用证据", "confidence": "low | medium | high"}],
+  "next_actions": [{"priority": 1, "action": "建议的下一步", "reason": "原因", "suggested_tools": ["工具名"]}],
+  "final_step": false
+}
+要求：
+- 达到充分性标准的维度必须标为 sufficient，并在 final_step 为 true 时结束分析
+- 即使不调用工具，也必须按上述 JSON 格式输出，不要只回复自然语言
+"""
+
 
 def _phase_bar(percent: int) -> str:
     filled = max(percent // 10, 0)

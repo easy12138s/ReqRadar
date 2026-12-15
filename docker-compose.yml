@@ -133,8 +133,8 @@ services:
       OUTPUT_SERVICE_URL: http://output-service:8004
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       LLM_API_KEY: ${LLM_API_KEY}
-      LLM_MODEL: MiniMax-M2.5
-      LLM_BASE_URL: https://api.minimax.chat/v1
+      LLM_MODEL: ${LLM_MODEL:-DeepSeek-Flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.chat/v1}
       LOG_LEVEL: INFO
     expose:
       - "8002"
@@ -181,8 +181,8 @@ services:
       COGNITIVE_RT_URL: http://cognitive-rt:8002
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       LLM_API_KEY: ${LLM_API_KEY}
-      LLM_MODEL: MiniMax-M2.5
-      LLM_BASE_URL: https://api.minimax.chat/v1
+      LLM_MODEL: ${LLM_MODEL:-DeepSeek-Flash}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.chat/v1}
       LOG_LEVEL: INFO
     expose:
       - "8004"

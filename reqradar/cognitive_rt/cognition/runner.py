@@ -28,6 +28,7 @@ from reqradar.cognitive_rt.cognition.llm_utils import (
     _parse_json_response,
 )
 from reqradar.cognitive_rt.cognition.prompts.analysis_phase import (
+    STEP_OUTPUT_FORMAT_NOTE,
     build_dynamic_system_prompt,
     build_step_user_prompt,
     build_termination_prompt,
@@ -252,9 +253,16 @@ def _safe_truncate_history(
 
 
 def update_agent_from_step_result(agent: AnalysisAgent, step_data: dict) -> None:
-    for dim, new_status in step_data.get("dimension_status", {}).items():
-        if new_status == "sufficient":
-            agent.dimension_tracker.mark_sufficient(dim)
+    dimension_status = step_data.get("dimension_status")
+    if isinstance(dimension_status, dict):
+        for dim, new_status in dimension_status.items():
+            status = str(new_status).strip().lower()
+            if status == "sufficient":
+                agent.dimension_tracker.mark_sufficient(dim)
+            elif status == "in_progress":
+                agent.dimension_tracker.mark_in_progress(dim)
+            elif status == "insufficient":
+                agent.dimension_tracker.mark_insufficient(dim)
 
     for finding in step_data.get("key_findings", []):
         agent.record_evidence(
@@ -330,7 +338,11 @@ async def generate_report(
     ]
 
     try:
-        result = await _call_llm_structured(llm_client, messages, REPORT_DATA_SCHEMA)
+        # 推理模型的 reasoning tokens 也计入 completion 预算，报告 JSON 较大，
+        # 4096 会被截断导致 JSON 解析失败；这里给足预算（已确认 DeepSeek-Flash 接受 16384）。
+        result = await _call_llm_structured(
+            llm_client, messages, REPORT_DATA_SCHEMA, max_tokens=16384
+        )
         if result:
             result.setdefault("requirement_title", agent.requirement_text[:100])
             result.setdefault("warnings", [])
@@ -822,6 +834,9 @@ async def run_react_analysis(
                 pending_actions=agent._pending_actions,
                 pipeline_context=pipeline_context,
             )
+            if tool_schemas:
+                # 工具调用路径不会走 complete_structured 的 schema 注入，需显式约定 JSON 输出格式
+                system_prompt += "\n" + STEP_OUTPUT_FORMAT_NOTE
 
             user_prompt = build_step_user_prompt(
                 requirement_text=agent.requirement_text,
@@ -924,6 +939,10 @@ async def run_react_analysis(
             if response.get("content"):
                 try:
                     parsed = _parse_json_response(response["content"])
+                    if not isinstance(parsed, dict):
+                        raise ValueError(
+                            "step 评估不是 JSON 对象: %s" % type(parsed).__name__
+                        )
                     update_agent_from_step_result(agent, parsed)
                     _publish_new_evidence(
                         event_publisher,
@@ -938,7 +957,12 @@ async def run_react_analysis(
                         agent._consecutive_empty_steps += 1
                     else:
                         agent._consecutive_empty_steps = 0
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError) as e:
+                    logger.warning(
+                        "Step 评估 JSON 解析失败: %s | content_preview=%s",
+                        e,
+                        response["content"][:200],
+                    )
                     agent._consecutive_empty_steps += 1
                     conversation_history.append(
                         {

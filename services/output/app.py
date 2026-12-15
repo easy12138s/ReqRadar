@@ -408,7 +408,8 @@ class ReportGenerator:
             },
             {"role": "user", "content": prompt},
         ]
-        result = await self._llm_client.complete(messages, temperature=0.3, max_tokens=4096)
+        max_tokens = int(os.environ.get("LLM_REPORT_MAX_TOKENS", "8192"))
+        result = await self._llm_client.complete(messages, temperature=0.3, max_tokens=max_tokens)
         if not result:
             raise ValueError("LLM 返回空内容")
         return result

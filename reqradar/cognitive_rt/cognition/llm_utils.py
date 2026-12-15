@@ -17,22 +17,35 @@ def _strip_thinking_tags(text: str) -> str:
 
 
 def _parse_json_response(response: str):
-    """从 LLM 响应中提取 JSON，兼容 markdown 代码块包裹和 JSON 数组"""
-    text = response.strip()
-    if text.startswith("```"):
-        lines = text.split("\n")
-        lines = [ln for ln in lines if not ln.strip().startswith("```")]
-        text = "\n".join(lines)
-    start_brace = text.find("{")
-    end_brace = text.rfind("}")
-    if start_brace != -1 and end_brace != -1 and end_brace > start_brace:
-        text = text[start_brace : end_brace + 1]
+    """从 LLM 响应中提取 JSON，兼容 markdown 代码块包裹、JSON 数组和前后说明文字。"""
+    text = _strip_thinking_tags(response)
+    if not text:
+        raise ValueError("empty response")
+
+    # 剥离 markdown 代码块围栏（```json ... ``` 或 ``` ... ```）
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+
+    # 先尝试整段解析
+    try:
         return json.loads(text)
-    start_bracket = text.find("[")
-    end_bracket = text.rfind("]")
-    if start_bracket != -1 and end_bracket != -1 and end_bracket > start_bracket:
-        text = text[start_bracket : end_bracket + 1]
-        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+
+    # 再尝试从每个 { / [ 起始位置做 raw_decode，兼容“JSON + 说明文字”的混合输出
+    decoder = json.JSONDecoder()
+    for opener in ("{", "["):
+        for idx, ch in enumerate(text):
+            if ch != opener:
+                continue
+            try:
+                obj, _ = decoder.raw_decode(text[idx:])
+                return obj
+            except (json.JSONDecodeError, ValueError):
+                continue
+
+    # 都失败时抛出原始的解析异常，交由调用方记录
     return json.loads(text)
 
 

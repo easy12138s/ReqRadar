@@ -129,7 +129,14 @@ class LiteLLMClient:
         choices = data.get("choices", [])
         if not choices:
             return None
-        return choices[0].get("message", {}).get("content")
+        choice = choices[0]
+        if choice.get("finish_reason") == "length":
+            logger.warning(
+                "LLM 输出达到 max_tokens=%s 上限被截断 (model=%s)，结果可能不完整",
+                payload.get("max_tokens"),
+                self._model,
+            )
+        return choice.get("message", {}).get("content")
 
     async def complete_structured(
         self,
