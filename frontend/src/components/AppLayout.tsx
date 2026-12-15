@@ -1,5 +1,6 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import {
   LayoutDashboard,
   Activity,
@@ -13,6 +14,9 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { listSessions } from '@/api/sessions';
+import { listProjects } from '@/api/projects';
+import { truncateId } from '@/utils/format';
 
 /** 侧边栏导航项定义 */
 interface NavItemDef {
@@ -59,6 +63,7 @@ function useBreadcrumb(): string {
       knowledge: '知识库',
       projects: '项目管理',
       settings: '系统设置',
+      search: '全局搜索',
     };
     const root = rootMap[segments[0]] ?? segments[0];
     if (segments.length === 1) return root;
@@ -295,9 +300,66 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   );
 }
 
-/** 搜索框 */
+const searchItemStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '8px',
+  padding: '8px 12px',
+  cursor: 'pointer',
+  fontSize: 'var(--text-xs)',
+  color: '#333333',
+};
+
+/** 搜索框：输入实时下拉建议，回车跳转全局搜索结果页 */
 function SearchBox() {
+  const navigate = useNavigate();
   const [focused, setFocused] = useState(false);
+  const [query, setQuery] = useState('');
+  const [debounced, setDebounced] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(query.trim()), 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const kw = debounced.toLowerCase();
+  const { data: sessionsData, isFetching: sessionsFetching } = useQuery({
+    queryKey: ['global-search', 'sessions'],
+    queryFn: () => listSessions({ limit: 200 }),
+    enabled: kw.length > 0,
+    staleTime: 10_000,
+  });
+  const { data: projectsData } = useQuery({
+    queryKey: ['global-search', 'projects'],
+    queryFn: () => listProjects({ limit: 200 }),
+    enabled: kw.length > 0,
+    staleTime: 10_000,
+  });
+
+  const sessionHits = useMemo(() => {
+    if (!kw) return [];
+    return (sessionsData?.sessions ?? [])
+      .filter((s) => `${s.session_id} ${s.requirement_text ?? ''}`.toLowerCase().includes(kw))
+      .slice(0, 5);
+  }, [sessionsData, kw]);
+  const projectHits = useMemo(() => {
+    if (!kw) return [];
+    return (projectsData?.items ?? [])
+      .filter((p) => `${p.id} ${p.name} ${p.description ?? ''}`.toLowerCase().includes(kw))
+      .slice(0, 5);
+  }, [projectsData, kw]);
+
+  const showDropdown = focused && query.trim().length > 0;
+  const hasHits = sessionHits.length > 0 || projectHits.length > 0;
+
+  const submit = (value?: string) => {
+    const q = (value ?? query).trim();
+    if (!q) return;
+    setFocused(false);
+    navigate(`/search?q=${encodeURIComponent(q)}`);
+  };
+
   return (
     <div style={{ position: 'relative', width: '320px', flexShrink: 0 }}>
       <Search
@@ -313,9 +375,15 @@ function SearchBox() {
       />
       <input
         type="text"
-        placeholder="搜索会话、需求、知识..."
+        placeholder="搜索会话、需求、项目..."
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
         onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
+        onBlur={() => setTimeout(() => setFocused(false), 120)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') submit();
+          if (e.key === 'Escape') setFocused(false);
+        }}
         style={{
           width: '100%',
           height: '36px',
@@ -332,6 +400,69 @@ function SearchBox() {
           transition: 'border-color var(--transition-fast)',
         }}
       />
+      {showDropdown && (
+        <div
+          style={{
+            position: 'absolute',
+            top: '40px',
+            left: 0,
+            right: 0,
+            background: '#FFFFFF',
+            border: '1px solid #E2E2E2',
+            borderRadius: 'var(--radius-md)',
+            boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
+            zIndex: 1000,
+            maxHeight: '360px',
+            overflowY: 'auto',
+            padding: '4px 0',
+          }}
+        >
+          {sessionsFetching && !hasHits ? (
+            <div style={{ ...searchItemStyle, color: '#888888' }}>搜索中...</div>
+          ) : !hasHits ? (
+            <div style={{ ...searchItemStyle, color: '#888888' }}>无匹配结果，回车查看全局搜索</div>
+          ) : (
+            <>
+              {sessionHits.length > 0 && (
+                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>会话</div>
+              )}
+              {sessionHits.map((s) => (
+                <div
+                  key={s.session_id}
+                  style={searchItemStyle}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setFocused(false);
+                    navigate(`/sessions/${s.session_id}`);
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {s.requirement_text ? s.requirement_text.slice(0, 40) : '未命名会话'}
+                  </span>
+                  <span style={{ color: '#999999', flexShrink: 0 }}>{truncateId(s.session_id, 8)}</span>
+                </div>
+              ))}
+              {projectHits.length > 0 && (
+                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>项目</div>
+              )}
+              {projectHits.map((p) => (
+                <div
+                  key={p.id}
+                  style={searchItemStyle}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setFocused(false);
+                    navigate(`/projects/${p.id}/profile`);
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                  <span style={{ color: '#999999', flexShrink: 0 }}>项目</span>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

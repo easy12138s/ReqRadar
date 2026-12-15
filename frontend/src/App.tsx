@@ -24,6 +24,7 @@ const ReleaseControlPage = lazy(() => import('@/pages/ReleaseControlPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
 const McpPage = lazy(() => import('@/pages/McpPage'));
 const SessionListPage = lazy(() => import('@/pages/SessionListPage'));
+const SearchResultsPage = lazy(() => import('@/pages/SearchResultsPage'));
 
 const PageSpinner = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
@@ -47,6 +48,7 @@ export default function App() {
                     <Route path="/" element={<Navigate to="/dashboard" replace />} />
                     <Route path="/dashboard" element={<DashboardPage />} />
                     <Route path="/sessions" element={<SessionListPage />} />
+                    <Route path="/search" element={<SearchResultsPage />} />
                     <Route path="/analysis/new" element={<AnalysisCreatePage />} />
                     <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
                     <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
