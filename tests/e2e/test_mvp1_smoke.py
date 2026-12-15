@@ -39,9 +39,7 @@ COGNITIVE_RT_URL = os.environ.get("COGNITIVE_RT_URL", "http://cognitive-rt:8002"
 OUTPUT_SERVICE_URL = os.environ.get("OUTPUT_SERVICE_URL", "http://output-service:8004")
 INGESTION_SERVICE_URL = os.environ.get("INGESTION_SERVICE_URL", "http://ingestion-service:8007")
 MOCK_LLM_URL = os.environ.get("MOCK_LLM_URL", "http://mock-llm:8000")
-INTERNAL_API_KEY = os.environ.get(
-    "INTERNAL_API_KEY", "dev-internal-key-change-in-production"
-)
+INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key-change-in-production")
 TEST_USER_ID = "00000000-0000-0000-0000-000000000001"
 
 MAX_STATE_WAIT = 300
@@ -192,9 +190,7 @@ def test_mvp1_full_flow(jwt_token: str, auth_headers: dict[str, str]):
         deadline = time.monotonic() + MAX_STATE_WAIT
         session_data = started
         while time.monotonic() < deadline:
-            resp = client.get(
-                f"{BFF_URL}/api/v2/sessions/{session_id}", headers=auth_headers
-            )
+            resp = client.get(f"{BFF_URL}/api/v2/sessions/{session_id}", headers=auth_headers)
             assert resp.status_code == 200, resp.text
             session_data = resp.json()
             if session_data["status"] in ("COMPLETED", "FAILED", "ABORTED", "CANCELLED"):
@@ -212,24 +208,17 @@ def test_mvp1_full_flow(jwt_token: str, auth_headers: dict[str, str]):
         )
 
         # ── Step 7: 工具事件 / 证据 / 七维 ──
-        resp = client.get(
-            f"{BFF_URL}/api/v2/sessions/{session_id}/events", headers=auth_headers
-        )
+        resp = client.get(f"{BFF_URL}/api/v2/sessions/{session_id}/events", headers=auth_headers)
         assert resp.status_code == 200, resp.text
         events = resp.json()["events"]
-        tool_returned = [
-            event for event in events if event["event_type"] == "TOOL_RETURNED"
-        ]
+        tool_returned = [event for event in events if event["event_type"] == "TOOL_RETURNED"]
         assert tool_returned, "缺少 TOOL_RETURNED 事件"
         assert any(
-            event["payload"]["success"]
-            and AUTH_FILE_SENTINEL in event["payload"]["result_preview"]
+            event["payload"]["success"] and AUTH_FILE_SENTINEL in event["payload"]["result_preview"]
             for event in tool_returned
         ), "工具成功事件未包含 auth.py sentinel"
 
-        resp = client.get(
-            f"{BFF_URL}/api/v2/sessions/{session_id}/evidence", headers=auth_headers
-        )
+        resp = client.get(f"{BFF_URL}/api/v2/sessions/{session_id}/evidence", headers=auth_headers)
         assert resp.status_code == 200, resp.text
         evidence_items = resp.json()["items"]
         assert evidence_items, "证据为空"
@@ -256,9 +245,7 @@ def test_mvp1_full_flow(jwt_token: str, auth_headers: dict[str, str]):
         deadline = time.monotonic() + MAX_REPORT_WAIT
         report_status = "pending"
         while time.monotonic() < deadline:
-            resp = client.get(
-                f"{BFF_URL}/api/v2/reports/{task_id}/status", headers=auth_headers
-            )
+            resp = client.get(f"{BFF_URL}/api/v2/reports/{task_id}/status", headers=auth_headers)
             assert resp.status_code == 200, resp.text
             report_status = resp.json()["status"]
             if report_status in ("completed", "failed"):
@@ -266,9 +253,7 @@ def test_mvp1_full_flow(jwt_token: str, auth_headers: dict[str, str]):
             time.sleep(POLL_INTERVAL)
 
         assert report_status == "completed", resp.text
-        resp = client.get(
-            f"{BFF_URL}/api/v2/reports/{task_id}/content", headers=auth_headers
-        )
+        resp = client.get(f"{BFF_URL}/api/v2/reports/{task_id}/content", headers=auth_headers)
         assert resp.status_code == 200, resp.text
         report_content = resp.json()["content"]
         assert "邮箱登录需求分析" in report_content

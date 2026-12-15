@@ -334,9 +334,7 @@ class ReportGenerator:
             logger.warning("会话数据获取失败，降级到模板: %s", e)
             return self._generate_from_template(session_id, template_id, output_format)
 
-        report_data = (
-            session_data.get("report_data") if isinstance(session_data, dict) else None
-        )
+        report_data = session_data.get("report_data") if isinstance(session_data, dict) else None
         if isinstance(report_data, dict) and report_data:
             # 分析阶段已保存结构化报告：直接渲染，禁止再次请求 LLM
             from reqradar.output_svc.report import (

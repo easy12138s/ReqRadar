@@ -779,6 +779,8 @@ class TestSharedMockScenario:
             EMBEDDING_DIMENSIONS,
             EXPECTED_REPORT_DATA,
             ScriptedLLMClient,
+        )
+        from tests.mock_llm import (
             app as mock_app,
         )
 
@@ -787,8 +789,7 @@ class TestSharedMockScenario:
         assert EXPECTED_REPORT_DATA["requirement_title"] == "邮箱登录需求分析"
 
         step_prompt = (
-            f"## 需求\n{DEFAULT_REQUIREMENT_TEXT}\n\n## 当前进度\n步骤 1/10\n"
-            "累计证据：0 条"
+            f"## 需求\n{DEFAULT_REQUIREMENT_TEXT}\n\n## 当前进度\n步骤 1/10\n累计证据：0 条"
         )
         tools = [
             {
@@ -835,21 +836,16 @@ class TestSharedMockScenario:
             data = embeddings.json()["data"]
             assert len(data) == 2
             assert len(data[0]["embedding"]) == EMBEDDING_DIMENSIONS
-            repeat = await http.post(
-                "/v1/embeddings", json={"input": ["alpha"], "model": "mock"}
-            )
+            repeat = await http.post("/v1/embeddings", json={"input": ["alpha"], "model": "mock"})
             assert repeat.json()["data"][0]["embedding"] == data[0]["embedding"]
 
             calls = await http.get("/__mock__/calls")
             assert calls.json()["total"] >= 1
-            assert any(
-                call["kind"] == "embeddings" for call in calls.json()["calls"]
-            )
+            assert any(call["kind"] == "embeddings" for call in calls.json()["calls"])
 
             reset = await http.post("/__mock__/reset")
             assert reset.json()["total"] == 0
             assert (await http.get("/__mock__/calls")).json()["calls"] == []
-
 
 
 # ===========================================================================
@@ -864,7 +860,7 @@ class TestRunnerFactory:
         from tests.mock_llm import AUTH_FILE_SENTINEL, DEFAULT_REQUIREMENT_TEXT
 
         (tmp_path / "auth.py").write_text(
-            f"def login():\n    return \"{AUTH_FILE_SENTINEL}\"\n",
+            f'def login():\n    return "{AUTH_FILE_SENTINEL}"\n',
             encoding="utf-8",
         )
 
@@ -938,9 +934,7 @@ class TestReactRunner:
         assert report_data == EXPECTED_REPORT_DATA
 
         events = publisher.get_events("runner-session-001")
-        tool_returned = [
-            event for event in events if event.event_type == EventType.TOOL_RETURNED
-        ]
+        tool_returned = [event for event in events if event.event_type == EventType.TOOL_RETURNED]
         assert tool_returned, "缺少 TOOL_RETURNED 事件"
         successful = [event for event in tool_returned if event.payload["success"]]
         assert len(successful) == 1
@@ -1010,9 +1004,7 @@ class TestReactRunner:
         )
 
         events = publisher.get_events("runner-failure-001")
-        tool_returned = [
-            event for event in events if event.event_type == EventType.TOOL_RETURNED
-        ]
+        tool_returned = [event for event in events if event.event_type == EventType.TOOL_RETURNED]
         assert tool_returned
         assert all(event.payload["success"] is False for event in tool_returned)
         assert all("File not found" in event.payload["error"] for event in tool_returned)
@@ -1077,9 +1069,7 @@ def _make_completed_agent():
 
 
 class TestSessionPersistence:
-    async def test_finalize_is_idempotent_across_sessions(
-        self, runtime_pg, seed_project
-    ) -> None:
+    async def test_finalize_is_idempotent_across_sessions(self, runtime_pg, seed_project) -> None:
         from uuid import NAMESPACE_URL, UUID, uuid5
 
         from sqlalchemy import select
@@ -1100,40 +1090,42 @@ class TestSessionPersistence:
                 requirement_text=DEFAULT_REQUIREMENT_TEXT,
             )
             agent = _make_completed_agent()
-            await service._finalize_completed_session(
-                info.session_id, agent, EXPECTED_REPORT_DATA
-            )
-            await service._finalize_completed_session(
-                info.session_id, agent, EXPECTED_REPORT_DATA
-            )
+            await service._finalize_completed_session(info.session_id, agent, EXPECTED_REPORT_DATA)
+            await service._finalize_completed_session(info.session_id, agent, EXPECTED_REPORT_DATA)
             sessions.append(info.session_id)
 
         async with factory() as db:
             total_evidence = 0
             for session_id in sessions:
                 evidence_rows = (
-                    await db.execute(
-                        select(EvidenceRecord).where(
-                            EvidenceRecord.session_id == UUID(session_id)
+                    (
+                        await db.execute(
+                            select(EvidenceRecord).where(
+                                EvidenceRecord.session_id == UUID(session_id)
+                            )
                         )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 assert len(evidence_rows) == 1
                 total_evidence += len(evidence_rows)
-                assert evidence_rows[0].id == uuid5(
-                    NAMESPACE_URL, f"{session_id}:ev-001"
-                ).hex
+                assert evidence_rows[0].id == uuid5(NAMESPACE_URL, f"{session_id}:ev-001").hex
                 assert evidence_rows[0].detail["original_evidence_id"] == "ev-001"
                 assert evidence_rows[0].detail["full_content"]
                 assert len(evidence_rows[0].content) <= 200
 
                 dimension_rows = (
-                    await db.execute(
-                        select(DimensionResult).where(
-                            DimensionResult.session_id == UUID(session_id)
+                    (
+                        await db.execute(
+                            select(DimensionResult).where(
+                                DimensionResult.session_id == UUID(session_id)
+                            )
                         )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 assert len(dimension_rows) == 7
                 assert {row.dimension_id for row in dimension_rows} == {
                     "understanding",
@@ -1198,16 +1190,13 @@ class TestSessionPersistence:
         sessions_b = await service.list_sessions(project_id=project_b)
         assert [session.session_id for session in sessions_b] == [completed[project_b]]
 
-        completed_sessions = await service.list_sessions(
-            status=SessionStatus.COMPLETED, limit=1
-        )
+        completed_sessions = await service.list_sessions(status=SessionStatus.COMPLETED, limit=1)
         assert len(completed_sessions) == 1
         assert completed_sessions[0].status == SessionStatus.COMPLETED
 
     async def test_pg_rehydrate_restores_config_state_and_counters(
         self, runtime_pg, seed_project
     ) -> None:
-        from uuid import UUID
 
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
 
@@ -1307,14 +1296,10 @@ class TestSessionPersistence:
                 )
             ).scalar_one()
             assert row.status == SessionStatus.FAILED.value
-            failed_transitions = [
-                entry for entry in row.status_history if entry["to"] == "FAILED"
-            ]
+            failed_transitions = [entry for entry in row.status_history if entry["to"] == "FAILED"]
             assert len(failed_transitions) == 1
 
-    async def test_checkpoint_pg_preserves_type_and_drains(
-        self, runtime_pg, seed_project
-    ) -> None:
+    async def test_checkpoint_pg_preserves_type_and_drains(self, runtime_pg, seed_project) -> None:
         from uuid import UUID
 
         from sqlalchemy import select

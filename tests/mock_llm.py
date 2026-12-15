@@ -199,9 +199,7 @@ def _assistant_message(
     return message
 
 
-def _openai_tool_call(
-    call_id: str, name: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
+def _openai_tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """构造标准 OpenAI tool_call。"""
     return {
         "id": call_id,
@@ -264,9 +262,7 @@ class ScriptedLLMClient:
         self._api_key = "test"
         self.calls: list[dict[str, Any]] = []
 
-    async def complete(
-        self, messages: list[dict[str, str]], **kwargs: Any
-    ) -> str | None:
+    async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> str | None:
         """纯文本补全：报告阶段返回固定报告 JSON。"""
         self.calls.append({"kind": "complete", "messages": messages})
         return json.dumps(EXPECTED_REPORT_DATA, ensure_ascii=False)
@@ -296,9 +292,7 @@ class ScriptedLLMClient:
             {
                 "kind": "complete_with_tools",
                 "step": _detect_step(messages),
-                "tools": [
-                    tool.get("function", {}).get("name", "") for tool in tools
-                ],
+                "tools": [tool.get("function", {}).get("name", "") for tool in tools],
                 "finish_reason": finish_reason,
             }
         )
@@ -413,4 +407,4 @@ app = create_mock_openai_app()
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)  # noqa: S104
+    uvicorn.run(app, host="0.0.0.0", port=8000)

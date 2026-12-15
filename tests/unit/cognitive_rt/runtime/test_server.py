@@ -97,9 +97,7 @@ class TestStartSession:
 
 class TestSessionConfiguration:
     @pytest.mark.anyio
-    async def test_start_uses_saved_requirement_and_depth(
-        self, client, app, monkeypatch
-    ):
+    async def test_start_uses_saved_requirement_and_depth(self, client, app, monkeypatch):
         from reqradar.cognitive_rt.runtime import server as server_module
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
 
@@ -127,18 +125,14 @@ class TestSessionConfiguration:
         )
         session_id = create_resp.json()["session_id"]
 
-        start_resp = await client.post(
-            f"/internal/v2/sessions/{session_id}/start", json={}
-        )
+        start_resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
         assert start_resp.status_code == 200
         assert captured["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
         assert captured["config"]["depth"] == "quick"
         assert captured["llm_client"] is app.state.llm_client
 
     @pytest.mark.anyio
-    async def test_session_response_contains_requirement_config_and_report_fields(
-        self, client
-    ):
+    async def test_session_response_contains_requirement_config_and_report_fields(self, client):
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
 
         create_resp = await client.post(
@@ -159,7 +153,6 @@ class TestSessionConfiguration:
         assert data["report_data"] is None
         assert data["total_reasoning_steps"] == 0
         assert data["total_tool_calls"] == 0
-
 
 
 class TestCancelSession:
@@ -297,9 +290,7 @@ class TestOpenAINormalization:
                 },
             )
 
-        client = LiteLLMClient(
-            api_key="test", base_url="http://mock/v1", max_retries=1
-        )
+        client = LiteLLMClient(api_key="test", base_url="http://mock/v1", max_retries=1)
         client._client = httpx.AsyncClient(
             transport=httpx.MockTransport(handler),
             base_url="http://mock/v1",
@@ -377,9 +368,7 @@ class TestCompletedSessionReads:
             assert session_data["total_tool_calls"] == 1
             assert session_data["last_checkpoint_version"] == 1
 
-            evidence_resp = await client.get(
-                f"/internal/v2/sessions/{session_id}/evidence"
-            )
+            evidence_resp = await client.get(f"/internal/v2/sessions/{session_id}/evidence")
             assert evidence_resp.status_code == 200
             evidence_items = evidence_resp.json()["items"]
             assert len(evidence_items) == 1
@@ -387,9 +376,7 @@ class TestCompletedSessionReads:
             assert evidence_items[0]["evidence_type"] == "code_evidence"
             assert "auth.py" in evidence_items[0]["content"]
 
-            dimensions_resp = await client.get(
-                f"/internal/v2/sessions/{session_id}/dimensions"
-            )
+            dimensions_resp = await client.get(f"/internal/v2/sessions/{session_id}/dimensions")
             assert dimensions_resp.status_code == 200
             dimensions = dimensions_resp.json()["dimensions"]
             assert len(dimensions) == 7
