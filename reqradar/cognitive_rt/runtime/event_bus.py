@@ -73,12 +73,18 @@ class InMemoryEventBus:
             session_id = getattr(event_record, "session_id", "unknown")
             # 去掉 events: 前缀，使 xadd key 为 reqradar:events:{session_id}，与 BFF 订阅端一致
             channel = f"{session_id}"
+            event_type = getattr(event_record, "event_type", "")
+            event_level = getattr(event_record, "event_level", "")
             message = BusMessage(
                 channel=channel,
                 data={
                     "event_id": getattr(event_record, "event_id", ""),
-                    "event_type": str(getattr(event_record, "event_type", "")),
-                    "level": str(getattr(event_record, "event_level", "")),
+                    "event_type": (
+                        event_type.value if hasattr(event_type, "value") else str(event_type)
+                    ),
+                    "level": (
+                        event_level.value if hasattr(event_level, "value") else str(event_level)
+                    ),
                     "session_id": str(session_id),
                     "producer": getattr(event_record, "producer", ""),
                     "sequence": getattr(event_record, "sequence", 0),

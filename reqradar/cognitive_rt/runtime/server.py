@@ -47,15 +47,16 @@ class CreateSessionRequest(BaseModel):
 
     project_id: str = Field(description="项目 ID")
     user_id: str = Field(default="system", description="用户 ID")
+    requirement_text: str = Field(default="", description="需求文本")
     config: dict | None = Field(default=None, description="会话配置")
 
 
 class StartSessionRequest(BaseModel):
     """启动 Session 请求。"""
 
-    requirement_text: str = Field(default="", description="需求文本")
+    requirement_text: str | None = Field(default=None, description="需求文本覆盖值")
     resume_from: int | None = Field(default=None, description="从指定步骤恢复")
-    config: dict = Field(default_factory=dict, description="运行配置")
+    config: dict | None = Field(default=None, description="运行配置覆盖值")
 
 
 class CheckpointRequest(BaseModel):
@@ -77,6 +78,13 @@ class SessionResponse(BaseModel):
     created_at: str | None = Field(default=None, description="创建时间")
     started_at: str | None = Field(default=None, description="启动时间")
     finished_at: str | None = Field(default=None, description="完成时间")
+    requirement_text: str = Field(default="", description="需求文本")
+    config: dict = Field(default_factory=dict, description="会话配置")
+    error_message: str | None = Field(default=None, description="错误信息")
+    report_data: dict | None = Field(default=None, description="最终结构化报告")
+    total_reasoning_steps: int = Field(default=0, description="推理步数")
+    total_tool_calls: int = Field(default=0, description="工具调用次数")
+    last_checkpoint_version: int = Field(default=0, description="最后 Checkpoint 版本")
 
 
 class EventResponse(BaseModel):
@@ -202,7 +210,12 @@ async def create_session(body: CreateSessionRequest):
     from reqradar.cognitive_rt.cognition.llm_client import LLMError
 
     try:
-        info = await _service.create(project_id=body.project_id, user_id=body.user_id, config=body.config)
+        info = await _service.create(
+            project_id=body.project_id,
+            user_id=body.user_id,
+            config=body.config,
+            requirement_text=body.requirement_text,
+        )
     except LLMError as e:
         raise HTTPException(
             status_code=400,
@@ -212,17 +225,21 @@ async def create_session(body: CreateSessionRequest):
 
 
 @app.get("/internal/v2/sessions")
-async def list_sessions(status: str | None = None, limit: int = 50):
-    """列出所有 Session，可选按状态过滤。"""
+async def list_sessions(
+    project_id: str | None = None, status: str | None = None, limit: int = 50
+):
+    """列出 Session，可选按项目、状态过滤；历史记录来自 PG。"""
     from reqradar.kernel.enums import SessionStatus
 
     status_filter = SessionStatus(status) if status else None
-    sessions = _service.list_sessions(status=status_filter)
-    return {"sessions": [_info_to_dict(s) for s in sessions[:limit]]}
+    sessions = await _service.list_sessions(
+        project_id=project_id, status=status_filter, limit=limit
+    )
+    return {"sessions": [_info_to_dict(s) for s in sessions]}
 
 
 @app.post("/internal/v2/sessions/{session_id}/start")
-async def start_session(session_id: str, body: StartSessionRequest):
+async def start_session(session_id: str, body: StartSessionRequest, request: Request):
     """启动 Session — 创建 Runner 组件并触发真实推理。"""
     try:
         info = await _service.get(session_id)
@@ -234,16 +251,25 @@ async def start_session(session_id: str, body: StartSessionRequest):
     project_id = info.project_id if hasattr(info, "project_id") else "default"
     user_id = info.user_id if hasattr(info, "user_id") else "system"
 
+    saved_config = dict(getattr(info, "config", None) or {})
+    override_config = body.config or {}
+    merged_config = {**saved_config, **override_config}
+    if body.requirement_text is not None:
+        requirement_text = body.requirement_text
+    else:
+        requirement_text = getattr(info, "requirement_text", "") or ""
+
     # 查询项目源码路径，注入到 ReAct 工具（ReadFileTool / SearchCodeTool）
     repo_path = await _service.get_project_repo_path(str(project_id))
 
     agent, llm_client, tool_registry = create_runner_components(
         session_id=session_id,
-        requirement_text=body.requirement_text,
+        requirement_text=requirement_text,
         project_id=str(project_id),
         user_id=str(user_id),
-        config=body.config,
+        config=merged_config,
         repo_path=repo_path,
+        llm_client=getattr(request.app.state, "llm_client", None),
     )
 
     try:
@@ -252,7 +278,8 @@ async def start_session(session_id: str, body: StartSessionRequest):
             agent=agent,
             llm_client=llm_client,
             tool_registry=tool_registry,
-            requirement_text=body.requirement_text,
+            config=merged_config,
+            requirement_text=requirement_text,
             resume_from=body.resume_from,
         )
     except KeyError as e:
@@ -397,6 +424,11 @@ def _info_to_dict(info: SessionInfo) -> dict:
         "created_at": info.created_at.isoformat(),
         "started_at": info.started_at.isoformat() if info.started_at else None,
         "finished_at": info.finished_at.isoformat() if info.finished_at else None,
+        "requirement_text": info.requirement_text,
+        "config": info.config,
+        "error_message": info.error_message,
+        "report_data": info.report_data,
         "total_reasoning_steps": info.total_reasoning_steps,
+        "total_tool_calls": info.total_tool_calls,
         "last_checkpoint_version": info.last_checkpoint_version,
     }

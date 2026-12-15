@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import json
+from unittest.mock import MagicMock
+
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 
 @pytest.fixture
-def app():
-    from reqradar.cognitive_rt.runtime.server import app
+def app(monkeypatch):
+    from reqradar.cognitive_rt.runtime import server as server_module
+    from reqradar.cognitive_rt.runtime.session_api import SessionService
+    from tests.mock_llm import ScriptedLLMClient
 
-    return app
+    async def _no_background_analysis(self, **kwargs):
+        return None
+
+    monkeypatch.setattr(SessionService, "_run_analysis", _no_background_analysis)
+    server_module._service._sessions.clear()
+    server_module.app.state.llm_client = ScriptedLLMClient()
+    return server_module.app
 
 
 @pytest.fixture
@@ -81,6 +93,66 @@ class TestStartSession:
         resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
         assert resp.status_code == 200
         assert resp.json()["status"] == "RUNNING"
+
+
+class TestSessionConfiguration:
+    @pytest.mark.anyio
+    async def test_start_uses_saved_requirement_and_depth(self, client, app, monkeypatch):
+        from reqradar.cognitive_rt.runtime import server as server_module
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        captured: dict = {}
+
+        def fake_factory(**kwargs):
+            captured.update(kwargs)
+            return MagicMock(), app.state.llm_client, MagicMock()
+
+        async def fake_start(*args, **kwargs):
+            session_id = kwargs.get("session_id") or args[0]
+            return await server_module._service.get(session_id)
+
+        monkeypatch.setattr(server_module, "create_runner_components", fake_factory)
+        monkeypatch.setattr(server_module._service, "start", fake_start)
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                "config": {"depth": "quick"},
+            },
+        )
+        session_id = create_resp.json()["session_id"]
+
+        start_resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
+        assert start_resp.status_code == 200
+        assert captured["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert captured["config"]["depth"] == "quick"
+        assert captured["llm_client"] is app.state.llm_client
+
+    @pytest.mark.anyio
+    async def test_session_response_contains_requirement_config_and_report_fields(self, client):
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                "config": {"depth": "quick"},
+            },
+        )
+        assert create_resp.status_code == 201
+        data = create_resp.json()
+        assert data["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert data["config"]["depth"] == "quick"
+        assert data["config"]["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert data["error_message"] is None
+        assert data["report_data"] is None
+        assert data["total_reasoning_steps"] == 0
+        assert data["total_tool_calls"] == 0
 
 
 class TestCancelSession:
@@ -175,3 +247,141 @@ class TestEvents:
         assert resp.status_code == 200
         data = resp.json()
         assert "events" in data
+
+
+class TestOpenAINormalization:
+    @pytest.mark.anyio
+    async def test_openai_tool_response_is_normalized(self):
+        from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
+        from tests.mock_llm import AUTH_FILE_SENTINEL
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "model": "mock-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_read_auth_file",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": "auth.py"}),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 12,
+                        "completion_tokens": 4,
+                        "total_tokens": 16,
+                    },
+                },
+            )
+
+        client = LiteLLMClient(api_key="test", base_url="http://mock/v1", max_retries=1)
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="http://mock/v1",
+        )
+        try:
+            result = await client.complete_with_tools(
+                [{"role": "user", "content": "步骤 1/10"}],
+                [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "description": "读取文件",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            )
+        finally:
+            await client.close()
+
+        assert result["content"] is None
+        assert len(result["tool_calls"]) == 1
+        tool_call = result["tool_calls"][0]
+        assert tool_call["id"] == "call_read_auth_file"
+        assert tool_call["name"] == "read_file"
+        assert "auth.py" in tool_call["arguments"]
+        assert result["assistant_message"]["tool_calls"][0]["function"]["name"] == "read_file"
+        assert result["tokens"] == 16
+        assert AUTH_FILE_SENTINEL
+
+
+class TestCompletedSessionReads:
+    @pytest.mark.anyio
+    async def test_completed_session_can_read_evidence_dimensions_and_report_data(
+        self, client, app, runtime_pg, seed_project, completed_runtime_agent
+    ):
+        from reqradar.cognitive_rt.runtime import server as server_module
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        service = server_module._service
+        factory = runtime_pg["async_factory"]
+        service.set_db_session_factory(factory)
+        service.set_sync_db_session_factory(runtime_pg["sync_factory"])
+        project_id = await seed_project(factory, name="server-completed")
+
+        try:
+            create_resp = await client.post(
+                "/internal/v2/sessions",
+                json={
+                    "project_id": project_id,
+                    "user_id": "test-user",
+                    "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                    "config": {"depth": "quick"},
+                },
+            )
+            assert create_resp.status_code == 201
+            session_id = create_resp.json()["session_id"]
+
+            sm = await service._get(session_id)
+            sm.state.last_checkpoint_version = 1
+            await service._finalize_completed_session(
+                session_id, completed_runtime_agent, EXPECTED_REPORT_DATA
+            )
+            await service._publisher.drain()
+            service._sessions.clear()
+
+            session_resp = await client.get(f"/internal/v2/sessions/{session_id}")
+            assert session_resp.status_code == 200
+            session_data = session_resp.json()
+            assert session_data["status"] == "COMPLETED"
+            assert session_data["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+            assert session_data["report_data"] == EXPECTED_REPORT_DATA
+            assert session_data["total_reasoning_steps"] == 3
+            assert session_data["total_tool_calls"] == 1
+            assert session_data["last_checkpoint_version"] == 1
+
+            evidence_resp = await client.get(f"/internal/v2/sessions/{session_id}/evidence")
+            assert evidence_resp.status_code == 200
+            evidence_items = evidence_resp.json()["items"]
+            assert len(evidence_items) == 1
+            assert evidence_items[0]["evidence_id"] == "ev-001"
+            assert evidence_items[0]["evidence_type"] == "code_evidence"
+            assert "auth.py" in evidence_items[0]["content"]
+
+            dimensions_resp = await client.get(f"/internal/v2/sessions/{session_id}/dimensions")
+            assert dimensions_resp.status_code == 200
+            dimensions = dimensions_resp.json()["dimensions"]
+            assert len(dimensions) == 7
+            assert set(dimensions.values()) == {"sufficient"}
+        finally:
+            service._sessions.clear()
+            service.set_db_session_factory(None)
+            service.set_sync_db_session_factory(None)

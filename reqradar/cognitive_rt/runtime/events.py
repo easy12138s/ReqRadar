@@ -48,7 +48,8 @@ class EventPublisher:
         self._max_events_per_session = max_events_per_session
         self._events: dict[str, list[EventRecord]] = {}  # session_id -> events
         self._sequences: dict[str, int] = {}  # session_id -> next sequence
-        self._pending_tasks: set[asyncio.Task] = set()
+        self._pending_tasks: dict[str, set[asyncio.Task]] = {}
+        self._bus_tasks: set[asyncio.Task] = set()
 
     def set_bus(self, bus: object) -> None:
         """设置事件总线。"""
@@ -107,8 +108,16 @@ class EventPublisher:
                 if asyncio.iscoroutine(result):
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(result)
-                    self._pending_tasks.add(task)
-                    task.add_done_callback(self._pending_tasks.discard)
+                    self._bus_tasks.add(task)
+
+                    def _bus_done(done_task: asyncio.Task) -> None:
+                        self._bus_tasks.discard(done_task)
+                        if not done_task.cancelled() and done_task.exception() is not None:
+                            logger.warning(
+                                "事件总线异步推送失败: %s", done_task.exception()
+                            )
+
+                    task.add_done_callback(_bus_done)
             except Exception as e:
                 logger.warning("事件总线推送失败: %s", e)
 
@@ -116,8 +125,7 @@ class EventPublisher:
             try:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(self._persist_to_pg(record))
-                self._pending_tasks.add(task)
-                task.add_done_callback(self._pending_tasks.discard)
+                self._track_persist_task(task, session_id)
             except RuntimeError:
                 logger.debug("无运行事件循环，跳过 PG 持久化")
 
@@ -130,8 +138,12 @@ class EventPublisher:
         )
         return record
 
+    def _track_persist_task(self, task: asyncio.Task, session_id: str) -> None:
+        """按 Session 跟踪关键持久化任务，异常在 drain(session_id) 时抛出。"""
+        self._pending_tasks.setdefault(session_id, set()).add(task)
+
     async def _persist_to_pg(self, record: EventRecord) -> None:
-        """将事件持久化到 PostgreSQL。"""
+        """将事件持久化到 PostgreSQL；失败记录后重新抛出。"""
         try:
             async with self._db_session_factory() as db_session:
                 from reqradar.kernel.models import Event as EventModel
@@ -151,6 +163,26 @@ class EventPublisher:
                 await db_session.commit()
         except Exception as e:
             logger.warning("事件 PG 持久化失败: %s", e, exc_info=True)
+            raise
+
+    async def drain(self, session_id: str | None = None) -> None:
+        """等待关键事件持久化任务；只传播指定 Session 的首个异常。"""
+        session_ids = (
+            [session_id] if session_id is not None else list(self._pending_tasks)
+        )
+
+        errors: list[BaseException] = []
+        for current_session in session_ids:
+            pending = list(self._pending_tasks.pop(current_session, set()))
+            if not pending:
+                continue
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            errors.extend(
+                result for result in results if isinstance(result, BaseException)
+            )
+
+        if errors:
+            raise errors[0]
 
     def get_events(self, session_id: str) -> list[EventRecord]:
         """获取指定 Session 的所有事件。"""

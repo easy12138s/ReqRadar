@@ -2,6 +2,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+_AGENT_EVIDENCE_TYPE_MAP = {
+    "analysis": "inference",
+    "term": "memory_ref",
+    "code": "code_evidence",
+    "history": "git_history",
+}
+
+_CONFIDENCE_SCORE_MAP = {
+    "high": 0.9,
+    "medium": 0.6,
+    "low": 0.3,
+}
+
+
+def normalize_evidence_type(agent_type: str) -> str:
+    """将 Agent 内部证据类型映射为迁移允许的 EvidenceType。"""
+    return _AGENT_EVIDENCE_TYPE_MAP.get(agent_type, "inference")
+
+
+def confidence_to_score(level: str) -> float:
+    """将 high/medium/low 置信度映射为 0-1 分数。"""
+    return _CONFIDENCE_SCORE_MAP.get(level, 0.6)
+
 
 @dataclass
 class Evidence:

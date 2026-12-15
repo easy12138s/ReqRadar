@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager, StateSummary
 from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
@@ -26,6 +26,35 @@ from reqradar.kernel.enums import (
 
 logger = logging.getLogger(__name__)
 
+_TERMINAL_STATUSES = frozenset(
+    {
+        SessionStatus.COMPLETED,
+        SessionStatus.FAILED,
+        SessionStatus.CANCELLED,
+        SessionStatus.TIMEOUT,
+        SessionStatus.ABORTED,
+    }
+)
+
+_TERMINAL_STATUS_VALUES = frozenset(status.value for status in _TERMINAL_STATUSES)
+
+_SOURCE_CONTEXT_KIND = {
+    "inference": "INFERRED_KNOWLEDGE",
+    "memory_ref": "MEMORY",
+    "code_evidence": "SOURCE_CODE",
+    "git_history": "GIT_HISTORY",
+}
+
+
+def _safe_uuid(value: str | None) -> UUID | None:
+    """将字符串安全转换为 UUID，非法值返回 None。"""
+    if not value:
+        return None
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
 
 @dataclass
 class SessionInfo:
@@ -39,7 +68,12 @@ class SessionInfo:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     total_reasoning_steps: int = 0
+    total_tool_calls: int = 0
     last_checkpoint_version: int = 0
+    requirement_text: str = ""
+    config: dict = field(default_factory=dict)
+    error_message: str | None = None
+    report_data: dict | None = None
 
 
 class SessionService:
@@ -69,6 +103,8 @@ class SessionService:
         self._sync_db_session_factory = sync_db_session_factory
         self._llm_client: object | None = None
         self._sessions: dict[str, SessionStateMachine] = {}
+        self._active_agents: dict[str, object] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self._background_tasks: set[asyncio.Task] = set()
 
     def set_db_session_factory(self, factory: object) -> None:
@@ -83,11 +119,20 @@ class SessionService:
         """设置同步数据库会话工厂（用于线程池中执行的同步 PG 查询）。"""
         self._sync_db_session_factory = factory
 
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        """获取 Session 级完成/取消互斥锁（单进程内串行化）。"""
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
+
     async def create(
         self,
         project_id: str,
         user_id: str,
         config: dict | None = None,
+        requirement_text: str = "",
     ) -> SessionInfo:
         """创建新 Session。
 
@@ -97,6 +142,7 @@ class SessionService:
             project_id: 项目 ID
             user_id: 用户 ID
             config: 会话配置
+            requirement_text: 需求文本，写入 config["requirement_text"]
 
         Returns:
             Session 信息
@@ -112,8 +158,14 @@ class SessionService:
             if not api_key:
                 raise LLMError("LLM_API_KEY 未配置，无法创建分析任务。请在设置页面配置 LLM 后重试。")
 
+        session_config = dict(config or {})
+        if requirement_text:
+            session_config["requirement_text"] = requirement_text
+        else:
+            session_config.setdefault("requirement_text", "")
+
         session_id = str(uuid4())
-        sm = create_session(session_id, project_id, user_id, config)
+        sm = create_session(session_id, project_id, user_id, session_config)
 
         # 自动转换到 READY
         with contextlib.suppress(IllegalTransitionError):
@@ -123,7 +175,9 @@ class SessionService:
 
         # 先持久化 Session 到 PG，确保事件持久化时外键约束不失败
         if self._db_session_factory:
-            await self._persist_session_to_pg(session_id, project_id, user_id, sm.status, config)
+            await self._persist_session_to_pg(
+                session_id, project_id, user_id, sm.status, session_config
+            )
 
         # Session 写入 PG 后再发布事件
         self._publisher.publish(
@@ -180,6 +234,17 @@ class SessionService:
                 raise LLMError("LLM_API_KEY 未配置，无法启动分析。请在设置页面配置 LLM 后重试。")
 
         sm = await self._get(session_id)
+
+        saved_config = dict(sm.state.config or {})
+        override_config = dict(config) if isinstance(config, dict) else {}
+        merged_config = {**saved_config, **override_config}
+        if requirement_text is not None:
+            merged_config["requirement_text"] = requirement_text
+        sm.state.config = merged_config
+        effective_requirement = str(
+            merged_config.get("requirement_text", "") or ""
+        )
+
         sm.transition(SessionStatus.RUNNING)
 
         self._publisher.publish(
@@ -193,16 +258,17 @@ class SessionService:
 
         # 如果提供了 Runner 参数，异步启动分析
         if agent is not None and llm_client is not None and tool_registry is not None:
+            self._active_agents[session_id] = agent
             task = asyncio.create_task(
                 self._run_analysis(
                     session_id=session_id,
                     agent=agent,
                     llm_client=llm_client,
                     tool_registry=tool_registry,
-                    config=config,
+                    config=merged_config,
                     section_descriptions=section_descriptions,
                     project_memory=project_memory,
-                    requirement_text=requirement_text,
+                    requirement_text=effective_requirement,
                     resume_from=resume_from,
                 )
             )
@@ -220,6 +286,18 @@ class SessionService:
         Returns:
             Session 信息
         """
+        active_agent = self._active_agents.get(session_id)
+        if active_agent is not None and hasattr(active_agent, "cancel"):
+            try:
+                active_agent.cancel()
+            except Exception as e:
+                logger.warning("取消 Agent 失败: session=%s, error=%s", session_id, e)
+
+        async with self._session_lock(session_id):
+            return await self._cancel_locked(session_id)
+
+    async def _cancel_locked(self, session_id: str) -> SessionInfo:
+        """在 Session 锁内完成取消状态转换与持久化。"""
         sm = await self._get(session_id)
         current = sm.status
 
@@ -244,23 +322,29 @@ class SessionService:
         logger.info("Session 取消: %s", session_id)
 
         # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
-        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.CANCELLED)
+        await asyncio.to_thread(
+            self._update_pg_status_sync, session_id, SessionStatus.CANCELLED, sm.state
+        )
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
 
         return self._to_info(sm)
 
-    async def complete(self, session_id: str) -> SessionInfo:
+    async def complete(self, session_id: str, persist: bool = True) -> SessionInfo:
         """完成 Session。
 
         Args:
             session_id: Session ID
+            persist: 是否写入 PG 终态；统一完成事务已写入时传 False
 
         Returns:
             Session 信息
         """
         sm = await self._get(session_id)
+        if sm.status == SessionStatus.COMPLETED:
+            return self._to_info(sm)
+
         sm.transition(SessionStatus.COMPLETED)
 
         self._publisher.publish(
@@ -272,8 +356,14 @@ class SessionService:
 
         logger.info("Session 完成: %s", session_id)
 
-        # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
-        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.COMPLETED)
+        if persist:
+            # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
+            await asyncio.to_thread(
+                self._update_pg_status_sync,
+                session_id,
+                SessionStatus.COMPLETED,
+                sm.state,
+            )
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
@@ -292,6 +382,18 @@ class SessionService:
             Session 信息
         """
         sm = await self._get(session_id)
+        if sm.status == SessionStatus.FAILED:
+            return self._to_info(sm)
+        if sm.status in (
+            SessionStatus.COMPLETED,
+            SessionStatus.CANCELLED,
+            SessionStatus.TIMEOUT,
+            SessionStatus.ABORTED,
+        ):
+            logger.warning(
+                "Session 已处于终态 %s，跳过 fail 转换: %s", sm.status.value, session_id
+            )
+            return self._to_info(sm)
         sm.transition(SessionStatus.FAILED, error_message=error_message, error_type=error_type)
 
         self._publisher.publish(
@@ -305,7 +407,9 @@ class SessionService:
         logger.info("Session 失败: %s, error=%s", session_id, error_message)
 
         # 更新 PG 状态（在线程池中执行同步 DB 操作，避免阻塞事件循环）
-        await asyncio.to_thread(self._update_pg_status_sync, session_id, SessionStatus.FAILED)
+        await asyncio.to_thread(
+            self._update_pg_status_sync, session_id, SessionStatus.FAILED, sm.state
+        )
 
         # 从内存缓存移除（已持久化到 PG）
         self._sessions.pop(session_id, None)
@@ -373,13 +477,87 @@ class SessionService:
         """获取 Session 信息。"""
         return self._to_info(await self._get(session_id))
 
-    def list_sessions(self, status: SessionStatus | None = None) -> list[SessionInfo]:
-        """列出所有 Session。"""
-        result = []
+    async def list_sessions(
+        self,
+        project_id: str | None = None,
+        status: SessionStatus | None = None,
+        limit: int = 50,
+    ) -> list[SessionInfo]:
+        """列出 Session — PG 历史为主，内存活跃状态覆盖同 ID 记录。"""
+        merged: dict[str, SessionInfo] = {}
+
+        if self._db_session_factory:
+            try:
+                for info in await self._list_pg_sessions(project_id, status, limit):
+                    merged[info.session_id] = info
+            except Exception as e:
+                logger.warning("PG Session 列表查询失败: %s", e, exc_info=True)
+
         for sm in self._sessions.values():
-            if status is None or sm.status == status:
-                result.append(self._to_info(sm))
-        return result
+            info = self._to_info(sm)
+            if project_id is not None and info.project_id != project_id:
+                continue
+            if status is not None and info.status != status:
+                continue
+            merged[info.session_id] = info
+
+        result = sorted(
+            merged.values(),
+            key=lambda item: (
+                item.created_at
+                if item.created_at.tzinfo is not None
+                else item.created_at.replace(tzinfo=UTC)
+            ),
+            reverse=True,
+        )
+        return result[:limit]
+
+    async def _list_pg_sessions(
+        self,
+        project_id: str | None,
+        status: SessionStatus | None,
+        limit: int,
+    ) -> list[SessionInfo]:
+        """从 PG 查询历史 Session。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import CognitiveSession
+
+        statement = select(CognitiveSession)
+        if project_id is not None:
+            project_uuid = _safe_uuid(project_id)
+            if project_uuid is None:
+                return []
+            statement = statement.where(CognitiveSession.project_id == project_uuid)
+        if status is not None:
+            statement = statement.where(CognitiveSession.status == status.value)
+        statement = statement.order_by(CognitiveSession.created_at.desc()).limit(limit)
+
+        async with self._db_session_factory() as db_session:
+            rows = (await db_session.execute(statement)).scalars().all()
+        return [self._row_to_info(row) for row in rows]
+
+    def _row_to_info(self, row) -> SessionInfo:
+        """将 CognitiveSession ORM 行转换为 SessionInfo。"""
+        config = dict(getattr(row, "config", None) or {})
+        state = dict(getattr(row, "state", None) or {})
+        report_data = state.get("final_report_data")
+        return SessionInfo(
+            session_id=str(row.session_id),
+            project_id=str(row.project_id) if row.project_id else "",
+            user_id=str(row.user_id) if row.user_id else "",
+            status=SessionStatus(row.status),
+            created_at=row.created_at or datetime.now(UTC),
+            started_at=getattr(row, "started_at", None),
+            finished_at=getattr(row, "finished_at", None),
+            total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
+            total_tool_calls=getattr(row, "total_tool_calls", 0) or 0,
+            last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
+            requirement_text=str(config.get("requirement_text", "") or ""),
+            config=config,
+            error_message=getattr(row, "error_message", None),
+            report_data=report_data if isinstance(report_data, dict) else None,
+        )
 
     def get_events(self, session_id: str) -> list:
         """获取 Session 的事件列表。"""
@@ -393,7 +571,7 @@ class SessionService:
     ) -> list[dict]:
         """获取 Session 的证据列表。
 
-        从 EventPublisher 的事件历史中提取 EVIDENCE_ADDED 事件。
+        运行中读取 EVIDENCE_ADDED 事件；内存无数据时回查 PG EvidenceRecord。
         """
         await self._get(session_id)
         events = self._publisher.get_events(session_id)
@@ -404,12 +582,59 @@ class SessionService:
                 if evidence_type and payload.get("evidence_type") != evidence_type:
                     continue
                 evidence.append(payload)
+
+        if not evidence and self._db_session_factory:
+            try:
+                evidence = await self._query_evidence_from_pg(
+                    session_id, evidence_type, limit
+                )
+            except Exception as e:
+                logger.warning("PG 证据查询失败: %s", e, exc_info=True)
+
         return evidence[-limit:]
+
+    async def _query_evidence_from_pg(
+        self, session_id: str, evidence_type: str | None, limit: int
+    ) -> list[dict]:
+        """从 PG 读取已完成的证据记录。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import EvidenceRecord
+
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None:
+            return []
+        statement = select(EvidenceRecord).where(
+            EvidenceRecord.session_id == session_uuid
+        )
+        if evidence_type:
+            statement = statement.where(EvidenceRecord.type == evidence_type)
+        statement = statement.order_by(EvidenceRecord.created_at).limit(limit)
+
+        async with self._db_session_factory() as db_session:
+            rows = (await db_session.execute(statement)).scalars().all()
+        return [self._evidence_row_to_payload(row) for row in rows]
+
+    @staticmethod
+    def _evidence_row_to_payload(row) -> dict:
+        """将 EvidenceRecord 行转换为 API payload，保留原始 ev id。"""
+        detail = dict(getattr(row, "detail", None) or {})
+        return {
+            "evidence_id": detail.get("original_evidence_id", row.id),
+            "id": row.id,
+            "evidence_type": row.type,
+            "content": detail.get("full_content", row.content),
+            "source_uri": row.source_uri,
+            "confidence": row.confidence_level,
+            "confidence_score": row.confidence_score,
+            "dimension_refs": list(getattr(row, "dimension_refs", None) or []),
+            "status": row.status,
+        }
 
     async def get_dimensions(self, session_id: str) -> dict:
         """获取 Session 的维度状态。
 
-        从最新的 CHECKPOINTED 事件中提取维度状态。
+        运行中读取最新 DIMENSION_CHANGED 事件；内存无数据时回查 PG。
         """
         sm = await self._get(session_id)
         events = self._publisher.get_events(session_id)
@@ -417,9 +642,36 @@ class SessionService:
             payload = evt.payload or {}
             if "dimension_status" in payload:
                 return payload["dimension_status"]
+            if evt.event_type == "DIMENSION_CHANGED":
+                return payload
+
+        if self._db_session_factory:
+            try:
+                dimensions = await self._query_dimensions_from_pg(session_id)
+                if dimensions:
+                    return dimensions
+            except Exception as e:
+                logger.warning("PG 维度查询失败: %s", e, exc_info=True)
+
         if sm.state.last_checkpoint_version > 0:
             return {"status": "available", "version": sm.state.last_checkpoint_version}
         return {"status": "no_data"}
+
+    async def _query_dimensions_from_pg(self, session_id: str) -> dict:
+        """从 PG 读取七维状态。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import DimensionResult
+
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None:
+            return {}
+        statement = select(DimensionResult).where(
+            DimensionResult.session_id == session_uuid
+        )
+        async with self._db_session_factory() as db_session:
+            rows = (await db_session.execute(statement)).scalars().all()
+        return {row.dimension_id: row.status for row in rows}
 
     async def _run_analysis(
         self,
@@ -436,8 +688,18 @@ class SessionService:
         """异步执行分析，完成后驱动状态转换。"""
         from reqradar.cognitive_rt.cognition.runner import run_react_analysis
 
+        async def _progress_callback(step: int, dimensions: dict) -> None:
+            """将当前步数和工具调用次数写入内存 RuntimeState（持久化在完成时统一执行）。"""
+            try:
+                sm = await self._get(session_id)
+                sm.state.total_reasoning_steps = step
+                sm.state.total_tool_calls = len(getattr(agent, "tool_call_history", []))
+                sm.state.updated_at = datetime.now(UTC)
+            except Exception as e:
+                logger.debug("分析进度更新失败: session=%s, error=%s", session_id, e)
+
         try:
-            await run_react_analysis(
+            report_data = await run_react_analysis(
                 agent=agent,
                 llm_client=llm_client,
                 tool_registry=tool_registry,
@@ -449,16 +711,321 @@ class SessionService:
                 event_publisher=self._publisher,
                 checkpoint_mgr=self._checkpoint_mgr,
                 checkpoint_storage=self._checkpoint_storage,
-                on_complete=self._on_analysis_complete,
-                on_fail=self._on_analysis_fail,
+                progress_callback=_progress_callback,
                 on_checkpoint=self._on_analysis_checkpoint,
             )
+
+            # 取消/失败竞态：Runner 返回后必须重新确认 Session 仍可完成
+            sm = await self._get(session_id)
+            if sm.status in _TERMINAL_STATUSES:
+                logger.info(
+                    "Session 已处于终态 %s，跳过完成持久化: %s",
+                    sm.status.value,
+                    session_id,
+                )
+                await self._drain_quietly(session_id)
+                return
+
+            # 关键持久化失败必须阻止 SESSION_COMPLETED
+            await self._publisher.drain(session_id)
+            await self._checkpoint_storage.drain(session_id)
+
+            # 与 cancel() 串行化，避免状态检查与完成提交交错
+            async with self._session_lock(session_id):
+                sm = await self._get(session_id)
+                if sm.status in _TERMINAL_STATUSES:
+                    logger.info(
+                        "Session 已处于终态 %s，跳过完成持久化: %s",
+                        sm.status.value,
+                        session_id,
+                    )
+                    return
+                finalized = await self._finalize_completed_session(
+                    session_id, agent, report_data
+                )
+                if not finalized:
+                    return
+                await self.complete(session_id, persist=False)
         except Exception as e:
-            logger.error("Runner 执行异常: %s", e)
+            logger.error("Runner 执行异常: %s", e, exc_info=True)
+            await self._drain_quietly(session_id)
             try:
-                await self.fail(session_id, str(e))
+                await self.fail(session_id, str(e), error_type=type(e).__name__)
+            except Exception:
+                logger.error(
+                    "Session fail 转换也失败: session=%s", session_id, exc_info=True
+                )
+        finally:
+            self._active_agents.pop(session_id, None)
+
+    async def _drain_quietly(self, session_id: str | None = None) -> None:
+        """失败路径尽力清空待持久化任务，不掩盖原始异常。"""
+        for drain in (self._publisher.drain, self._checkpoint_storage.drain):
+            try:
+                await drain(session_id)
             except Exception as e:
-                logger.error("Session fail 转换也失败: session=%s", session_id, exc_info=True)
+                logger.debug("失败路径 drain 异常: %s", e)
+
+    async def _finalize_completed_session(
+        self, session_id: str, agent, report_data: dict
+    ) -> bool:
+        """在单一事务中完成 Session、证据与七维状态的持久化。
+
+        完成字段使用带终态条件的单次 UPDATE；只有命中 1 行才继续写入证据和
+        维度，否则整体回滚。Evidence 使用 uuid5(session_id:ev_id) 主键做
+        select-then-insert/update，Dimension 按 (session_id, dimension_id)
+        做 select-then-insert/update。
+        """
+        from sqlalchemy import select
+
+        from reqradar.cognitive_rt.cognition.evidence import (
+            confidence_to_score,
+            normalize_evidence_type,
+        )
+        from reqradar.kernel.models import CognitiveSession
+
+        sm = await self._get(session_id)
+        if sm.status in _TERMINAL_STATUSES:
+            logger.info(
+                "Session 已处于终态 %s，拒绝完成持久化: %s",
+                sm.status.value,
+                session_id,
+            )
+            return False
+
+        snapshot = agent.get_context_snapshot()
+        now = datetime.now(UTC)
+        step_count = agent.step_count
+        tool_count = len(agent.tool_call_history)
+
+        if not self._db_session_factory:
+            self._apply_completion_to_memory(
+                sm, snapshot, report_data, step_count, tool_count, now
+            )
+            return True
+
+        session_uuid = UUID(session_id)
+        async with self._db_session_factory() as db_session:
+            row = (
+                await db_session.execute(
+                    select(
+                        CognitiveSession.status,
+                        CognitiveSession.state,
+                        CognitiveSession.config,
+                        CognitiveSession.started_at,
+                        CognitiveSession.last_checkpoint_version,
+                    ).where(CognitiveSession.session_id == session_uuid)
+                )
+            ).one_or_none()
+        if row is None:
+            raise RuntimeError(f"Session 持久化记录不存在: {session_id}")
+
+        db_status, db_state, db_config, db_started_at, db_checkpoint_version = row
+        if db_status in _TERMINAL_STATUS_VALUES:
+            logger.info(
+                "PG Session 已处于终态 %s，拒绝完成持久化: %s",
+                db_status,
+                session_id,
+            )
+            return False
+
+        state = dict(db_state or {})
+        state["final_report_data"] = report_data
+        state["agent_snapshot"] = snapshot
+
+        config = dict(db_config or {})
+        config.update(dict(sm.state.config or {}))
+
+        status_history = [dict(entry) for entry in sm.state.status_history]
+        status_history.append(
+            {
+                "from": sm.status.value,
+                "to": SessionStatus.COMPLETED.value,
+                "timestamp": now.isoformat(),
+                "reason": "推理正常结束",
+            }
+        )
+
+        evidence_items: list[dict] = []
+        for evidence in agent.evidence_collector.evidences:
+            mapped_type = normalize_evidence_type(evidence.type)
+            evidence_items.append(
+                {
+                    "id": uuid5(NAMESPACE_URL, f"{session_id}:{evidence.id}").hex,
+                    "type": mapped_type,
+                    "confidence_score": confidence_to_score(evidence.confidence),
+                    "confidence_level": evidence.confidence,
+                    "source_context_kind": _SOURCE_CONTEXT_KIND.get(
+                        mapped_type, "INFERRED_KNOWLEDGE"
+                    ),
+                    "source_uri": evidence.source,
+                    "content": evidence.content[:200],
+                    "detail": {
+                        "original_evidence_id": evidence.id,
+                        "agent_evidence_type": evidence.type,
+                        "full_content": evidence.content,
+                    },
+                    "dimension_refs": list(evidence.dimensions),
+                }
+            )
+
+        dimensions: dict[str, dict] = {}
+        for dimension_id, dimension_state in agent.dimension_tracker.dimensions.items():
+            dimensions[dimension_id] = {
+                "status": dimension_state.status.value,
+                "evidence_count": len(dimension_state.evidence_ids),
+                "summary": str(dimension_state.draft_content or ""),
+                "evidence_ids": list(dimension_state.evidence_ids),
+            }
+
+        prepared = {
+            "session_uuid": session_uuid,
+            "state": state,
+            "config": config,
+            "status_history": status_history,
+            "total_reasoning_steps": step_count,
+            "total_tool_calls": tool_count,
+            "last_checkpoint_version": max(
+                db_checkpoint_version or 0, sm.state.last_checkpoint_version
+            ),
+            "started_at": sm.state.started_at or db_started_at,
+            "finished_at": now,
+            "updated_at": now,
+            "evidence_items": evidence_items,
+            "dimensions": dimensions,
+        }
+
+        committed = await self._commit_completion(session_id, prepared)
+        if not committed:
+            return False
+
+        self._apply_completion_to_memory(
+            sm,
+            snapshot,
+            report_data,
+            step_count,
+            tool_count,
+            now,
+            config=prepared["config"],
+            state=prepared["state"],
+        )
+        return True
+
+    async def _commit_completion(self, session_id: str, prepared: dict) -> bool:
+        """带状态条件地提交完成字段，并在同一事务内写入证据与维度。"""
+        from sqlalchemy import select, update
+
+        from reqradar.kernel.enums import EvidenceStatus
+        from reqradar.kernel.models import (
+            CognitiveSession,
+            DimensionResult,
+            EvidenceRecord,
+        )
+
+        session_uuid = prepared["session_uuid"]
+        async with self._db_session_factory() as db_session:
+            result = await db_session.execute(
+                update(CognitiveSession)
+                .where(CognitiveSession.session_id == session_uuid)
+                .where(CognitiveSession.status.notin_(list(_TERMINAL_STATUS_VALUES)))
+                .values(
+                    status=SessionStatus.COMPLETED.value,
+                    state=prepared["state"],
+                    config=prepared["config"],
+                    status_history=prepared["status_history"],
+                    total_reasoning_steps=prepared["total_reasoning_steps"],
+                    total_tool_calls=prepared["total_tool_calls"],
+                    last_checkpoint_version=prepared["last_checkpoint_version"],
+                    started_at=prepared["started_at"],
+                    finished_at=prepared["finished_at"],
+                    updated_at=prepared["updated_at"],
+                )
+            )
+            if result.rowcount != 1:
+                logger.info(
+                    "Session 状态已被其他事务改变，回滚完成写入: %s", session_id
+                )
+                await db_session.rollback()
+                return False
+
+            existing_evidence_result = await db_session.execute(
+                select(EvidenceRecord).where(EvidenceRecord.session_id == session_uuid)
+            )
+            existing_evidence = {
+                record.id: record
+                for record in existing_evidence_result.scalars().all()
+            }
+
+            for item in prepared["evidence_items"]:
+                record = existing_evidence.get(item["id"])
+                if record is None:
+                    record = EvidenceRecord(id=item["id"], session_id=session_uuid)
+                    db_session.add(record)
+                    existing_evidence[item["id"]] = record
+
+                record.type = item["type"]
+                record.status = EvidenceStatus.DISCOVERED.value
+                record.confidence_score = item["confidence_score"]
+                record.confidence_level = item["confidence_level"]
+                record.confidence_basis = "agent_evidence"
+                record.source_context_kind = item["source_context_kind"]
+                record.source_uri = item["source_uri"]
+                record.source_display_name = item["source_uri"][:256]
+                record.content = item["content"]
+                record.detail = item["detail"]
+                record.dimension_refs = item["dimension_refs"]
+                record.verified_by = ""
+                record.updated_at = prepared["updated_at"]
+
+            existing_dimension_result = await db_session.execute(
+                select(DimensionResult).where(
+                    DimensionResult.session_id == session_uuid
+                )
+            )
+            existing_dimensions = {
+                record.dimension_id: record
+                for record in existing_dimension_result.scalars().all()
+            }
+
+            for dimension_id, dimension in prepared["dimensions"].items():
+                record = existing_dimensions.get(dimension_id)
+                if record is None:
+                    record = DimensionResult(
+                        session_id=session_uuid, dimension_id=dimension_id
+                    )
+                    db_session.add(record)
+                    existing_dimensions[dimension_id] = record
+                record.status = dimension["status"]
+                record.evidence_count = dimension["evidence_count"]
+                record.summary = dimension["summary"]
+                record.detail = {"evidence_ids": dimension["evidence_ids"]}
+                record.evaluated_at = prepared["updated_at"]
+                record.updated_at = prepared["updated_at"]
+
+            await db_session.commit()
+        return True
+
+    @staticmethod
+    def _apply_completion_to_memory(
+        sm,
+        snapshot: dict,
+        report_data: dict,
+        step_count: int,
+        tool_count: int,
+        now: datetime,
+        *,
+        config: dict | None = None,
+        state: dict | None = None,
+    ) -> None:
+        """仅在完成写入成功后更新内存状态，避免失败时残留报告数据。"""
+        sm.state.state = dict(state if state is not None else (sm.state.state or {}))
+        sm.state.state["final_report_data"] = report_data
+        sm.state.state["agent_snapshot"] = snapshot
+        if config is not None:
+            sm.state.config = dict(config)
+        sm.state.total_reasoning_steps = step_count
+        sm.state.total_tool_calls = tool_count
+        sm.state.updated_at = now
 
     async def _on_analysis_complete(self, session_id: str) -> None:
         """Runner 完成回调。"""
@@ -554,9 +1121,12 @@ class SessionService:
 
             # 复用注入的同步会话工厂，避免每次查询都新建 engine
             with self._sync_db_session_factory() as db_session:
+                session_uuid = _safe_uuid(session_id)
+                if session_uuid is None:
+                    return None
                 result = db_session.execute(
                     select(CognitiveSession).where(
-                        CognitiveSession.session_id == session_id
+                        CognitiveSession.session_id == session_uuid
                     )
                 )
                 row = result.scalar_one_or_none()
@@ -572,6 +1142,12 @@ class SessionService:
                         started_at=getattr(row, 'started_at', None),
                         finished_at=getattr(row, 'finished_at', None),
                         config=getattr(row, 'config', None) or {},
+                        state=getattr(row, 'state', None) or {},
+                        error_message=getattr(row, "error_message", None),
+                        last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
+                        total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
+                        total_tool_calls=getattr(row, "total_tool_calls", 0) or 0,
+                        status_history=getattr(row, "status_history", None) or [],
                     )
                     return SessionStateMachine(state)
             return None
@@ -599,9 +1175,12 @@ class SessionService:
 
             from reqradar.kernel.models import Project
 
+            project_uuid = _safe_uuid(project_id)
+            if project_uuid is None:
+                return None
             with self._sync_db_session_factory() as db_session:
                 result = db_session.execute(
-                    select(Project.repo_path).where(Project.id == project_id)
+                    select(Project.repo_path).where(Project.id == project_uuid)
                 )
                 row = result.one_or_none()
                 return row[0] if row else None
@@ -609,8 +1188,13 @@ class SessionService:
             logger.debug("PG 查询 Project.repo_path 失败: %s", e)
             return None
 
-    def _update_pg_status_sync(self, session_id: str, status: SessionStatus) -> None:
-        """同步更新 PG 中的 Session 状态（终态转换时调用，由 asyncio.to_thread 调度）。"""
+    def _update_pg_status_sync(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        snapshot=None,
+    ) -> None:
+        """同步更新 PG 中的 Session 终态（由 asyncio.to_thread 调度）。"""
         if not self._sync_db_session_factory:
             return
         try:
@@ -619,23 +1203,41 @@ class SessionService:
             from reqradar.kernel.models import CognitiveSession
 
             # 复用注入的同步会话工厂，避免每次更新都新建 engine
+            session_uuid = _safe_uuid(session_id)
+            if session_uuid is None:
+                raise ValueError(f"非法 Session ID: {session_id}")
             with self._sync_db_session_factory() as db_session:
                 now = datetime.now(UTC)
                 values: dict = {"status": status.value, "updated_at": now}
                 if status == SessionStatus.COMPLETED:
                     values["finished_at"] = now
+                if snapshot is not None:
+                    values.update(
+                        status_history=list(snapshot.status_history or []),
+                        error_message=snapshot.error_message,
+                        error_type=snapshot.error_type,
+                        total_reasoning_steps=snapshot.total_reasoning_steps,
+                        total_tool_calls=snapshot.total_tool_calls,
+                        last_checkpoint_version=snapshot.last_checkpoint_version,
+                        finished_at=snapshot.finished_at or values.get("finished_at"),
+                    )
+                    if snapshot.started_at is not None:
+                        values["started_at"] = snapshot.started_at
                 db_session.execute(
                     update(CognitiveSession)
-                    .where(CognitiveSession.session_id == session_id)
+                    .where(CognitiveSession.session_id == session_uuid)
                     .values(**values)
                 )
                 db_session.commit()
                 logger.debug("PG 状态更新成功: session=%s, status=%s", session_id, status.value)
         except Exception as e:
-            logger.warning("PG 状态更新失败: session=%s, error=%s", session_id, e)
+            logger.error("PG 状态更新失败: session=%s, error=%s", session_id, e, exc_info=True)
+            raise
 
     def _to_info(self, sm: SessionStateMachine) -> SessionInfo:
         """转换为 SessionInfo。"""
+        config = dict(sm.state.config or {})
+        report_data = sm.state.state.get("final_report_data")
         return SessionInfo(
             session_id=sm.state.session_id,
             project_id=sm.state.project_id,
@@ -645,7 +1247,12 @@ class SessionService:
             started_at=sm.state.started_at,
             finished_at=sm.state.finished_at,
             total_reasoning_steps=sm.state.total_reasoning_steps,
+            total_tool_calls=sm.state.total_tool_calls,
             last_checkpoint_version=sm.state.last_checkpoint_version,
+            requirement_text=str(config.get("requirement_text", "") or ""),
+            config=config,
+            error_message=sm.state.error_message,
+            report_data=report_data if isinstance(report_data, dict) else None,
         )
 
     async def _persist_session_to_pg(
@@ -659,15 +1266,6 @@ class SessionService:
         """将 Session 持久化到 PostgreSQL。"""
         try:
             from reqradar.kernel.models import CognitiveSession
-
-            # project_id/user_id 可能不是合法 UUID，安全转换
-            def _safe_uuid(val: str | None) -> UUID | None:
-                if not val:
-                    return None
-                try:
-                    return UUID(val)
-                except ValueError:
-                    return None
 
             async with self._db_session_factory() as db_session:
                 db_session.add(
@@ -737,6 +1335,12 @@ class SessionService:
                             started_at=getattr(row, "started_at", None),
                             finished_at=getattr(row, "finished_at", None),
                             config=getattr(row, "config", None) or {},
+                            state=getattr(row, "state", None) or {},
+                            error_message=getattr(row, "error_message", None),
+                            last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
+                            total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
+                            total_tool_calls=getattr(row, "total_tool_calls", 0) or 0,
+                            status_history=getattr(row, "status_history", None) or [],
                         )
                         sm = SessionStateMachine(state)
                         self._sessions[session_id] = sm

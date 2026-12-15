@@ -163,7 +163,7 @@ class LiteLLMClient:
         tools: list[dict[str, Any]],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Function calling — 传入 tools 参数到 API。"""
+        """Function calling — 传入 tools 参数到 API，并归一化为 Runner 结构。"""
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
@@ -173,7 +173,44 @@ class LiteLLMClient:
             "max_tokens": kwargs.get("max_tokens", 4096),
         }
         data = await self._call_api(payload)
-        return data
+
+        choices = data.get("choices") or []
+        if not choices:
+            return {
+                "content": None,
+                "tool_calls": [],
+                "assistant_message": {},
+                "tokens": int((data.get("usage") or {}).get("total_tokens") or 0),
+            }
+
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        raw_tool_calls = message.get("tool_calls") or []
+
+        tool_calls: list[dict[str, Any]] = []
+        for index, tool_call in enumerate(raw_tool_calls):
+            function = tool_call.get("function") or {}
+            tool_calls.append(
+                {
+                    "id": tool_call.get("id") or f"call_{index}",
+                    "name": function.get("name", ""),
+                    "arguments": function.get("arguments", "{}"),
+                }
+            )
+
+        assistant_message: dict[str, Any] = {
+            "role": "assistant",
+            "content": content,
+        }
+        if raw_tool_calls:
+            assistant_message["tool_calls"] = raw_tool_calls
+
+        return {
+            "content": content,
+            "tool_calls": tool_calls,
+            "assistant_message": assistant_message,
+            "tokens": int((data.get("usage") or {}).get("total_tokens") or 0),
+        }
 
     async def supports_tool_calling(self) -> bool:
         """检测模型是否支持 tool calling。"""

@@ -138,6 +138,8 @@ services:
       LOG_LEVEL: INFO
     expose:
       - "8002"
+    volumes:
+      - project-data:/app/data
     networks:
       - reqradar-net
     depends_on:

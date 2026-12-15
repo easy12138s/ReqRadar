@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from reqradar.cognitive_rt.runtime.ws import ConnectionManager
 
 from reqradar.cognitive_rt.cognition.analysis_agent import AgentState, AnalysisAgent
+from reqradar.cognitive_rt.cognition.evidence import (
+    confidence_to_score,
+    normalize_evidence_type,
+)
 from reqradar.cognitive_rt.cognition.llm_client import LLMError
 from reqradar.cognitive_rt.cognition.llm_utils import (
     _call_llm_structured,
@@ -102,12 +106,6 @@ def create_pipeline(
         return None
 
 
-_EVIDENCE_TYPE_MAP = {
-    "analysis": "inference",
-    "term": "project_context",
-    "code": "code_match",
-    "history": "inference",
-}
 
 
 class AnalysisSessionLogger:
@@ -365,7 +363,7 @@ def build_fallback_report_data(agent: AnalysisAgent) -> dict:
         },
         "evidence_items": [
             {
-                "kind": _EVIDENCE_TYPE_MAP.get(ev.type, "inference"),
+                "kind": normalize_evidence_type(ev.type),
                 "source": ev.source,
                 "summary": ev.content,
                 "confidence": ev.confidence,
@@ -385,30 +383,77 @@ def build_fallback_report_data(agent: AnalysisAgent) -> dict:
     }
 
 
-def _publish_evidence_added(event_publisher, session_id: str, agent, tool_name: str = "") -> None:
-    """发布 EVIDENCE_ADDED 事件，失败不阻塞主流程。
+def _publish_tool_event(
+    event_publisher,
+    session_id: str,
+    event_type,
+    tool_name: str,
+    arguments: dict,
+    *,
+    success: bool | None = None,
+    result_preview: str = "",
+    error: str = "",
+) -> None:
+    """发布工具调用事件；事件发布失败不阻塞主流程。"""
+    if event_publisher is None or not session_id:
+        return
+    try:
+        from reqradar.kernel.enums import EventLevel
 
-    Args:
-        event_publisher: 事件发布器，为 None 时跳过
-        session_id: 会话 ID
-        agent: Agent 实例，用于读取当前证据数量
-        tool_name: 触发证据添加的工具名称
-    """
+        payload: dict = {"tool": tool_name, "arguments": arguments}
+        if success is not None:
+            payload.update(
+                success=success,
+                result_preview=result_preview[:500],
+                error=error or "",
+            )
+        event_publisher.publish(
+            session_id=session_id,
+            event_type=event_type,
+            event_level=EventLevel.REASONING,
+            producer="analysis_runner",
+            payload=payload,
+        )
+    except Exception as e:
+        logger.warning("工具事件发布失败: %s", e)
+
+
+def _publish_new_evidence(
+    event_publisher,
+    session_id: str,
+    agent,
+    emitted_evidence_ids: set[str],
+    step: int,
+    tool_name: str = "",
+) -> None:
+    """为每条新增 Agent 证据发布一条包含完整字段的 EVIDENCE_ADDED 事件。"""
     if event_publisher is None or not session_id:
         return
     try:
         from reqradar.kernel.enums import EventLevel, EventType
 
-        event_publisher.publish(
-            session_id=session_id,
-            event_type=EventType.EVIDENCE_ADDED,
-            event_level=EventLevel.COGNITIVE,
-            producer="analysis_runner",
-            payload={
-                "tool": tool_name,
-                "evidence_count": len(agent.evidence_collector.evidences),
-            },
-        )
+        for evidence in agent.evidence_collector.evidences:
+            if evidence.id in emitted_evidence_ids:
+                continue
+            emitted_evidence_ids.add(evidence.id)
+            event_publisher.publish(
+                session_id=session_id,
+                event_type=EventType.EVIDENCE_ADDED,
+                event_level=EventLevel.COGNITIVE,
+                producer="analysis_runner",
+                payload={
+                    "evidence_id": evidence.id,
+                    "evidence_type": normalize_evidence_type(evidence.type),
+                    "agent_evidence_type": evidence.type,
+                    "content": evidence.content,
+                    "source_uri": evidence.source,
+                    "confidence": evidence.confidence,
+                    "confidence_score": confidence_to_score(evidence.confidence),
+                    "dimension_refs": list(evidence.dimensions),
+                    "step": step,
+                    "tool": tool_name,
+                },
+            )
     except Exception as e:
         logger.warning("EVIDENCE_ADDED 事件发布失败: %s", e)
 
@@ -447,7 +492,12 @@ async def _execute_tool_calls(
     task_id: int | None = None,
     event_publisher=None,
     session_id: str | None = None,
+    emitted_evidence_ids: set[str] | None = None,
 ) -> list[dict]:
+    from reqradar.kernel.enums import EventType
+
+    if emitted_evidence_ids is None:
+        emitted_evidence_ids = set()
     tool_results = []
     for tc in tool_calls:
         tc_name = tc.get("name", "")
@@ -458,6 +508,14 @@ async def _execute_tool_calls(
             tc_args = json.loads(tc_args_str) if isinstance(tc_args_str, str) else tc_args_str
         except json.JSONDecodeError:
             tc_args = {}
+
+        _publish_tool_event(
+            event_publisher,
+            session_id or "",
+            EventType.TOOL_INVOKED,
+            tc_name,
+            tc_args,
+        )
 
         if ws_manager and task_id:
             await ws_manager.broadcast(
@@ -472,31 +530,69 @@ async def _execute_tool_calls(
             )
 
         if tc_name not in tool_registry._tools:
+            error_message = f"Unknown tool '{tc_name}'"
+            content = f"Error: {error_message}"
+            _publish_tool_event(
+                event_publisher,
+                session_id or "",
+                EventType.TOOL_RETURNED,
+                tc_name,
+                tc_args,
+                success=False,
+                result_preview=content,
+                error=error_message,
+            )
             tool_results.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": f"Error: Unknown tool '{tc_name}'",
+                    "content": content,
                 }
             )
             continue
 
         if tracker.is_duplicate(tc_name, tc_args):
+            content = "(此调用已去重，跳过重复请求)"
+            _publish_tool_event(
+                event_publisher,
+                session_id or "",
+                EventType.TOOL_RETURNED,
+                tc_name,
+                tc_args,
+                success=False,
+                result_preview=content,
+                error="duplicate tool call skipped",
+            )
             tool_results.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": "(此调用已去重，跳过重复请求)",
+                    "content": content,
                 }
             )
             continue
 
         if tracker.is_tool_over_limit(tc_name):
+            error_message = (
+                f"Tool '{tc_name}' has reached its call limit "
+                f"({tracker.max_calls_per_tool})"
+            )
+            content = f"Error: {error_message}"
+            _publish_tool_event(
+                event_publisher,
+                session_id or "",
+                EventType.TOOL_RETURNED,
+                tc_name,
+                tc_args,
+                success=False,
+                result_preview=content,
+                error=error_message,
+            )
             tool_results.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": f"Error: Tool '{tc_name}' has reached its call limit ({tracker.max_calls_per_tool})",
+                    "content": content,
                 }
             )
             continue
@@ -504,15 +600,32 @@ async def _execute_tool_calls(
         tracker.track_call(tc_name, tc_args)
 
         tool_result = None
+        tool_success = False
+        tool_error = ""
         try:
             result = await tool_registry.execute_with_permissions(tc_name, **tc_args)
+            tool_success = result.success
+            tool_error = result.error
             result_text = result.data if result.success else f"Error: {result.error}"
             if result.success:
                 tool_result = result  # 仅成功时保留，用于结构化数据回写
         except Exception as e:
+            tool_error = str(e)
             result_text = f"Error executing {tc_name}: {e}"
 
         result_text = _truncate_result(result_text)
+        _publish_tool_event(
+            event_publisher,
+            session_id or "",
+            EventType.TOOL_RETURNED,
+            tc_name,
+            tc_args,
+            success=tool_success,
+            result_preview=result_text,
+            error=tool_error,
+        )
+        if agent is not None:
+            agent.record_tool_call(tc_name, tc_args, result_text)
         tool_results.append(
             {
                 "role": "tool",
@@ -540,7 +653,14 @@ async def _execute_tool_calls(
 
         # 工具结果更新 Agent 后，补发 EVIDENCE_ADDED 和 DIMENSION_CHANGED 事件
         if agent_updated:
-            _publish_evidence_added(event_publisher, session_id or "", agent, tc_name)
+            _publish_new_evidence(
+                event_publisher,
+                session_id or "",
+                agent,
+                emitted_evidence_ids,
+                agent.step_count,
+                tc_name,
+            )
             _publish_dimension_changed(event_publisher, session_id or "", agent)
 
         if session is not None:
@@ -592,6 +712,7 @@ async def run_react_analysis(
         tool_schemas = tool_registry.get_schemas(tool_registry.list_names())
         tracker = ToolCallTracker()
         conversation_history: list[dict] = []
+        emitted_evidence_ids: set[str] = set()
 
         # 项目画像自动触发：首次推理时如果项目画像为空，自动构建
         if not agent.project_memory_text and project_memory is not None:
@@ -723,6 +844,13 @@ async def run_react_analysis(
                 result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
                 if result:
                     update_agent_from_step_result(agent, result)
+                    _publish_new_evidence(
+                        event_publisher,
+                        effective_session_id,
+                        agent,
+                        emitted_evidence_ids,
+                        agent.step_count,
+                    )
                     _publish_dimension_changed(event_publisher, effective_session_id, agent)
                 else:
                     agent._consecutive_failures += 1
@@ -736,6 +864,14 @@ async def run_react_analysis(
                 result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
                 if result:
                     update_agent_from_step_result(agent, result)
+                    _publish_new_evidence(
+                        event_publisher,
+                        effective_session_id,
+                        agent,
+                        emitted_evidence_ids,
+                        agent.step_count,
+                    )
+                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
                 else:
                     agent._consecutive_failures += 1
                 if agent.should_terminate():
@@ -769,6 +905,9 @@ async def run_react_analysis(
                     session,
                     ws_manager,
                     task_id,
+                    event_publisher,
+                    effective_session_id,
+                    emitted_evidence_ids,
                 )
                 conversation_history.extend(tool_results)
                 agent._consecutive_empty_steps = 0
@@ -786,6 +925,13 @@ async def run_react_analysis(
                 try:
                     parsed = _parse_json_response(response["content"])
                     update_agent_from_step_result(agent, parsed)
+                    _publish_new_evidence(
+                        event_publisher,
+                        effective_session_id,
+                        agent,
+                        emitted_evidence_ids,
+                        agent.step_count,
+                    )
                     _publish_dimension_changed(event_publisher, effective_session_id, agent)
 
                     if len(parsed.get("key_findings", [])) == 0:

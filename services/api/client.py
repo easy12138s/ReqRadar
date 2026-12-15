@@ -78,14 +78,21 @@ class ServiceClient:
     async def create_session(
         self,
         project_id: str,
+        requirement_text: str,
         config: dict | None,
+        user_id: str,
         jwt: str | None = None,
     ) -> dict:
         """创建认知会话。"""
         client = await self._get_client()
         resp = await client.post(
             f"{self._cognitive_rt_url}/internal/v2/sessions",
-            json={"project_id": project_id, "config": config or {}},
+            json={
+                "project_id": project_id,
+                "requirement_text": requirement_text,
+                "config": config or {},
+                "user_id": user_id,
+            },
             headers=self._headers(jwt),
         )
         return resp.json()
@@ -94,13 +101,16 @@ class ServiceClient:
         self,
         status: str | None = None,
         limit: int = 50,
+        project_id: str | None = None,
         jwt: str | None = None,
     ) -> dict:
         """列出认知会话。"""
         client = await self._get_client()
-        params = {"limit": limit}
+        params: dict = {"limit": limit}
         if status:
             params["status"] = status
+        if project_id:
+            params["project_id"] = project_id
         resp = await client.get(
             f"{self._cognitive_rt_url}/internal/v2/sessions",
             params=params,
@@ -121,13 +131,19 @@ class ServiceClient:
         self,
         session_id: str,
         resume_from: int | None,
+        requirement_text: str | None = None,
+        config: dict | None = None,
         jwt: str | None = None,
     ) -> dict:
         """启动或恢复会话。"""
         client = await self._get_client()
         resp = await client.post(
             f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/start",
-            json={"resume_from": resume_from},
+            json={
+                "resume_from": resume_from,
+                "requirement_text": requirement_text,
+                "config": config,
+            },
             headers=self._headers(jwt),
         )
         return resp.json()
@@ -503,6 +519,15 @@ class ServiceClient:
         client = await self._get_client()
         resp = await client.get(
             f"{self._output_url}/internal/v2/reports/{task_id}/status",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_report_content(self, task_id: str, jwt: str | None = None) -> dict:
+        """获取报告正文。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._output_url}/internal/v2/reports/{task_id}/content",
             headers=self._headers(jwt),
         )
         return resp.json()
