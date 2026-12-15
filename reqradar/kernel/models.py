@@ -285,8 +285,8 @@ class AnalysisTask(Base):
     )
     context_json: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -369,8 +369,8 @@ class PendingChange(Base):
     status: Mapped[str] = mapped_column(
         String(20), server_default=ChangeStatus.PENDING, nullable=False
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
 
@@ -386,8 +386,8 @@ class SynonymMapping(Base):
     priority: Mapped[int] = mapped_column(Integer, server_default="100", nullable=False)
     source: Mapped[str] = mapped_column(String(50), server_default="user", nullable=False)
     created_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     __table_args__ = (
         UniqueConstraint("project_id", "business_term", name="uq_synonym_project_term"),
@@ -410,7 +410,7 @@ class ReportVersion(Base):
     html_path: Mapped[str] = mapped_column(String(512), server_default="", nullable=False)
     trigger_type: Mapped[str] = mapped_column(String(50), server_default="initial", nullable=False)
     trigger_description: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     created_by: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     task: Mapped[AnalysisTask] = relationship(back_populates="versions")
@@ -429,7 +429,7 @@ class ReportChat(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_refs: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     intent_type: Mapped[str] = mapped_column(String(50), server_default="other", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     task: Mapped[AnalysisTask] = relationship(back_populates="chats")
 
@@ -454,7 +454,7 @@ class LLMCallLog(Base):
     tool_calls_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     tool_names: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
 class MCPAccessKey(Base):
@@ -471,9 +471,9 @@ class MCPAccessKey(Base):
     name: Mapped[str] = mapped_column(String(255), server_default="", nullable=False)
     scopes: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
-    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     user: Mapped[User | None] = relationship()
 
@@ -498,10 +498,10 @@ class RequirementRelease(Base):
     superseded_by: Mapped[int | None] = mapped_column(
         ForeignKey("requirement_releases.id"), nullable=True
     )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     project: Mapped[Project] = relationship()
     user: Mapped[User] = relationship()
@@ -530,7 +530,7 @@ class MCPToolCall(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     success: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     access_key: Mapped[MCPAccessKey | None] = relationship()
 
