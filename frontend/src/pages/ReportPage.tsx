@@ -58,6 +58,138 @@ function MetaRow({ label, children, last = false }: MetaRowProps) {
   );
 }
 
+interface MarkdownTableBlock {
+  header: string[];
+  rows: string[][];
+}
+
+type MarkdownBlock = { type: 'markdown'; text: string } | ({ type: 'table' } & MarkdownTableBlock);
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim());
+}
+
+function isTableRow(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.includes('|') && (trimmed.startsWith('|') || trimmed.endsWith('|'));
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('-')) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+/** 将 Markdown 拆分为普通片段与表格片段（等价 GFM 表格渲染，兼容行间空行） */
+function splitMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const lines = markdown.split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let buffer: string[] = [];
+  let inCodeFence = false;
+  let i = 0;
+
+  const flush = () => {
+    if (buffer.length > 0) {
+      blocks.push({ type: 'markdown', text: buffer.join('\n') });
+      buffer = [];
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inCodeFence = !inCodeFence;
+      buffer.push(line);
+      i += 1;
+      continue;
+    }
+    if (
+      !inCodeFence &&
+      isTableRow(line) &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1])
+    ) {
+      flush();
+      const header = splitTableRow(line);
+      const columnCount = header.length;
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length) {
+        if (isTableRow(lines[i])) {
+          const cells = splitTableRow(lines[i]);
+          while (cells.length < columnCount) cells.push('');
+          rows.push(cells.slice(0, columnCount));
+          i += 1;
+          continue;
+        }
+        if (lines[i].trim() === '') {
+          // GFM 表格行之间允许出现空行（报告生成器输出格式）：向后找到表格行则并入
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === '') j += 1;
+          if (j < lines.length && isTableRow(lines[j])) {
+            i += 1;
+            continue;
+          }
+        }
+        break;
+      }
+      blocks.push({ type: 'table', header, rows });
+      continue;
+    }
+    buffer.push(line);
+    i += 1;
+  }
+  flush();
+  return blocks;
+}
+
+function MarkdownTable({ header, rows }: MarkdownTableBlock) {
+  return (
+    <div style={{ overflowX: 'auto', margin: '12px 0' }}>
+      <table className="markdown-table">
+        <thead>
+          <tr>
+            {header.map((cell, idx) => (
+              <th key={idx}>{cell || '\u00A0'}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, rIdx) => (
+            <tr key={rIdx}>
+              {row.map((cell, cIdx) => (
+                <td key={cIdx}>{cell || '\u00A0'}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function ReportMarkdown({ content }: { content: string }) {
+  const blocks = splitMarkdownBlocks(content);
+  return (
+    <>
+      {blocks.map((block, idx) =>
+        block.type === 'table' ? (
+          <MarkdownTable key={idx} header={block.header} rows={block.rows} />
+        ) : (
+          <ReactMarkdown key={idx}>{block.text}</ReactMarkdown>
+        ),
+      )}
+    </>
+  );
+}
+
 export default function ReportPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
 
@@ -126,17 +258,21 @@ export default function ReportPage() {
   const evidenceCount = evidenceData?.items.length ?? 0;
   const isPolling = status === 'pending' || status === 'running';
 
-  // 计算维度完整度：已评估（sufficient/insufficient）的维度 / 总维度数
+  // 计算维度完整度：已评估（非 pending）的维度 / 总维度数，兼容字符串与对象格式
   const dimensionCompleteness = (() => {
     const dims = dimensionsData?.dimensions as Record<string, unknown> | undefined;
     if (!dims || typeof dims.status === 'string') return '-';
     const total = dimensionDefs.length;
+    if (total === 0) return '-';
     let evaluated = 0;
     for (const def of dimensionDefs) {
       const val = dims[def.id];
-      if (typeof val === 'string' && val !== 'pending') evaluated++;
+      const status = typeof val === 'string'
+        ? val
+        : (val && typeof val === 'object' ? String((val as Record<string, unknown>).status ?? 'pending') : 'pending');
+      if (status && status !== 'pending') evaluated++;
     }
-    return total > 0 ? `${Math.round((evaluated / total) * 100)}%` : '-';
+    return `${Math.round((evaluated / total) * 100)}%`;
   })();
 
   /** 渲染左列报告内容：根据状态切换不同视图 */
@@ -220,7 +356,7 @@ export default function ReportPage() {
           }}
         >
           <div className="markdown-body" style={{ fontSize: 'var(--text-sm)', lineHeight: 1.625 }}>
-            <ReactMarkdown>{content}</ReactMarkdown>
+            <ReportMarkdown content={content} />
           </div>
         </div>
       );
@@ -360,7 +496,7 @@ export default function ReportPage() {
             </MetaRow>
             <MetaRow label="分析时间">{formatDateTime(session?.started_at)}</MetaRow>
             <MetaRow label="推理步骤数">{session?.total_reasoning_steps ?? '-'}</MetaRow>
-            <MetaRow label="证据数量">{evidenceCount > 0 ? `${evidenceCount} 条` : '-'}</MetaRow>
+            <MetaRow label="证据数量">{`${evidenceCount} 条`}</MetaRow>
             <MetaRow label="维度完整度" last>
               {dimensionCompleteness}
             </MetaRow>
