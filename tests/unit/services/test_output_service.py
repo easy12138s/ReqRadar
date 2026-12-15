@@ -158,3 +158,40 @@ class TestReportContent:
         _task_store._tasks[task.task_id] = task
         resp = client.get(f"/internal/v2/reports/{task.task_id}/content")
         assert resp.status_code == 400
+
+
+class TestSavedReportRendering:
+    def test_generate_renders_saved_report_without_second_llm_call(
+        self, client: TestClient, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        import services.output.app as output_module
+        from tests.mock_llm import EXPECTED_REPORT_DATA
+
+        generator = output_module._report_generator
+        assert generator is not None
+
+        async def fake_fetch_session_data(session_id: str):
+            return (
+                {"session_id": session_id, "status": "COMPLETED", "report_data": EXPECTED_REPORT_DATA},
+                [],
+                [],
+            )
+
+        monkeypatch.setattr(generator, "_fetch_session_data", fake_fetch_session_data)
+        monkeypatch.setattr(
+            generator._llm_client,
+            "complete",
+            AsyncMock(return_value="second llm call must not happen"),
+        )
+
+        data = _generate(client, "saved-report-session")
+        task_id = data["task_id"]
+        status = client.get(f"/internal/v2/reports/{task_id}/status").json()
+        assert status["status"] == TaskStatus.COMPLETED.value
+
+        content = client.get(f"/internal/v2/reports/{task_id}/content").json()["content"]
+        assert "邮箱登录需求分析" in content
+        assert "邮箱登录" in content
+        generator._llm_client.complete.assert_not_called()

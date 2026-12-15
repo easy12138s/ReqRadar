@@ -1,14 +1,11 @@
-import { useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { useQuery, useMutation } from '@tanstack/react-query';
-import { Spin, Empty, message } from 'antd';
-import { RotateCcw } from 'lucide-react';
-import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
+import { useQuery } from '@tanstack/react-query';
+import { Spin, Empty } from 'antd';
+import { getCheckpoints } from '@/api/checkpoints';
 import { checkpointTypeConfig } from '@/constants/statusMappings';
 import type { CheckpointRecord } from '@/types';
 import { formatDateTime } from '@/utils/format';
 import PageHeader from '@/components/ui/PageHeader';
-import Button from '@/components/ui/Button';
 
 /**
  * 将 #RRGGBB 颜色附加 10% 透明度，生成类型标签的浅色背景
@@ -31,11 +28,9 @@ interface CheckpointNodeProps {
   checkpoint: CheckpointRecord;
   isLatest: boolean;
   isLast: boolean;
-  onRestore: (version: number) => void;
-  restoring: boolean;
 }
 
-function CheckpointNode({ checkpoint, isLatest, isLast, onRestore, restoring }: CheckpointNodeProps) {
+function CheckpointNode({ checkpoint, isLatest, isLast }: CheckpointNodeProps) {
   const typeCfg = checkpointTypeConfig[checkpoint.checkpoint_type];
   const entries = Object.entries(checkpoint.state_summary ?? {});
 
@@ -127,20 +122,6 @@ function CheckpointNode({ checkpoint, isLatest, isLast, onRestore, restoring }: 
         )}
       </div>
 
-      {/* 恢复按钮：仅对非最新版本显示 */}
-      {!isLatest && (
-        <div style={{ marginTop: '10px' }}>
-          <Button
-            variant="ghost"
-            size="small"
-            icon={<RotateCcw size={13} />}
-            disabled={restoring}
-            onClick={() => onRestore(checkpoint.version)}
-          >
-            {restoring ? '恢复中...' : '恢复到此版本'}
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
@@ -154,36 +135,16 @@ function CheckpointNode({ checkpoint, isLatest, isLast, onRestore, restoring }: 
  */
 export default function CheckpointsPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
-
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading } = useQuery({
     queryKey: ['checkpoints', sessionId],
     queryFn: () => getCheckpoints(sessionId!),
     enabled: !!sessionId,
-  });
-
-  const restoreMutation = useMutation({
-    mutationFn: (version: number) => restoreCheckpoint(sessionId!, version),
-    onSuccess: (_res, version) => {
-      message.success(`已恢复到 v${version}`);
-      setRestoringVersion(null);
-      void refetch();
-    },
-    onError: (err: unknown) => {
-      message.error(err instanceof Error ? err.message : '恢复失败，请重试');
-      setRestoringVersion(null);
-    },
   });
 
   const checkpoints = data?.items ?? [];
   // 按 version 升序展示（旧 → 新），最新版本为最大 version
   const sorted = [...checkpoints].sort((a, b) => a.version - b.version);
   const latestVersion = sorted.length > 0 ? sorted[sorted.length - 1].version : -1;
-
-  const handleRestore = (version: number) => {
-    setRestoringVersion(version);
-    restoreMutation.mutate(version);
-  };
 
   if (isLoading) {
     return (
@@ -226,8 +187,6 @@ export default function CheckpointsPage() {
                 checkpoint={cp}
                 isLatest={cp.version === latestVersion}
                 isLast={idx === sorted.length - 1}
-                onRestore={handleRestore}
-                restoring={restoringVersion === cp.version}
               />
             ))}
           </div>

@@ -523,6 +523,15 @@ class ServiceClient:
         )
         return resp.json()
 
+    async def get_report_content(self, task_id: str, jwt: str | None = None) -> dict:
+        """获取报告正文。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._output_url}/internal/v2/reports/{task_id}/content",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
     # ── Integration Service (MCP) ───────────────────────
 
     async def create_mcp_key(

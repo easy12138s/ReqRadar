@@ -987,6 +987,20 @@ async def get_report_status(
         raise await _proxy_error(exc) from exc
 
 
+@app.get("/api/v2/reports/{task_id}/content")
+async def get_report_content(
+    task_id: str,
+    request: Request,
+    user: CurrentUser,
+):
+    """获取报告正文。"""
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_report_content(task_id, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Project CRUD 路由（直连 PG）
 # ---------------------------------------------------------------------------

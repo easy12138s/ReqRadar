@@ -330,12 +330,30 @@ class ReportGenerator:
     ) -> str:
         try:
             session_data, events, evidence = await self._fetch_session_data(session_id)
-            if self._llm_client and session_data:
+        except Exception as e:
+            logger.warning("会话数据获取失败，降级到模板: %s", e)
+            return self._generate_from_template(session_id, template_id, output_format)
+
+        report_data = (
+            session_data.get("report_data") if isinstance(session_data, dict) else None
+        )
+        if isinstance(report_data, dict) and report_data:
+            # 分析阶段已保存结构化报告：直接渲染，禁止再次请求 LLM
+            from reqradar.output_svc.report import (
+                _INLINE_FALLBACK_TEMPLATE,
+                ReportRenderer,
+            )
+
+            renderer = ReportRenderer(render_template_str=_INLINE_FALLBACK_TEMPLATE)
+            return renderer.render_from_data(report_data)
+
+        if self._llm_client and session_data:
+            try:
                 return await self._generate_with_llm(
                     session_id, session_data, events, evidence, output_format
                 )
-        except Exception as e:
-            logger.warning("LLM 报告生成失败，降级到模板: %s", e)
+            except Exception as e:
+                logger.warning("LLM 报告生成失败，降级到模板: %s", e)
 
         return self._generate_from_template(session_id, template_id, output_format)
 

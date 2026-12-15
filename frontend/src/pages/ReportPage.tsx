@@ -3,12 +3,12 @@ import type { ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { Spin, Empty } from 'antd';
-import { Download, RefreshCw, FileText, AlertCircle } from 'lucide-react';
+import { RefreshCw, FileText, AlertCircle } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
-import { generateReport, getReportStatus } from '@/api/reports';
+import { generateReport, getReportContent, getReportStatus } from '@/api/reports';
 import type { ReportTaskResponse } from '@/api/reports';
 import { getSession, getDimensions } from '@/api/sessions';
 import { getSessionEvidence } from '@/api/evidence';
@@ -18,7 +18,7 @@ import { formatDateTime, truncateId } from '@/utils/format';
 /** 报告任务状态展示配置：内联定义（statusMappings 中无对应映射） */
 const reportStatusConfig: Record<ReportTaskResponse['status'], { color: string; bg: string; label: string }> = {
   pending: { color: '#94A3B8', bg: 'rgba(148,163,184,0.1)', label: '等待中' },
-  processing: { color: '#7C3AED', bg: 'rgba(124,58,237,0.1)', label: '生成中' },
+  running: { color: '#7C3AED', bg: 'rgba(124,58,237,0.1)', label: '生成中' },
   completed: { color: '#16A34A', bg: 'rgba(22,163,74,0.1)', label: '已完成' },
   failed: { color: '#DC2626', bg: 'rgba(220,38,38,0.1)', label: '失败' },
 };
@@ -82,14 +82,14 @@ export default function ReportPage() {
     }
   }, [sessionId, generateData, isGenerating, generateMutate]);
 
-  // 轮询报告状态：仅在 taskId 存在时启用，pending/processing 时每 3s 轮询
+  // 轮询报告状态：仅在 taskId 存在时启用，pending/running 时每 3s 轮询
   const { data: reportStatus, isLoading: statusLoading } = useQuery({
     queryKey: ['report-status', taskId],
     queryFn: () => getReportStatus(taskId!),
     enabled: !!taskId,
     refetchInterval: (query) => {
       const st = query.state.data?.status;
-      return st === 'pending' || st === 'processing' ? 3000 : false;
+      return st === 'pending' || st === 'running' ? 3000 : false;
     },
   });
 
@@ -114,12 +114,17 @@ export default function ReportPage() {
     enabled: !!sessionId,
   });
 
+  const { data: reportContent } = useQuery({
+    queryKey: ['report-content', taskId],
+    queryFn: () => getReportContent(taskId!),
+    enabled: !!taskId && reportStatus?.status === 'completed',
+  });
+
   const status = reportStatus?.status;
   const statusCfg = status ? reportStatusConfig[status] : null;
-  const content = reportStatus?.content ?? null;
-  const outputUri = reportStatus?.output_uri ?? null;
+  const content = reportContent?.content ?? null;
   const evidenceCount = evidenceData?.items.length ?? 0;
-  const isPolling = status === 'pending' || status === 'processing';
+  const isPolling = status === 'pending' || status === 'running';
 
   // 计算维度完整度：已评估（sufficient/insufficient）的维度 / 总维度数
   const dimensionCompleteness = (() => {
@@ -314,16 +319,6 @@ export default function ReportPage() {
               </span>
             )}
             <div style={{ flex: 1 }} />
-            {outputUri && (
-              <Button
-                variant="ghost"
-                size="small"
-                icon={<Download size={14} />}
-                onClick={() => window.open(outputUri, '_blank')}
-              >
-                导出
-              </Button>
-            )}
           </div>
 
           {renderReportContent()}

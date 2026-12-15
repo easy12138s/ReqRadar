@@ -234,6 +234,11 @@ def mock_client():
         "estimated_duration_ms": 5000,
     }
 
+    client.get_report_content.return_value = {
+        "task_id": "t-001",
+        "content": "# 邮箱登录需求分析\n\n邮箱登录正文",
+    }
+
     client.get_report_status.return_value = {
         "task_id": "t-001",
         "status": "completed",
@@ -749,6 +754,19 @@ class TestReportRoutes:
         mock_client.generate_report.assert_called_once()
         args = mock_client.generate_report.call_args[0]
         assert args[0] == "s-001"
+
+    def test_report_content_proxy(self, mock_client: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/reports/t-001/content",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["task_id"] == "t-001"
+        assert "邮箱登录需求分析" in body["content"]
+        mock_client.get_report_content.assert_called_once()
+        args = mock_client.get_report_content.call_args.args
+        assert args[0] == "t-001"
 
     def test_report_status(self, mock_client: AsyncMock, client: TestClient):
         resp = client.get(

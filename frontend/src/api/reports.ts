@@ -2,7 +2,7 @@ import client from './client';
 
 export interface ReportTaskResponse {
   task_id: string;
-  status: 'pending' | 'processing' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'failed';
   output_uri?: string;
   content?: string;
   error?: string;
@@ -21,5 +21,10 @@ export async function generateReport(sessionId: string, templateId?: string, out
 
 export async function getReportStatus(taskId: string): Promise<ReportTaskResponse> {
   const { data } = await client.get<ReportTaskResponse>(`/reports/${taskId}/status`);
+  return data;
+}
+
+export async function getReportContent(taskId: string): Promise<{ task_id: string; content: string }> {
+  const { data } = await client.get<{ task_id: string; content: string }>(`/reports/${taskId}/content`);
   return data;
 }
