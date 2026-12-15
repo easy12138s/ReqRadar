@@ -225,13 +225,17 @@ async def create_session(body: CreateSessionRequest):
 
 
 @app.get("/internal/v2/sessions")
-async def list_sessions(status: str | None = None, limit: int = 50):
-    """列出所有 Session，可选按状态过滤。"""
+async def list_sessions(
+    project_id: str | None = None, status: str | None = None, limit: int = 50
+):
+    """列出 Session，可选按项目、状态过滤；历史记录来自 PG。"""
     from reqradar.kernel.enums import SessionStatus
 
     status_filter = SessionStatus(status) if status else None
-    sessions = _service.list_sessions(status=status_filter)
-    return {"sessions": [_info_to_dict(s) for s in sessions[:limit]]}
+    sessions = await _service.list_sessions(
+        project_id=project_id, status=status_filter, limit=limit
+    )
+    return {"sessions": [_info_to_dict(s) for s in sessions]}
 
 
 @app.post("/internal/v2/sessions/{session_id}/start")

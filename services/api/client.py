@@ -101,13 +101,16 @@ class ServiceClient:
         self,
         status: str | None = None,
         limit: int = 50,
+        project_id: str | None = None,
         jwt: str | None = None,
     ) -> dict:
         """列出认知会话。"""
         client = await self._get_client()
-        params = {"limit": limit}
+        params: dict = {"limit": limit}
         if status:
             params["status"] = status
+        if project_id:
+            params["project_id"] = project_id
         resp = await client.get(
             f"{self._cognitive_rt_url}/internal/v2/sessions",
             params=params,

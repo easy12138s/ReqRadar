@@ -1020,3 +1020,350 @@ class TestReactRunner:
             event.payload["success"] and AUTH_FILE_SENTINEL in event.payload["result_preview"]
             for event in tool_returned
         )
+
+
+# ===========================================================================
+# TestSessionPersistence — 完成持久化、drain 与历史查询
+# ===========================================================================
+
+
+def _make_persistent_service(runtime_pg):
+    from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
+    from reqradar.cognitive_rt.runtime.session_api import SessionService
+
+    factory = runtime_pg["async_factory"]
+    publisher = EventPublisher(db_session_factory=factory)
+    storage = CheckpointStorage(db_session_factory=factory)
+    manager = CheckpointManager(storage=storage)
+    return SessionService(
+        event_publisher=publisher,
+        checkpoint_manager=manager,
+        checkpoint_storage=storage,
+        db_session_factory=factory,
+        sync_db_session_factory=runtime_pg["sync_factory"],
+    )
+
+
+def _make_completed_agent():
+    from reqradar.cognitive_rt.cognition.analysis_agent import AnalysisAgent
+    from reqradar.cognitive_rt.cognition.dimension import DEFAULT_DIMENSIONS
+    from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+    agent = AnalysisAgent(
+        requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        project_id=PROJECT_ID,
+        user_id=USER_ID,
+        depth="quick",
+    )
+    agent.step_count = 3
+    agent.tool_call_history.append(
+        {
+            "step": 1,
+            "tool": "read_file",
+            "parameters": {"path": "auth.py"},
+            "result_summary": "auth.py content",
+        }
+    )
+    agent.record_evidence(
+        type="code",
+        source="auth.py",
+        content="auth.py 中的 login 流程需要加入邮箱登录校验与连续失败次数限制",
+        confidence="high",
+        dimensions=["impact", "evidence"],
+    )
+    for dimension in DEFAULT_DIMENSIONS:
+        agent.dimension_tracker.mark_sufficient(dimension)
+    return agent
+
+
+class TestSessionPersistence:
+    async def test_finalize_is_idempotent_across_sessions(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from uuid import NAMESPACE_URL, UUID, uuid5
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import CognitiveSession, DimensionResult, EvidenceRecord
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory)
+        sessions = []
+
+        for _ in range(2):
+            info = await service.create(
+                project_id=project_id,
+                user_id=USER_ID,
+                config={"depth": "quick"},
+                requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            )
+            agent = _make_completed_agent()
+            await service._finalize_completed_session(
+                info.session_id, agent, EXPECTED_REPORT_DATA
+            )
+            await service._finalize_completed_session(
+                info.session_id, agent, EXPECTED_REPORT_DATA
+            )
+            sessions.append(info.session_id)
+
+        async with factory() as db:
+            total_evidence = 0
+            for session_id in sessions:
+                evidence_rows = (
+                    await db.execute(
+                        select(EvidenceRecord).where(
+                            EvidenceRecord.session_id == UUID(session_id)
+                        )
+                    )
+                ).scalars().all()
+                assert len(evidence_rows) == 1
+                total_evidence += len(evidence_rows)
+                assert evidence_rows[0].id == uuid5(
+                    NAMESPACE_URL, f"{session_id}:ev-001"
+                ).hex
+                assert evidence_rows[0].detail["original_evidence_id"] == "ev-001"
+                assert evidence_rows[0].detail["full_content"]
+                assert len(evidence_rows[0].content) <= 200
+
+                dimension_rows = (
+                    await db.execute(
+                        select(DimensionResult).where(
+                            DimensionResult.session_id == UUID(session_id)
+                        )
+                    )
+                ).scalars().all()
+                assert len(dimension_rows) == 7
+                assert {row.dimension_id for row in dimension_rows} == {
+                    "understanding",
+                    "impact",
+                    "risk",
+                    "change",
+                    "decision",
+                    "evidence",
+                    "verification",
+                }
+                assert all(row.status == "sufficient" for row in dimension_rows)
+
+                session_row = (
+                    await db.execute(
+                        select(CognitiveSession).where(
+                            CognitiveSession.session_id == UUID(session_id)
+                        )
+                    )
+                ).scalar_one()
+                assert session_row.status == SessionStatus.COMPLETED.value
+                assert session_row.total_reasoning_steps == 3
+                assert session_row.total_tool_calls == 1
+                assert session_row.finished_at is not None
+                assert session_row.state["final_report_data"] == EXPECTED_REPORT_DATA
+            assert total_evidence == 2
+
+        await service._publisher.drain()
+
+    async def test_completed_session_history_comes_from_pg_and_filters_project(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_a = await seed_project(factory, name="history-a")
+        project_b = await seed_project(factory, name="history-b")
+
+        completed = {}
+        for project_id in (project_a, project_b):
+            info = await service.create(
+                project_id=project_id,
+                user_id=USER_ID,
+                config={"depth": "quick"},
+                requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            )
+            await service._finalize_completed_session(
+                info.session_id, _make_completed_agent(), EXPECTED_REPORT_DATA
+            )
+            completed[project_id] = info.session_id
+
+        await service._publisher.drain()
+        service._sessions.clear()
+
+        sessions_a = await service.list_sessions(project_id=project_a)
+        assert [session.session_id for session in sessions_a] == [completed[project_a]]
+        assert sessions_a[0].status == SessionStatus.COMPLETED
+        assert sessions_a[0].requirement_text == DEFAULT_REQUIREMENT_TEXT
+        assert sessions_a[0].config["depth"] == "quick"
+        assert sessions_a[0].report_data == EXPECTED_REPORT_DATA
+
+        sessions_b = await service.list_sessions(project_id=project_b)
+        assert [session.session_id for session in sessions_b] == [completed[project_b]]
+
+        completed_sessions = await service.list_sessions(
+            status=SessionStatus.COMPLETED, limit=1
+        )
+        assert len(completed_sessions) == 1
+        assert completed_sessions[0].status == SessionStatus.COMPLETED
+
+    async def test_pg_rehydrate_restores_config_state_and_counters(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from uuid import UUID
+
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="rehydrate")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "deep", "label": "keep"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        sm = await service._get(info.session_id)
+        sm.state.last_checkpoint_version = 2
+        await service._finalize_completed_session(
+            info.session_id, _make_completed_agent(), EXPECTED_REPORT_DATA
+        )
+        await service._publisher.drain()
+        service._sessions.clear()
+
+        restored = await service.get(info.session_id)
+        assert restored.status == SessionStatus.COMPLETED
+        assert restored.requirement_text == DEFAULT_REQUIREMENT_TEXT
+        assert restored.config == {
+            "depth": "deep",
+            "label": "keep",
+            "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+        }
+        assert restored.report_data == EXPECTED_REPORT_DATA
+        assert restored.total_reasoning_steps == 3
+        assert restored.total_tool_calls == 1
+        assert restored.last_checkpoint_version == 2
+        assert restored.error_message is None
+
+    async def test_drain_failure_prevents_session_completed(
+        self, runtime_pg, seed_project, tmp_path, scripted_llm_client, monkeypatch
+    ) -> None:
+        import asyncio
+        import contextlib
+        from uuid import UUID
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import CognitiveSession
+        from tests.mock_llm import AUTH_FILE_SENTINEL, DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="drain-failure")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await service._publisher.drain()
+
+        (tmp_path / "auth.py").write_text(AUTH_FILE_SENTINEL, encoding="utf-8")
+        agent, client, registry = create_runner_components(
+            session_id=info.session_id,
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=scripted_llm_client,
+        )
+
+        async def failing_persist(record):
+            raise RuntimeError("event persistence failed")
+
+        monkeypatch.setattr(service._publisher, "_persist_to_pg", failing_persist)
+
+        await service.start(
+            info.session_id,
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await asyncio.gather(*list(service._background_tasks))
+        with contextlib.suppress(RuntimeError):
+            await service._publisher.drain()
+
+        events = service._publisher.get_events(info.session_id)
+        event_types = [event.event_type for event in events]
+        assert EventType.SESSION_COMPLETED not in event_types
+        assert event_types.count(EventType.SESSION_FAILED) == 1
+
+        async with factory() as db:
+            row = (
+                await db.execute(
+                    select(CognitiveSession).where(
+                        CognitiveSession.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            assert row.status == SessionStatus.FAILED.value
+            failed_transitions = [
+                entry for entry in row.status_history if entry["to"] == "FAILED"
+            ]
+            assert len(failed_transitions) == 1
+
+    async def test_checkpoint_pg_preserves_type_and_drains(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from uuid import UUID
+
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import Checkpoint as CheckpointModel
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="checkpoint")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await service._publisher.drain()
+
+        record = service._checkpoint_mgr.create_checkpoint(
+            session_id=info.session_id,
+            checkpoint_type=CheckpointType.STEP_COMPLETE,
+            state_summary=StateSummary(
+                current_step=3,
+                evidence_count=1,
+                dimension_status={"impact": DimensionStatus.SUFFICIENT},
+            ),
+        )
+        await service._checkpoint_storage.drain()
+
+        async with factory() as db:
+            row = (
+                await db.execute(
+                    select(CheckpointModel).where(
+                        CheckpointModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            assert row.type == "STEP_COMPLETE"
+            assert row.version == record.version
+            assert row.state_summary["dimension_status"]["impact"] == "sufficient"
+
+        from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
+
+        broken_storage = CheckpointStorage(db_session_factory=factory)
+        broken_manager = CheckpointManager(storage=broken_storage)
+        broken_manager.create_checkpoint(
+            session_id="not-a-uuid",
+            checkpoint_type=CheckpointType.STEP_COMPLETE,
+            state_summary=StateSummary(),
+        )
+        with pytest.raises(ValueError):
+            await broken_storage.drain()

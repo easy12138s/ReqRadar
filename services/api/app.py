@@ -288,11 +288,14 @@ async def list_sessions(
     user: CurrentUser,
     status: str | None = Query(default=None, description="按状态过滤"),
     limit: int = Query(default=50, ge=1, le=200, description="返回条数上限"),
+    project_id: str | None = Query(default=None, description="按项目过滤"),
 ):
     """列出认知会话。"""
     jwt = _extract_jwt(request)
     try:
-        return await service_client.list_sessions(status=status, limit=limit, jwt=jwt)
+        return await service_client.list_sessions(
+            status=status, limit=limit, project_id=project_id, jwt=jwt
+        )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
 

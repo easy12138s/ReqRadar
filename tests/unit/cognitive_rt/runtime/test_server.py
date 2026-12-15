@@ -330,3 +330,71 @@ class TestOpenAINormalization:
         assert result["assistant_message"]["tool_calls"][0]["function"]["name"] == "read_file"
         assert result["tokens"] == 16
         assert AUTH_FILE_SENTINEL
+
+
+class TestCompletedSessionReads:
+    @pytest.mark.anyio
+    async def test_completed_session_can_read_evidence_dimensions_and_report_data(
+        self, client, app, runtime_pg, seed_project, completed_runtime_agent
+    ):
+        from reqradar.cognitive_rt.runtime import server as server_module
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
+
+        service = server_module._service
+        factory = runtime_pg["async_factory"]
+        service.set_db_session_factory(factory)
+        service.set_sync_db_session_factory(runtime_pg["sync_factory"])
+        project_id = await seed_project(factory, name="server-completed")
+
+        try:
+            create_resp = await client.post(
+                "/internal/v2/sessions",
+                json={
+                    "project_id": project_id,
+                    "user_id": "test-user",
+                    "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                    "config": {"depth": "quick"},
+                },
+            )
+            assert create_resp.status_code == 201
+            session_id = create_resp.json()["session_id"]
+
+            sm = await service._get(session_id)
+            sm.state.last_checkpoint_version = 1
+            await service._finalize_completed_session(
+                session_id, completed_runtime_agent, EXPECTED_REPORT_DATA
+            )
+            await service._publisher.drain()
+            service._sessions.clear()
+
+            session_resp = await client.get(f"/internal/v2/sessions/{session_id}")
+            assert session_resp.status_code == 200
+            session_data = session_resp.json()
+            assert session_data["status"] == "COMPLETED"
+            assert session_data["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+            assert session_data["report_data"] == EXPECTED_REPORT_DATA
+            assert session_data["total_reasoning_steps"] == 3
+            assert session_data["total_tool_calls"] == 1
+            assert session_data["last_checkpoint_version"] == 1
+
+            evidence_resp = await client.get(
+                f"/internal/v2/sessions/{session_id}/evidence"
+            )
+            assert evidence_resp.status_code == 200
+            evidence_items = evidence_resp.json()["items"]
+            assert len(evidence_items) == 1
+            assert evidence_items[0]["evidence_id"] == "ev-001"
+            assert evidence_items[0]["evidence_type"] == "code_evidence"
+            assert "auth.py" in evidence_items[0]["content"]
+
+            dimensions_resp = await client.get(
+                f"/internal/v2/sessions/{session_id}/dimensions"
+            )
+            assert dimensions_resp.status_code == 200
+            dimensions = dimensions_resp.json()["dimensions"]
+            assert len(dimensions) == 7
+            assert set(dimensions.values()) == {"sufficient"}
+        finally:
+            service._sessions.clear()
+            service.set_db_session_factory(None)
+            service.set_sync_db_session_factory(None)

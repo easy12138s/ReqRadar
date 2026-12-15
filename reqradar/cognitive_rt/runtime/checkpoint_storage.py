@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from enum import Enum
 from pathlib import Path
 from uuid import UUID
 
@@ -133,6 +134,7 @@ class CheckpointStorage:
         self._delete_days = delete_days
         self._db_session_factory = db_session_factory
         self._pending_tasks: set[asyncio.Task] = set()
+        self._pending_errors: list[BaseException] = []
 
     def set_db_session_factory(self, factory: object) -> None:
         """设置数据库会话工厂。"""
@@ -149,12 +151,21 @@ class CheckpointStorage:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(self._persist_to_pg(checkpoint_record))
                 self._pending_tasks.add(task)
-                task.add_done_callback(self._pending_tasks.discard)
+
+                def _done(done_task: asyncio.Task) -> None:
+                    self._pending_tasks.discard(done_task)
+                    if done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                    if exc is not None:
+                        self._pending_errors.append(exc)
+
+                task.add_done_callback(_done)
             except RuntimeError:
                 logger.debug("无运行事件循环，跳过 Checkpoint PG 持久化")
 
     async def _persist_to_pg(self, checkpoint_record: object) -> None:
-        """将 Checkpoint 持久化到 PostgreSQL。"""
+        """将 Checkpoint 持久化到 PostgreSQL；失败记录后重新抛出。"""
         try:
             from reqradar.kernel.models import Checkpoint as CheckpointModel
 
@@ -173,14 +184,33 @@ class CheckpointStorage:
                     CheckpointModel(
                         session_id=UUID(session_id),
                         version=getattr(checkpoint_record, "version", 0),
+                        previous_version=getattr(checkpoint_record, "previous_version", None),
+                        created_by=getattr(checkpoint_record, "created_by", "cognitive-rt"),
                         type=type_str,
-                        state_summary=state_summary if isinstance(state_summary, dict) else {},
-                        hot_state=hot_state if isinstance(hot_state, dict) else {},
+                        state_summary=_json_safe(state_summary),
+                        diff=_json_safe(getattr(checkpoint_record, "diff", {}) or {}),
+                        hot_state=_json_safe(hot_state),
+                        full_state_uri=getattr(checkpoint_record, "full_state_uri", None),
+                        metadata_=_json_safe(getattr(checkpoint_record, "metadata", {}) or {}),
                     )
                 )
                 await db_session.commit()
         except Exception as e:
             logger.warning("Checkpoint PG 持久化失败: %s", e, exc_info=True)
+            raise
+
+    async def drain(self) -> None:
+        """等待所有关键 Checkpoint 持久化任务；首个异常向外抛出。"""
+        pending = list(self._pending_tasks)
+        if pending:
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    self._pending_errors.append(result)
+
+        errors, self._pending_errors = self._pending_errors, []
+        if errors:
+            raise errors[0]
 
     def load_latest(self, session_id: str) -> dict | None:
         """加载最新的热状态。"""
@@ -194,3 +224,14 @@ def _serialize(obj: object) -> dict | str:
     if hasattr(obj, "__dict__"):
         return {k: v for k, v in obj.__dict__.items() if not k.startswith("_")}
     return str(obj)
+
+
+def _json_safe(value: object) -> object:
+    """递归转换 Enum / 元组，确保 JSON 列可序列化。"""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value

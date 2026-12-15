@@ -33,6 +33,92 @@ def scripted_llm_client():
 
 
 @pytest.fixture
+async def runtime_pg(tmp_path):
+    """独立 SQLite 文件 + 真实 ORM 的运行时持久化工厂。"""
+    from sqlalchemy import create_engine as create_sync_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import reqradar.kernel.models  # noqa: F401 — 注册全部 ORM 表
+    from reqradar.kernel.database import Base, create_engine, create_session_factory
+
+    db_path = tmp_path / "runtime.db"
+    async_url = f"sqlite+aiosqlite:///{db_path}"
+    engine = create_engine(async_url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    sync_engine = create_sync_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    sync_factory = sessionmaker(bind=sync_engine, expire_on_commit=False)
+    yield {
+        "async_factory": create_session_factory(engine),
+        "sync_factory": sync_factory,
+        "engine": engine,
+    }
+    await engine.dispose()
+    sync_engine.dispose()
+
+
+@pytest.fixture
+def seed_project():
+    """写入一个 Project 行，返回合法 UUID 字符串。"""
+    from uuid import UUID, uuid4
+
+    async def _seed(async_factory, name: str | None = None) -> str:
+        from reqradar.kernel.models import Project
+
+        project_id = str(uuid4())
+        async with async_factory() as session:
+            session.add(
+                Project(
+                    id=UUID(project_id),
+                    name=name or f"proj-{uuid4().hex[:8]}",
+                    source_type="empty",
+                    status="ready",
+                )
+            )
+            await session.commit()
+        return project_id
+
+    return _seed
+
+
+@pytest.fixture
+def completed_runtime_agent():
+    """构造一个已完成 3 步、含 ev-001 证据与七维 sufficient 的 Agent。"""
+    from reqradar.cognitive_rt.cognition.analysis_agent import AnalysisAgent
+    from reqradar.cognitive_rt.cognition.dimension import DEFAULT_DIMENSIONS
+    from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+    agent = AnalysisAgent(
+        requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        project_id="project-001",
+        user_id="user-001",
+        depth="quick",
+    )
+    agent.step_count = 3
+    agent.tool_call_history.append(
+        {
+            "step": 1,
+            "tool": "read_file",
+            "parameters": {"path": "auth.py"},
+            "result_summary": "auth.py content",
+        }
+    )
+    agent.record_evidence(
+        type="code",
+        source="auth.py",
+        content="auth.py 中的 login 流程需要加入邮箱登录校验与连续失败次数限制",
+        confidence="high",
+        dimensions=["impact", "evidence"],
+    )
+    for dimension in DEFAULT_DIMENSIONS:
+        agent.dimension_tracker.mark_sufficient(dimension)
+    return agent
+
+
+@pytest.fixture
 def tmp_db_url(tmp_path):
     """临时 SQLite 数据库 URL。"""
     return "sqlite+aiosqlite:///%s" % (tmp_path / "test.db")

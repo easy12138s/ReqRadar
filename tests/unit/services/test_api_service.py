@@ -151,6 +151,8 @@ def mock_client():
         "metadata": {"duration_ms": 1200},
     }
 
+    client.list_sessions.return_value = {"sessions": []}
+
     client.restore_checkpoint.return_value = {
         "session_id": "s-001",
         "status": "RUNNING",
@@ -413,6 +415,21 @@ class TestSessionRoutes:
         args = mock_client.start_session.call_args.args
         assert args[2] is None
         assert args[3] is None
+
+    def test_list_sessions_forwards_project_id(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        resp = client.get(
+            "/api/v2/sessions?project_id=p-001&status=COMPLETED&limit=10",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"sessions": []}
+        kwargs = mock_client.list_sessions.call_args.kwargs
+        assert kwargs["project_id"] == "p-001"
+        assert kwargs["status"] == "COMPLETED"
+        assert kwargs["limit"] == 10
+        assert kwargs["jwt"] == VALID_TOKEN
 
     def test_get_session(self, mock_client: AsyncMock, client: TestClient):
         resp = client.get("/api/v2/sessions/s-001", headers=AUTH_HEADER)
