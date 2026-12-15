@@ -506,8 +506,13 @@ export default function ProjectProfilePage() {
   // AI 重建画像
   const rebuildMutation = useMutation({
     mutationFn: () => rebuildProjectProfile(projectId!),
-    onSuccess: () => {
-      message.success('AI 画像重建已触发，请稍后刷新查看');
+    onSuccess: (res) => {
+      if (res.warnings && res.warnings.length > 0) {
+        message.warning(`画像已重建（${res.warnings[0]}）`);
+      } else {
+        message.success('AI 画像重建完成');
+      }
+      queryClient.setQueryData(['project-profile', projectId], res);
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
     },
     onError: (err: unknown) => {

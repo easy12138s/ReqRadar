@@ -91,6 +91,14 @@ class SessionResponse(BaseModel):
     last_checkpoint_version: int = Field(default=0, description="最后 Checkpoint 版本")
 
 
+class LLMChatRequest(BaseModel):
+    """内部 LLM 文本补全请求。"""
+
+    messages: list[dict] = Field(description="OpenAI 兼容消息列表")
+    max_tokens: int = Field(default=512, description="最大输出 token")
+    temperature: float = Field(default=0.2, description="采样温度")
+
+
 class EventResponse(BaseModel):
     """事件信息响应。"""
 
@@ -203,6 +211,28 @@ _service = SessionService(
 async def health():
     """服务健康检查。"""
     return {"status": "ok", "service": "cognitive-rt"}
+
+
+@app.post("/internal/v2/llm/chat")
+async def internal_llm_chat(body: LLMChatRequest, request: Request):
+    """内部 LLM 文本补全（供 BFF 项目画像等场景调用）。"""
+    client = getattr(request.app.state, "llm_client", None)
+    if client is None or not getattr(client, "_api_key", ""):
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"code": "LLM_NOT_CONFIGURED", "message": "LLM 未配置"}},
+        )
+    try:
+        content = await client.complete(
+            body.messages, max_tokens=body.max_tokens, temperature=body.temperature
+        )
+    except Exception as e:
+        logger.warning("内部 LLM 调用失败: %s", e)
+        raise HTTPException(
+            status_code=502,
+            detail={"error": {"code": "LLM_CALL_FAILED", "message": str(e)}},
+        ) from e
+    return {"content": content or ""}
 
 
 # ── Session 端点 (I-01 §3.1-3.2) ────────────────────────────────────────

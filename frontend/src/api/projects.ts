@@ -73,7 +73,7 @@ export async function getProjectProfile(projectId: string): Promise<{ project_id
   return data;
 }
 
-export async function rebuildProjectProfile(projectId: string): Promise<{ project_id: string; profile_data: Record<string, unknown> }> {
+export async function rebuildProjectProfile(projectId: string): Promise<{ project_id: string; profile_data: Record<string, unknown>; warnings?: string[] }> {
   const { data } = await client.post(`/projects/${projectId}/profile/rebuild`);
   return data;
 }
