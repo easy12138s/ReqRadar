@@ -161,7 +161,10 @@ class CheckpointStorage:
             session_id = getattr(checkpoint_record, "session_id", "")
             state_summary = _serialize(getattr(checkpoint_record, "state_summary", {}))
             hot_state = getattr(checkpoint_record, "hot_state", {})
-            cp_type = getattr(checkpoint_record, "checkpoint_type", None)
+            cp_type = getattr(checkpoint_record, "type", None)
+            if cp_type is None:
+                # 兼容旧记录对象上可能存在的 checkpoint_type 字段
+                cp_type = getattr(checkpoint_record, "checkpoint_type", None)
             type_str = (
                 cp_type.value if hasattr(cp_type, "value") else str(cp_type or "step_complete")
             )

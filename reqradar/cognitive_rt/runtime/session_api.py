@@ -462,6 +462,16 @@ class SessionService:
         """异步执行分析，完成后驱动状态转换。"""
         from reqradar.cognitive_rt.cognition.runner import run_react_analysis
 
+        async def _progress_callback(step: int, dimensions: dict) -> None:
+            """将当前步数和工具调用次数写入内存 RuntimeState（持久化在完成时统一执行）。"""
+            try:
+                sm = await self._get(session_id)
+                sm.state.total_reasoning_steps = step
+                sm.state.total_tool_calls = len(getattr(agent, "tool_call_history", []))
+                sm.state.updated_at = datetime.now(UTC)
+            except Exception as e:
+                logger.debug("分析进度更新失败: session=%s, error=%s", session_id, e)
+
         try:
             await run_react_analysis(
                 agent=agent,
@@ -475,6 +485,7 @@ class SessionService:
                 event_publisher=self._publisher,
                 checkpoint_mgr=self._checkpoint_mgr,
                 checkpoint_storage=self._checkpoint_storage,
+                progress_callback=_progress_callback,
                 on_complete=self._on_analysis_complete,
                 on_fail=self._on_analysis_fail,
                 on_checkpoint=self._on_analysis_checkpoint,

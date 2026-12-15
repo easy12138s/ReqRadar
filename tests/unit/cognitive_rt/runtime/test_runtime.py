@@ -32,6 +32,7 @@ from reqradar.cognitive_rt.runtime.session import (
 )
 from reqradar.kernel.enums import (
     CheckpointType,
+    DimensionStatus,
     EventLevel,
     EventType,
     SessionStatus,
@@ -883,3 +884,139 @@ class TestRunnerFactory:
         assert result.success is True, result.error
         assert AUTH_FILE_SENTINEL in result.data
         assert "Permission denied" not in result.error
+
+
+# ===========================================================================
+# TestReactRunner — 真实 ReAct Runner 工具/证据/Checkpoint
+# ===========================================================================
+
+
+class TestReactRunner:
+    async def test_react_runner_emits_real_tool_evidence_and_checkpoint(
+        self, tmp_path, scripted_llm_client
+    ) -> None:
+        from reqradar.cognitive_rt.cognition.runner import run_react_analysis
+        from tests.mock_llm import (
+            AUTH_FILE_SENTINEL,
+            DEFAULT_REQUIREMENT_TEXT,
+            EXPECTED_REPORT_DATA,
+        )
+
+        (tmp_path / "auth.py").write_text(
+            "def login(email, password):\n"
+            f'    """{AUTH_FILE_SENTINEL}"""\n'
+            "    return email == 'user@example.com'\n",
+            encoding="utf-8",
+        )
+
+        publisher = EventPublisher()
+        manager = CheckpointManager(storage=CheckpointStorage())
+        agent, client, registry = create_runner_components(
+            session_id="runner-session-001",
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=PROJECT_ID,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=scripted_llm_client,
+        )
+
+        report_data = await run_react_analysis(
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            session_id="runner-session-001",
+            event_publisher=publisher,
+            checkpoint_mgr=manager,
+            checkpoint_interval=3,
+        )
+
+        assert agent.step_count == 3
+        assert len(agent.tool_call_history) == 1
+        assert report_data == EXPECTED_REPORT_DATA
+
+        events = publisher.get_events("runner-session-001")
+        tool_returned = [
+            event for event in events if event.event_type == EventType.TOOL_RETURNED
+        ]
+        assert tool_returned, "缺少 TOOL_RETURNED 事件"
+        successful = [event for event in tool_returned if event.payload["success"]]
+        assert len(successful) == 1
+        assert successful[0].payload["tool"] == "read_file"
+        assert successful[0].payload["arguments"] == {"path": "auth.py"}
+        assert AUTH_FILE_SENTINEL in successful[0].payload["result_preview"]
+
+        evidence_events = [
+            event for event in events if event.event_type == EventType.EVIDENCE_ADDED
+        ]
+        assert evidence_events
+        assert all("evidence_count" not in event.payload for event in evidence_events)
+        assert any(
+            "auth.py" in event.payload["content"]
+            and event.payload["evidence_id"].startswith("ev-")
+            and event.payload["source_uri"]
+            for event in evidence_events
+        )
+
+        dimension_events = [
+            event for event in events if event.event_type == EventType.DIMENSION_CHANGED
+        ]
+        assert dimension_events
+        final_dimensions = dimension_events[-1].payload
+        assert set(final_dimensions) == {
+            "understanding",
+            "impact",
+            "risk",
+            "change",
+            "decision",
+            "evidence",
+            "verification",
+        }
+        assert all(status == DimensionStatus.SUFFICIENT for status in final_dimensions.values())
+
+        latest = manager.get_latest("runner-session-001")
+        assert latest is not None
+        assert latest.type == CheckpointType.STEP_COMPLETE
+        assert latest.version >= 1
+
+    async def test_read_file_failure_cannot_emit_successful_tool_result(
+        self, tmp_path, scripted_llm_client
+    ) -> None:
+        from reqradar.cognitive_rt.cognition.runner import run_react_analysis
+        from tests.mock_llm import AUTH_FILE_SENTINEL, DEFAULT_REQUIREMENT_TEXT
+
+        publisher = EventPublisher()
+        agent, client, registry = create_runner_components(
+            session_id="runner-failure-001",
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=PROJECT_ID,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=scripted_llm_client,
+        )
+
+        await run_react_analysis(
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            session_id="runner-failure-001",
+            event_publisher=publisher,
+            checkpoint_interval=0,
+        )
+
+        events = publisher.get_events("runner-failure-001")
+        tool_returned = [
+            event for event in events if event.event_type == EventType.TOOL_RETURNED
+        ]
+        assert tool_returned
+        assert all(event.payload["success"] is False for event in tool_returned)
+        assert all("File not found" in event.payload["error"] for event in tool_returned)
+        assert not any(
+            event.payload["success"] and AUTH_FILE_SENTINEL in event.payload["result_preview"]
+            for event in tool_returned
+        )
