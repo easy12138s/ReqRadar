@@ -7,6 +7,31 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolate_real_llm_environment(monkeypatch):
+    """默认测试禁止访问真实 LLM/Embedding API 的环境变量泄漏。"""
+    for key in (
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
+        "EMBEDDING_API_KEY",
+        "EMBEDDING_API_BASE",
+        "REQRADAR_EMBEDDING__API_KEY",
+        "REQRADAR_EMBEDDING__API_BASE",
+        "REQRADAR_EMBEDDING__MODEL",
+        "REQRADAR_EMBEDDING__PROVIDER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture
+def scripted_llm_client():
+    """共享的确定性 ScriptedLLMClient，接口与 LiteLLMClient 一致。"""
+    from tests.mock_llm import ScriptedLLMClient
+
+    return ScriptedLLMClient()
+
+
 @pytest.fixture
 def tmp_db_url(tmp_path):
     """临时 SQLite 数据库 URL。"""

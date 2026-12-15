@@ -274,7 +274,7 @@ class TestEventPublisher:
         assert events[0].session_id == SESSION_ID
 
     def test_get_events_by_type(self, event_publisher: EventPublisher) -> None:
-        """get_events_by_type() 应按事件类型正确过滤。"""
+        """get_events() 后按事件类型过滤应正确。"""
         event_publisher.publish(
             session_id=SESSION_ID,
             event_type=EventType.SESSION_CREATED,
@@ -294,7 +294,11 @@ class TestEventPublisher:
             producer="test",
         )
 
-        step_events = event_publisher.get_events_by_type(SESSION_ID, EventType.STEP_STARTED)
+        step_events = [
+            event
+            for event in event_publisher.get_events(SESSION_ID)
+            if event.event_type == EventType.STEP_STARTED
+        ]
         assert len(step_events) == 1
         assert step_events[0].event_type == EventType.STEP_STARTED
 
@@ -315,8 +319,8 @@ class TestEventPublisher:
 
         event_publisher.clear(SESSION_ID)
 
-        assert event_publisher.get_event_count(SESSION_ID) == 0
-        assert event_publisher.get_event_count("other-session") == 1
+        assert len(event_publisher.get_events(SESSION_ID)) == 0
+        assert len(event_publisher.get_events("other-session")) == 1
 
     def test_publish_to_bus(self) -> None:
         """当提供 bus 时，publish() 应调用 bus.publish()。"""
@@ -330,7 +334,7 @@ class TestEventPublisher:
             producer="test",
         )
 
-        mock_bus.publish.assert_called_once_with(record)
+        mock_bus.publish.assert_called_once_with(event_record=record)
 
 
 # ===========================================================================
@@ -753,3 +757,94 @@ class TestEndToEndRuntimeFlow:
         )
 
         assert session.status == SessionStatus.CANCELLED
+
+
+# ===========================================================================
+# TestSharedMockScenario — 共享确定性 Mock 场景自检
+# ===========================================================================
+
+
+class TestSharedMockScenario:
+    """验证共享 Mock 场景无状态、可重复，并且两种边界共享同一份数据。"""
+
+    async def test_shared_mock_is_stateless_and_repeatable(self, scripted_llm_client) -> None:
+        from httpx import ASGITransport, AsyncClient
+
+        from reqradar.cognitive_rt.cognition.schemas import REPORT_DATA_SCHEMA
+        from tests.mock_llm import (
+            AUTH_FILE_SENTINEL,
+            DEFAULT_REQUIREMENT_TEXT,
+            EMBEDDING_DIMENSIONS,
+            EXPECTED_REPORT_DATA,
+            ScriptedLLMClient,
+            app as mock_app,
+        )
+
+        assert DEFAULT_REQUIREMENT_TEXT
+        assert AUTH_FILE_SENTINEL
+        assert EXPECTED_REPORT_DATA["requirement_title"] == "邮箱登录需求分析"
+
+        step_prompt = (
+            f"## 需求\n{DEFAULT_REQUIREMENT_TEXT}\n\n## 当前进度\n步骤 1/10\n"
+            "累计证据：0 条"
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "读取文件",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+        for client in (scripted_llm_client, ScriptedLLMClient()):
+            assert await client.supports_tool_calling() is True
+            first = await client.complete_with_tools(
+                [{"role": "user", "content": step_prompt}], tools
+            )
+            second = await client.complete_with_tools(
+                [{"role": "user", "content": step_prompt}], tools
+            )
+            for response in (first, second):
+                assert len(response["tool_calls"]) == 1
+                tool_call = response["tool_calls"][0]
+                assert tool_call["name"] == "read_file"
+                assert "auth.py" in tool_call["arguments"]
+                assert response["assistant_message"]["tool_calls"]
+                assert isinstance(response["tokens"], int)
+
+        report = await scripted_llm_client.complete_structured(
+            [{"role": "user", "content": "请生成结构化分析报告"}],
+            REPORT_DATA_SCHEMA,
+        )
+        assert report == EXPECTED_REPORT_DATA
+
+        transport = ASGITransport(app=mock_app)
+        async with AsyncClient(transport=transport, base_url="http://mock") as http:
+            health = await http.get("/health")
+            assert health.status_code == 200
+
+            embeddings = await http.post(
+                "/v1/embeddings", json={"input": ["alpha", "beta"], "model": "mock"}
+            )
+            assert embeddings.status_code == 200
+            data = embeddings.json()["data"]
+            assert len(data) == 2
+            assert len(data[0]["embedding"]) == EMBEDDING_DIMENSIONS
+            repeat = await http.post(
+                "/v1/embeddings", json={"input": ["alpha"], "model": "mock"}
+            )
+            assert repeat.json()["data"][0]["embedding"] == data[0]["embedding"]
+
+            calls = await http.get("/__mock__/calls")
+            assert calls.json()["total"] >= 1
+            assert any(
+                call["kind"] == "embeddings" for call in calls.json()["calls"]
+            )
+
+            reset = await http.post("/__mock__/reset")
+            assert reset.json()["total"] == 0
+            assert (await http.get("/__mock__/calls")).json()["calls"] == []
+
