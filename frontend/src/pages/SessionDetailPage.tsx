@@ -45,41 +45,82 @@ interface ChatMessage {
  * 将 REST 事件或 WS 事件映射为对话消息
  * EventRecord 含 id/created_at；WsEvent 含 timestamp，无 id
  */
+function getEventTimestamp(event: EventRecord | WsEvent): string {
+  const raw = event as Partial<EventRecord & WsEvent>;
+  return String(raw.created_at ?? raw.timestamp ?? '');
+}
+
+/** 统一事件唯一键：优先后端事件 UUID，缺失时退回类型+序号+时间 */
+function getEventId(event: EventRecord | WsEvent): string {
+  const raw = event as Partial<EventRecord & WsEvent>;
+  return (
+    String(raw.event_id ?? raw.id ?? '') ||
+    `${raw.event_type ?? 'event'}-${raw.sequence ?? ''}-${getEventTimestamp(event)}`
+  );
+}
+
 function mapEventToMessage(event: EventRecord | WsEvent): ChatMessage | null {
   const eventType: EventType = event.event_type;
-  const payload = event.payload;
-  const timestamp = 'created_at' in event ? event.created_at : (event as WsEvent).timestamp;
-  const id = 'id' in event ? event.id : `${event.event_type}-${timestamp}`;
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const timestamp = getEventTimestamp(event);
+  const id = getEventId(event);
+  const toolName = String(payload.tool ?? payload.tool_name ?? 'unknown');
+  const rawArgs = payload.arguments ?? payload.args;
+  const toolArgs =
+    rawArgs === undefined || rawArgs === null
+      ? undefined
+      : typeof rawArgs === 'string'
+        ? rawArgs
+        : JSON.stringify(rawArgs, null, 2);
 
   switch (eventType) {
     case 'SESSION_STARTED':
+      return {
+        id,
+        type: 'system',
+        timestamp,
+        content: String(payload.message ?? payload.description ?? '会话已启动，开始分析'),
+      };
     case 'STEP_STARTED':
       return {
         id,
         type: 'system',
         timestamp,
-        content: String(payload.message ?? payload.description ?? '开始分析...'),
+        content: String(
+          payload.message ??
+            payload.description ??
+            (payload.step ? `开始第 ${payload.step} 步推理` : '开始推理步骤'),
+        ),
       };
     case 'TOOL_INVOKED':
       return {
         id,
         type: 'tool_call',
         timestamp,
-        content: `调用工具: ${String(payload.tool_name ?? 'unknown')}`,
-        toolName: String(payload.tool_name ?? ''),
-        toolArgs: payload.arguments ? JSON.stringify(payload.arguments, null, 2) : undefined,
+        content: `调用工具: ${toolName}`,
+        toolName,
+        toolArgs,
       };
-    case 'TOOL_RETURNED':
+    case 'TOOL_RETURNED': {
+      const resultRaw = payload.result_preview ?? payload.result ?? payload.error;
+      const toolResult =
+        resultRaw === undefined || resultRaw === null
+          ? payload.success === false
+            ? '工具调用失败'
+            : undefined
+          : typeof resultRaw === 'string'
+            ? resultRaw
+            : JSON.stringify(resultRaw, null, 2);
       return {
         id,
         type: 'tool_call',
         timestamp,
-        content: `工具返回: ${String(payload.tool_name ?? 'unknown')}`,
-        toolName: String(payload.tool_name ?? ''),
-        toolResult: typeof payload.result === 'string'
-          ? payload.result
-          : JSON.stringify(payload.result, null, 2),
+        content: `工具返回: ${toolName}`,
+        toolName,
+        toolArgs,
+        toolResult,
       };
+    }
     case 'CONTEXT_COLLECTED':
     case 'CONTEXT_SCORED':
       return {
@@ -119,11 +160,77 @@ function mapEventToMessage(event: EventRecord | WsEvent): ChatMessage | null {
         id,
         type: 'reasoning',
         timestamp,
-        content: String(payload.summary ?? payload.message ?? '步骤完成'),
+        content: String(
+          payload.summary ??
+            payload.message ??
+            (payload.step ? `第 ${payload.step} 步完成` : '步骤完成'),
+        ),
       };
     default:
       return null;
   }
+}
+
+const DIMENSION_IDS = new Set(dimensionDefs.map((d) => d.id));
+
+/**
+ * 解析维度状态载荷，同时兼容：
+ * 1) 整张 map：{"understanding":"sufficient",...}（后端 DIMENSION_CHANGED 现状）
+ * 2) 嵌套 map：{"dimension_status":{...}}
+ * 3) 单条：{dimension_id,status,evidence_count,draft_content}
+ */
+function applyDimensionPayload(
+  payload: Record<string, unknown>,
+  prev: Record<string, DimensionState>,
+): Record<string, DimensionState> {
+  const next = { ...prev };
+  const applyOne = (dimId: string, val: unknown) => {
+    if (!DIMENSION_IDS.has(dimId)) return;
+    if (typeof val === 'string') {
+      next[dimId] = {
+        dimension_id: dimId,
+        status: val as DimensionState['status'],
+        evidence_count: prev[dimId]?.evidence_count ?? 0,
+        draft_content: prev[dimId]?.draft_content ?? null,
+      };
+      return;
+    }
+    if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      const evIds = Array.isArray(obj.evidence_ids) ? obj.evidence_ids : undefined;
+      next[dimId] = {
+        dimension_id: dimId,
+        status: String(obj.status ?? prev[dimId]?.status ?? 'pending') as DimensionState['status'],
+        evidence_count: Number(
+          obj.evidence_count ?? evIds?.length ?? prev[dimId]?.evidence_count ?? 0,
+        ),
+        draft_content:
+          obj.draft_content !== undefined
+            ? obj.draft_content === null
+              ? null
+              : String(obj.draft_content)
+            : (prev[dimId]?.draft_content ?? null),
+      };
+    }
+  };
+
+  if (typeof payload.dimension_id === 'string' && payload.dimension_id) {
+    applyOne(payload.dimension_id, payload);
+    return next;
+  }
+
+  const nested = payload.dimension_status ?? payload.dimensions;
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    for (const [dimId, val] of Object.entries(nested as Record<string, unknown>)) {
+      applyOne(dimId, val);
+    }
+    return next;
+  }
+
+  for (const [dimId, val] of Object.entries(payload)) {
+    applyOne(dimId, val);
+  }
+  return next;
 }
 
 /* ===================== 消息辅助函数 ===================== */
@@ -219,65 +326,42 @@ export default function SessionDetailPage() {
     enabled: !!sessionId,
   });
 
-  const wsEventsRef = useRef<WsEvent[]>([]);
   const [dimensions, setDimensions] = useState<Record<string, DimensionState>>({});
 
-  // 从 REST 响应初始化维度状态（仅在没有 WS 数据时填充）
+  // 从 REST 响应初始化/同步维度状态（兼容 map 字符串与对象格式）
   useEffect(() => {
     if (!dimensionsData?.dimensions) return;
     const dims = dimensionsData.dimensions as Record<string, unknown>;
     // 跳过 {"status": "no_data"} 等无维度数据的响应
     if (typeof dims.status === 'string') return;
-    setDimensions((prev) => {
-      const next = { ...prev };
-      for (const [dimId, val] of Object.entries(dims)) {
-        if (!next[dimId] && typeof val === 'string') {
-          next[dimId] = {
-            dimension_id: dimId,
-            status: val as DimensionState['status'],
-            evidence_count: 0,
-            draft_content: null,
-          };
-        }
-      }
-      return next;
-    });
+    setDimensions((prev) => applyDimensionPayload(dims, prev));
   }, [dimensionsData]);
 
   /** 处理 WS 实时事件：更新维度面板 & 触发事件列表重新获取 */
   const handleWsEvent = useCallback((event: WsEvent) => {
-    wsEventsRef.current = [...wsEventsRef.current.slice(-199), event];
     if (event.event_type === 'DIMENSION_CHANGED') {
-      const dimData = event.payload as Record<string, unknown>;
-      const dimId = String(dimData.dimension_id ?? '');
-      const dimState: DimensionState = {
-        dimension_id: dimId,
-        status: String(dimData.status ?? 'pending') as DimensionState['status'],
-        evidence_count: Number(dimData.evidence_count ?? 0),
-        draft_content: dimData.draft_content ? String(dimData.draft_content) : null,
-      };
-      setDimensions((prev) => ({ ...prev, [dimId]: dimState }));
+      const dimData = (event.payload ?? {}) as Record<string, unknown>;
+      setDimensions((prev) => applyDimensionPayload(dimData, prev));
     }
-    queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
+    void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
   }, [queryClient, sessionId]);
 
-  useSessionWebSocket({
+  const wsEnabled = !!sessionId && (session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING');
+  const { events: wsEvents } = useSessionWebSocket({
     sessionId: sessionId ?? '',
     token: token ?? '',
-    enabled: !!sessionId && (session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING'),
+    enabled: wsEnabled,
     onEvent: handleWsEvent,
   });
 
-  // 合并 REST 事件和 WS 事件为消息列表（按 event_type+timestamp 去重）
+  // 合并 REST 事件和 WS 事件为消息列表（按后端事件 UUID 去重）
   const messages = useMemo<ChatMessage[]>(() => {
     const restEvents = eventsData?.events ?? [];
-    const wsEvents = wsEventsRef.current;
     const seen = new Set<string>();
     const allMessages: ChatMessage[] = [];
 
     for (const event of [...restEvents, ...wsEvents]) {
-      const ts = 'created_at' in event ? event.created_at : (event as WsEvent).timestamp;
-      const key = `${event.event_type}-${ts}`;
+      const key = getEventId(event);
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -285,9 +369,13 @@ export default function SessionDetailPage() {
       if (msg) allMessages.push(msg);
     }
 
-    allMessages.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+    allMessages.sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime();
+      const tb = new Date(b.timestamp).getTime();
+      return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+    });
     return allMessages;
-  }, [eventsData]);
+  }, [eventsData, wsEvents]);
 
   const isRunning = session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING';
 
