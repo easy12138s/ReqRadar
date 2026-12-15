@@ -560,8 +560,55 @@ class SessionService:
         )
 
     def get_events(self, session_id: str) -> list:
-        """获取 Session 的事件列表。"""
+        """获取 Session 的事件列表（内存缓存）。"""
         return self._publisher.get_events(session_id)
+
+    async def load_events_from_pg(
+        self,
+        session_id: str,
+        event_type: str | None = None,
+        level: str | None = None,
+        since: int | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """从 PG 读取持久化事件（服务重启后内存为空时回查）。"""
+        from sqlalchemy import select
+
+        from reqradar.kernel.models import Event as EventModel
+
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None or not self._db_session_factory:
+            return []
+
+        statement = select(EventModel).where(EventModel.session_id == session_uuid)
+        if event_type:
+            statement = statement.where(EventModel.event_type == event_type)
+        if level:
+            statement = statement.where(EventModel.event_level == level)
+        if since is not None:
+            statement = statement.where(EventModel.sequence >= since)
+        statement = statement.order_by(EventModel.sequence.asc())
+
+        async with self._db_session_factory() as db_session:
+            rows = (await db_session.execute(statement)).scalars().all()
+
+        items = [
+            {
+                "event_id": str(row.event_id),
+                "session_id": str(row.session_id),
+                "sequence": row.sequence,
+                "event_type": row.event_type,
+                "event_level": row.event_level,
+                "timestamp": row.timestamp.isoformat() if row.timestamp else "",
+                "created_at": row.timestamp.isoformat() if row.timestamp else "",
+                "producer": row.producer,
+                "payload": row.payload or {},
+            }
+            for row in rows
+        ]
+        if limit and limit > 0:
+            items = items[-limit:]
+        return items
 
     async def get_evidence(
         self,

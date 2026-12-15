@@ -337,16 +337,84 @@ async def create_checkpoint(session_id: str):
     return {"checkpoint_id": cp_id}
 
 
+def _normalize_event_for_api(evt) -> dict:
+    """将内存 EventRecord 或 PG dict 统一为前端事件契约。
+
+    同时保留旧字段别名（event_id/event_level/timestamp）以兼容现有调用方。
+    """
+    if isinstance(evt, dict):
+        event_id = evt.get("event_id") or evt.get("id")
+        session_id = evt.get("session_id", "")
+        sequence = evt.get("sequence", 0)
+        event_type = evt.get("event_type", "")
+        event_level = evt.get("event_level") or evt.get("level", "")
+        timestamp = evt.get("timestamp") or evt.get("created_at") or ""
+        producer = evt.get("producer", "")
+        payload = evt.get("payload") or {}
+    else:
+        event_id = getattr(evt, "event_id", "")
+        session_id = getattr(evt, "session_id", "")
+        sequence = getattr(evt, "sequence", 0)
+        event_type = getattr(evt, "event_type", "")
+        event_type = event_type.value if hasattr(event_type, "value") else str(event_type)
+        event_level = getattr(evt, "event_level", "")
+        event_level = event_level.value if hasattr(event_level, "value") else str(event_level)
+        ts = getattr(evt, "timestamp", "")
+        timestamp = ts.isoformat() if hasattr(ts, "isoformat") else str(ts or "")
+        producer = getattr(evt, "producer", "")
+        payload = getattr(evt, "payload", None) or {}
+
+    ts_str = timestamp.isoformat() if hasattr(timestamp, "isoformat") else str(timestamp or "")
+    return {
+        "id": str(event_id),
+        "event_id": str(event_id),
+        "session_id": str(session_id),
+        "sequence": sequence,
+        "event_type": str(event_type),
+        "level": str(event_level),
+        "event_level": str(event_level),
+        "producer": producer,
+        "payload": payload,
+        "timestamp": ts_str,
+        "created_at": ts_str,
+    }
+
+
 @app.get("/internal/v2/sessions/{session_id}/events")
-async def get_events(session_id: str, limit: int = 100):
-    """查询事件流。"""
+async def get_events(
+    session_id: str,
+    type: str | None = None,
+    level: str | None = None,
+    since: int | None = None,
+    limit: int = 100,
+):
+    """查询事件流：优先内存缓存，服务重启后内存为空时回查 PG。"""
     try:
-        events = _service.get_events(session_id)
+        await _service.get(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
-    return {"session_id": session_id, "events": events[-limit:], "total": len(events)}
+
+    events = _service.get_events(session_id)
+    items = [_normalize_event_for_api(e) for e in events]
+    if not items:
+        items = await _service.load_events_from_pg(
+            session_id, event_type=type, level=level, since=since, limit=0
+        )
+        items = [_normalize_event_for_api(e) for e in items]
+
+    if type:
+        items = [e for e in items if e["event_type"] == type]
+    if level:
+        items = [e for e in items if e["level"] == level]
+    if since is not None:
+        items = [e for e in items if e.get("sequence", 0) >= since]
+
+    total = len(items)
+    if limit and limit > 0:
+        items = items[-limit:]
+    return {"session_id": session_id, "events": items, "total": total}
 
 
 @app.get("/internal/v2/sessions/{session_id}/evidence")

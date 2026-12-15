@@ -98,6 +98,8 @@ services:
       COGNITIVE_RT_URL: http://cognitive-rt:8002
       INDEX_SERVICE_URL: http://index-service:8003
       INGESTION_SERVICE_URL: http://ingestion-service:8007
+      # 与 cognitive-rt EventBus 使用同一个 Redis DB（db 1），否则 WS 订阅读不到事件流
+      REDIS_URL: redis://redis:6379/1
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       OUTPUT_SERVICE_URL: http://output-service:8004
       INTEGRATION_SERVICE_URL: http://integration-service:8005

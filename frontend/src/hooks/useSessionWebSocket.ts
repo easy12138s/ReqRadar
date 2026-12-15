@@ -43,12 +43,27 @@ export function useSessionWebSocket({ sessionId, token, enabled = true, onEvent 
 
       ws.onmessage = (msg) => {
         try {
-          const event: WsEvent = JSON.parse(msg.data);
+          const parsed = JSON.parse(msg.data);
+          if (!parsed || typeof parsed !== 'object') return;
+          // 后端错误/控制帧（如 Redis 未配置、认证失败）不是事件，不能进入事件列表
+          if (parsed.type === 'error') {
+            const message = parsed.data?.message ?? parsed.message ?? 'WebSocket 错误';
+            setState((prev) => ({ ...prev, error: String(message) }));
+            return;
+          }
+          if (!parsed.event_type) return;
+          const event = parsed as WsEvent;
           // 保存最后一条事件的 Redis entry_id，用于断线重连时从该 id 之后续读
           if (event.id) {
             lastEventIdRef.current = event.id;
           }
-          setEvents((prev) => [...prev.slice(-499), event]);
+          setEvents((prev) => {
+            const dedupeKey = event.event_id ?? event.id;
+            if (dedupeKey && prev.some((e) => (e.event_id ?? e.id) === dedupeKey)) {
+              return prev;
+            }
+            return [...prev.slice(-499), event];
+          });
           onEventRef.current?.(event);
         } catch {
           // ignore non-JSON messages

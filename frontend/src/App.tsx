@@ -4,6 +4,7 @@ import { Spin } from 'antd';
 import { AuthProvider } from '@/context/AuthContext';
 import AuthGuard from '@/components/AuthGuard';
 import AppLayout from '@/components/AppLayout';
+import ErrorBoundary from '@/components/ErrorBoundary';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
@@ -32,8 +33,9 @@ const PageSpinner = () => (
 export default function App() {
   return (
     <AuthProvider>
-      <Suspense fallback={<PageSpinner />}>
-        <Routes>
+      <ErrorBoundary>
+        <Suspense fallback={<PageSpinner />}>
+          <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route
             path="/*"
@@ -62,8 +64,9 @@ export default function App() {
               </AuthGuard>
             }
           />
-        </Routes>
-      </Suspense>
+          </Routes>
+        </Suspense>
+      </ErrorBoundary>
     </AuthProvider>
   );
 }

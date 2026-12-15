@@ -34,6 +34,36 @@ const eventTypeColors: Partial<Record<EventType, string>> = {
   DIMENSION_CHANGED: 'gold',
 };
 
+interface DisplayEvent {
+  key: string;
+  event_id: string;
+  event_type: EventType;
+  level: EventLevel;
+  producer: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+  sequence: number;
+}
+
+/** 将 REST/WS 事件归一化为同一展示结构，兼容新旧字段名与缺失字段 */
+function normalizeEvent(event: EventRecord | WsEvent): DisplayEvent {
+  const raw = event as Partial<EventRecord & WsEvent>;
+  const eventId = String(raw.event_id ?? raw.id ?? '');
+  const timestamp = String(raw.created_at ?? raw.timestamp ?? '');
+  const level = (raw.level ?? raw.event_level ?? 'session') as EventLevel;
+  const sequence = Number(raw.sequence ?? 0);
+  return {
+    key: eventId || `${raw.event_type ?? 'event'}-${sequence}-${timestamp}`,
+    event_id: eventId,
+    event_type: raw.event_type as EventType,
+    level,
+    producer: String(raw.producer ?? '-'),
+    payload: (raw.payload && typeof raw.payload === 'object' ? raw.payload : {}) as Record<string, unknown>,
+    timestamp,
+    sequence,
+  };
+}
+
 export default function SessionEventsPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
@@ -42,7 +72,7 @@ export default function SessionEventsPage() {
   const [levelFilter, setLevelFilter] = useState<string | undefined>();
 
   const { data, isLoading, refetch } = useQuery({
-    queryKey: ['session-events', sessionId, typeFilter, levelFilter],
+    queryKey: ['session-events', sessionId, 'all'],
     queryFn: () => getSessionEvents(sessionId!, 200),
     enabled: !!sessionId,
   });
@@ -50,13 +80,29 @@ export default function SessionEventsPage() {
   const { state: wsState, events: wsEvents } = useSessionWebSocket({
     sessionId: sessionId!,
     token: token ?? '',
-    enabled: !!sessionId,
+    enabled: !!sessionId && !!token,
   });
 
-  const allEvents: (EventRecord | WsEvent)[] = [
-    ...(data?.events ?? []),
-    ...wsEvents.filter((we) => !data?.events?.some((e) => e.event_type === we.event_type && e.created_at === we.timestamp)),
-  ];
+  // 合并 REST 与 WS 事件：按后端事件 UUID（event_id/id）去重；缺失时用类型+序号+时间兜底
+  const allEvents: DisplayEvent[] = (() => {
+    const seen = new Set<string>();
+    const merged: DisplayEvent[] = [];
+    for (const evt of [...(data?.events ?? []), ...wsEvents]) {
+      const normalized = normalizeEvent(evt);
+      if (!normalized.event_type) continue;
+      const dedupeKey = normalized.event_id || normalized.key;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      merged.push(normalized);
+    }
+    merged.sort((a, b) => {
+      if (a.sequence && b.sequence && a.sequence !== b.sequence) return a.sequence - b.sequence;
+      const ta = new Date(a.timestamp).getTime();
+      const tb = new Date(b.timestamp).getTime();
+      return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+    });
+    return merged;
+  })();
 
   const filtered = allEvents.filter((e) => {
     if (typeFilter && e.event_type !== typeFilter) return false;
@@ -69,9 +115,9 @@ export default function SessionEventsPage() {
       title: '时间',
       key: 'time',
       width: 180,
-      render: (_: unknown, r: EventRecord | WsEvent) => {
-        const t = 'created_at' in r ? r.created_at : r.timestamp;
-        return new Date(t).toLocaleString('zh-CN');
+      render: (_: unknown, r: DisplayEvent) => {
+        const date = new Date(r.timestamp);
+        return Number.isNaN(date.getTime()) ? r.timestamp || '-' : date.toLocaleString('zh-CN');
       },
     },
     {
@@ -84,22 +130,22 @@ export default function SessionEventsPage() {
       title: '级别',
       dataIndex: 'level',
       key: 'level',
-      width: 80,
+      width: 90,
       render: (l: EventLevel) => <Tag>{l}</Tag>,
     },
     {
       title: '来源',
       dataIndex: 'producer',
       key: 'producer',
-      width: 120,
+      width: 140,
     },
     {
       title: '载荷',
       key: 'payload',
       ellipsis: true,
-      render: (_: unknown, r: EventRecord | WsEvent) => (
+      render: (_: unknown, r: DisplayEvent) => (
         <Typography.Text code style={{ fontSize: 11 }}>
-          {JSON.stringify(r.payload).slice(0, 120)}
+          {JSON.stringify(r.payload ?? {}).slice(0, 120)}
         </Typography.Text>
       ),
     },
@@ -111,11 +157,15 @@ export default function SessionEventsPage() {
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(`/sessions/${sessionId}`)}>返回</Button>
           <Typography.Title level={4} style={{ margin: 0 }}>事件流</Typography.Title>
-          <Badge status={wsState.connected ? 'success' : 'default'} text={
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              <WifiOutlined /> {wsState.connected ? '实时' : wsState.reconnecting ? '重连中...' : '离线'}
-            </Typography.Text>
-          } />
+          <Badge
+            status={wsState.error ? 'error' : wsState.connected ? 'success' : 'default'}
+            text={
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                <WifiOutlined /> {wsState.connected ? '实时' : wsState.reconnecting ? '重连中...' : '离线'}
+                {wsState.error ? `（${wsState.error}）` : ''}
+              </Typography.Text>
+            }
+          />
         </Space>
         <Button icon={<ReloadOutlined />} onClick={() => refetch()}>刷新</Button>
       </div>
@@ -137,14 +187,18 @@ export default function SessionEventsPage() {
           <Select placeholder="事件级别" allowClear style={{ width: 120 }} value={levelFilter} onChange={setLevelFilter}
             options={['session', 'reasoning', 'cognitive'].map((l) => ({ value: l, label: l }))}
           />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            共 {filtered.length} 条事件（总计 {allEvents.length} 条）
+          </Typography.Text>
         </Space>
         <Table
           dataSource={filtered}
           columns={columns}
-          rowKey={(r) => 'id' in r ? r.id : `${r.event_type}-${r.timestamp}`}
+          rowKey="key"
           loading={isLoading}
           size="small"
-          pagination={{ pageSize: 50 }}
+          scroll={{ x: 960 }}
+          pagination={{ pageSize: 50, showSizeChanger: false }}
         />
       </Card>
     </div>
