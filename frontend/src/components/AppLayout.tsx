@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -467,10 +467,41 @@ function SearchBox() {
   );
 }
 
-/** Topbar 右侧操作图标 */
+/** Topbar 右侧操作图标（含通知面板：展示最近会话动态） */
 function TopbarIcons({ onSettingsClick }: { onSettingsClick: () => void }) {
+  const navigate = useNavigate();
   const [bellHovered, setBellHovered] = useState(false);
   const [settingsHovered, setSettingsHovered] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
+  const bellRef = useRef<HTMLDivElement>(null);
+
+  const { data: sessionsData } = useQuery({
+    queryKey: ['notifications', 'recent-sessions'],
+    queryFn: () => listSessions({ limit: 10 }),
+    refetchInterval: 30_000,
+  });
+
+  const notifications = useMemo(
+    () =>
+      (sessionsData?.sessions ?? []).slice(0, 8).map((s) => ({
+        id: s.session_id,
+        text: s.requirement_text ? s.requirement_text.slice(0, 32) : '未命名会话',
+        time: s.created_at,
+        status: s.status,
+      })),
+    [sessionsData],
+  );
+
+  useEffect(() => {
+    if (!bellOpen) return;
+    const handler = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, [bellOpen]);
 
   const iconBtnStyle = (hovered: boolean): React.CSSProperties => ({
     display: 'flex',
@@ -488,14 +519,80 @@ function TopbarIcons({ onSettingsClick }: { onSettingsClick: () => void }) {
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-      <button
-        onMouseEnter={() => setBellHovered(true)}
-        onMouseLeave={() => setBellHovered(false)}
-        style={iconBtnStyle(bellHovered)}
-        title="通知"
-      >
-        <Bell size={18} />
-      </button>
+      <div ref={bellRef} style={{ position: 'relative' }}>
+        <button
+          onMouseEnter={() => setBellHovered(true)}
+          onMouseLeave={() => setBellHovered(false)}
+          onClick={() => setBellOpen((v) => !v)}
+          style={iconBtnStyle(bellHovered)}
+          title="通知（最近会话动态）"
+        >
+          <Bell size={18} />
+          {notifications.length > 0 && (
+            <span
+              style={{
+                position: 'absolute',
+                top: '7px',
+                right: '8px',
+                width: '6px',
+                height: '6px',
+                borderRadius: '50%',
+                background: '#7C3AED',
+              }}
+            />
+          )}
+        </button>
+        {bellOpen && (
+          <div
+            style={{
+              position: 'absolute',
+              top: '42px',
+              right: 0,
+              width: '320px',
+              background: '#FFFFFF',
+              border: '1px solid #E2E2E2',
+              borderRadius: 'var(--radius-md)',
+              boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
+              zIndex: 1000,
+              overflow: 'hidden',
+            }}
+          >
+            <div style={{ padding: '10px 14px', borderBottom: '1px solid #EEEEEE', fontSize: 'var(--text-xs)', fontWeight: 600, color: '#555555' }}>
+              最近会话动态
+            </div>
+            {notifications.length === 0 ? (
+              <div style={{ padding: '20px 14px', fontSize: 'var(--text-xs)', color: '#888888', textAlign: 'center' }}>
+                暂无通知
+              </div>
+            ) : (
+              <div style={{ maxHeight: '320px', overflowY: 'auto' }}>
+                {notifications.map((n) => (
+                  <div
+                    key={n.id}
+                    onClick={() => {
+                      setBellOpen(false);
+                      navigate(`/sessions/${n.id}`);
+                    }}
+                    style={{
+                      padding: '10px 14px',
+                      borderBottom: '1px solid #F2F2F2',
+                      cursor: 'pointer',
+                      fontSize: 'var(--text-xs)',
+                    }}
+                  >
+                    <div style={{ color: '#333333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {n.text}
+                    </div>
+                    <div style={{ color: '#999999', marginTop: 4 }}>
+                      {n.status} · {new Date(n.time).toLocaleString('zh-CN')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
       <button
         onMouseEnter={() => setSettingsHovered(true)}
         onMouseLeave={() => setSettingsHovered(false)}

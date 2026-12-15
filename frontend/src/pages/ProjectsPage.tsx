@@ -8,7 +8,7 @@ import {
   Settings, UserCircle, Database, AlertCircle,
   FolderOpen, GitBranch, Upload as UploadIcon,
 } from 'lucide-react';
-import { listProjects, createProject, createProjectUpload } from '@/api/projects';
+import { listProjects, createProject, createProjectUpload, updateProject } from '@/api/projects';
 import type { ProjectResponse, ProjectStats } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
@@ -150,10 +150,11 @@ function ActionLink({ icon, label, onClick }: { icon: ReactNode; label: string; 
 interface ProjectCardProps {
   project: ProjectResponse;
   stats?: ProjectStats;
+  onSettings: (project: ProjectResponse) => void;
 }
 
 /** 项目卡片：展示项目名称、状态、描述、统计与操作 */
-function ProjectCard({ project, stats }: ProjectCardProps) {
+function ProjectCard({ project, stats, onSettings }: ProjectCardProps) {
   const navigate = useNavigate();
 
   const formatStat = (n: number | undefined): string =>
@@ -268,8 +269,9 @@ function ProjectCard({ project, stats }: ProjectCardProps) {
         />
         <button
           type="button"
-          onClick={() => navigate(`/projects/${project.id}/profile`)}
+          onClick={() => onSettings(project)}
           aria-label="项目设置"
+          title="项目设置（编辑名称与描述）"
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -312,6 +314,9 @@ export default function ProjectsPage() {
   const [formLocalPath, setFormLocalPath] = useState('');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const submittingRef = useRef(false);
+  const [settingsProject, setSettingsProject] = useState<ProjectResponse | null>(null);
+  const [settingsName, setSettingsName] = useState('');
+  const [settingsDesc, setSettingsDesc] = useState('');
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['projects'],
@@ -356,6 +361,43 @@ export default function ProjectsPage() {
       message.error('创建项目失败，请重试');
     },
   });
+
+  const updateMutation = useMutation({
+    mutationFn: (payload: { projectId: string; name: string; description: string }) =>
+      updateProject(payload.projectId, {
+        name: payload.name,
+        description: payload.description,
+      }),
+    onSuccess: () => {
+      message.success('项目设置已保存');
+      setSettingsProject(null);
+      void queryClient.invalidateQueries({ queryKey: ['projects'] });
+    },
+    onError: (err: unknown) => {
+      const data = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      message.error(typeof data === 'string' ? data : '保存项目设置失败，请重试');
+    },
+  });
+
+  const openSettings = (project: ProjectResponse) => {
+    setSettingsProject(project);
+    setSettingsName(project.name);
+    setSettingsDesc(project.description ?? '');
+  };
+
+  const handleSaveSettings = () => {
+    if (!settingsProject) return;
+    const name = settingsName.trim();
+    if (!name) {
+      message.warning('项目名称不能为空');
+      return;
+    }
+    updateMutation.mutate({
+      projectId: settingsProject.id,
+      name,
+      description: settingsDesc.trim(),
+    });
+  };
 
   const closeCreateModal = () => {
     if (submittingRef.current) return;
@@ -462,7 +504,7 @@ export default function ProjectsPage() {
           }}
         >
           {projects.map((p) => (
-            <ProjectCard key={p.id} project={p} stats={statsMap?.[p.id]} />
+            <ProjectCard key={p.id} project={p} stats={statsMap?.[p.id]} onSettings={openSettings} />
           ))}
         </div>
       )}
@@ -603,6 +645,53 @@ export default function ProjectsPage() {
                   选择 ZIP 文件
                 </Button>
               </Upload>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      <Modal
+        title={`项目设置 - ${settingsProject?.name ?? ''}`}
+        open={settingsProject !== null}
+        onCancel={() => setSettingsProject(null)}
+        onOk={handleSaveSettings}
+        confirmLoading={updateMutation.isPending}
+        okText="保存"
+        cancelText="取消"
+        width={480}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingTop: '8px' }}>
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+              项目名称 <span style={{ color: '#DC2626' }}>*</span>
+            </label>
+            <Input
+              value={settingsName}
+              onChange={(e) => setSettingsName(e.target.value)}
+              placeholder="项目名称"
+              maxLength={64}
+            />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+              项目描述
+            </label>
+            <Input.TextArea
+              value={settingsDesc}
+              onChange={(e) => setSettingsDesc(e.target.value)}
+              placeholder="简要描述项目（可选）"
+              rows={3}
+              maxLength={500}
+            />
+          </div>
+          {settingsProject?.repo_path && (
+            <div>
+              <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, marginBottom: '6px' }}>
+                仓库路径
+              </label>
+              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', wordBreak: 'break-all' }}>
+                {settingsProject.repo_path}
+              </div>
             </div>
           )}
         </div>
