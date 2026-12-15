@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 
 @pytest.fixture
-def app():
-    from reqradar.cognitive_rt.runtime.server import app
+def app(monkeypatch):
+    from reqradar.cognitive_rt.runtime import server as server_module
+    from reqradar.cognitive_rt.runtime.session_api import SessionService
+    from tests.mock_llm import ScriptedLLMClient
 
-    return app
+    async def _no_background_analysis(self, **kwargs):
+        return None
+
+    monkeypatch.setattr(SessionService, "_run_analysis", _no_background_analysis)
+    server_module._service._sessions.clear()
+    server_module.app.state.llm_client = ScriptedLLMClient()
+    return server_module.app
 
 
 @pytest.fixture
@@ -81,6 +91,73 @@ class TestStartSession:
         resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
         assert resp.status_code == 200
         assert resp.json()["status"] == "RUNNING"
+
+
+class TestSessionConfiguration:
+    @pytest.mark.anyio
+    async def test_start_uses_saved_requirement_and_depth(
+        self, client, app, monkeypatch
+    ):
+        from reqradar.cognitive_rt.runtime import server as server_module
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        captured: dict = {}
+
+        def fake_factory(**kwargs):
+            captured.update(kwargs)
+            return MagicMock(), app.state.llm_client, MagicMock()
+
+        async def fake_start(*args, **kwargs):
+            session_id = kwargs.get("session_id") or args[0]
+            return await server_module._service.get(session_id)
+
+        monkeypatch.setattr(server_module, "create_runner_components", fake_factory)
+        monkeypatch.setattr(server_module._service, "start", fake_start)
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                "config": {"depth": "quick"},
+            },
+        )
+        session_id = create_resp.json()["session_id"]
+
+        start_resp = await client.post(
+            f"/internal/v2/sessions/{session_id}/start", json={}
+        )
+        assert start_resp.status_code == 200
+        assert captured["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert captured["config"]["depth"] == "quick"
+        assert captured["llm_client"] is app.state.llm_client
+
+    @pytest.mark.anyio
+    async def test_session_response_contains_requirement_config_and_report_fields(
+        self, client
+    ):
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": DEFAULT_REQUIREMENT_TEXT,
+                "config": {"depth": "quick"},
+            },
+        )
+        assert create_resp.status_code == 201
+        data = create_resp.json()
+        assert data["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert data["config"]["depth"] == "quick"
+        assert data["config"]["requirement_text"] == DEFAULT_REQUIREMENT_TEXT
+        assert data["error_message"] is None
+        assert data["report_data"] is None
+        assert data["total_reasoning_steps"] == 0
+        assert data["total_tool_calls"] == 0
+
 
 
 class TestCancelSession:

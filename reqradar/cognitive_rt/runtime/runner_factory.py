@@ -18,12 +18,14 @@ def create_runner_components(
     user_id: str = "system",
     config: dict | None = None,
     repo_path: str | None = None,
+    llm_client: LiteLLMClient | None = None,
 ) -> tuple[AnalysisAgent, LiteLLMClient, ToolRegistry]:
     """创建 Runner 运行所需的三个核心组件。
 
     Args:
         repo_path: 项目源码路径（容器内绝对路径），注入到 ReadFileTool / SearchCodeTool。
                    为 None 时这些工具会返回明确错误，避免静默失败。
+        llm_client: 可选注入的 LLM 客户端；缺省时创建 LiteLLMClient。
 
     Returns:
         (agent, llm_client, tool_registry) 三元组
@@ -31,8 +33,8 @@ def create_runner_components(
     config = config or {}
     depth = config.get("depth", "standard")
 
-    # 创建 LLMClient
-    llm_client = LiteLLMClient()
+    # 使用注入的客户端，避免测试或嵌入场景隐式创建第二个真实客户端
+    client = llm_client if llm_client is not None else LiteLLMClient()
 
     # 创建 AnalysisAgent
     agent = AnalysisAgent(
@@ -54,7 +56,7 @@ def create_runner_components(
         repo_path or "<none>",
     )
 
-    return agent, llm_client, registry
+    return agent, client, registry
 
 
 def _register_builtin_tools(

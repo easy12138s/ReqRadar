@@ -367,6 +367,53 @@ class TestSessionRoutes:
         assert body["status"] == "READY"
         mock_client.create_session.assert_called_once()
 
+    def test_create_session_forwards_requirement_depth_and_user(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        requirement = "实现邮箱登录并限制连续失败次数"
+        resp = client.post(
+            "/api/v2/sessions",
+            json={
+                "project_id": "p-001",
+                "requirement_text": requirement,
+                "config": {"depth": "quick"},
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 201
+        args = mock_client.create_session.call_args.args
+        assert args[0] == "p-001"
+        assert args[1] == requirement
+        assert args[2] == {"depth": "quick"}
+        assert args[3] == VALID_USER["user_id"]
+
+    def test_start_session_forwards_optional_overrides(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        override_text = "覆盖后的需求文本"
+        resp = client.post(
+            "/api/v2/sessions/s-001/start",
+            json={"requirement_text": override_text, "config": {"depth": "deep"}},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        args = mock_client.start_session.call_args.args
+        assert args[0] == "s-001"
+        assert args[1] is None
+        assert args[2] == override_text
+        assert args[3] == {"depth": "deep"}
+
+        mock_client.start_session.reset_mock()
+        resp = client.post(
+            "/api/v2/sessions/s-001/start",
+            json={},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        args = mock_client.start_session.call_args.args
+        assert args[2] is None
+        assert args[3] is None
+
     def test_get_session(self, mock_client: AsyncMock, client: TestClient):
         resp = client.get("/api/v2/sessions/s-001", headers=AUTH_HEADER)
         assert resp.status_code == 200

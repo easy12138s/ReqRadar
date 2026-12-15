@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -39,7 +39,12 @@ class SessionInfo:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     total_reasoning_steps: int = 0
+    total_tool_calls: int = 0
     last_checkpoint_version: int = 0
+    requirement_text: str = ""
+    config: dict = field(default_factory=dict)
+    error_message: str | None = None
+    report_data: dict | None = None
 
 
 class SessionService:
@@ -88,6 +93,7 @@ class SessionService:
         project_id: str,
         user_id: str,
         config: dict | None = None,
+        requirement_text: str = "",
     ) -> SessionInfo:
         """创建新 Session。
 
@@ -97,6 +103,7 @@ class SessionService:
             project_id: 项目 ID
             user_id: 用户 ID
             config: 会话配置
+            requirement_text: 需求文本，写入 config["requirement_text"]
 
         Returns:
             Session 信息
@@ -112,8 +119,14 @@ class SessionService:
             if not api_key:
                 raise LLMError("LLM_API_KEY 未配置，无法创建分析任务。请在设置页面配置 LLM 后重试。")
 
+        session_config = dict(config or {})
+        if requirement_text:
+            session_config["requirement_text"] = requirement_text
+        else:
+            session_config.setdefault("requirement_text", "")
+
         session_id = str(uuid4())
-        sm = create_session(session_id, project_id, user_id, config)
+        sm = create_session(session_id, project_id, user_id, session_config)
 
         # 自动转换到 READY
         with contextlib.suppress(IllegalTransitionError):
@@ -123,7 +136,9 @@ class SessionService:
 
         # 先持久化 Session 到 PG，确保事件持久化时外键约束不失败
         if self._db_session_factory:
-            await self._persist_session_to_pg(session_id, project_id, user_id, sm.status, config)
+            await self._persist_session_to_pg(
+                session_id, project_id, user_id, sm.status, session_config
+            )
 
         # Session 写入 PG 后再发布事件
         self._publisher.publish(
@@ -180,6 +195,17 @@ class SessionService:
                 raise LLMError("LLM_API_KEY 未配置，无法启动分析。请在设置页面配置 LLM 后重试。")
 
         sm = await self._get(session_id)
+
+        saved_config = dict(sm.state.config or {})
+        override_config = dict(config) if isinstance(config, dict) else {}
+        merged_config = {**saved_config, **override_config}
+        sm.state.config = merged_config
+        effective_requirement = (
+            requirement_text
+            if requirement_text is not None
+            else str(merged_config.get("requirement_text", "") or "")
+        )
+
         sm.transition(SessionStatus.RUNNING)
 
         self._publisher.publish(
@@ -199,10 +225,10 @@ class SessionService:
                     agent=agent,
                     llm_client=llm_client,
                     tool_registry=tool_registry,
-                    config=config,
+                    config=merged_config,
                     section_descriptions=section_descriptions,
                     project_memory=project_memory,
-                    requirement_text=requirement_text,
+                    requirement_text=effective_requirement,
                     resume_from=resume_from,
                 )
             )
@@ -572,6 +598,12 @@ class SessionService:
                         started_at=getattr(row, 'started_at', None),
                         finished_at=getattr(row, 'finished_at', None),
                         config=getattr(row, 'config', None) or {},
+                        state=getattr(row, 'state', None) or {},
+                        error_message=getattr(row, "error_message", None),
+                        last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
+                        total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
+                        total_tool_calls=getattr(row, "total_tool_calls", 0) or 0,
+                        status_history=getattr(row, "status_history", None) or [],
                     )
                     return SessionStateMachine(state)
             return None
@@ -636,6 +668,8 @@ class SessionService:
 
     def _to_info(self, sm: SessionStateMachine) -> SessionInfo:
         """转换为 SessionInfo。"""
+        config = dict(sm.state.config or {})
+        report_data = sm.state.state.get("final_report_data")
         return SessionInfo(
             session_id=sm.state.session_id,
             project_id=sm.state.project_id,
@@ -645,7 +679,12 @@ class SessionService:
             started_at=sm.state.started_at,
             finished_at=sm.state.finished_at,
             total_reasoning_steps=sm.state.total_reasoning_steps,
+            total_tool_calls=sm.state.total_tool_calls,
             last_checkpoint_version=sm.state.last_checkpoint_version,
+            requirement_text=str(config.get("requirement_text", "") or ""),
+            config=config,
+            error_message=sm.state.error_message,
+            report_data=report_data if isinstance(report_data, dict) else None,
         )
 
     async def _persist_session_to_pg(
@@ -737,6 +776,12 @@ class SessionService:
                             started_at=getattr(row, "started_at", None),
                             finished_at=getattr(row, "finished_at", None),
                             config=getattr(row, "config", None) or {},
+                            state=getattr(row, "state", None) or {},
+                            error_message=getattr(row, "error_message", None),
+                            last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
+                            total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
+                            total_tool_calls=getattr(row, "total_tool_calls", 0) or 0,
+                            status_history=getattr(row, "status_history", None) or [],
                         )
                         sm = SessionStateMachine(state)
                         self._sessions[session_id] = sm

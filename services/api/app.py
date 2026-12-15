@@ -36,6 +36,7 @@ class CreateSessionRequest(BaseModel):
     """创建会话请求（C-04 §4.1）。"""
 
     project_id: str = Field(description="关联项目 ID")
+    requirement_text: str = Field(default="", description="需求文本")
     config: dict | None = Field(default=None, description="会话配置")
 
 
@@ -43,6 +44,8 @@ class StartSessionRequest(BaseModel):
     """启动/恢复会话请求（C-04 §4.1.2）。"""
 
     resume_from: int | None = Field(default=None, description="Checkpoint 版本号，null 从头开始")
+    requirement_text: str | None = Field(default=None, description="覆盖创建时保存的需求文本")
+    config: dict | None = Field(default=None, description="覆盖创建时保存的运行配置")
 
 
 class VerifyEvidenceRequest(BaseModel):
@@ -270,8 +273,11 @@ async def create_session(
 ):
     """创建认知会话。"""
     jwt = _extract_jwt(request)
+    user_id = str(user.get("user_id") or "system")
     try:
-        return await service_client.create_session(req.project_id, req.config, jwt)
+        return await service_client.create_session(
+            req.project_id, req.requirement_text, req.config, user_id, jwt
+        )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
 
@@ -301,7 +307,13 @@ async def start_session(
     """启动或恢复会话。"""
     jwt = _extract_jwt(request)
     try:
-        return await service_client.start_session(session_id, req.resume_from, jwt)
+        return await service_client.start_session(
+            session_id,
+            req.resume_from,
+            req.requirement_text,
+            req.config,
+            jwt,
+        )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
 
