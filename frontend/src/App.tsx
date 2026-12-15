@@ -12,6 +12,7 @@ const AnalysisCreatePage = lazy(() => import('@/pages/AnalysisCreatePage'));
 const SessionDetailPage = lazy(() => import('@/pages/SessionDetailPage'));
 const SessionEventsPage = lazy(() => import('@/pages/SessionEventsPage'));
 const ReportPage = lazy(() => import('@/pages/ReportPage'));
+const KnowledgeHubPage = lazy(() => import('@/pages/KnowledgeHubPage'));
 const KnowledgeDashboard = lazy(() => import('@/pages/KnowledgeDashboard'));
 const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
 
@@ -52,6 +53,7 @@ export default function App() {
                     <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
                     <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                     <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
+                    <Route path="/knowledge" element={<KnowledgeHubPage />} />
                     <Route path="/knowledge/:projectId" element={<KnowledgeDashboard />} />
                     <Route path="/knowledge/:projectId/manage" element={<KnowledgeManagePage />} />
                     <Route path="/projects" element={<ProjectsPage />} />
