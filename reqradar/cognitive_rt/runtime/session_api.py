@@ -978,6 +978,37 @@ class SessionService:
             return {"status": "available", "version": sm.state.last_checkpoint_version}
         return {"status": "no_data"}
 
+    async def get_dimension_evidence_counts(self, session_id: str) -> dict[str, int]:
+        """获取各维度当前的证据计数：运行中读活跃 Agent，结束后回查 PG。"""
+        active_agent = self._active_agents.get(session_id)
+        if active_agent is not None:
+            tracker = getattr(active_agent, "dimension_tracker", None)
+            dim_states = getattr(tracker, "dimensions", None)
+            if isinstance(dim_states, dict) and dim_states:
+                return {
+                    dim_id: len(getattr(state, "evidence_ids", None) or [])
+                    for dim_id, state in dim_states.items()
+                }
+
+        if self._db_session_factory:
+            from sqlalchemy import select
+
+            from reqradar.kernel.models import DimensionResult
+
+            session_uuid = _safe_uuid(session_id)
+            if session_uuid is not None:
+                try:
+                    statement = select(DimensionResult).where(
+                        DimensionResult.session_id == session_uuid
+                    )
+                    async with self._db_session_factory() as db_session:
+                        rows = (await db_session.execute(statement)).scalars().all()
+                    return {row.dimension_id: int(row.evidence_count or 0) for row in rows}
+                except Exception as e:
+                    logger.warning("PG 维度证据计数查询失败: %s", e, exc_info=True)
+
+        return {}
+
     async def _query_dimensions_from_pg(self, session_id: str) -> dict:
         """从 PG 读取七维状态。"""
         from sqlalchemy import select

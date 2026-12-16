@@ -31,7 +31,11 @@ export async function getSessionEvents(sessionId: string, limit = 100): Promise<
   return data;
 }
 
-export async function getDimensions(sessionId: string): Promise<{ session_id: string; dimensions: Record<string, unknown> }> {
+export async function getDimensions(sessionId: string): Promise<{
+  session_id: string;
+  dimensions: Record<string, unknown>;
+  dimension_evidence?: Record<string, number>;
+}> {
   const { data } = await client.get(`/sessions/${sessionId}/dimensions`);
   return data;
 }

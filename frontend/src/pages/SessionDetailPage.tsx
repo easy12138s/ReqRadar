@@ -352,7 +352,17 @@ export default function SessionDetailPage() {
     const dims = dimensionsData.dimensions as Record<string, unknown>;
     // 跳过 {"status": "no_data"} 等无维度数据的响应
     if (typeof dims.status === 'string') return;
-    setDimensions((prev) => applyDimensionPayload(dims, prev));
+    const evidenceCounts = dimensionsData.dimension_evidence ?? {};
+    setDimensions((prev) => {
+      const next = applyDimensionPayload(dims, prev);
+      // 合并后端返回的各维度证据计数（WS 状态事件只带 status，不覆盖已有计数）
+      for (const [dimId, count] of Object.entries(evidenceCounts)) {
+        if (next[dimId] && typeof count === 'number') {
+          next[dimId] = { ...next[dimId], evidence_count: count };
+        }
+      }
+      return next;
+    });
   }, [dimensionsData]);
 
   /** 处理 WS 实时事件：更新维度面板并触发相关查询刷新 */

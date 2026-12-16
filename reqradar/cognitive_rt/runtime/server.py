@@ -529,11 +529,16 @@ async def get_dimensions(session_id: str):
     """获取 Session 的七维度状态 (I-01 §6.6)。"""
     try:
         data = await _service.get_dimensions(session_id)
+        evidence_counts = await _service.get_dimension_evidence_counts(session_id)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
-    return {"session_id": session_id, "dimensions": data}
+    return {
+        "session_id": session_id,
+        "dimensions": data,
+        "dimension_evidence": evidence_counts,
+    }
 
 
 @app.get("/internal/v2/sessions/{session_id}/trace")
