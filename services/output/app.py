@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -133,6 +134,8 @@ class TaskStore:
         self._db_session_factory = db_session_factory
         self._tasks: dict[str, ReportTask] = {}
         self._session_tasks: dict[str, list[str]] = {}
+        # 串行化 PG 写入，避免同一 task_id 的并发 merge 同时判定「行不存在」而抢插主键
+        self._write_lock = threading.Lock()
 
     def set_session_factory(self, factory: object) -> None:
         """注入同步 DB 会话工厂，启用 PG 持久化。"""
@@ -156,19 +159,8 @@ class TaskStore:
             self._session_tasks[session_id] = []
         self._session_tasks[session_id].append(task.task_id)
 
-        # PG 持久化（异步，不阻塞返回）
-        if self._db_session_factory:
-            try:
-                loop = asyncio.get_running_loop()
-                bg_task = loop.create_task(self.update(task))
-                # 防止 task 被垃圾回收
-                if not hasattr(self, "_background_tasks"):
-                    self._background_tasks: set[asyncio.Task] = set()
-                self._background_tasks.add(bg_task)
-                bg_task.add_done_callback(self._background_tasks.discard)
-            except RuntimeError:
-                logger.debug("无运行事件循环，跳过 OutputTask PG 持久化")
-
+        # 首次落库由 _run_generation 以 RUNNING 状态执行，避免 create 与 runner 并发抢插同一主键；
+        # 入队到后台任务之间若进程异常退出，最多丢失一条尚未运行的 pending 任务记录。
         return task
 
     def _save_to_pg_sync(self, task: ReportTask) -> None:
@@ -182,29 +174,30 @@ class TaskStore:
         from reqradar.kernel.models import OutputTask
 
         session = None
-        try:
-            session = self._db_session_factory()
-            session.merge(
-                OutputTask(
-                    task_id=task.task_id,
-                    session_id=task.session_id,
-                    status=task.status,
-                    output_format=task.output_format,
-                    template_id=task.template_id,
-                    output_uri=task.output_uri,
-                    content=task.content,
-                    size_bytes=task.size_bytes,
-                    error=task.error,
-                    created_at=task.created_at,
-                    completed_at=task.completed_at,
+        with self._write_lock:
+            try:
+                session = self._db_session_factory()
+                session.merge(
+                    OutputTask(
+                        task_id=task.task_id,
+                        session_id=task.session_id,
+                        status=task.status,
+                        output_format=task.output_format,
+                        template_id=task.template_id,
+                        output_uri=task.output_uri,
+                        content=task.content,
+                        size_bytes=task.size_bytes,
+                        error=task.error,
+                        created_at=task.created_at,
+                        completed_at=task.completed_at,
+                    )
                 )
-            )
-            session.commit()
-        except Exception as e:
-            logger.warning("OutputTask PG 持久化失败: %s", e, exc_info=True)
-        finally:
-            if session:
-                session.close()
+                session.commit()
+            except Exception as e:
+                logger.warning("OutputTask PG 持久化失败: %s", e, exc_info=True)
+            finally:
+                if session:
+                    session.close()
 
     async def update(self, task: ReportTask) -> None:
         """异步更新任务到 PG（全字段 merge）。
