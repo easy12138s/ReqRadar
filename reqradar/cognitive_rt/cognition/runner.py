@@ -764,6 +764,65 @@ async def run_react_analysis(
         conversation_history: list[dict] = []
         emitted_evidence_ids: set[str] = set()
 
+        async def _finish_step_round(tokens_used: int) -> None:
+            """步骤收尾：无论本步是工具调用还是最终回答，都发布 STEP_COMPLETED 并按间隔创建检查点。"""
+            session.round_end(agent.step_count, tokens_used)
+            if progress_callback is not None:
+                await progress_callback(
+                    agent.step_count, agent.dimension_tracker.status_summary()
+                )
+
+            if event_publisher is None:
+                return
+
+            from reqradar.kernel.enums import EventLevel, EventType
+
+            event_publisher.publish(
+                session_id=effective_session_id,
+                event_type=EventType.STEP_COMPLETED,
+                event_level=EventLevel.REASONING,
+                producer="analysis_runner",
+                payload={"step": agent.step_count, "tokens": tokens_used},
+            )
+
+            if checkpoint_interval > 0 and agent.step_count % checkpoint_interval == 0:
+                try:
+                    from reqradar.cognitive_rt.runtime.checkpoint import (
+                        CheckpointManager,
+                        StateSummary,
+                    )
+                    from reqradar.kernel.enums import CheckpointType
+
+                    mgr = checkpoint_mgr or CheckpointManager()
+                    summary = StateSummary(
+                        current_step=agent.step_count,
+                        total_steps=agent.max_steps,
+                        evidence_count=len(agent.evidence_collector.evidences),
+                        dimension_status=agent.dimension_tracker.status_summary(),
+                    )
+                    hot_state = {}
+                    if hasattr(agent, "get_context_snapshot"):
+                        try:
+                            hot_state = {"agent_snapshot": agent.get_context_snapshot()}
+                        except Exception:
+                            hot_state = {}
+                    record = mgr.create_checkpoint(
+                        session_id=effective_session_id,
+                        checkpoint_type=CheckpointType.STEP_COMPLETE,
+                        state_summary=summary,
+                        hot_state=hot_state,
+                    )
+                    # create_checkpoint 内部已通过 mgr._storage.save() 持久化
+                    # 此处不再重复调用 checkpoint_storage.save()
+                    if on_checkpoint is not None:
+                        await on_checkpoint(
+                            effective_session_id,
+                            CheckpointType.STEP_COMPLETE,
+                            record.version,
+                        )
+                except Exception as cp_err:
+                    logger.warning("Checkpoint 创建失败: %s", cp_err)
+
         # 项目画像自动触发：首次推理时如果项目画像为空，自动构建
         if not agent.project_memory_text and project_memory is not None:
             try:
@@ -964,11 +1023,7 @@ async def run_react_analysis(
                 )
                 conversation_history.extend(tool_results)
                 agent._consecutive_empty_steps = 0
-                session.round_end(agent.step_count, tokens_used)
-                if progress_callback is not None:
-                    await progress_callback(
-                        agent.step_count, agent.dimension_tracker.status_summary()
-                    )
+                await _finish_step_round(tokens_used)
                 if agent._cancelled or agent.step_count >= agent.max_steps:
                     break
                 await asyncio.sleep(0)
@@ -1009,58 +1064,7 @@ async def run_react_analysis(
                         }
                     )
 
-            session.round_end(agent.step_count, tokens_used)
-            if progress_callback is not None:
-                await progress_callback(agent.step_count, agent.dimension_tracker.status_summary())
-
-            if event_publisher is not None:
-                from reqradar.kernel.enums import EventLevel, EventType
-
-                event_publisher.publish(
-                    session_id=effective_session_id,
-                    event_type=EventType.STEP_COMPLETED,
-                    event_level=EventLevel.REASONING,
-                    producer="analysis_runner",
-                    payload={"step": agent.step_count, "tokens": tokens_used},
-                )
-
-                if checkpoint_interval > 0 and agent.step_count % checkpoint_interval == 0:
-                    try:
-                        from reqradar.cognitive_rt.runtime.checkpoint import (
-                            CheckpointManager,
-                            StateSummary,
-                        )
-                        from reqradar.kernel.enums import CheckpointType
-
-                        mgr = checkpoint_mgr or CheckpointManager()
-                        summary = StateSummary(
-                            current_step=agent.step_count,
-                            total_steps=agent.max_steps,
-                            evidence_count=len(agent.evidence_collector.evidences),
-                            dimension_status=agent.dimension_tracker.status_summary(),
-                        )
-                        hot_state = {}
-                        if hasattr(agent, "get_context_snapshot"):
-                            try:
-                                hot_state = {"agent_snapshot": agent.get_context_snapshot()}
-                            except Exception:
-                                hot_state = {}
-                        record = mgr.create_checkpoint(
-                            session_id=effective_session_id,
-                            checkpoint_type=CheckpointType.STEP_COMPLETE,
-                            state_summary=summary,
-                            hot_state=hot_state,
-                        )
-                        # create_checkpoint 内部已通过 mgr._storage.save() 持久化
-                        # 此处不再重复调用 checkpoint_storage.save()
-                        if on_checkpoint is not None:
-                            await on_checkpoint(
-                                effective_session_id,
-                                CheckpointType.STEP_COMPLETE,
-                                record.version,
-                            )
-                    except Exception as cp_err:
-                        logger.warning("Checkpoint 创建失败: %s", cp_err)
+            await _finish_step_round(tokens_used)
 
             if agent.should_terminate():
                 break

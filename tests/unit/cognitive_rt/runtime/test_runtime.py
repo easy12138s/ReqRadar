@@ -975,6 +975,56 @@ class TestReactRunner:
         assert latest.type == CheckpointType.STEP_COMPLETE
         assert latest.version >= 1
 
+    async def test_tool_call_steps_emit_step_completed_and_checkpoint(
+        self, tmp_path, scripted_llm_client
+    ) -> None:
+        """工具调用步骤也必须发布 STEP_COMPLETED 并按间隔落检查点。"""
+        from reqradar.cognitive_rt.cognition.runner import run_react_analysis
+        from tests.mock_llm import AUTH_FILE_SENTINEL, DEFAULT_REQUIREMENT_TEXT
+
+        (tmp_path / "auth.py").write_text(
+            "def login(email, password):\n"
+            f'    """{AUTH_FILE_SENTINEL}"""\n'
+            "    return email == 'user@example.com'\n",
+            encoding="utf-8",
+        )
+
+        session_id = "runner-checkpoint-every-step"
+        publisher = EventPublisher()
+        manager = CheckpointManager(storage=CheckpointStorage())
+        agent, client, registry = create_runner_components(
+            session_id=session_id,
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            project_id=PROJECT_ID,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=scripted_llm_client,
+        )
+
+        await run_react_analysis(
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+            session_id=session_id,
+            event_publisher=publisher,
+            checkpoint_mgr=manager,
+            checkpoint_interval=1,
+        )
+
+        events = publisher.get_events(session_id)
+        completed_steps = [
+            event.payload["step"]
+            for event in events
+            if event.event_type == EventType.STEP_COMPLETED
+        ]
+        assert completed_steps == [1, 2, 3]
+        latest = manager.get_latest(session_id)
+        assert latest is not None
+        assert latest.version == 3, "每步都应创建检查点（包括第 1 步工具调用步骤）"
+
     async def test_read_file_failure_cannot_emit_successful_tool_result(
         self, tmp_path, scripted_llm_client
     ) -> None:
