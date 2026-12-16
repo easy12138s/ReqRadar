@@ -410,15 +410,8 @@ export default function ReportPage() {
     <div>
       <PageHeader title="分析报告" back backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'} />
 
-      {/* 双列布局：左列报告内容 + 右列元数据卡 */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 340px',
-          gap: '20px',
-          alignItems: 'start',
-        }}
-      >
+      {/* 双列布局：左列报告内容 + 右列元数据卡；窄视口下由 .report-layout 媒体查询切为单列 */}
+      <div className="report-layout">
         {/* 左列：发布栏（sticky） + 报告内容 */}
         <div style={{ minWidth: 0 }}>
           {/* 发布栏 */}
@@ -463,9 +456,8 @@ export default function ReportPage() {
         {/* 右列：报告元数据卡（sticky） */}
         <div>
           <div
+            className="report-meta-sticky"
             style={{
-              position: 'sticky',
-              top: 0,
               background: 'var(--color-surface)',
               border: '1px solid var(--color-border)',
               borderRadius: 'var(--radius-md)',

@@ -285,6 +285,28 @@ body {
 
 
 /* ============================================
+   Report layout (responsive two-column)
+   ============================================ */
+.report-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 20px;
+  align-items: start;
+}
+.report-meta-sticky {
+  position: sticky;
+  top: 0;
+}
+@media (max-width: 1200px) {
+  .report-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .report-meta-sticky {
+    position: static;
+  }
+}
+
+/* ============================================
    Markdown report tables
    ============================================ */
 .markdown-table {
