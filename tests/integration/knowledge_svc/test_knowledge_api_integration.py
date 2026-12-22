@@ -1121,3 +1121,184 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     )
     assert search.status_code == 200, search.text
     assert all(item["node_id"] != user_node_id for item in search.json()["fused"])
+
+
+def test_cross_agent_submit_approve_retrieve_closed_loop(client, settings, project_id):
+    """Agent A（分析会话）提交候选 → 人工审批 → Agent B（MCP）检索闭环。"""
+    pm = _principal(project_id)
+    agent_a = PrincipalContext(
+        actor_id="session-agent-a",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+        request_id="req-agent-a",
+    )
+    op_id = f"analysis:session-a:{uuid.uuid4()}"
+    submit = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        agent_a,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": op_id,
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "Glossary",
+                    "payload": {
+                        "title": "会话令牌",
+                        "content": "分析会话提炼的令牌术语定义",
+                        "properties": {
+                            "term": "会话令牌",
+                            "definition": "分析会话提炼的令牌术语定义",
+                        },
+                        "tags": ["analysis"],
+                        "source": {
+                            "origin": "analysis",
+                            "session_id": "session-a",
+                            "evidence_id": "ev-a-1",
+                        },
+                    },
+                }
+            ],
+        },
+    )
+    assert submit.status_code == 200, submit.text
+    submit_data = submit.json()
+    assert submit_data["status"] == "pending_review"
+    assert submit_data["decision"] is None
+
+    # 未审批前 Agent B 检索不到
+    agent_b = PrincipalContext(
+        actor_id="mcp-key-agent-b",
+        role="dev",
+        project_scope=frozenset({project_id}),
+        caller_service="integration-service",
+        key_id="key-agent-b",
+        request_id="req-agent-b",
+    )
+    before = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        agent_b,
+        payload={"project_id": str(project_id), "query": "会话令牌", "top_k": 5},
+    )
+    assert before.status_code == 200, before.text
+    assert all("会话令牌" != item["title"] for item in before.json()["fused"])
+
+    # 审批通过
+    approved = _approve(client, settings, pm, submit_data["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+
+    # Agent B（另一个 MCP 身份）可检索到已审批知识
+    after = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        agent_b,
+        payload={
+            "project_id": str(project_id),
+            "query": "会话令牌",
+            "top_k": 5,
+            "freshness": "active",
+            "confidence_min": 0.6,
+        },
+    )
+    assert after.status_code == 200, after.text
+    hits = {item["node_id"] for item in after.json()["fused"]}
+    assert node_id in hits
+
+    node = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", agent_b).json()
+    assert node["source"]["origin"] == "analysis"
+    assert node["source"]["evidence_id"] == "ev-a-1"
+    assert node["confidence_score"] == 0.7
+
+
+def test_lax_mode_project_policy_and_analysis_guard(client, settings, project_id, monkeypatch):
+    from reqradar.knowledge_svc.config import get_settings
+
+    def _lax_principal(scope_project, *, role="pm", lax=True, caller="api-service"):
+        return PrincipalContext(
+            actor_id="lax-user",
+            role=role,
+            project_scope=frozenset({scope_project}),
+            lax_mode=lax,
+            caller_service=caller,
+        )
+
+    def _submit(scope_project, *, source=None, title="自动入库术语"):
+        return _call(
+            client,
+            settings,
+            "POST",
+            f"{BASE}/submit",
+            _lax_principal(scope_project),
+            payload={
+                "project_id": str(scope_project),
+                "batch_type": "submit_knowledge",
+                "operation_id": f"op-{uuid.uuid4()}",
+                "items": [
+                    {
+                        "item_type": "node",
+                        "action": "create",
+                        "entity_type": "Glossary",
+                        "payload": {
+                            "title": title,
+                            "content": f"{title} 定义 {uuid.uuid4()}",
+                            "properties": {
+                                "term": title,
+                                "definition": f"{title} 定义",
+                            },
+                            "source": source or {},
+                        },
+                    }
+                ],
+            },
+        )
+
+    # 默认 LAX_MODE_ENABLED=false：即使提交方 lax_mode=True 也进入待审
+    get_settings.cache_clear()
+    default_resp = _submit(project_id, title="默认严格术语")
+    assert default_resp.status_code == 200, default_resp.text
+    assert default_resp.json()["status"] == "pending_review"
+
+    # 开启全局 lax + 项目 allowlist：高可信来源自动通过，analysis 来源仍强制待审
+    monkeypatch.setenv("LAX_MODE_ENABLED", "true")
+    monkeypatch.setenv("LAX_PROJECT_ALLOWLIST", json.dumps([str(project_id)]))
+    get_settings.cache_clear()
+    try:
+        auto = _submit(project_id, title="高可信自动术语")
+        assert auto.status_code == 200, auto.text
+        auto_data = auto.json()
+        assert auto_data["status"] == "approved"
+        assert auto_data["decision"] == "auto_approved"
+
+        analysis = _submit(
+            project_id,
+            source={
+                "origin": "analysis",
+                "session_id": "s-analysis",
+                "evidence_id": "ev-1",
+            },
+            title="分析来源术语",
+        )
+        assert analysis.status_code == 200, analysis.text
+        assert analysis.json()["status"] == "pending_review"
+        assert analysis.json()["decision"] is None
+
+        other_project = uuid.uuid4()
+        not_allowed = _submit(other_project, title="非白名单项目术语")
+        assert not_allowed.status_code == 200, not_allowed.text
+        assert not_allowed.json()["status"] == "pending_review"
+    finally:
+        monkeypatch.delenv("LAX_MODE_ENABLED", raising=False)
+        monkeypatch.delenv("LAX_PROJECT_ALLOWLIST", raising=False)
+        get_settings.cache_clear()

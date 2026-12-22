@@ -31,6 +31,46 @@ from reqradar.kernel.models import KnowledgeOutbox
 
 logger = logging.getLogger("reqradar.infrastructure.knowledge_outbox")
 
+try:  # 指标可选：未安装 prometheus_client 时降级 no-op
+    from prometheus_client import Counter
+
+    OUTBOX_DELIVERIES = Counter(
+        "reqradar_knowledge_outbox_deliveries_total",
+        "knowledge_outbox 投递结果计数",
+        ["status"],
+    )
+    OUTBOX_DEAD_LETTER_ALERTS = Counter(
+        "reqradar_knowledge_outbox_dead_letter_alerts_total",
+        "knowledge_outbox 进入 dead_letter 的告警计数",
+    )
+    OUTBOX_REQUEUES = Counter(
+        "reqradar_knowledge_outbox_requeues_total",
+        "knowledge_outbox 人工重投次数",
+    )
+    OUTBOX_CLEANUP = Counter(
+        "reqradar_knowledge_outbox_cleanup_total",
+        "knowledge_outbox 过期清理计数",
+        ["action"],
+    )
+except Exception:  # pragma: no cover - 可选依赖
+    OUTBOX_DELIVERIES = None
+    OUTBOX_DEAD_LETTER_ALERTS = None
+    OUTBOX_REQUEUES = None
+    OUTBOX_CLEANUP = None
+
+
+def _inc(metric, *labels: str) -> None:
+    if metric is None:
+        return
+    try:
+        if labels:
+            metric.labels(*labels).inc()
+        else:
+            metric.inc()
+    except Exception:  # noqa: BLE001 - 指标失败不影响业务
+        pass
+
+
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_STALE_PROCESSING_SECONDS = 300
 DEFAULT_BACKOFF_BASE_SECONDS = 60
@@ -199,13 +239,14 @@ async def deliver_item(
                     )
                 await session.commit()
         if dead:
-            logger.warning(
-                "outbox dead_letter: id=%s operation_id=%s retry=%d error=%s",
+            logger.error(
+                "OUTBOX_DEAD_LETTER_ALERT: id=%s operation_id=%s retry=%d error=%s",
                 item.id,
                 item.operation_id,
                 retry_count,
                 error_message,
             )
+            _inc(OUTBOX_DEAD_LETTER_ALERTS)
         else:
             logger.info(
                 "outbox retry scheduled: id=%s retry=%d error=%s",
@@ -213,6 +254,7 @@ async def deliver_item(
                 retry_count,
                 error_message,
             )
+        _inc(OUTBOX_DELIVERIES, "dead_letter" if dead else "pending")
         return {
             "outbox_id": str(item.id),
             "operation_id": item.operation_id,
@@ -237,6 +279,16 @@ async def deliver_item(
                     else current + timedelta(seconds=_backoff_seconds(retry_count))
                 )
                 await session.commit()
+        _inc(OUTBOX_DELIVERIES, "dead_letter" if dead else "pending")
+        if dead:
+            logger.error(
+                "OUTBOX_DEAD_LETTER_ALERT: id=%s operation_id=%s retry=%d error=%s",
+                item.id,
+                item.operation_id,
+                retry_count,
+                error_message,
+            )
+            _inc(OUTBOX_DEAD_LETTER_ALERTS)
         return {
             "outbox_id": str(item.id),
             "operation_id": item.operation_id,
@@ -254,6 +306,7 @@ async def deliver_item(
             row.next_retry_at = None
             row.updated_at = current
             await session.commit()
+    _inc(OUTBOX_DELIVERIES, "delivered")
     return {
         "outbox_id": str(item.id),
         "operation_id": item.operation_id,
@@ -312,6 +365,7 @@ async def requeue_dead_letter(
     if item.expires_at is not None and item.expires_at <= current:
         item.expires_at = current + timedelta(days=7)
     await session.commit()
+    _inc(OUTBOX_REQUEUES)
     return item
 
 
@@ -345,9 +399,15 @@ async def cleanup_expired_outbox(
         )
     )
     await session.commit()
+    marked = int(getattr(expired_pending, "rowcount", 0) or 0)
+    deleted = int(getattr(expired_final, "rowcount", 0) or 0)
+    if marked:
+        _inc(OUTBOX_CLEANUP, "marked_dead_letter")
+    if deleted:
+        _inc(OUTBOX_CLEANUP, "deleted")
     return {
-        "marked_dead_letter": int(getattr(expired_pending, "rowcount", 0) or 0),
-        "deleted": int(getattr(expired_final, "rowcount", 0) or 0),
+        "marked_dead_letter": marked,
+        "deleted": deleted,
     }
 
 
@@ -358,6 +418,7 @@ async def outbox_stats(session: AsyncSession) -> dict[str, int]:
     stats = {status: int(count) for status, count in result.all()}
     for key in ("pending", "processing", "delivered", "dead_letter"):
         stats.setdefault(key, 0)
+    stats["dead_letter_alert"] = 1 if stats["dead_letter"] > 0 else 0
     return stats
 
 

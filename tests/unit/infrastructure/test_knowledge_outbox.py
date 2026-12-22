@@ -190,6 +190,7 @@ async def test_permanent_4xx_goes_dead_letter_and_cleanup_expired(runtime_pg, se
         final_stats = await outbox_stats(session)
         assert final_stats["dead_letter"] >= 2
         assert final_stats["pending"] >= 1
+        assert final_stats["dead_letter_alert"] == 1
 
 
 @pytest.mark.asyncio

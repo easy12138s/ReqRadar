@@ -46,3 +46,22 @@ def test_initial_quality_marks_human_verified():
     assert q_agent["human_verified"] is False
     assert "last_verified_at" not in q_agent
     assert q_agent["initial_confidence"] == 0.7
+
+
+def test_conflict_threshold_default_and_type_override(monkeypatch):
+    import json
+
+    from reqradar.knowledge_svc.approval.conflict import conflict_threshold_for
+    from reqradar.knowledge_svc.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        monkeypatch.setenv("CONFLICT_SIMILARITY_THRESHOLD", "0.85")
+        monkeypatch.setenv("CONFLICT_THRESHOLD_BY_TYPE", json.dumps({"Risk": 0.82}))
+        get_settings.cache_clear()
+        assert conflict_threshold_for("Glossary") == 0.85
+        assert conflict_threshold_for("Risk") == 0.82
+    finally:
+        monkeypatch.delenv("CONFLICT_SIMILARITY_THRESHOLD", raising=False)
+        monkeypatch.delenv("CONFLICT_THRESHOLD_BY_TYPE", raising=False)
+        get_settings.cache_clear()

@@ -320,6 +320,10 @@ async def submit_batch_with_mode(
                 lax_eligible = False
                 break
     lax = lax_mode and _svc.get_settings().LAX_MODE_ENABLED and lax_eligible
+    settings = _svc.get_settings()
+    allowlist = {str(p).strip() for p in (settings.LAX_PROJECT_ALLOWLIST or []) if str(p).strip()}
+    if lax and allowlist and str(project_id) not in allowlist:
+        lax = False
 
     batch = await _svc.submit_batch(
         session,

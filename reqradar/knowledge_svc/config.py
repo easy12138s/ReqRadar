@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     # 后台向量补全 / 审批宽松模式
     EMBED_ON_WRITE_ENABLED: bool = True
     LAX_MODE_ENABLED: bool = False  # ReqRadar 默认严格审批
+    # 项目级策略：非空时仅允许 allowlist 内项目启用 lax 自动通过（project_id 列表）
+    LAX_PROJECT_ALLOWLIST: list[str] = Field(default_factory=list)
 
     # 冲突 / 标签扩展 / 批次限制
     CONFLICT_SIMILARITY_THRESHOLD: float = 0.85
