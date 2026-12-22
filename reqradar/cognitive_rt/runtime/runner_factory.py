@@ -19,6 +19,8 @@ def create_runner_components(
     config: dict | None = None,
     repo_path: str | None = None,
     llm_client: LiteLLMClient | None = None,
+    wiki_service: object | None = None,
+    knowledge_client: object | None = None,
 ) -> tuple[AnalysisAgent, LiteLLMClient, ToolRegistry]:
     """创建 Runner 运行所需的三个核心组件。
 
@@ -50,11 +52,20 @@ def create_runner_components(
         user_permissions={
             "read:code",
             "read:memory",
+            "write:memory",
             "read:git",
             "read:history",
         }
     )
-    _register_builtin_tools(registry, repo_path=repo_path)
+    _register_builtin_tools(
+        registry,
+        repo_path=repo_path,
+        session_id=session_id,
+        project_id=project_id,
+        user_id=user_id,
+        wiki_service=wiki_service,
+        knowledge_client=knowledge_client,
+    )
 
     logger.info(
         "Runner 组件创建完成: session_id=%s, tools=%d, depth=%s, repo_path=%s",
@@ -68,7 +79,14 @@ def create_runner_components(
 
 
 def _register_builtin_tools(
-    registry: ToolRegistry, repo_path: str | None = None
+    registry: ToolRegistry,
+    repo_path: str | None = None,
+    *,
+    session_id: str = "",
+    project_id: str = "",
+    user_id: str = "",
+    wiki_service: object | None = None,
+    knowledge_client: object | None = None,
 ) -> None:
     """注册所有已导出的内置工具。
 
@@ -106,6 +124,33 @@ def _register_builtin_tools(
         GetTerminologyTool(),
         SearchGitHistoryTool(),
     ]
+    from reqradar.cognitive_rt.cognition.tools.runtime_wiki import (
+        PromoteWikiEntryTool,
+        ReadRuntimeWikiTool,
+        WriteRuntimeWikiTool,
+    )
+
+    tools.extend(
+        [
+            ReadRuntimeWikiTool(
+                session_id=session_id,
+                project_id=project_id,
+                wiki_service=wiki_service,
+            ),
+            WriteRuntimeWikiTool(
+                session_id=session_id,
+                project_id=project_id,
+                wiki_service=wiki_service,
+            ),
+            PromoteWikiEntryTool(
+                session_id=session_id,
+                project_id=project_id,
+                wiki_service=wiki_service,
+                knowledge_client=knowledge_client,
+                actor_id=f"system:analysis:{session_id}" if session_id else None,
+            ),
+        ]
+    )
 
     for tool in tools:
         registry.register(tool)

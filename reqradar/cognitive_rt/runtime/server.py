@@ -353,6 +353,8 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
         config=merged_config,
         repo_path=repo_path,
         llm_client=getattr(request.app.state, "llm_client", None),
+        wiki_service=_service.get_wiki_service(),
+        knowledge_client=getattr(request.app.state, "knowledge_client", None),
     )
 
     # 从检查点恢复后再启动时，把检查点快照注入新的 Agent，保证恢复真正生效

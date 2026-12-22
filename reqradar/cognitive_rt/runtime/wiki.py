@@ -21,7 +21,12 @@ from uuid import UUID, uuid4
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from reqradar.kernel.models import RuntimeWiki, RuntimeWikiEntry, RuntimeWikiRevision
+from reqradar.kernel.models import (
+    CognitiveSession,
+    RuntimeWiki,
+    RuntimeWikiEntry,
+    RuntimeWikiRevision,
+)
 
 logger = logging.getLogger("reqradar.cognitive_rt.runtime.wiki")
 
@@ -171,6 +176,7 @@ class RuntimeWikiService:
                     raise WikiAccessError("Wiki 不属于当前项目")
                 entries = await self._load_entries(session, wiki.id)
                 return wiki_to_dict(wiki, entries)
+            await self._check_session_project(session, session_uuid, project_uuid)
             now = datetime.now(UTC)
             wiki = RuntimeWiki(
                 id=uuid4(),
@@ -629,6 +635,24 @@ class RuntimeWikiService:
             )
         ).scalar_one_or_none()
 
+    @staticmethod
+    async def _check_session_project(
+        session: AsyncSession, session_uuid: UUID, project_uuid: UUID
+    ) -> None:
+        """校验 Session 实际归属项目，防止在未建 Wiki 时跨项目抢先创建。"""
+        row = (
+            await session.execute(
+                select(CognitiveSession.project_id).where(
+                    CognitiveSession.session_id == session_uuid
+                )
+            )
+        ).one_or_none()
+        if row is None:
+            return
+        session_project = row[0]
+        if session_project is not None and session_project != project_uuid:
+            raise WikiAccessError("Session 不属于当前项目")
+
     async def _ensure_wiki_in_session(
         self,
         session: AsyncSession,
@@ -640,6 +664,7 @@ class RuntimeWikiService:
             if wiki.project_id != project_uuid:
                 raise WikiAccessError("Wiki 不属于当前项目")
             return wiki
+        await self._check_session_project(session, session_uuid, project_uuid)
         now = datetime.now(UTC)
         wiki = RuntimeWiki(
             id=uuid4(),
