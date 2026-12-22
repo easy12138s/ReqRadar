@@ -51,6 +51,7 @@ class AuditEntry:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     key_id: str = ""
     key_name: str = ""
+    request_id: str = ""
     success: bool = True
     error: str = ""
 
@@ -78,6 +79,7 @@ class AuditLog:
         duration_ms: int,
         key_id: str = "",
         key_name: str = "",
+        request_id: str = "",
         success: bool = True,
         error: str = "",
     ) -> AuditEntry:
@@ -92,6 +94,7 @@ class AuditLog:
             duration_ms=duration_ms,
             key_id=key_id,
             key_name=key_name,
+            request_id=request_id,
             success=success,
             error=error,
         )
@@ -102,14 +105,21 @@ class AuditLog:
         if self._db_session_factory:
             session = None
             try:
-                from reqradar.kernel.models import MCPToolCall
+                from reqradar.kernel.models import MCPAccessKey, MCPToolCall
 
                 session = self._db_session_factory()
-                # id 为自增主键，不要手动设置；access_key_id 为 Integer FK，
-                # 暂传 None（key_id 是字符串业务键，不是 Integer id）
+                access_key_db_id = None
+                if key_id:
+                    ak_db = (
+                        session.query(MCPAccessKey).filter_by(key_id=key_id).first()
+                    )
+                    if ak_db is not None:
+                        access_key_db_id = ak_db.id
                 session.add(
                     MCPToolCall(
+                        access_key_id=access_key_db_id,
                         tool_name=entry.tool_name,
+                        request_id=entry.request_id or None,
                         arguments_json=entry.sanitized_arguments,
                         result_summary=entry.result_summary[:500],
                         duration_ms=entry.duration_ms,
@@ -159,6 +169,7 @@ class AuditLog:
                 select(
                     MCPToolCall.id,
                     MCPToolCall.tool_name,
+                    MCPToolCall.request_id,
                     MCPToolCall.arguments_json,
                     MCPToolCall.result_summary,
                     MCPToolCall.duration_ms,
@@ -191,6 +202,7 @@ class AuditLog:
                     "timestamp": row.created_at.isoformat() if row.created_at else "",
                     "key_id": row.ak_key_id or "",
                     "key_name": row.ak_name or "",
+                    "request_id": row.request_id or "",
                 }
                 for row in rows
             ]
@@ -225,6 +237,7 @@ class AuditLog:
                 "timestamp": e.timestamp.isoformat(),
                 "key_id": e.key_id,
                 "key_name": e.key_name,
+                "request_id": e.request_id,
             }
             for e in filtered[-limit:]
         ]

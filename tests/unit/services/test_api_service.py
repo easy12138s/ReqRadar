@@ -1073,7 +1073,10 @@ class TestMCPProxyRoutes:
     def test_create_mcp_key(self, mock_client: AsyncMock, client: TestClient):
         resp = client.post(
             "/api/v2/mcp/keys",
-            json={"name": "test"},
+            json={
+                "name": "test",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+            },
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 201
@@ -1081,6 +1084,21 @@ class TestMCPProxyRoutes:
         assert body["key_id"] == "k1"
         assert body["raw_key"] == "rr_mcp_abc123"
         mock_client.create_mcp_key.assert_called_once()
+        call_kwargs = mock_client.create_mcp_key.call_args.kwargs
+        assert call_kwargs["project_id"] == "11111111-1111-1111-1111-111111111111"
+        assert call_kwargs["user_id"] == "u-001"
+        assert call_kwargs["role"] == "pm"
+
+    def test_create_mcp_key_requires_project_id(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        resp = client.post(
+            "/api/v2/mcp/keys",
+            json={"name": "test"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 400
+        mock_client.create_mcp_key.assert_not_called()
 
     def test_list_mcp_keys(self, mock_client: AsyncMock, client: TestClient):
         resp = client.get(

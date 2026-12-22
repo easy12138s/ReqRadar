@@ -7,6 +7,9 @@ export interface McpKey {
   scopes: string[];
   status: 'active' | 'revoked' | string;
   is_active: boolean;
+  user_id?: string | null;
+  project_id?: string | null;
+  role?: string;
   last_used_at: string | null;
   revoked_at: string | null;
   created_at: string;
@@ -28,6 +31,7 @@ export interface McpAuditLog {
   timestamp: string;
   key_id: string;
   key_name: string;
+  request_id?: string;
 }
 
 export async function listMcpKeys(): Promise<{ keys: McpKey[]; total?: number }> {
@@ -35,8 +39,18 @@ export async function listMcpKeys(): Promise<{ keys: McpKey[]; total?: number }>
   return data;
 }
 
-export async function createMcpKey(name: string, scopes: string[] = ['read']): Promise<CreateMcpKeyResponse> {
-  const { data } = await client.post<CreateMcpKeyResponse>('/mcp/keys', { name, scopes });
+export async function createMcpKey(
+  name: string,
+  projectId: string,
+  scopes: string[] = ['read'],
+  role: 'admin' | 'pm' | 'dev' = 'pm',
+): Promise<CreateMcpKeyResponse> {
+  const { data } = await client.post<CreateMcpKeyResponse>('/mcp/keys', {
+    name,
+    project_id: projectId,
+    scopes,
+    role,
+  });
   return data;
 }
 

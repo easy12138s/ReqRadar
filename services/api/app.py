@@ -2412,14 +2412,32 @@ async def api_create_mcp_key(
     request: Request,
     user: CurrentUser,
 ):
-    """创建 MCP 访问密钥。"""
+    """创建 MCP 访问密钥（绑定当前用户身份与目标项目）。"""
     jwt = _extract_jwt(request)
     body = await request.json()
+    project_id = str(body.get("project_id") or "").strip()
+    if not project_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "PROJECT_ID_REQUIRED", "message": "project_id 必填"}},
+        )
+    is_admin = bool(user.get("is_superuser")) or str(user.get("role") or "").lower() == "admin"
+    role = "admin" if is_admin else str(body.get("role") or "pm").strip().lower()
+    if role not in {"admin", "pm", "dev"}:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_ROLE", "message": "role 必须为 admin/pm/dev"}},
+        )
+    if role == "admin" and not is_admin:
+        role = "pm"
     try:
         return await service_client.create_mcp_key(
             name=body.get("name", ""),
             scopes=body.get("scopes", ["read"]),
             jwt=jwt,
+            project_id=project_id,
+            user_id=str(user.get("user_id") or user.get("username") or ""),
+            role=role,
         )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc

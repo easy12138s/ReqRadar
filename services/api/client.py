@@ -365,13 +365,26 @@ class ServiceClient:
     # ── Integration Service (MCP) ───────────────────────
 
     async def create_mcp_key(
-        self, name: str, scopes: list[str] | None = None, jwt: str | None = None
+        self,
+        name: str,
+        scopes: list[str] | None = None,
+        jwt: str | None = None,
+        *,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        role: str = "dev",
     ) -> dict:
-        """创建 MCP 访问密钥。"""
+        """创建 MCP 访问密钥（绑定 user_id/project_id/role/scopes）。"""
         client = await self._get_client()
         resp = await client.post(
             f"{self._integration_url}/internal/v2/mcp/keys",
-            json={"name": name, "scopes": scopes or ["read"]},
+            json={
+                "name": name,
+                "scopes": scopes or ["read"],
+                "project_id": project_id,
+                "user_id": user_id,
+                "role": role,
+            },
             headers=self._headers(jwt),
         )
         return resp.json()

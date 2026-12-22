@@ -466,6 +466,10 @@ class MCPAccessKey(Base):
     # 业务主键 — 16 字符 hex 串，用于 generate/revoke/verify 的外部引用
     key_id: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    project_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), server_default="dev", nullable=False)
     key_prefix: Mapped[str] = mapped_column(String(12), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), server_default="", nullable=False)
@@ -525,6 +529,7 @@ class MCPToolCall(Base):
         ForeignKey("mcp_access_keys.id"), nullable=True
     )
     tool_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     arguments_json: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
     result_summary: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)

@@ -7,6 +7,14 @@ import contextlib
 import json
 import logging
 import os
+import uuid
+
+from services.integration.mcp_identity import (
+    AuthFailureLimiter,
+    TokenBucketLimiter,
+    reset_mcp_context,
+    set_mcp_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +27,29 @@ class MCPAuthMiddleware:
     """ASGI 中间件：校验 MCP 请求的 Bearer Access Key。
 
     纯 ASGI 实现，不依赖 Starlette，兼容 FastMCP 各版本。
-    验证通过后将 AccessKey 存入 scope["state"] 供审计日志使用。
+    验证通过后将 AccessKey 与 request_id 写入 ContextVar（供工具权限校验、
+    下游 Principal 构造与审计使用），并写入 scope["state"] 兼容旧读取方。
+    同时提供每 Key 令牌桶限流与认证失败限流。
     """
 
-    def __init__(self, app, key_manager) -> None:
+    def __init__(
+        self,
+        app,
+        key_manager,
+        *,
+        rate_limiter: TokenBucketLimiter | None = None,
+        auth_failure_limiter: AuthFailureLimiter | None = None,
+    ) -> None:
         self.app = app
         self.key_manager = key_manager
+        self.rate_limiter = rate_limiter or TokenBucketLimiter(
+            capacity=int(os.environ.get("MCP_RATE_LIMIT_CAPACITY", "120")),
+            refill_per_second=float(os.environ.get("MCP_RATE_LIMIT_REFILL", "2.0")),
+        )
+        self.auth_failure_limiter = auth_failure_limiter or AuthFailureLimiter(
+            max_failures=int(os.environ.get("MCP_AUTH_FAILURE_LIMIT", "10")),
+            window_seconds=float(os.environ.get("MCP_AUTH_FAILURE_WINDOW", "60")),
+        )
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -35,12 +60,27 @@ class MCPAuthMiddleware:
         if path.endswith("/health") or path == "/":
             return await self.app(scope, receive, send)
 
+        client_host = ""
+        client = scope.get("client")
+        if isinstance(client, (list, tuple)) and client:
+            client_host = str(client[0] or "")
+        if client_host and self.auth_failure_limiter.is_blocked(client_host):
+            return await self._send_error(
+                send, 429, "RATE_LIMITED", "认证失败次数过多，请稍后重试"
+            )
+
         # 提取 Authorization: Bearer <key>
         headers = dict(scope.get("headers", []))
         auth = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
+        request_id = (
+            headers.get(b"x-request-id", b"").decode("utf-8", errors="ignore").strip()
+            or uuid.uuid4().hex
+        )
 
         if not auth.startswith("Bearer "):
-            return await self._send_unauthorized(send, "缺少 Bearer token")
+            if client_host:
+                self.auth_failure_limiter.record_failure(client_host)
+            return await self._send_error(send, 401, "UNAUTHORIZED", "缺少 Bearer token")
 
         raw_key = auth[7:]
         access_key = None
@@ -48,30 +88,63 @@ class MCPAuthMiddleware:
             access_key = self.key_manager.verify_key(raw_key)
 
         if access_key is None:
-            return await self._send_unauthorized(send, "Access Key 无效或已撤销")
+            if client_host:
+                self.auth_failure_limiter.record_failure(client_host)
+            return await self._send_error(
+                send, 401, "UNAUTHORIZED", "Access Key 无效或已撤销"
+            )
 
-        # 将 AccessKey 存入 scope state，供后续审计日志使用
+        allowed, retry_after = self.rate_limiter.allow(access_key.key_id)
+        if not allowed:
+            body = json.dumps(
+                {
+                    "error": {
+                        "code": "RATE_LIMITED",
+                        "message": "MCP Key 请求过于频繁，请稍后重试",
+                        "retry_after_seconds": round(retry_after, 2),
+                    }
+                }
+            ).encode("utf-8")
+            await send({
+                "type": "http.response.start",
+                "status": 429,
+                "headers": [
+                    [b"content-type", b"application/json"],
+                    [b"content-length", str(len(body)).encode("ascii")],
+                    [b"retry-after", str(max(1, int(retry_after + 0.999))).encode("ascii")],
+                ],
+            })
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        # 将 AccessKey 写入 ContextVar 与 scope state，供工具/审计使用
         if "state" not in scope:
             scope["state"] = {}
         scope["state"]["access_key"] = access_key
-
-        return await self.app(scope, receive, send)
+        scope["state"]["request_id"] = request_id
+        tokens = set_mcp_context(access_key, request_id)
+        try:
+            return await self.app(scope, receive, send)
+        finally:
+            reset_mcp_context(tokens)
 
     @staticmethod
-    async def _send_unauthorized(send, message: str) -> None:
-        """返回 401 JSON 响应。"""
-        body = json.dumps(
-            {"error": {"code": "UNAUTHORIZED", "message": message}}
-        ).encode("utf-8")
+    async def _send_error(send, status: int, code: str, message: str) -> None:
+        body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
         await send({
             "type": "http.response.start",
-            "status": 401,
+            "status": status,
             "headers": [
                 [b"content-type", b"application/json"],
                 [b"content-length", str(len(body)).encode("ascii")],
             ],
         })
         await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    async def _send_unauthorized(send, message: str) -> None:
+        """返回 401 JSON 响应（兼容旧调用）。"""
+        await MCPAuthMiddleware._send_error(send, 401, "UNAUTHORIZED", message)
 
 
 class MCPServerManager:
@@ -101,9 +174,15 @@ class MCPServerManager:
                 instructions=instructions
                 or (
                     "ReqRadar V2 MCP Server — 查询需求分析 Session、证据、知识库和报告。"
-                    "所有工具均为只读。"
+                    "工具权限按 MCP Key 绑定项目/scope/role 裁剪。"
                 ),
             )
+            try:
+                from services.integration.mcp_policy import MCPToolPolicyMiddleware
+
+                self._mcp.add_middleware(MCPToolPolicyMiddleware())
+            except Exception as exc:  # noqa: BLE001 - 中间件 API 版本差异不阻断启动
+                logger.warning("MCP 工具权限裁剪中间件注册失败: %s", exc)
             logger.info(
                 "FastMCP 实例创建成功, auth=%s",
                 "enabled" if key_manager else "disabled",

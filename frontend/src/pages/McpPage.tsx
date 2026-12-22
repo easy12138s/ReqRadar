@@ -16,6 +16,7 @@ import {
   getMcpConfig,
 } from '@/api/mcp';
 import type { McpKey, McpAuditLog } from '@/api/mcp';
+import { listProjects } from '@/api/projects';
 import { formatDateTime, formatTimeAgo } from '@/utils/format';
 
 type TabId = 'keys' | 'audit';
@@ -118,17 +119,26 @@ function KeysTab() {
   const queryClient = useQueryClient();
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
+  const [newKeyProjectId, setNewKeyProjectId] = useState('');
+  const [newKeyRole, setNewKeyRole] = useState<'admin' | 'pm' | 'dev'>('pm');
+  const [newKeyScopes, setNewKeyScopes] = useState<string[]>(['read']);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ['mcp-keys'],
     queryFn: listMcpKeys,
   });
+  const { data: projectsData } = useQuery({
+    queryKey: ['projects', 'mcp-key-select'],
+    queryFn: () => listProjects({ limit: 100 }),
+  });
+  const projects = projectsData?.items ?? [];
 
   const keys = data?.keys ?? [];
 
   const createMutation = useMutation({
-    mutationFn: (name: string) => createMcpKey(name),
+    mutationFn: (payload: { name: string; projectId: string; role: 'admin' | 'pm' | 'dev'; scopes: string[] }) =>
+      createMcpKey(payload.name, payload.projectId, payload.scopes, payload.role),
     onSuccess: (created) => {
       message.success('密钥创建成功');
       void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
@@ -136,6 +146,9 @@ function KeysTab() {
       setCreatedKey(created.raw_key);
       setCreateModalOpen(false);
       setNewKeyName('');
+      setNewKeyProjectId('');
+      setNewKeyScopes(['read']);
+      setNewKeyRole('pm');
     },
     onError: (err: unknown) => {
       const msg =
@@ -198,7 +211,16 @@ function KeysTab() {
       message.warning('请输入密钥名称');
       return;
     }
-    createMutation.mutate(name);
+    if (!newKeyProjectId) {
+      message.warning('请选择绑定项目');
+      return;
+    }
+    createMutation.mutate({
+      name,
+      projectId: newKeyProjectId,
+      role: newKeyRole,
+      scopes: newKeyScopes,
+    });
   };
 
   // 统计：活跃 = status 为 active 且未撤销；撤销 = status 为 revoked 或 revoked_at 非空
@@ -307,23 +329,75 @@ function KeysTab() {
       <Modal
         title="创建访问密钥"
         open={createModalOpen}
-        onCancel={() => { setCreateModalOpen(false); setNewKeyName(''); }}
+        onCancel={() => {
+          setCreateModalOpen(false);
+          setNewKeyName('');
+          setNewKeyProjectId('');
+          setNewKeyScopes(['read']);
+          setNewKeyRole('pm');
+        }}
         onOk={handleCreate}
         okText="创建"
         cancelText="取消"
         confirmLoading={createMutation.isPending}
       >
-        <div style={{ marginTop: 8 }}>
-          <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
-            密钥名称
-          </label>
-          <Input
-            placeholder="例如：CI 流水线"
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            onPressEnter={handleCreate}
-            maxLength={64}
-          />
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+              密钥名称
+            </label>
+            <Input
+              placeholder="例如：CI 流水线"
+              value={newKeyName}
+              onChange={(e) => setNewKeyName(e.target.value)}
+              onPressEnter={handleCreate}
+              maxLength={64}
+            />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+              绑定项目（Key 仅能访问该项目知识/会话）
+            </label>
+            <select
+              value={newKeyProjectId}
+              onChange={(e) => setNewKeyProjectId(e.target.value)}
+              style={{ ...filterInputStyle, width: '100%' }}
+            >
+              <option value="">请选择项目</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+          </div>
+          <div style={{ display: 'flex', gap: 12 }}>
+            <div style={{ flex: 1 }}>
+              <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+                角色
+              </label>
+              <select
+                value={newKeyRole}
+                onChange={(e) => setNewKeyRole(e.target.value as 'admin' | 'pm' | 'dev')}
+                style={{ ...filterInputStyle, width: '100%' }}
+              >
+                <option value="pm">pm（可检索/提交候选）</option>
+                <option value="dev">dev（开发资产/候选）</option>
+                <option value="admin">admin（管理/审批工具）</option>
+              </select>
+            </div>
+            <div style={{ flex: 1 }}>
+              <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
+                权限范围
+              </label>
+              <select
+                value={newKeyScopes.includes('write') ? 'write' : 'read'}
+                onChange={(e) => setNewKeyScopes(e.target.value === 'write' ? ['read', 'write'] : ['read'])}
+                style={{ ...filterInputStyle, width: '100%' }}
+              >
+                <option value="read">只读（read）</option>
+                <option value="write">读写（read + write）</option>
+              </select>
+            </div>
+          </div>
         </div>
       </Modal>
       <Modal

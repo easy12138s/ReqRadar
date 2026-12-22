@@ -67,31 +67,53 @@ class TestInternalAPIKey:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
+PROJECT_ID_A = "11111111-1111-1111-1111-111111111111"
+USER_ID_A = "22222222-2222-2222-2222-222222222222"
+
+
+def _key_payload(name: str = "test-key", **extra):
+    payload = {
+        "name": name,
+        "project_id": PROJECT_ID_A,
+        "user_id": USER_ID_A,
+        "role": "pm",
+    }
+    payload.update(extra)
+    return payload
+
+
 class TestAccessKeys:
     def test_create_key(self, client: TestClient):
-        resp = client.post("/internal/v2/mcp/keys", json={"name": "test-key"})
+        resp = client.post("/internal/v2/mcp/keys", json=_key_payload())
         assert resp.status_code == 201
         data = resp.json()
         assert data["raw_key"].startswith("rr_mcp_")
         assert data["name"] == "test-key"
+        assert data["project_id"] == PROJECT_ID_A
+        assert data["user_id"] == USER_ID_A
+        assert data["role"] == "pm"
+
+    def test_create_key_requires_project_id(self, client: TestClient):
+        resp = client.post("/internal/v2/mcp/keys", json={"name": "no-project"})
+        assert resp.status_code == 422
 
     def test_create_key_with_scopes(self, client: TestClient):
         resp = client.post(
             "/internal/v2/mcp/keys",
-            json={"name": "scoped-key", "scopes": ["read", "write"]},
+            json=_key_payload(name="scoped-key", scopes=["read", "write"]),
         )
         assert resp.status_code == 201
         data = resp.json()
         assert data["scopes"] == ["read", "write"]
 
     def test_list_keys(self, client: TestClient):
-        client.post("/internal/v2/mcp/keys", json={"name": "k1"})
+        client.post("/internal/v2/mcp/keys", json=_key_payload(name="k1"))
         resp = client.get("/internal/v2/mcp/keys")
         assert resp.status_code == 200
         assert len(resp.json()["keys"]) >= 1
 
     def test_revoke_key(self, client: TestClient):
-        create_resp = client.post("/internal/v2/mcp/keys", json={"name": "k2"})
+        create_resp = client.post("/internal/v2/mcp/keys", json=_key_payload(name="k2"))
         key_id = create_resp.json()["key_id"]
         resp = client.post(f"/internal/v2/mcp/keys/{key_id}/revoke")
         assert resp.status_code == 200
@@ -102,7 +124,7 @@ class TestAccessKeys:
         assert resp.status_code == 404
 
     def test_list_keys_after_revoke_shows_status(self, client: TestClient):
-        create_resp = client.post("/internal/v2/mcp/keys", json={"name": "k3"})
+        create_resp = client.post("/internal/v2/mcp/keys", json=_key_payload(name="k3"))
         key_id = create_resp.json()["key_id"]
         client.post(f"/internal/v2/mcp/keys/{key_id}/revoke")
         resp = client.get("/internal/v2/mcp/keys")

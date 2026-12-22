@@ -11,6 +11,7 @@ from reqradar.infrastructure.knowledge import (
     KnowledgeServiceClient,
     build_service_principal,
 )
+from reqradar.knowledge_svc.application.principal import PrincipalContext
 
 logger = logging.getLogger(__name__)
 
@@ -105,20 +106,81 @@ class ServiceClient:
         query: str,
         knowledge_types: str | list[str] | None = None,
         top_k: int = 10,
+        *,
+        principal: PrincipalContext | None = None,
     ) -> dict:
-        """调用 knowledge-service 混合检索（服务级签名 Principal）。"""
-        principal = build_service_principal(
+        """调用 knowledge-service 混合检索（优先使用 MCP Key 绑定的 Principal）。"""
+        effective_principal = principal or build_service_principal(
             actor_id="system:mcp",
             project_id=project_id,
             role="service",
             caller_service="integration-service",
         )
         return await self._knowledge.search(
-            principal,
+            effective_principal,
             project_id,
             query,
             node_types=canonical_knowledge_types(knowledge_types),
             top_k=top_k,
+        )
+
+    async def list_knowledge(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        params: dict | None = None,
+    ) -> dict:
+        query_params = {"project_id": project_id, **(params or {})}
+        return await self._knowledge.list_nodes(principal, params=query_params)
+
+    async def get_knowledge_context(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_id: str,
+        depth: int = 2,
+        limit: int = 20,
+        edge_type: str | None = None,
+    ) -> dict:
+        return await self._knowledge.graph_neighbors(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            edge_type=edge_type,
+            depth=depth,
+            limit=limit,
+        )
+
+    async def submit_knowledge(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        operation_id: str,
+        items: list[dict],
+    ) -> dict:
+        return await self._knowledge.submit(
+            principal,
+            project_id=project_id,
+            operation_id=operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+
+    async def get_knowledge_batch(
+        self, principal: PrincipalContext, batch_id: str
+    ) -> dict:
+        return await self._knowledge.get_batch(principal, batch_id)
+
+    async def list_submission_batches(
+        self, principal: PrincipalContext, submission_id: str
+    ) -> dict:
+        return await self._knowledge.request(
+            "GET",
+            f"/internal/v2/knowledge/submissions/{submission_id}/batches",
+            principal=principal,
         )
 
     # ── Output Service ────────────────────────────────

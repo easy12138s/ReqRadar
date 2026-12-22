@@ -38,10 +38,13 @@ _start_time: float = 0.0
 
 
 class CreateKeyRequest(BaseModel):
-    """创建 MCP 密钥请求。"""
+    """创建 MCP 密钥请求（绑定 user/project/role/scope）。"""
 
     name: str = Field(description="密钥名称")
     scopes: list[str] | None = Field(default=None, description="权限范围")
+    project_id: str = Field(min_length=1, description="绑定项目 ID")
+    user_id: str | None = Field(default=None, description="绑定用户 ID")
+    role: str = Field(default="dev", description="绑定角色: admin/pm/dev")
 
 
 class CreateKeyResponse(BaseModel):
@@ -54,6 +57,9 @@ class CreateKeyResponse(BaseModel):
     scopes: list[str] = Field(description="权限范围")
     status: str = Field(default="active", description="密钥状态")
     is_active: bool = Field(default=True, description="是否活跃")
+    user_id: str | None = Field(default=None, description="绑定用户 ID")
+    project_id: str | None = Field(default=None, description="绑定项目 ID")
+    role: str = Field(default="dev", description="绑定角色")
     created_at: str = Field(default="", description="创建时间")
     revoked_at: str | None = Field(default=None, description="撤销时间")
 
@@ -61,6 +67,33 @@ class CreateKeyResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
+
+
+def _ensure_sqlite_mcp_schema(sync_engine) -> None:
+    """开发/测试 SQLite 兼容：补齐 MCP 表/新增列（生产 PG 由 Alembic 管理）。"""
+    from sqlalchemy import inspect, text
+
+    if sync_engine.dialect.name != "sqlite":
+        return
+    from reqradar.kernel.models import MCPAccessKey, MCPToolCall
+
+    inspector = inspect(sync_engine)
+    if not inspector.has_table("mcp_access_keys"):
+        MCPAccessKey.__table__.create(sync_engine, checkfirst=True)
+    if not inspector.has_table("mcp_tool_calls"):
+        MCPToolCall.__table__.create(sync_engine, checkfirst=True)
+    inspector = inspect(sync_engine)
+    key_cols = {c["name"] for c in inspector.get_columns("mcp_access_keys")}
+    call_cols = {c["name"] for c in inspector.get_columns("mcp_tool_calls")}
+    with sync_engine.begin() as conn:
+        if "project_id" not in key_cols:
+            conn.execute(text("ALTER TABLE mcp_access_keys ADD COLUMN project_id CHAR(36)"))
+        if "role" not in key_cols:
+            conn.execute(
+                text("ALTER TABLE mcp_access_keys ADD COLUMN role VARCHAR(16) DEFAULT 'dev' NOT NULL")
+            )
+        if "request_id" not in call_cols:
+            conn.execute(text("ALTER TABLE mcp_tool_calls ADD COLUMN request_id VARCHAR(64)"))
 
 
 @asynccontextmanager
@@ -71,6 +104,7 @@ async def lifespan(app: FastAPI):
     database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
     sync_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
     sync_engine = create_engine(sync_url)
+    _ensure_sqlite_mcp_schema(sync_engine)
     app.state.sync_db_session_factory = sessionmaker(sync_engine)
     _key_manager.set_session_factory(app.state.sync_db_session_factory)
     _audit_log.set_session_factory(app.state.sync_db_session_factory)
@@ -137,8 +171,23 @@ async def health():
 
 @app.post("/internal/v2/mcp/keys", status_code=201)
 async def create_mcp_key(req: CreateKeyRequest):
-    """创建 MCP 访问密钥。"""
-    raw_key, ak = _key_manager.generate_key(req.name, req.scopes)
+    """创建 MCP 访问密钥（绑定 user_id/project_id/role/scopes）。"""
+    from uuid import UUID
+
+    try:
+        UUID(req.project_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_PROJECT_ID", "message": "project_id 必须为合法 UUID"}},
+        ) from exc
+    raw_key, ak = _key_manager.generate_key(
+        req.name,
+        req.scopes,
+        user_id=req.user_id,
+        project_id=req.project_id,
+        role=req.role,
+    )
     return CreateKeyResponse(
         key_id=ak.key_id,
         raw_key=raw_key,
@@ -147,6 +196,9 @@ async def create_mcp_key(req: CreateKeyRequest):
         scopes=ak.scopes,
         status=ak.status,
         is_active=ak.status == "active",
+        user_id=ak.user_id,
+        project_id=ak.project_id,
+        role=ak.role,
         created_at=ak.created_at.isoformat(),
         revoked_at=ak.revoked_at.isoformat() if ak.revoked_at else None,
     )

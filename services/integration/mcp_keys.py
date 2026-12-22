@@ -6,6 +6,7 @@ import logging
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from uuid import UUID
 
 try:
     import bcrypt
@@ -38,6 +39,26 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
+def _safe_uuid(value: object) -> UUID | None:
+    if isinstance(value, UUID):
+        return value
+    if not value:
+        return None
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def normalize_mcp_role(role: str | None) -> str:
+    normalized = str(role or "").strip().lower()
+    if normalized in {"admin", "pm", "dev"}:
+        return normalized
+    if normalized in {"user", "member", "tester"}:
+        return "pm"
+    return "dev"
+
+
 @dataclass
 class AccessKey:
     """MCP 访问密钥元数据（不存储原始密钥）。"""
@@ -51,6 +72,9 @@ class AccessKey:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     revoked_at: datetime | None = None
     last_used_at: datetime | None = None
+    user_id: str | None = None
+    project_id: str | None = None
+    role: str = "dev"
 
     @property
     def revoked(self) -> bool:
@@ -86,19 +110,33 @@ class KeyManager:
             return bcrypt.checkpw(raw_key.encode(), key_hash.encode())
         return hashlib.sha256(raw_key.encode()).hexdigest() == key_hash
 
-    def generate_key(self, name: str, scopes: list[str] | None = None) -> tuple[str, AccessKey]:
+    def generate_key(
+        self,
+        name: str,
+        scopes: list[str] | None = None,
+        *,
+        user_id: str | None = None,
+        project_id: str | None = None,
+        role: str | None = "dev",
+    ) -> tuple[str, AccessKey]:
         """生成新 MCP 访问密钥，返回 (原始密钥, AccessKey 元数据)。
 
-        PG 写入失败时回滚内存并抛出异常，保证缓存与主存储一致。
+        身份绑定：user_id/project_id/role/scopes 随 Key 持久化；PG 写入失败时
+        回滚内存并抛出异常，保证缓存与主存储一致。
         """
         token = secrets.token_urlsafe(32)
         raw_key = f"{_KEY_PREFIX}{token}"
+        user_uuid = _safe_uuid(user_id)
+        project_uuid = _safe_uuid(project_id)
         ak = AccessKey(
             key_id=secrets.token_hex(8),
             name=name,
             key_hash=self._hash_key(raw_key),
             key_prefix=raw_key[:10],
-            scopes=scopes or ["read"],
+            scopes=list(scopes or ["read"]),
+            user_id=str(user_uuid) if user_uuid else (str(user_id) if user_id else None),
+            project_id=str(project_uuid) if project_uuid else (str(project_id) if project_id else None),
+            role=normalize_mcp_role(role),
         )
         self._keys[ak.key_id] = ak
         # PG 持久化
@@ -111,7 +149,9 @@ class KeyManager:
                 session.add(
                     MCPAccessKey(
                         key_id=ak.key_id,
-                        user_id=None,
+                        user_id=user_uuid,
+                        project_id=project_uuid,
+                        role=ak.role,
                         key_prefix=ak.key_prefix or _KEY_PREFIX,
                         key_hash=ak.key_hash,
                         name=ak.name,
@@ -169,6 +209,13 @@ class KeyManager:
                             created_at=pg_key.created_at,
                             revoked_at=pg_key.revoked_at,
                             last_used_at=pg_key.last_used_at,
+                            user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
+                            project_id=(
+                                str(pg_key.project_id)
+                                if getattr(pg_key, "project_id", None)
+                                else None
+                            ),
+                            role=getattr(pg_key, "role", None) or "dev",
                         )
                         ak.last_used_at = datetime.now(UTC)
                         # 回填内存缓存，后续命中直接走内存
@@ -252,6 +299,13 @@ class KeyManager:
                     created_at=pg_key.created_at,
                     revoked_at=pg_key.revoked_at,
                     last_used_at=pg_key.last_used_at,
+                    user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
+                    project_id=(
+                        str(pg_key.project_id)
+                        if getattr(pg_key, "project_id", None)
+                        else None
+                    ),
+                    role=getattr(pg_key, "role", None) or "dev",
                 )
                 self._keys[ak.key_id] = ak
             logger.info("MCPKey 从 PG 加载 %d 条密钥", len(pg_keys))
@@ -272,6 +326,9 @@ class KeyManager:
                 "scopes": ak.scopes,
                 "status": ak.status,
                 "is_active": ak.status == "active",
+                "user_id": ak.user_id,
+                "project_id": ak.project_id,
+                "role": ak.role,
                 "created_at": _iso(ak.created_at) or "",
                 "last_used_at": _iso(ak.last_used_at),
                 "revoked_at": _iso(ak.revoked_at),
