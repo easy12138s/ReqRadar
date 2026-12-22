@@ -40,20 +40,13 @@ def _is_content_update(item: Any) -> bool:
     if item.item_type != "node" or item.action != "update":
         return False
     payload = item.payload or {}
-    return any(
-        key in payload
-        for key in ("title", "content", "properties", "properties_patch")
-    )
+    return any(key in payload for key in ("title", "content", "properties", "properties_patch"))
 
 
-def _prospective_update(
-    payload: dict[str, Any], node: Any
-) -> tuple[str, str, dict[str, Any]]:
+def _prospective_update(payload: dict[str, Any], node: Any) -> tuple[str, str, dict[str, Any]]:
     """计算 update item 执行后的预期 title/content/properties（只读）。"""
     title = payload["title"] if payload.get("title") is not None else node.title
-    content = (
-        payload["content"] if payload.get("content") is not None else node.content
-    )
+    content = payload["content"] if payload.get("content") is not None else node.content
     properties = dict(node.properties or {})
     if payload.get("properties") is not None:
         properties = dict(payload["properties"])
@@ -107,7 +100,9 @@ async def auto_process_batch(
             "batch": ApprovalBatch,  # auto_approved 时为 approved 状态，needs_human_review 时为 pending_review
         }
     """
-    from reqradar.knowledge_svc.approval import service as _svc  # 门面：运行时解析，避免加载期循环依赖
+    from reqradar.knowledge_svc.approval import (
+        service as _svc,  # 门面：运行时解析，避免加载期循环依赖
+    )
 
     batch = await _svc.get_pending_batch(session, batch_id, verb="自动处理")
 
@@ -124,9 +119,7 @@ async def auto_process_batch(
     # 批量化（_build_conflict_query_vectors）：所有查询文本一次性 embed，
     # 再逐条用预计算向量比对。
     create_items = iter_created_node_items(batch)
-    conflict_query_vectors = await _build_conflict_query_vectors(
-        embedding_client, create_items
-    )
+    conflict_query_vectors = await _build_conflict_query_vectors(embedding_client, create_items)
 
     candidates_total = 0
     checked_nodes = 0
@@ -194,13 +187,9 @@ async def auto_process_batch(
                 continue
             title, content, properties = _prospective_update(item.payload, node)
             checkable.append((item, node, title, content, properties))
-            query_texts.append(
-                build_embed_text(node.type, title, content, properties)
-            )
+            query_texts.append(build_embed_text(node.type, title, content, properties))
         update_vectors = (
-            await embedding_client.embed(query_texts, prompt_name="query")
-            if query_texts
-            else []
+            await embedding_client.embed(query_texts, prompt_name="query") if query_texts else []
         )
         for idx, (_item, node, title, content, properties) in enumerate(checkable):
             checked_updates += 1
@@ -306,7 +295,9 @@ async def submit_batch_with_mode(
 
     不 commit（提交与自动审批在同一事务，由调用方提交）。
     """
-    from reqradar.knowledge_svc.approval import service as _svc  # 门面：运行时解析，避免加载期循环依赖
+    from reqradar.knowledge_svc.approval import (
+        service as _svc,  # 门面：运行时解析，避免加载期循环依赖
+    )
 
     # ReqRadar 5.4：lax 自动通过只允许高可信来源（user/import/approved-pipeline/mcp）；
     # analysis 推断性候选即使 lax 开启也强制进入人工审批。
@@ -340,9 +331,7 @@ async def submit_batch_with_mode(
         return batch, None, None
 
     if graph_store is None or embedding_client is None or vector_searcher is None:
-        raise RuntimeError(
-            "宽松模式需要 graph_store/embedding_client/vector_searcher 依赖"
-        )
+        raise RuntimeError("宽松模式需要 graph_store/embedding_client/vector_searcher 依赖")
 
     result = await _svc.auto_process_batch(
         session,

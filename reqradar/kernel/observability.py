@@ -74,7 +74,11 @@ class _JsonFormatter(logging.Formatter):
 def configure_service_logging(service: str, *, force: bool = False) -> None:
     """配置服务日志；force=False 时只在 OBS_LOG_FORMAT=json 或尚无 handler 时配置。"""
     root = logging.getLogger()
-    if root.handlers and not force and os.environ.get("OBS_LOG_FORMAT", "console").lower() != "json":
+    if (
+        root.handlers
+        and not force
+        and os.environ.get("OBS_LOG_FORMAT", "console").lower() != "json"
+    ):
         return
     level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
@@ -85,9 +89,7 @@ def configure_service_logging(service: str, *, force: bool = False) -> None:
         handler.setFormatter(_JsonFormatter())
     else:
         handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s [%(levelname)s] %(name)s [%(request_id)s] %(message)s"
-            )
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s [%(request_id)s] %(message)s")
         )
     root.handlers = [handler]
     root.setLevel(level)

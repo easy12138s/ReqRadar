@@ -73,9 +73,7 @@ async def put_profile(
     """提交项目知识画像候选（新建或更新既有 ProjectProfile 节点，走审批规则）。"""
     if not isinstance(payload, dict):
         raise UserInputError("payload 必须为对象")
-    properties = {
-        key: value for key, value in payload.items() if key in _PROFILE_FIELDS
-    }
+    properties = {key: value for key, value in payload.items() if key in _PROFILE_FIELDS}
     missing = _PROFILE_REQUIRED - set(properties.keys())
     if missing:
         raise UserInputError(f"ProjectProfile 缺失必填字段: {sorted(missing)}")

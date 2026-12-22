@@ -85,9 +85,7 @@ async def search_knowledge(
     if fields is not None:
         unknown = set(fields) - SEARCH_FIELDS
         if unknown:
-            raise UserInputError(
-                f"非法 fields: {sorted(unknown)}，可选: {sorted(SEARCH_FIELDS)}"
-            )
+            raise UserInputError(f"非法 fields: {sorted(unknown)}，可选: {sorted(SEARCH_FIELDS)}")
 
     effective_tags = tags
     if semantic_tags and tags:
@@ -149,9 +147,7 @@ async def search_knowledge(
         "query": query,
         "project_id": str(project_id),
         "fused": [
-            search_result_to_dict(
-                r, vector_ready=r.node_id in vector_ready_ids, fields=fields
-            )
+            search_result_to_dict(r, vector_ready=r.node_id in vector_ready_ids, fields=fields)
             for r in fused_raw
         ],
         "query_terms": parse_tsquery_lexemes(result.get("fulltext_tsquery", "")),

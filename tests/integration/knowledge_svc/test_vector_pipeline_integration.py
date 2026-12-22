@@ -15,9 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-DEFAULT_ADMIN_DSN = (
-    "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
-)
+DEFAULT_ADMIN_DSN = "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
 ADMIN_DSN = os.environ.get("TEST_ADMIN_DATABASE_URL", DEFAULT_ADMIN_DSN)
 
 
@@ -42,8 +40,7 @@ class FakeEmbedding1024:
 
 @pytest.fixture()
 async def pg_factory():
-    from sqlalchemy.ext.asyncio import create_async_engine
-    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     if "reqradar_test" not in ADMIN_DSN:
         pytest.skip("测试库名必须以 _test 结尾")
@@ -140,12 +137,11 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
         from reqradar.kernel.models import Chunk
 
         db_rows = (
-            await session.execute(select(Chunk).where(Chunk.project_id == project_a))
-        ).scalars().all()
+            (await session.execute(select(Chunk).where(Chunk.project_id == project_a)))
+            .scalars()
+            .all()
+        )
         row_map = {str(r.id): r for r in db_rows}
-        for row_id, vec in vectors.items():
-            if row_id not in row_map and row_id != str(rows[3].id):
-                continue
         # 逐行赋值（rows[2] stale 故意不写向量）
         for idx in (0, 1):
             row = row_map[str(rows[idx].id)]
@@ -154,9 +150,7 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
             row.embedding_signature = "test_profile:1024"
         await session.commit()
 
-    request = SimpleNamespace(
-        app=SimpleNamespace(state=SimpleNamespace(is_postgres=True))
-    )
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(is_postgres=True)))
     async with pg_factory() as session:
         await _apply_pg_vectors(session, request, "chunks", vectors)
         await session.commit()
@@ -207,10 +201,6 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
 
         from reqradar.kernel.models import Chunk, Project
 
-        await session.execute(
-            delete(Chunk).where(Chunk.project_id.in_([project_a, project_b]))
-        )
-        await session.execute(
-            delete(Project).where(Project.id.in_([project_a, project_b]))
-        )
+        await session.execute(delete(Chunk).where(Chunk.project_id.in_([project_a, project_b])))
+        await session.execute(delete(Project).where(Project.id.in_([project_a, project_b])))
         await session.commit()

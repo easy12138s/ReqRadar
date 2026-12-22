@@ -70,8 +70,7 @@ async def get_graph_stats(
     nodes_by_type = await _aggregate(
         session,
         graph_store,
-        "MATCH (n) WITH label(n) AS key, count(*) AS cnt "
-        "RETURN {key: key, cnt: cnt} AS result",
+        "MATCH (n) WITH label(n) AS key, count(*) AS cnt RETURN {key: key, cnt: cnt} AS result",
     )
     nodes_by_project = await _aggregate(
         session,
@@ -101,9 +100,7 @@ async def get_graph_stats(
     }
 
 
-async def _fetch_nodes(
-    session: AsyncSession, graph_store: AGEGraphStore
-) -> list[dict[str, Any]]:
+async def _fetch_nodes(session: AsyncSession, graph_store: AGEGraphStore) -> list[dict[str, Any]]:
     """拉取全量图节点投影 {id, label, title, project_id}。"""
     rows = await graph_store._exec_cypher(
         session,
@@ -124,8 +121,7 @@ async def _fetch_edges(
     """拉取全量有向边 {(from_id, to_id, edge_type)}。"""
     rows = await graph_store._exec_cypher(
         session,
-        "MATCH (a)-[r]->(b) "
-        "RETURN {from_id: a.id, to_id: b.id, edge_type: type(r)} AS result",
+        "MATCH (a)-[r]->(b) RETURN {from_id: a.id, to_id: b.id, edge_type: type(r)} AS result",
     )
     edges: list[tuple[str, str, str]] = []
     for row in rows:
@@ -139,9 +135,7 @@ async def _fetch_edges(
     return edges
 
 
-def _connected_components(
-    node_ids: list[str], edges: list[tuple[str, str, str]]
-) -> int:
+def _connected_components(node_ids: list[str], edges: list[tuple[str, str, str]]) -> int:
     """并查集统计连通分量数（无视图，遍历为无向）。"""
     parent: dict[str, str] = {nid: nid for nid in node_ids}
 
@@ -221,9 +215,7 @@ async def _load_project_nodes(
 ) -> list[KnowledgeNode]:
     """加载指定类型的 approved 且未删除节点；project_id 非空时限定项目域。"""
     stmt = (
-        select(KnowledgeNode)
-        .where(KnowledgeNode.type == node_type)
-        .where(*node_active_approved())
+        select(KnowledgeNode).where(KnowledgeNode.type == node_type).where(*node_active_approved())
     )
     if project_id is not None:
         stmt = stmt.where(KnowledgeNode.project_id == project_id)

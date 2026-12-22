@@ -17,7 +17,7 @@ from reqradar.knowledge_svc.errors import UserInputError
 
 # 注意：mem_lake.knowledge 的任何模块级导入（含 schema）都会触发
 # knowledge.__init__ → repository → filters（部分初始化）的循环
-#（test_fusion 单独收集时实触发）——KnowledgeNode 与 NODE_TYPES
+# （test_fusion 单独收集时实触发）——KnowledgeNode 与 NODE_TYPES
 # 均在函数体内延迟导入
 
 
@@ -56,9 +56,7 @@ class FilterSpec:
                     f"非法节点类型: {sorted(invalid)}，合法类型: {sorted(NODE_TYPES)}"
                 )
         if self.tags_op not in ("all", "any"):
-            raise UserInputError(
-                f"非法 tags_op: {self.tags_op!r}，合法值: all/any"
-            )
+            raise UserInputError(f"非法 tags_op: {self.tags_op!r}，合法值: all/any")
         if self.freshness is not None and self.freshness not in {
             "active",
             "stale",
@@ -111,9 +109,7 @@ def compile_sqlalchemy(spec: FilterSpec | None) -> list[ColumnElement[bool]]:
             # JSONB ?| 操作符（has_any）：tags 数组包含 spec.tags 中任意一项即匹配（OR）
             # ?| 右操作数必须是 text[]，需显式 cast，否则列表被按 jsonb 绑定导致
             # "operator does not exist: jsonb ?| jsonb / missing cast" 错误
-            clauses.append(
-                KnowledgeNode.tags.op("?|")(cast(list(spec.tags), ARRAY(Text)))
-            )
+            clauses.append(KnowledgeNode.tags.op("?|")(cast(list(spec.tags), ARRAY(Text))))
         else:
             # 默认 all：JSONB @> 操作符（contains）：tags 数组包含 spec.tags 全部元素（AND）
             clauses.append(KnowledgeNode.tags.contains(list(spec.tags)))
@@ -128,7 +124,7 @@ def compile_sqlalchemy(spec: FilterSpec | None) -> list[ColumnElement[bool]]:
 
 
 def node_active_approved() -> list[ColumnElement[bool]]:
-    """"approved 且未软删除"共享谓词（统一实现）。
+    """ "approved 且未软删除"共享谓词（统一实现）。
 
     「内容可被检索」的含义 = status == 'approved' 且 is_deleted = False。
     统一收敛为本函数：

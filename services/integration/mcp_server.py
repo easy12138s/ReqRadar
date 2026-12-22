@@ -65,9 +65,7 @@ class MCPAuthMiddleware:
         if isinstance(client, (list, tuple)) and client:
             client_host = str(client[0] or "")
         if client_host and self.auth_failure_limiter.is_blocked(client_host):
-            return await self._send_error(
-                send, 429, "RATE_LIMITED", "认证失败次数过多，请稍后重试"
-            )
+            return await self._send_error(send, 429, "RATE_LIMITED", "认证失败次数过多，请稍后重试")
 
         # 提取 Authorization: Bearer <key>
         headers = dict(scope.get("headers", []))
@@ -90,9 +88,7 @@ class MCPAuthMiddleware:
         if access_key is None:
             if client_host:
                 self.auth_failure_limiter.record_failure(client_host)
-            return await self._send_error(
-                send, 401, "UNAUTHORIZED", "Access Key 无效或已撤销"
-            )
+            return await self._send_error(send, 401, "UNAUTHORIZED", "Access Key 无效或已撤销")
 
         allowed, retry_after = self.rate_limiter.allow(access_key.key_id)
         if not allowed:
@@ -105,15 +101,17 @@ class MCPAuthMiddleware:
                     }
                 }
             ).encode("utf-8")
-            await send({
-                "type": "http.response.start",
-                "status": 429,
-                "headers": [
-                    [b"content-type", b"application/json"],
-                    [b"content-length", str(len(body)).encode("ascii")],
-                    [b"retry-after", str(max(1, int(retry_after + 0.999))).encode("ascii")],
-                ],
-            })
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        [b"content-type", b"application/json"],
+                        [b"content-length", str(len(body)).encode("ascii")],
+                        [b"retry-after", str(max(1, int(retry_after + 0.999))).encode("ascii")],
+                    ],
+                }
+            )
             await send({"type": "http.response.body", "body": body})
             return
 
@@ -131,14 +129,16 @@ class MCPAuthMiddleware:
     @staticmethod
     async def _send_error(send, status: int, code: str, message: str) -> None:
         body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
-        await send({
-            "type": "http.response.start",
-            "status": status,
-            "headers": [
-                [b"content-type", b"application/json"],
-                [b"content-length", str(len(body)).encode("ascii")],
-            ],
-        })
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    [b"content-type", b"application/json"],
+                    [b"content-length", str(len(body)).encode("ascii")],
+                ],
+            }
+        )
         await send({"type": "http.response.body", "body": body})
 
     @staticmethod
@@ -157,9 +157,7 @@ class MCPServerManager:
         self._key_manager = None
         self._server = None
 
-    def create_server(
-        self, instructions: str = "", key_manager=None
-    ) -> object:
+    def create_server(self, instructions: str = "", key_manager=None) -> object:
         """创建 FastMCP 实例。
 
         Args:
@@ -278,16 +276,12 @@ class MCPServerManager:
                 "无法获取 FastMCP ASGI app，回退到无鉴权模式。"
                 "请检查 FastMCP 版本是否支持 http_app/streamable_http_app。"
             )
-            await self._mcp.run_http_async(
-                host=host, port=port, path=_MCP_PATH, show_banner=False
-            )
+            await self._mcp.run_http_async(host=host, port=port, path=_MCP_PATH, show_banner=False)
             return
 
         # 用鉴权中间件包裹
         wrapped_app = MCPAuthMiddleware(mcp_app, self._key_manager)
-        config = uvicorn.Config(
-            wrapped_app, host=host, port=port, log_level="info"
-        )
+        config = uvicorn.Config(wrapped_app, host=host, port=port, log_level="info")
         server = uvicorn.Server(config)
         self._server = server
         try:
@@ -303,7 +297,7 @@ class MCPServerManager:
         if self._task and not self._task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=5.0)
-            except (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError):
+            except (TimeoutError, asyncio.CancelledError):
                 self._task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._task

@@ -75,9 +75,7 @@ class _KnowledgeSearchSource:
     ) -> None:
         self._client = client
         self._node_types = tuple(node_types or self.default_node_types)
-        self._min_confidence = (
-            DEFAULT_MIN_CONFIDENCE if min_confidence is None else min_confidence
-        )
+        self._min_confidence = DEFAULT_MIN_CONFIDENCE if min_confidence is None else min_confidence
         self._service_url = os.environ.get("KNOWLEDGE_SERVICE_URL", "http://knowledge-service:8006")
         self._timeout = timeout
 
@@ -163,7 +161,11 @@ class _KnowledgeSearchSource:
             title = str(entry.get("title") or "").strip()
             content = str(entry.get("content") or "").strip()
             node_type = str(entry.get("node_type") or "")
-            text = f"【{node_type}】{title}\n{content}".strip() if node_type else f"{title}\n{content}".strip()
+            text = (
+                f"【{node_type}】{title}\n{content}".strip()
+                if node_type
+                else f"{title}\n{content}".strip()
+            )
             if not text:
                 continue
             score = entry.get("score")

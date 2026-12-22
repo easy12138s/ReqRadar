@@ -6,7 +6,6 @@ import math
 import uuid
 
 import pytest
-from sqlalchemy import select
 
 from reqradar.index_svc.vector_store import Document, PgVectorStore, _cosine_similarity
 from reqradar.kernel.models import Chunk
@@ -74,9 +73,7 @@ async def _seed_chunks(factory, project_id: str, other_project_id: str):
 
 
 @pytest.mark.asyncio
-async def test_add_documents_and_search_filters_project_and_stale(
-    runtime_pg, seed_project
-):
+async def test_add_documents_and_search_filters_project_and_stale(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]
     project_id = await seed_project(factory, name="vec-a")
     other_project_id = await seed_project(factory, name="vec-b")
@@ -118,9 +115,7 @@ async def test_add_documents_and_search_filters_project_and_stale(
 
 
 @pytest.mark.asyncio
-async def test_search_empty_or_embedding_failure_degrades_safely(
-    runtime_pg, seed_project
-):
+async def test_search_empty_or_embedding_failure_degrades_safely(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]
     project_id = await seed_project(factory)
     store = PgVectorStore(factory, collection_name="requirements", embedding_fn=FakeEmbedding())
@@ -131,9 +126,7 @@ async def test_search_empty_or_embedding_failure_degrades_safely(
         def __call__(self, texts):
             raise RuntimeError("embedding unavailable")
 
-    broken = PgVectorStore(
-        factory, collection_name="requirements", embedding_fn=BrokenEmbedding()
-    )
+    broken = PgVectorStore(factory, collection_name="requirements", embedding_fn=BrokenEmbedding())
     assert await broken.search("alpha", top_k=5, project_id=project_id) == []
 
 

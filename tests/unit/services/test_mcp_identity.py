@@ -15,8 +15,8 @@ from services.integration.mcp_identity import (
     TokenBucketLimiter,
     build_principal_for_key,
     get_current_access_key,
-    reset_mcp_context,
     require_tool_access,
+    reset_mcp_context,
     resolve_project_id,
     set_mcp_context,
     tool_allowed_for_key,
@@ -160,9 +160,7 @@ class TestAuthMiddleware:
         from services.integration.mcp_server import MCPAuthMiddleware
 
         km = KeyManager()
-        raw, ak = km.generate_key(
-            "mw", ["read"], user_id=USER_A, project_id=PROJECT_A, role="pm"
-        )
+        raw, ak = km.generate_key("mw", ["read"], user_id=USER_A, project_id=PROJECT_A, role="pm")
         seen: dict = {}
 
         async def inner_app(scope, receive, send):
@@ -276,7 +274,9 @@ class FakeServiceClient:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
-    async def query_knowledge(self, project_id, query, knowledge_types=None, top_k=10, *, principal=None):
+    async def query_knowledge(
+        self, project_id, query, knowledge_types=None, top_k=10, *, principal=None
+    ):
         self.calls.append(("query", project_id, query, principal))
         return {
             "fused": [
@@ -313,7 +313,9 @@ class FakeServiceClient:
             "has_more": False,
         }
 
-    async def get_knowledge_context(self, principal, *, project_id, node_id, depth=2, limit=20, edge_type=None):
+    async def get_knowledge_context(
+        self, principal, *, project_id, node_id, depth=2, limit=20, edge_type=None
+    ):
         self.calls.append(("context", project_id, node_id))
         return {
             "items": [
@@ -418,9 +420,7 @@ class TestMcpToolsIdentity:
         key = _key(scopes=["read"], role="pm")
         tokens = set_mcp_context(key, "req-tool-1")
         try:
-            denied = asyncio.run(
-                tools["search_knowledge"](project_id=PROJECT_B, query="术语")
-            )
+            denied = asyncio.run(tools["search_knowledge"](project_id=PROJECT_B, query="术语"))
             assert denied[0]["code"] == "MCP_PROJECT_FORBIDDEN"
             assert client.calls == []
 
@@ -529,9 +529,7 @@ class TestMcpToolsIdentity:
             assert submission["total"] == 1
             assert submission["batches"][0]["batch_id"] == "b-1"
 
-            verified = asyncio.run(
-                tools["verify_knowledge_node"](node_id="n-1", note="复核")
-            )
+            verified = asyncio.run(tools["verify_knowledge_node"](node_id="n-1", note="复核"))
             assert verified["confidence_score"] == 0.9
         finally:
             reset_mcp_context(tokens)
@@ -541,9 +539,7 @@ class TestMcpToolsIdentity:
         pm_key = _key(scopes=["read", "write"], role="pm")
         tokens = set_mcp_context(pm_key, "req-6")
         try:
-            denied = asyncio.run(
-                tools["review_knowledge_batch"](batch_id="b-1", action="approve")
-            )
+            denied = asyncio.run(tools["review_knowledge_batch"](batch_id="b-1", action="approve"))
             assert denied["code"] == "MCP_SCOPE_FORBIDDEN"
             assert client.calls == []
         finally:

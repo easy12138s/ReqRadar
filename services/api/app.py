@@ -155,7 +155,10 @@ class ProjectListResponse(BaseModel):
 
     items: list[ProjectResponse] = Field(description="项目列表")
     total: int = Field(description="总数")
-    stats: dict[str, dict] | None = Field(default=None, description="项目统计映射 {project_id: {session_count, knowledge_count, release_count}}")
+    stats: dict[str, dict] | None = Field(
+        default=None,
+        description="项目统计映射 {project_id: {session_count, knowledge_count, release_count}}",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +289,7 @@ async def metrics():
         from starlette.responses import PlainTextResponse
 
         return PlainTextResponse("", media_type="text/plain")
+
 
 CurrentUser = Annotated[dict, Depends(get_current_user)]
 
@@ -491,6 +495,7 @@ async def session_ws(websocket: WebSocket, session_id: str):
 
     try:
         import json
+
         import redis.asyncio as aioredis
 
         redis = aioredis.from_url(redis_url, decode_responses=True)
@@ -754,9 +759,7 @@ async def rebuild_project_knowledge(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
 
-    project = (
-        await session.execute(select(Project).where(Project.id == pid))
-    ).scalar_one_or_none()
+    project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
@@ -905,9 +908,7 @@ async def verify_knowledge(
     user: CurrentUser,
 ):
     """人工验证知识节点：提升置信度并刷新 last_verified_at。"""
-    return await knowledge_proxy.verify_knowledge(
-        user, project_id, kid, {"note": req.note}
-    )
+    return await knowledge_proxy.verify_knowledge(user, project_id, kid, {"note": req.note})
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/{kid}")
@@ -960,11 +961,11 @@ async def get_recent_knowledge(
         str(pid)
         for pid in (
             await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
-        ).scalars().all()
+        )
+        .scalars()
+        .all()
     ]
-    return await knowledge_proxy.recent_knowledge(
-        user, limit=limit, project_scope=project_ids
-    )
+    return await knowledge_proxy.recent_knowledge(user, limit=limit, project_scope=project_ids)
 
 
 @app.get("/api/v2/knowledge/topics")
@@ -980,11 +981,11 @@ async def get_knowledge_topics(
         str(pid)
         for pid in (
             await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
-        ).scalars().all()
+        )
+        .scalars()
+        .all()
     ]
-    return await knowledge_proxy.knowledge_topics(
-        user, limit=limit, project_scope=project_ids
-    )
+    return await knowledge_proxy.knowledge_topics(user, limit=limit, project_scope=project_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -1290,9 +1291,7 @@ async def create_project(
 
     # ── 场景分流 ──
     if req.source_type == "git":
-        source_path = await _create_from_git(
-            data_dir, req.source_config or {}
-        )
+        source_path = await _create_from_git(data_dir, req.source_config or {})
     elif req.source_type == "local":
         source_path = _create_from_local(data_dir, req.source_config or {})
     elif req.source_type == "upload":
@@ -1368,9 +1367,7 @@ async def create_project_upload(
 # ── 创建场景辅助函数 ──
 
 
-async def _create_from_git(
-    data_dir: Path, source_config: dict
-) -> str:
+async def _create_from_git(data_dir: Path, source_config: dict) -> str:
     """git clone 场景 — 克隆仓库到本地。"""
     import asyncio
 
@@ -1439,9 +1436,7 @@ def _create_from_local(data_dir: Path, source_config: dict) -> str:
     return str(dest)
 
 
-async def _create_from_upload(
-    data_dir: Path, file: UploadFile
-) -> str:
+async def _create_from_upload(data_dir: Path, file: UploadFile) -> str:
     """压缩包上传场景 — 解压 zip/tar.gz。"""
     import asyncio
 
@@ -1473,9 +1468,7 @@ async def _create_from_upload(
             detail=f"文件数过多: {file_count} (最大 {max_files})",
         )
 
-    total_size = sum(
-        f.stat().st_size for f in extract_dir.rglob("*") if f.is_file()
-    )
+    total_size = sum(f.stat().st_size for f in extract_dir.rglob("*") if f.is_file())
     if total_size > max_extracted:
         raise HTTPException(
             status_code=400,
@@ -1611,9 +1604,7 @@ async def get_project_stats(
     try:
         project_uuid = UUID(project_id)
     except ValueError as exc:
-        raise HTTPException(
-            status_code=400, detail=f"无效的项目 ID: {project_id}"
-        ) from exc
+        raise HTTPException(status_code=400, detail=f"无效的项目 ID: {project_id}") from exc
 
     # 三次独立 COUNT 查询（使用 UUID 对象匹配 PG 的 uuid 列类型）
     session_count_stmt = (
@@ -1688,9 +1679,7 @@ async def delete_project(
 
     # 先归档 knowledge-service 中该项目知识（保留审计/历史，避免孤儿知识）
     try:
-        await knowledge_proxy.archive_project_knowledge(
-            user, project_id, reason="project_deleted"
-        )
+        await knowledge_proxy.archive_project_knowledge(user, project_id, reason="project_deleted")
     except HTTPException as exc:
         logger.warning(
             "项目删除前归档知识失败，继续停用项目并留待孤儿检查: project=%s error=%s",
@@ -1850,12 +1839,15 @@ async def get_release_diff(
 
     from_lines = from_release.content.splitlines()
     to_lines = to_release.content.splitlines()
-    diff = list(difflib.unified_diff(
-        from_lines, to_lines,
-        fromfile=f"v{from_release.version}",
-        tofile=f"v{to_release.version}",
-        lineterm="",
-    ))
+    diff = list(
+        difflib.unified_diff(
+            from_lines,
+            to_lines,
+            fromfile=f"v{from_release.version}",
+            tofile=f"v{to_release.version}",
+            lineterm="",
+        )
+    )
     return {"diff": diff}
 
 
@@ -2037,7 +2029,13 @@ async def ingest_document_to_project(
             resp = await client.post(
                 f"{ingestion_url}/internal/v2/ingest/document",
                 data={"project_id": project_id},
-                files={"file": (file.filename, await file.read(), file.content_type or "application/octet-stream")},
+                files={
+                    "file": (
+                        file.filename,
+                        await file.read(),
+                        file.content_type or "application/octet-stream",
+                    )
+                },
                 headers={"X-Internal-API-Key": internal_key},
             )
             if resp.status_code >= 400:
@@ -2086,16 +2084,59 @@ def _profile_dep_name(spec: str) -> str:
 def _profile_classify_dep(name: str) -> str:
     """按依赖名称粗略归类到前端技术栈分组。"""
     n = name.lower()
-    if any(k in n for k in ("sql", "psycopg", "asyncpg", "pgvector", "alembic", "redis", "mongo", "mysql", "sqlite")):
+    if any(
+        k in n
+        for k in (
+            "sql",
+            "psycopg",
+            "asyncpg",
+            "pgvector",
+            "alembic",
+            "redis",
+            "mongo",
+            "mysql",
+            "sqlite",
+        )
+    ):
         return "database"
-    if any(k in n for k in ("react", "vue", "antd", "vite", "next", "tailwind", "axios", "redux", "svelte", "angular")):
+    if any(
+        k in n
+        for k in (
+            "react",
+            "vue",
+            "antd",
+            "vite",
+            "next",
+            "tailwind",
+            "axios",
+            "redux",
+            "svelte",
+            "angular",
+        )
+    ):
         return "frontend"
-    if any(k in n for k in ("uvicorn", "gunicorn", "docker", "celery", "nginx", "fastmcp", "mcp", "prometheus", "structlog", "markitdown")):
+    if any(
+        k in n
+        for k in (
+            "uvicorn",
+            "gunicorn",
+            "docker",
+            "celery",
+            "nginx",
+            "fastmcp",
+            "mcp",
+            "prometheus",
+            "structlog",
+            "markitdown",
+        )
+    ):
         return "infra"
     return "backend"
 
 
-def _profile_read_module_description(module_dir: Path, file_count: int, lang_counts: dict[str, int]) -> str:
+def _profile_read_module_description(
+    module_dir: Path, file_count: int, lang_counts: dict[str, int]
+) -> str:
     """优先读取模块 docstring / README 第一行，否则给出真实文件统计描述。"""
     import ast
 
@@ -2124,7 +2165,9 @@ def _profile_read_module_description(module_dir: Path, file_count: int, lang_cou
                     return line[:120]
         except Exception:
             pass
-    top_langs = ", ".join(f"{k} {v}" for k, v in sorted(lang_counts.items(), key=lambda kv: -kv[1])[:3])
+    top_langs = ", ".join(
+        f"{k} {v}" for k, v in sorted(lang_counts.items(), key=lambda kv: -kv[1])[:3]
+    )
     return f"{file_count} 个文件（{top_langs}）" if top_langs else f"{file_count} 个文件"
 
 
@@ -2213,19 +2256,11 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
         except Exception:
             pass
 
-    def _dep_file_content() -> list[str]:
-        chunks = []
-        for dep_file_name in ("pyproject.toml", "requirements.txt", "package.json"):
-            dep_file = path / dep_file_name
-            if dep_file.is_file():
-                with contextlib.suppress(Exception):
-                    chunks.append(dep_file.read_text(encoding="utf-8")[:1500])
-        return chunks
-
-    dependencies_text = _dep_file_content()
     profile["dependencies"] = sorted(deps)
     profile["dependency_files"] = [
-        name for name in ("pyproject.toml", "requirements.txt", "package.json") if (path / name).is_file()
+        name
+        for name in ("pyproject.toml", "requirements.txt", "package.json")
+        if (path / name).is_file()
     ]
 
     # tech_stack：对象形式 {languages/backend/frontend/database/infra: string[]}
@@ -2242,29 +2277,55 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
 
     # modules：真实目录扫描（优先 src/<package> 下的子模块目录）
     excluded = {
-        "tests", "test", "docs", "doc", "deploy", "scripts", "alembic", "assets", "static",
-        "public", "dist", "build", "node_modules", "venv", ".venv", "migrations", "__pycache__",
+        "tests",
+        "test",
+        "docs",
+        "doc",
+        "deploy",
+        "scripts",
+        "alembic",
+        "assets",
+        "static",
+        "public",
+        "dist",
+        "build",
+        "node_modules",
+        "venv",
+        ".venv",
+        "migrations",
+        "__pycache__",
     }
     module_dirs: list[Path] = []
     src_dir = path / "src"
     if src_dir.is_dir():
         src_children = [
-            p for p in sorted(src_dir.iterdir())
-            if p.is_dir() and not p.name.startswith(".") and p.name not in {"node_modules", "__pycache__"}
+            p
+            for p in sorted(src_dir.iterdir())
+            if p.is_dir()
+            and not p.name.startswith(".")
+            and p.name not in {"node_modules", "__pycache__"}
         ]
         if len(src_children) == 1:
             pkg_root = src_children[0]
             sub_dirs = [
-                p for p in sorted(pkg_root.iterdir())
-                if p.is_dir() and not p.name.startswith(".") and p.name not in excluded and p.name != "__pycache__"
+                p
+                for p in sorted(pkg_root.iterdir())
+                if p.is_dir()
+                and not p.name.startswith(".")
+                and p.name not in excluded
+                and p.name != "__pycache__"
             ]
             module_dirs = sub_dirs if sub_dirs else [pkg_root]
         else:
             module_dirs = src_children
     if not module_dirs:
         module_dirs = [
-            p for p in sorted(path.iterdir())
-            if p.is_dir() and not p.name.startswith(".") and p.name not in excluded and p.name != "__pycache__"
+            p
+            for p in sorted(path.iterdir())
+            if p.is_dir()
+            and not p.name.startswith(".")
+            and p.name not in excluded
+            and p.name != "__pycache__"
         ]
 
     profile_modules: list[dict] = []
@@ -2283,7 +2344,9 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
                 "name": mod_dir.name,
                 "status": "active",
                 "code_path": rel,
-                "description": _profile_read_module_description(mod_dir, len(mod_files), dict(mod_langs)),
+                "description": _profile_read_module_description(
+                    mod_dir, len(mod_files), dict(mod_langs)
+                ),
                 "knowledge_count": 0,
             }
         )
@@ -2292,11 +2355,15 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
     # constraints：来自真实配置/目录特征
     constraints: list[dict] = []
     if py_requires:
-        constraints.append({"text": f"Python 运行时版本要求：{py_requires}", "source": "pyproject.toml"})
+        constraints.append(
+            {"text": f"Python 运行时版本要求：{py_requires}", "source": "pyproject.toml"}
+        )
     if license_text:
         constraints.append({"text": f"许可证：{license_text}", "source": "pyproject.toml"})
     if (path / "alembic").is_dir() or (path / "alembic.ini").is_file():
-        constraints.append({"text": "数据库结构使用 Alembic 迁移管理", "source": "alembic/ · alembic.ini"})
+        constraints.append(
+            {"text": "数据库结构使用 Alembic 迁移管理", "source": "alembic/ · alembic.ini"}
+        )
     docker_files = sorted(
         p.relative_to(path).as_posix()
         for p in path.rglob("*")
@@ -2323,7 +2390,8 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
     profile["name"] = project_name
     profile["description"] = description
     profile["architecture_style"] = (
-        f"模块化分层架构（{len(profile_modules)} 个代码模块）" if len(profile_modules) > 1
+        f"模块化分层架构（{len(profile_modules)} 个代码模块）"
+        if len(profile_modules) > 1
         else ("单体项目结构" if profile_modules else "未识别到代码模块")
     )
     return profile
@@ -2368,9 +2436,7 @@ async def rebuild_project_profile(
     total_knowledge = int(kstats.get("approved", kstats.get("total", 0)))
     by_freshness = kstats.get("by_freshness") or {}
     active = int(by_freshness.get("active", total_knowledge))
-    historical = int(by_freshness.get("superseded", 0)) + int(
-        by_freshness.get("deprecated", 0)
-    )
+    historical = int(by_freshness.get("superseded", 0)) + int(by_freshness.get("deprecated", 0))
     stale = int(by_freshness.get("stale", 0))
     conflicted = int(by_freshness.get("conflicted", 0))
     score = round(active * 100 / total_knowledge) if total_knowledge else 0
@@ -2426,7 +2492,9 @@ async def rebuild_project_profile(
                         warnings.append("LLM 返回空内容，已使用规则扫描结果")
                 else:
                     profile["llm_analysis"] = None
-                    warnings.append(f"LLM 增强失败（HTTP {llm_resp.status_code}），已使用规则扫描结果")
+                    warnings.append(
+                        f"LLM 增强失败（HTTP {llm_resp.status_code}），已使用规则扫描结果"
+                    )
         except Exception as e:
             profile["llm_analysis"] = None
             warnings.append(f"LLM 增强不可用（{type(e).__name__}），已使用规则扫描结果")
@@ -2743,16 +2811,16 @@ async def update_settings(
     now = datetime.now(UTC)
     for config_key, value in updates.items():
         value_type = (
-            "int" if isinstance(value, bool) is False and isinstance(value, int)
-            else "float" if isinstance(value, float)
+            "int"
+            if isinstance(value, bool) is False and isinstance(value, int)
+            else "float"
+            if isinstance(value, float)
             else "string"
         )
         str_value = str(value)
         description = _SETTINGS_META.get(config_key, ("", config_key))[1]
         row = (
-            await session.execute(
-                select(SystemConfig).where(SystemConfig.config_key == config_key)
-            )
+            await session.execute(select(SystemConfig).where(SystemConfig.config_key == config_key))
         ).scalar_one_or_none()
         if row is None:
             session.add(

@@ -73,7 +73,11 @@ class TestReportStatus:
         task_id = data["task_id"]
         resp = client.get(f"/internal/v2/reports/{task_id}/status")
         assert resp.status_code == 200
-        assert resp.json()["status"] in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value, TaskStatus.COMPLETED.value)
+        assert resp.json()["status"] in (
+            TaskStatus.PENDING.value,
+            TaskStatus.RUNNING.value,
+            TaskStatus.COMPLETED.value,
+        )
 
     def test_status_completed(self, client: TestClient):
         result = _generate_and_complete(client)
@@ -174,7 +178,11 @@ class TestSavedReportRendering:
 
         async def fake_fetch_session_data(session_id: str):
             return (
-                {"session_id": session_id, "status": "COMPLETED", "report_data": EXPECTED_REPORT_DATA},
+                {
+                    "session_id": session_id,
+                    "status": "COMPLETED",
+                    "report_data": EXPECTED_REPORT_DATA,
+                },
                 [],
                 [],
             )

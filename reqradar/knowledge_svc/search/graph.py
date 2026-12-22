@@ -15,7 +15,8 @@ AGE 图遍历原语（neighbors）在 M3 已实现并验证，M4 封装为检索
 """
 
 import uuid
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,11 +24,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from reqradar.knowledge_svc.errors import UserInputError
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
-from reqradar.knowledge_svc.knowledge.schema import MAX_TRAVERSAL_DEPTH
-from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy, node_active_approved
-from reqradar.knowledge_svc.search.fusion import SearchResult, _truncate
-
 from reqradar.knowledge_svc.knowledge.registry import CONTEXT_BARRIER_TYPES
+from reqradar.knowledge_svc.knowledge.schema import MAX_TRAVERSAL_DEPTH
+from reqradar.knowledge_svc.search.filters import (
+    FilterSpec,
+    compile_sqlalchemy,
+    node_active_approved,
+)
+from reqradar.knowledge_svc.search.fusion import SearchResult, _truncate
 
 # 需求上下文遍历屏障：注册表 context_barrier 类型可作为邻居返回，但不得作为中间节点扩散。
 # 仅由 GraphSearcher.context_traverse 传给 GraphStore，不改变其他图遍历默认行为。
@@ -66,9 +70,7 @@ def _extract_node_ids(agtype_dicts: Iterable[Any]) -> list[uuid.UUID]:
     return ids
 
 
-def _dedupe_append(
-    dicts: Iterable[Any], seen: set[str], out: list[dict[str, Any]]
-) -> None:
+def _dedupe_append(dicts: Iterable[Any], seen: set[str], out: list[dict[str, Any]]) -> None:
     """agtype 邻居去重追加：按 properties.id 去重后追加到 out（非 dict 跳过）。"""
     for d in dicts:
         if not isinstance(d, dict):
@@ -79,15 +81,12 @@ def _dedupe_append(
             out.append(d)
 
 
-def _filter_by_approved_ids(
-    dicts: Iterable[Any], approved_ids: set[str]
-) -> list[dict[str, Any]]:
+def _filter_by_approved_ids(dicts: Iterable[Any], approved_ids: set[str]) -> list[dict[str, Any]]:
     """保留 properties.id 在 approved 集中的节点（图投影统一经 PG 状态过滤）。"""
     return [
         d
         for d in dicts
-        if isinstance(d, dict)
-        and (d.get("properties") or {}).get("id") in approved_ids
+        if isinstance(d, dict) and (d.get("properties") or {}).get("id") in approved_ids
     ]
 
 
@@ -276,9 +275,7 @@ class GraphSearcher:
         #    - 行存在但归档/软删 → 全空结构（既有语义，归档不构成影响范围）
         #    - approved → 正常分析
         req_row = (
-            await session.execute(
-                select(KnowledgeNode).where(KnowledgeNode.id == requirement_id)
-            )
+            await session.execute(select(KnowledgeNode).where(KnowledgeNode.id == requirement_id))
         ).scalar_one_or_none()
         if req_row is None:
             raise UserInputError(f"需求节点不存在或已删除: {requirement_id}")
@@ -357,8 +354,7 @@ class GraphSearcher:
         design_intents = [
             d
             for d in all_intents
-            if isinstance(d, dict)
-            and (d.get("properties") or {}).get("id") in intent_approved_ids
+            if isinstance(d, dict) and (d.get("properties") or {}).get("id") in intent_approved_ids
         ]
 
         # 6. 契约资产纳入影响范围：described_by 挂载的 Pitfall 与 references
@@ -373,7 +369,10 @@ class GraphSearcher:
         # 按 AGE label 归类（CodeSnippet/Solution/DesignIntent/Pitfall），同 id 去重
         # 键对齐 AGE 节点 label（节点类型名，首字母大写）
         grouped: dict[str, list[dict[str, Any]]] = {
-            "CodeSnippet": [], "Solution": [], "DesignIntent": [], "Pitfall": [],
+            "CodeSnippet": [],
+            "Solution": [],
+            "DesignIntent": [],
+            "Pitfall": [],
         }
         seen: set[str] = set()
         for d in [*pit_dicts, *ref_dicts]:
@@ -387,17 +386,15 @@ class GraphSearcher:
             grouped[label].append(d)
 
         # 与主链去重（同一节点可能既有 realized_by 又有 references）
-        main_seen = set(_extract_node_ids(
-            [*codes, *dependencies, *solutions, *design_intents]
-        ))
+        main_seen = set(_extract_node_ids([*codes, *dependencies, *solutions, *design_intents]))
         # 过滤主链重复 + PG approved 过滤（一次性查剩余 id）
         remain = [
-            d for seg in grouped.values() for d in seg
+            d
+            for seg in grouped.values()
+            for d in seg
             if (d.get("properties") or {}).get("id") not in main_seen
         ]
-        ref_approved_ids = await self._query_approved_ids(
-            session, _extract_node_ids(remain)
-        )
+        ref_approved_ids = await self._query_approved_ids(session, _extract_node_ids(remain))
 
         def _ref(seg: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return _filter_by_approved_ids(seg, ref_approved_ids)

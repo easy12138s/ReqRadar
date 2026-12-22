@@ -20,8 +20,7 @@ logger = logging.getLogger("reqradar.cognitive_rt.cognition.tools.runtime_wiki")
 class ReadRuntimeWikiTool(BaseTool):
     name = "read_runtime_wiki"
     description = (
-        "读取当前分析会话的 Runtime Wiki（工作记忆草稿/发现/待验证假设）。"
-        "仅限当前会话/项目，只读。"
+        "读取当前分析会话的 Runtime Wiki（工作记忆草稿/发现/待验证假设）。仅限当前会话/项目，只读。"
     )
     required_permissions = ["read:memory"]
     parameters_schema = {
@@ -46,9 +45,7 @@ class ReadRuntimeWikiTool(BaseTool):
             return ToolResult(success=False, data="", error="Runtime Wiki service not configured")
         try:
             try:
-                wiki = await self.wiki_service.get_wiki(
-                    self.session_id, project_id=self.project_id
-                )
+                wiki = await self.wiki_service.get_wiki(self.session_id, project_id=self.project_id)
             except WikiNotFoundError:
                 wiki = await self.wiki_service.ensure_wiki(self.session_id, self.project_id)
         except WikiError as exc:
@@ -113,9 +110,7 @@ class WriteRuntimeWikiTool(BaseTool):
         key = str(kwargs.get("key") or "").strip()
         content = kwargs.get("content")
         if not section or not key or content is None:
-            return ToolResult(
-                success=False, data="", error="section、key、content 均为必填参数"
-            )
+            return ToolResult(success=False, data="", error="section、key、content 均为必填参数")
         tags = kwargs.get("tags")
         confidence = kwargs.get("confidence")
         try:
@@ -260,9 +255,7 @@ class PromoteWikiEntryTool(BaseTool):
                 batch_type="submit_knowledge",
             )
         except KnowledgeServiceError as exc:
-            return ToolResult(
-                success=False, data="", error=f"{exc.code}: {exc.message}"
-            )
+            return ToolResult(success=False, data="", error=f"{exc.code}: {exc.message}")
         except Exception as exc:  # noqa: BLE001
             return ToolResult(success=False, data="", error=str(exc))
 

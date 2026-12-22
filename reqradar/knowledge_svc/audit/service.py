@@ -110,9 +110,7 @@ async def get_last_update_times(
         .group_by(AuditLog.target_id)
     )
     return {
-        target_id: last_update
-        for target_id, last_update in result.all()
-        if target_id is not None
+        target_id: last_update for target_id, last_update in result.all() if target_id is not None
     }
 
 

@@ -76,7 +76,7 @@ class TestModelMapping:
             EvidenceRecord,
             EvidenceRelation,
             DimensionResult,
-                ]
+        ]
         for model in models:
             assert hasattr(model, "__tablename__"), f"{model.__name__} missing __tablename__"
 
@@ -113,9 +113,9 @@ class TestModelMapping:
             "runtime_wiki_revisions",
         }
         actual_tables = set(Base.metadata.tables.keys())
-        assert expected_tables.issubset(
-            actual_tables
-        ), f"Missing: {expected_tables - actual_tables}"
+        assert expected_tables.issubset(actual_tables), (
+            f"Missing: {expected_tables - actual_tables}"
+        )
 
     def test_total_table_count(self):
         assert len(Base.metadata.tables) == 36

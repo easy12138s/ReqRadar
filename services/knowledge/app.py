@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Callable
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -59,13 +60,11 @@ async def _stale_sweep_loop(
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
             break
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         try:
             async with session_factory() as session:
-                result = await mark_stale_nodes(
-                    session, stale_after_days=settings.STALE_AFTER_DAYS
-                )
+                result = await mark_stale_nodes(session, stale_after_days=settings.STALE_AFTER_DAYS)
                 await session.commit()
             if result.get("marked"):
                 logger.info("freshness sweep marked %d nodes stale", result["marked"])
@@ -96,11 +95,7 @@ def create_app(
         health = await run_health_checks(sf, cfg)
         app.state.startup_health = health
         if run_startup_checks and health["status"] != "ok":
-            failed = [
-                name
-                for name, item in health["checks"].items()
-                if not item.get("ok")
-            ]
+            failed = [name for name, item in health["checks"].items() if not item.get("ok")]
             raise RuntimeError(f"knowledge-service 启动健康检查失败: {failed}")
         embedding_check = health["checks"].get("embedding") or {}
         if embedding_check.get("ok") and embedding_check.get("profile"):
@@ -109,9 +104,7 @@ def create_app(
             )
 
             try:
-                state_result = await sync_embedding_state(
-                    sf, cfg, health_data=embedding_check
-                )
+                state_result = await sync_embedding_state(sf, cfg, health_data=embedding_check)
                 app.state.embedding_state_sync = state_result
             except Exception as exc:  # noqa: BLE001 - 状态记录失败不阻断启动
                 logger.warning("embedding_state 记录失败: %s", exc)
@@ -166,9 +159,7 @@ def create_app(
     async def handle_knowledge_error(request: Request, exc: KnowledgeError):
         if exc.http_status >= 500:
             logger.exception("knowledge error: %s", exc)
-        return _error_response(
-            exc.http_status, exc.code, exc.message, exc.details
-        )
+        return _error_response(exc.http_status, exc.code, exc.message, exc.details)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError):

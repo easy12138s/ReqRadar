@@ -10,6 +10,7 @@ ReqRadar 存在两个迁移域（不合并迁移代码，但统一按顺序编�
 
 默认按固定顺序执行：main -> knowledge（若 knowledge 迁移配置不存在则跳过并提示）。
 """
+
 from __future__ import annotations
 
 import argparse

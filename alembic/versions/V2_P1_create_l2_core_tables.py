@@ -10,6 +10,7 @@ Revision ID: b5d8e3f2a1c6
 Revises: a3f7c2e1b9d4
 Create Date: 2026-06-04
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -382,8 +383,7 @@ def upgrade() -> None:
             "USING gin ((dimension_refs::jsonb))"
         )
         op.execute(
-            "CREATE INDEX idx_evidence_detail ON evidence_records "
-            "USING gin ((detail::jsonb))"
+            "CREATE INDEX idx_evidence_detail ON evidence_records USING gin ((detail::jsonb))"
         )
     else:
         op.create_index("idx_evidence_dimension", "evidence_records", ["dimension_refs"])

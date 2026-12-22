@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from reqradar.knowledge_svc.approval.models import (
@@ -43,8 +43,8 @@ def iso_utc(value: datetime | None) -> str | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
 
 
 def uuid_str(value: uuid.UUID | None) -> str | None:
@@ -178,9 +178,7 @@ def approval_result_to_dict(
         include_items=True,
         extra={
             "decision": decision,
-            "conflict_hint": conflict_hint
-            if conflict_hint is not None
-            else batch.conflict_hint,
+            "conflict_hint": conflict_hint if conflict_hint is not None else batch.conflict_hint,
             "created": build_created_nodes_payload(batch) if approved else [],
             "edges_created": count_created_edges(batch) if approved else 0,
         },

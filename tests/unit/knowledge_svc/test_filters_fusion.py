@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from reqradar.knowledge_svc.approval import conflict
 from reqradar.knowledge_svc.application.search import (
     build_fulltext_query,
     parse_tsquery_lexemes,
 )
+from reqradar.knowledge_svc.approval import conflict
 from reqradar.knowledge_svc.errors import UserInputError
 from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy
 from reqradar.knowledge_svc.search.fusion import SearchResult, rrf_fuse
@@ -95,14 +95,15 @@ def test_conflict_threshold_override_and_identity_normalizer(monkeypatch):
     assert conflict.conflict_threshold_for("Glossary") == 0.85
     assert conflict.conflict_threshold_for("Risk") == 0.8
 
-    assert conflict._match_key_attrs(
-        {"term": "  Token "}, {"term": "token"}, "Glossary"
-    ) == {"term": "  Token "}
-    assert conflict._match_key_attrs(
-        {"term": "Token"}, {"term": "other"}, "Glossary"
-    ) is None
-    assert conflict._match_key_attrs(
-        {"name": "A", "file_path": "a.py"},
-        {"name": "A", "file_path": "b.py"},
-        "CodeSnippet",
-    ) is None
+    assert conflict._match_key_attrs({"term": "  Token "}, {"term": "token"}, "Glossary") == {
+        "term": "  Token "
+    }
+    assert conflict._match_key_attrs({"term": "Token"}, {"term": "other"}, "Glossary") is None
+    assert (
+        conflict._match_key_attrs(
+            {"name": "A", "file_path": "a.py"},
+            {"name": "A", "file_path": "b.py"},
+            "CodeSnippet",
+        )
+        is None
+    )

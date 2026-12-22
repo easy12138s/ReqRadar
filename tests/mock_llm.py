@@ -389,9 +389,7 @@ def create_mock_openai_app() -> FastAPI:
             }
         )
         return {
-            "embeddings": [
-                _embedding_vector(text, index) for index, text in enumerate(texts)
-            ],
+            "embeddings": [_embedding_vector(text, index) for index, text in enumerate(texts)],
             "dimension": EMBEDDING_DIMENSIONS,
         }
 

@@ -9,16 +9,9 @@ import re
 from typing import Any
 
 from reqradar.knowledge_svc.knowledge.registry import (
-    ALLOWED_FIELDS,
-    BASIC_SEVERITY_ENUM,
-    CODE_SNIPPET_TYPE_ENUM,
     EDGE_TYPE_DEFS,
     EDGE_TYPES,
-    KEY_IDENTITY_FIELDS,
-    NODE_SCHEMA,
     NODE_TYPES,
-    PRIORITY_ENUM,
-    SEVERITY_ENUM,
     canonical_node_type,
     get_node_def,
 )
@@ -34,9 +27,7 @@ class SchemaValidationError(Exception):
 def validate_node_type(node_type: str) -> None:
     canonical = canonical_node_type(node_type)
     if canonical not in NODE_TYPES:
-        raise SchemaValidationError(
-            f"非法节点类型: {node_type}，合法类型: {sorted(NODE_TYPES)}"
-        )
+        raise SchemaValidationError(f"非法节点类型: {node_type}，合法类型: {sorted(NODE_TYPES)}")
 
 
 def validate_node(node_type: str, properties: dict[str, Any]) -> None:
@@ -53,16 +44,14 @@ def validate_node(node_type: str, properties: dict[str, Any]) -> None:
     missing = required - set(properties.keys())
     if missing:
         raise SchemaValidationError(
-            f"节点 {canonical} 缺失必填字段: {sorted(missing)}，"
-            f"必填字段: {sorted(required)}"
+            f"节点 {canonical} 缺失必填字段: {sorted(missing)}，必填字段: {sorted(required)}"
         )
 
     allowed = set(defn.required_fields | defn.optional_fields)
     unknown = set(properties.keys()) - allowed
     if unknown:
         raise SchemaValidationError(
-            f"节点 {canonical} 含未知字段: {sorted(unknown)}，"
-            f"合法字段: {sorted(allowed)}"
+            f"节点 {canonical} 含未知字段: {sorted(unknown)}，合法字段: {sorted(allowed)}"
         )
 
     for field_name, enum_values in defn.enums.items():
@@ -75,14 +64,10 @@ def validate_node(node_type: str, properties: dict[str, Any]) -> None:
 
 def validate_edge_type(edge_type: str) -> None:
     if edge_type not in EDGE_TYPES:
-        raise SchemaValidationError(
-            f"非法边类型: {edge_type}，合法类型: {sorted(EDGE_TYPES)}"
-        )
+        raise SchemaValidationError(f"非法边类型: {edge_type}，合法类型: {sorted(EDGE_TYPES)}")
 
 
-def validate_edge_endpoints(
-    edge_type: str, from_type: str, to_type: str
-) -> None:
+def validate_edge_endpoints(edge_type: str, from_type: str, to_type: str) -> None:
     """按注册表校验边端点类型（allowed_sources / allowed_targets）。"""
     validate_edge_type(edge_type)
     defn = EDGE_TYPE_DEFS[edge_type]
@@ -105,9 +90,7 @@ RESERVED_EDGE_PROP_KEYS: frozenset[str] = frozenset({"from_id", "to_id"})
 def validate_edge_properties(properties: dict[str, Any] | None) -> None:
     for key in properties or {}:
         if key in RESERVED_EDGE_PROP_KEYS:
-            raise SchemaValidationError(
-                f"非法边属性键: {key}，from_id/to_id 为保留字"
-            )
+            raise SchemaValidationError(f"非法边属性键: {key}，from_id/to_id 为保留字")
         if not EDGE_PROP_KEY_RE.match(str(key)):
             raise SchemaValidationError(
                 f"非法边属性键: {key}，仅允许字母/数字/下划线且首字符为字母或下划线"
@@ -127,6 +110,4 @@ def validate_attribution(
     canonical = canonical_node_type(node_type)
     defn = get_node_def(canonical)
     if defn.attribution == "project_required" and not project_id:
-        raise SchemaValidationError(
-            f"节点类型 {canonical} 必须归属 project（project_id 必填）"
-        )
+        raise SchemaValidationError(f"节点类型 {canonical} 必须归属 project（project_id 必填）")

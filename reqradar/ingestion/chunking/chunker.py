@@ -90,9 +90,7 @@ class MarkdownChunker:
 
         return sections if sections else [("", text)]
 
-    def _split_body(
-        self, body: str, position_base: int, offset_base: int
-    ) -> list[ChunkData]:
+    def _split_body(self, body: str, position_base: int, offset_base: int) -> list[ChunkData]:
         """将正文按段落切分。"""
         chunks: list[ChunkData] = []
         paragraphs = body.split("\n\n")

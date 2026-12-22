@@ -24,7 +24,9 @@ def build_query_plan(query: str, keyword_query: str) -> SearchQueryPlan:
     """构造确定性计划；不改写语义/关键词查询，不转换标识符大小写。"""
     matches: list[tuple[int, int, str]] = []
     for pattern in _PATTERNS:
-        matches.extend((match.start(), match.end(), match.group(0)) for match in pattern.finditer(query))
+        matches.extend(
+            (match.start(), match.end(), match.group(0)) for match in pattern.finditer(query)
+        )
     matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
 
     terms: list[str] = []

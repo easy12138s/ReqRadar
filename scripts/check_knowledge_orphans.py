@@ -11,6 +11,7 @@
 --fix 仅软归档孤儿知识节点（status=archived, is_deleted=true，保留审计/关系），
 不物理删除知识历史；并写入 knowledge.audit_log(action=archive_project_orphan)。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -46,11 +47,10 @@ def check_orphans(dsn: str, *, fix: bool = False) -> dict[str, Any]:
     import psycopg
 
     report: dict[str, Any] = {"dsn": _mask_dsn(dsn), "fix": fix}
-    with psycopg.connect(_normalize_dsn(dsn)) as conn:
-        with conn.cursor() as cur:
-            report["knowledge_nodes_orphan_active"] = _scalar(
-                cur,
-                """
+    with psycopg.connect(_normalize_dsn(dsn)) as conn, conn.cursor() as cur:
+        report["knowledge_nodes_orphan_active"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM knowledge.knowledge_node n
                 WHERE n.status = 'approved' AND n.is_deleted = false
                   AND NOT EXISTS (
@@ -58,47 +58,47 @@ def check_orphans(dsn: str, *, fix: bool = False) -> dict[str, Any]:
                     WHERE p.id = n.project_id AND p.is_active = true
                   )
                 """,
-            )
-            report["knowledge_nodes_orphan_total"] = _scalar(
-                cur,
-                """
+        )
+        report["knowledge_nodes_orphan_total"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM knowledge.knowledge_node n
                 WHERE NOT EXISTS (
                     SELECT 1 FROM public.projects p WHERE p.id = n.project_id
                 )
                 """,
-            )
-            report["knowledge_nodes_inactive_project"] = _scalar(
-                cur,
-                """
+        )
+        report["knowledge_nodes_inactive_project"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM knowledge.knowledge_node n
                 JOIN public.projects p ON p.id = n.project_id
                 WHERE p.is_active = false AND n.status = 'approved'
                   AND n.is_deleted = false
                 """,
-            )
-            report["approval_batches_orphan"] = _scalar(
-                cur,
-                """
+        )
+        report["approval_batches_orphan"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM knowledge.approval_batch b
                 WHERE NOT EXISTS (
                   SELECT 1 FROM public.projects p WHERE p.id = b.project_id
                 )
                 """,
-            )
-            report["runtime_wikis_orphan"] = _scalar(
-                cur,
-                """
+        )
+        report["runtime_wikis_orphan"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM public.runtime_wikis w
                 WHERE NOT EXISTS (
                   SELECT 1 FROM public.projects p
                   WHERE p.id = w.project_id AND p.is_active = true
                 )
                 """,
-            )
-            report["outbox_orphan"] = _scalar(
-                cur,
-                """
+        )
+        report["outbox_orphan"] = _scalar(
+            cur,
+            """
                 SELECT count(*) FROM public.knowledge_outbox o
                 WHERE o.status IN ('pending', 'processing')
                   AND NOT EXISTS (
@@ -106,11 +106,11 @@ def check_orphans(dsn: str, *, fix: bool = False) -> dict[str, Any]:
                     WHERE p.id = o.project_id AND p.is_active = true
                   )
                 """,
-            )
+        )
 
-            if fix:
-                cur.execute(
-                    """
+        if fix:
+            cur.execute(
+                """
                     UPDATE knowledge.knowledge_node n
                     SET status = 'archived', is_deleted = true, version = version + 1
                     WHERE n.status = 'approved' AND n.is_deleted = false
@@ -120,35 +120,35 @@ def check_orphans(dsn: str, *, fix: bool = False) -> dict[str, Any]:
                       )
                     RETURNING n.project_id
                     """
-                )
-                rows = cur.fetchall()
-                archived = len(rows)
-                project_ids = sorted({str(r[0]) for r in rows})
-                report["fixed_archived_nodes"] = archived
-                report["fixed_project_ids"] = project_ids
-                if archived:
-                    cur.execute(
-                        """
+            )
+            rows = cur.fetchall()
+            archived = len(rows)
+            project_ids = sorted({str(r[0]) for r in rows})
+            report["fixed_archived_nodes"] = archived
+            report["fixed_project_ids"] = project_ids
+            if archived:
+                cur.execute(
+                    """
                         INSERT INTO knowledge.audit_log
                           (actor, action, target_type, target_id, project_id, detail)
                         VALUES
                           ('system:orphan-check', 'archive_project_orphan',
                            'project', NULL, NULL, %s::jsonb)
                         """,
-                        (
-                            json.dumps(
-                                {
-                                    "archived_nodes": archived,
-                                    "project_ids": project_ids[:200],
-                                    "reason": "orphan_check_fix",
-                                },
-                                ensure_ascii=False,
-                            ),
+                    (
+                        json.dumps(
+                            {
+                                "archived_nodes": archived,
+                                "project_ids": project_ids[:200],
+                                "reason": "orphan_check_fix",
+                            },
+                            ensure_ascii=False,
                         ),
-                    )
-                conn.commit()
-            else:
-                conn.rollback()
+                    ),
+                )
+            conn.commit()
+        else:
+            conn.rollback()
     return report
 
 

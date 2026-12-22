@@ -13,7 +13,7 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
@@ -117,9 +117,7 @@ def user_principal(
 
 
 def _http_error(exc: KnowledgeServiceError) -> HTTPException:
-    detail: dict[str, Any] = {
-        "error": {"code": exc.code, "message": exc.message}
-    }
+    detail: dict[str, Any] = {"error": {"code": exc.code, "message": exc.message}}
     if exc.details:
         detail["error"]["details"] = exc.details
     return HTTPException(status_code=exc.status_code, detail=detail)
@@ -303,8 +301,11 @@ async def update_knowledge(
         raise _http_error(exc) from exc
     if str(node.get("project_id")) != str(project_id):
         raise HTTPException(status_code=404, detail="知识不存在")
-    patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
-    properties = {**(node.get("properties") or {}), **patch}
+    patch_raw = body.get("patch")
+    patch: dict[str, Any] = dict(patch_raw) if isinstance(patch_raw, dict) else {}
+    node_props_raw = node.get("properties")
+    node_props: dict[str, Any] = dict(node_props_raw) if isinstance(node_props_raw, dict) else {}
+    properties: dict[str, Any] = {**node_props, **patch}
     title = str(patch.get("title") or patch.get("topic") or node.get("title") or "")
     content = str(patch.get("content") or node.get("content") or "")
     operation_id = str(body.get("operation_id") or f"api-update:{knowledge_id}:{uuid.uuid4().hex}")
@@ -520,9 +521,7 @@ async def submit_profile_rebuild(
                 tech_stack_list.extend(str(v) for v in values if v)
         tech_stack = tech_stack_list or [str(k) for k in tech_stack]
     architecture = str(
-        profile.get("architecture_style")
-        or profile.get("architecture")
-        or "未识别架构风格"
+        profile.get("architecture_style") or profile.get("architecture") or "未识别架构风格"
     )
     items.append(
         {
@@ -631,9 +630,7 @@ async def submit_profile_rebuild(
     }
 
 
-async def project_knowledge_stats(
-    user: dict[str, Any], project_id: str
-) -> dict[str, Any]:
+async def project_knowledge_stats(user: dict[str, Any], project_id: str) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     try:
         return await knowledge_client.stats(principal, project_id)
@@ -742,9 +739,7 @@ async def graph_subgraph(
     return data
 
 
-async def module_knowledge_counts(
-    user: dict[str, Any], project_id: str
-) -> dict[str, int]:
+async def module_knowledge_counts(user: dict[str, Any], project_id: str) -> dict[str, int]:
     principal = user_principal(user, project_id=project_id)
     try:
         data = await knowledge_client.list_nodes(
@@ -773,9 +768,7 @@ async def verify_knowledge(
     """人工验证知识节点：提升置信度/刷新 last_verified_at（stale 恢复 active）。"""
     principal = user_principal(user, project_id=project_id)
     try:
-        node = await knowledge_client.verify_node(
-            principal, knowledge_id, note=body.get("note")
-        )
+        node = await knowledge_client.verify_node(principal, knowledge_id, note=body.get("note"))
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
     if str(node.get("project_id")) != str(project_id):
@@ -808,9 +801,7 @@ async def list_pending_batches(
         raise _http_error(exc) from exc
 
 
-async def get_batch_detail(
-    user: dict[str, Any], project_id: str, batch_id: str
-) -> dict[str, Any]:
+async def get_batch_detail(user: dict[str, Any], project_id: str, batch_id: str) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     try:
         batch = await knowledge_client.get_batch(principal, batch_id)
@@ -833,9 +824,7 @@ async def approve_batch(
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     try:
-        return await knowledge_client.approve(
-            principal, batch_id, review_comment=review_comment
-        )
+        return await knowledge_client.approve(principal, batch_id, review_comment=review_comment)
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
 
@@ -851,9 +840,7 @@ async def reject_batch(
         raise HTTPException(status_code=400, detail="review_comment 不能为空")
     principal = user_principal(user, project_id=project_id)
     try:
-        return await knowledge_client.reject(
-            principal, batch_id, review_comment=review_comment
-        )
+        return await knowledge_client.reject(principal, batch_id, review_comment=review_comment)
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
 
@@ -907,9 +894,7 @@ async def archive_project_knowledge(
         raise _http_error(exc) from exc
 
 
-async def get_knowledge_profile(
-    user: dict[str, Any], project_id: str
-) -> dict[str, Any] | None:
+async def get_knowledge_profile(user: dict[str, Any], project_id: str) -> dict[str, Any] | None:
     principal = user_principal(user, project_id=project_id)
     try:
         data = await knowledge_client.get_profile(principal, project_id)
@@ -927,7 +912,8 @@ async def put_knowledge_profile(
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     operation_id = str(body.get("operation_id") or f"profile:{project_id}:{uuid.uuid4().hex}")
-    profile = body.get("profile") if isinstance(body.get("profile"), dict) else body
+    profile_raw = body.get("profile")
+    profile: dict[str, Any] = dict(profile_raw) if isinstance(profile_raw, dict) else dict(body)
     try:
         result = await knowledge_client.put_profile(
             principal,

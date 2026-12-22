@@ -33,8 +33,7 @@ def _build_long_history(steps: int = 12, tool_calls_per_step: int = 2) -> list[d
     for step in range(steps):
         history.append({"role": "user", "content": f"step {step} user prompt " + "x" * 300})
         calls = [
-            _tool_call(f"call-{step}-{k}", name=f"tool_{k}")
-            for k in range(tool_calls_per_step)
+            _tool_call(f"call-{step}-{k}", name=f"tool_{k}") for k in range(tool_calls_per_step)
         ]
         history.append(
             {
@@ -126,9 +125,7 @@ class TestSafeTruncateHistory:
         truncated = _safe_truncate_history(history, client, max_tokens=120)
         _assert_pairs_valid(truncated)
         assert all(m.get("role") != "tool" for m in truncated)
-        assert not any(
-            m.get("role") == "assistant" and m.get("tool_calls") for m in truncated
-        )
+        assert not any(m.get("role") == "assistant" and m.get("tool_calls") for m in truncated)
 
     def test_orphan_tool_message_dropped(self) -> None:
         history = [

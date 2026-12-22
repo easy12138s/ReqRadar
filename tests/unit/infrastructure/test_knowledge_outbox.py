@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -26,7 +25,16 @@ class FakeSubmitClient:
         self.error = error
         self.calls: list[dict] = []
 
-    async def submit(self, principal, *, project_id, operation_id, items, batch_type="submit_knowledge", submission_id=None):
+    async def submit(
+        self,
+        principal,
+        *,
+        project_id,
+        operation_id,
+        items,
+        batch_type="submit_knowledge",
+        submission_id=None,
+    ):
         self.calls.append(
             {
                 "principal": principal,
@@ -65,7 +73,11 @@ async def test_enqueue_idempotent_and_claim_cas(runtime_pg, seed_project):
     pid = await seed_project(factory)
     async with factory() as session:
         first = await enqueue_outbox(
-            session, project_id=pid, operation_id="op-1", payload=_item_payload(), session_id="not-a-uuid"
+            session,
+            project_id=pid,
+            operation_id="op-1",
+            payload=_item_payload(),
+            session_id="not-a-uuid",
         )
         second = await enqueue_outbox(
             session, project_id=pid, operation_id="op-1", payload=_item_payload()
@@ -139,7 +151,9 @@ async def test_permanent_4xx_goes_dead_letter_and_cleanup_expired(runtime_pg, se
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory)
     async with factory() as session:
-        await enqueue_outbox(session, project_id=pid, operation_id="op-400", payload=_item_payload(), max_retries=5)
+        await enqueue_outbox(
+            session, project_id=pid, operation_id="op-400", payload=_item_payload(), max_retries=5
+        )
         await session.commit()
     permanent = FakeSubmitClient(
         error=KnowledgeServiceError("bad", status_code=400, code="INVALID_INPUT")
@@ -199,9 +213,15 @@ async def test_process_batch_and_stale_processing_reclaim(runtime_pg, seed_proje
     pid = await seed_project(factory)
     old = datetime.now(UTC) - timedelta(hours=1)
     async with factory() as session:
-        await enqueue_outbox(session, project_id=pid, operation_id="op-batch-1", payload=_item_payload())
-        await enqueue_outbox(session, project_id=pid, operation_id="op-batch-2", payload=_item_payload())
-        stale = await enqueue_outbox(session, project_id=pid, operation_id="op-stale", payload=_item_payload())
+        await enqueue_outbox(
+            session, project_id=pid, operation_id="op-batch-1", payload=_item_payload()
+        )
+        await enqueue_outbox(
+            session, project_id=pid, operation_id="op-batch-2", payload=_item_payload()
+        )
+        stale = await enqueue_outbox(
+            session, project_id=pid, operation_id="op-stale", payload=_item_payload()
+        )
         stale.status = "processing"
         stale.updated_at = old
         await session.commit()

@@ -31,9 +31,7 @@ class SearchTiming:
         self.phases_ms[phase] = None
 
 
-_CURRENT_TIMING: ContextVar[SearchTiming | None] = ContextVar(
-    "memlake_search_timing", default=None
-)
+_CURRENT_TIMING: ContextVar[SearchTiming | None] = ContextVar("memlake_search_timing", default=None)
 
 
 @contextmanager
@@ -94,9 +92,7 @@ class SearchAuditTelemetry:
         if hybrid_total is not None:
             orchestration_ms = round(max(0.0, tool_duration_ms - hybrid_total), 3)
             timing["orchestration"] = orchestration_ms
-            SEARCH_PHASE_DURATION.labels(phase="orchestration").observe(
-                orchestration_ms / 1000
-            )
+            SEARCH_PHASE_DURATION.labels(phase="orchestration").observe(orchestration_ms / 1000)
         detail: dict[str, Any] = {"search_timing_ms": timing}
         for key, value in (
             ("candidates_total", self.candidates_total),
@@ -142,9 +138,7 @@ def record_search_audit(
     timing = result.get("timing_ms")
     if not isinstance(timing, Mapping):
         return
-    telemetry.timing_ms = {
-        key: timing.get(key) for key in _TIMING_FIELDS if key in timing
-    }
+    telemetry.timing_ms = {key: timing.get(key) for key in _TIMING_FIELDS if key in timing}
     telemetry.candidates_total = candidates_total
     telemetry.returned = returned
     rerank_status = result.get("rerank_status")

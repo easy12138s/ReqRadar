@@ -59,10 +59,7 @@ async def _apply_pg_vectors(
 
     for row_id, vec in vectors_by_id.items():
         await session.execute(
-            text(
-                f"UPDATE {table} SET embedding_vector = CAST(:vec AS vector) "
-                "WHERE id = :id"
-            ),
+            text(f"UPDATE {table} SET embedding_vector = CAST(:vec AS vector) WHERE id = :id"),
             {"vec": _vector_literal(vec), "id": UUID(row_id)},
         )
 
@@ -200,7 +197,6 @@ async def metrics():
     """Prometheus 指标（内网可达）。"""
     try:
         from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-
         from starlette.responses import Response
 
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

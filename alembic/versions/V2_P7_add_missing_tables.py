@@ -9,6 +9,7 @@ Create Date: 2026-07-24
 - output_tasks 表（同上）
 - mcp_access_keys 表新增 key_id 列 + user_id 改 nullable
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -35,7 +36,13 @@ def upgrade() -> None:
     op.create_table(
         "l3_knowledge",
         sa.Column("id", sa.String(36), primary_key=True),
-        sa.Column("project_id", sa.Uuid(), sa.ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True),
+        sa.Column(
+            "project_id",
+            sa.Uuid(),
+            sa.ForeignKey("projects.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
         sa.Column("knowledge_type", sa.String(32), nullable=False),
         sa.Column("freshness", sa.String(20), server_default="active", nullable=False),
         sa.Column("confidence_score", sa.Float, server_default="0.5", nullable=False),
@@ -45,8 +52,18 @@ def upgrade() -> None:
         # 从内存字典迁移到 PG 持久化的业务内容字段
         sa.Column("payload", sa.JSON, server_default=sa.text("'{}'"), nullable=False),
         sa.Column("evidence_ref", sa.Text, nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False),
-        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
     )
 
     # 2. 创建 output_tasks 表
@@ -61,7 +78,12 @@ def upgrade() -> None:
         sa.Column("content", sa.Text, nullable=True),
         sa.Column("size_bytes", sa.Integer, server_default="0", nullable=False),
         sa.Column("error", sa.Text, server_default="", nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("CURRENT_TIMESTAMP"), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("CURRENT_TIMESTAMP"),
+            nullable=False,
+        ),
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
     )
 
@@ -72,7 +94,9 @@ def upgrade() -> None:
         batch_op.alter_column("user_id", existing_type=sa.Uuid(), nullable=True)
 
     # 回填 key_id：用 key_prefix + id 拼接作为临时值（已有数据很少）
-    op.execute("UPDATE mcp_access_keys SET key_id = key_prefix || CAST(id AS TEXT) WHERE key_id IS NULL")
+    op.execute(
+        "UPDATE mcp_access_keys SET key_id = key_prefix || CAST(id AS TEXT) WHERE key_id IS NULL"
+    )
 
     # 设置 NOT NULL + 唯一索引
     with op.batch_alter_table("mcp_access_keys") as batch_op:

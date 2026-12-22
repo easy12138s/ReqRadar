@@ -4,6 +4,7 @@ Revision ID: a1b2c3d4e5f6
 Revises: f6a7b8c9d0e1
 Create Date: 2026-12-22
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -84,7 +85,9 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.UniqueConstraint("wiki_id", "section", "key", name="uq_runtime_wiki_entry_key"),
-        sa.CheckConstraint("confidence >= 0 AND confidence <= 1", name="ck_runtime_wiki_confidence"),
+        sa.CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_runtime_wiki_confidence"
+        ),
     )
     op.create_index("ix_runtime_wiki_entries_wiki_id", "runtime_wiki_entries", ["wiki_id"])
 

@@ -54,9 +54,7 @@ def initial_confidence_for_source(source: dict[str, Any]) -> tuple[float, str]:
     )
     if origin == "analysis":
         return (
-            (0.7, "analysis_with_evidence")
-            if has_evidence
-            else (0.45, "analysis_without_evidence")
+            (0.7, "analysis_with_evidence") if has_evidence else (0.45, "analysis_without_evidence")
         )
     return 0.5, "default"
 
@@ -167,9 +165,9 @@ async def mark_stale_nodes(
     cutoff = effective_now - timedelta(days=days)
     limit = max(1, min(int(limit), 2000))
 
-    last_verified = func.nullif(
-        KnowledgeNode.quality["last_verified_at"].astext, ""
-    ).cast(DateTime(timezone=True))
+    last_verified = func.nullif(KnowledgeNode.quality["last_verified_at"].astext, "").cast(
+        DateTime(timezone=True)
+    )
     effective_verified_at = func.coalesce(last_verified, KnowledgeNode.created_at)
 
     clauses = [

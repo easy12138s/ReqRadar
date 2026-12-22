@@ -22,8 +22,8 @@ from reqradar.knowledge_svc.application.principal import (
     AuthorizationPolicy,
     PrincipalContext,
 )
-from reqradar.knowledge_svc.application.submit import submit_knowledge
 from reqradar.knowledge_svc.application.serializers import node_to_dict
+from reqradar.knowledge_svc.application.submit import submit_knowledge
 from reqradar.knowledge_svc.audit.service import write_audit_log
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient
 from reqradar.knowledge_svc.errors import ConflictError, NotFoundError, UserInputError
@@ -132,8 +132,7 @@ async def sync_requirement(
 
     source: dict[str, Any] = {
         "origin": "import",
-        "source_ref": requirement.get("source_ref")
-        or f"reqradar://requirements/{external_id}",
+        "source_ref": requirement.get("source_ref") or f"reqradar://requirements/{external_id}",
     }
     if requirement.get("release_id"):
         source["release_id"] = str(requirement["release_id"])
@@ -184,9 +183,7 @@ async def sync_requirement(
     for edge_type, target_external_id in relation_specs:
         if not target_external_id:
             continue
-        target = await _find_projection(
-            session, project_id, str(target_external_id)
-        )
+        target = await _find_projection(session, project_id, str(target_external_id))
         if target is None:
             raise NotFoundError(
                 f"关联的旧 Requirement 投影不存在: {target_external_id}",

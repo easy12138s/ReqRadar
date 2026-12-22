@@ -14,13 +14,17 @@ audit_log / 状态更新 / target_id 回填）在同一 AsyncSession 内，任�
 
 import copy
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.approval.conflict import detect_conflicts
-from reqradar.knowledge_svc.approval.models import ApprovalBatch, ApprovalItem, iter_created_node_items
+from reqradar.knowledge_svc.approval.models import (
+    ApprovalBatch,
+    ApprovalItem,
+    iter_created_node_items,
+)
 from reqradar.knowledge_svc.approval.repository import (
     STATUS_APPROVED,
     STATUS_REJECTED,
@@ -144,9 +148,7 @@ async def review_approve(
         existing_ids = {node.id for node in existing}
         missing = [str(nid) for nid in update_ids if nid not in existing_ids]
         if missing:
-            raise PayloadValidationError(
-                f"审批目标节点不存在或已删除: {missing}"
-            )
+            raise PayloadValidationError(f"审批目标节点不存在或已删除: {missing}")
 
     # 1. 遍历 items 执行写入
     dirty_nodes: list[Any] = []
@@ -164,9 +166,7 @@ async def review_approve(
     create_items = iter_created_node_items(batch)
     if reuse_snapshot is None and conflict_query_vectors is None:
         # 复用 _build_conflict_query_vectors（与 auto_process_batch 同一实现）。
-        conflict_query_vectors = await _build_conflict_query_vectors(
-            embedding_client, create_items
-        )
+        conflict_query_vectors = await _build_conflict_query_vectors(embedding_client, create_items)
 
     qv_index = 0
     for item in batch.items:
@@ -278,22 +278,19 @@ async def review_approve(
             checked_nodes=len(node_results),
             checked_updates=precomputed_checked_updates or 0,
             candidates_examined=sum(
-                int((r.get("conflict") or {}).get("candidates_examined", 0))
-                for r in node_results
+                int((r.get("conflict") or {}).get("candidates_examined", 0)) for r in node_results
             ),
             node_results=node_results,
             update_results=[],
             payload_hash=current_hash,
-            conflict_checked=(
-                precomputed_checked_updates is not None or not has_content_update
-            ),
+            conflict_checked=(precomputed_checked_updates is not None or not has_content_update),
         )
     batch.conflict_hint = snapshot
 
     # 4. 更新批次状态
     batch.status = STATUS_APPROVED
     batch.reviewed_by = reviewed_by
-    batch.reviewed_at = datetime.now(timezone.utc)
+    batch.reviewed_at = datetime.now(UTC)
     if review_comment is not None:
         batch.review_comment = review_comment
 
@@ -342,7 +339,7 @@ async def review_reject(
     # 1. 更新批次状态
     batch.status = STATUS_REJECTED
     batch.reviewed_by = reviewed_by
-    batch.reviewed_at = datetime.now(timezone.utc)
+    batch.reviewed_at = datetime.now(UTC)
     batch.review_comment = review_comment
 
     await session.flush()
@@ -522,9 +519,7 @@ async def _execute_edge_create(
         )
 
 
-async def _resolve_ref(
-    session: AsyncSession, ref: str, batch: ApprovalBatch
-) -> uuid.UUID:
+async def _resolve_ref(session: AsyncSession, ref: str, batch: ApprovalBatch) -> uuid.UUID:
     """解析临时引用为节点 UUID。
 
     解析顺序（PDD 5.3）：

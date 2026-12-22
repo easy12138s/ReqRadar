@@ -58,7 +58,13 @@ async def test_error_envelope_mapped_to_exception():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             403,
-            json={"error": {"code": "PROJECT_FORBIDDEN", "message": "无权访问", "details": {"project_id": "p"}}},
+            json={
+                "error": {
+                    "code": "PROJECT_FORBIDDEN",
+                    "message": "无权访问",
+                    "details": {"project_id": "p"},
+                }
+            },
         )
 
     client = _make_client(handler)

@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 try:
     from fastmcp.server.middleware import Middleware
 except Exception:  # pragma: no cover - fastmcp 缺失时由调用方降级
+
     class Middleware:  # type: ignore[no-redef]
         pass
 

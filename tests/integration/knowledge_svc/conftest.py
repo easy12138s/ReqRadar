@@ -20,9 +20,7 @@ if sys.platform == "win32":
 
 import pytest
 
-DEFAULT_TEST_DSN = (
-    "postgresql+psycopg_async://knowledge_runtime:knowledge_runtime_dev@127.0.0.1:5433/reqradar_test"
-)
+DEFAULT_TEST_DSN = "postgresql+psycopg_async://knowledge_runtime:knowledge_runtime_dev@127.0.0.1:5433/reqradar_test"
 TEST_KNOWLEDGE_DSN = os.environ.get("TEST_KNOWLEDGE_DATABASE_URL", DEFAULT_TEST_DSN)
 os.environ.setdefault("KNOWLEDGE_DATABASE_URL", TEST_KNOWLEDGE_DSN)
 
@@ -138,9 +136,7 @@ def app(session_factory, settings, fake_embedding, test_dsn):
                 from sqlalchemy import text
 
                 await conn.execute(text("SELECT 1"))
-                await conn.execute(
-                    text("SELECT 1 FROM knowledge.alembic_version LIMIT 1")
-                )
+                await conn.execute(text("SELECT 1 FROM knowledge.alembic_version LIMIT 1"))
         finally:
             await engine.dispose()
 

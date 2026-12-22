@@ -11,6 +11,7 @@
 
 退出码：0 全部通过；1 验证失败；2 基础设施/前置失败。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,7 +29,9 @@ DB_NAME = "reqradar_test"
 DB_PORT = os.environ.get("POSTGRES_TEST_PORT", "5433")
 
 
-def run(cmd: list[str], *, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str], *, check: bool = True, env: dict | None = None
+) -> subprocess.CompletedProcess:
     print("+", " ".join(cmd), flush=True)
     proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, env=env)
     if proc.stdout.strip():
@@ -48,10 +51,23 @@ def psql(
     check: bool = True,
 ) -> subprocess.CompletedProcess:
     cmd = [
-        "docker", "exec",
-        "-e", f"PGPASSWORD={password}",
-        CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
-        "-U", user, "-d", DB_NAME, "-At", "-c", sql,
+        "docker",
+        "exec",
+        "-e",
+        f"PGPASSWORD={password}",
+        CONTAINER,
+        "psql",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        "127.0.0.1",
+        "-U",
+        user,
+        "-d",
+        DB_NAME,
+        "-At",
+        "-c",
+        sql,
     ]
     return run(cmd, check=check)
 
@@ -107,7 +123,9 @@ def check_sql() -> None:
         raise RuntimeError(f"SQL checks failed: {failed}")
 
     # 中文全文检索 + pgvector 基本可用性
-    fts = psql("SELECT to_tsvector('chinese', '用户登录鉴权') @@ plainto_tsquery('chinese', '登录')")
+    fts = psql(
+        "SELECT to_tsvector('chinese', '用户登录鉴权') @@ plainto_tsquery('chinese', '登录')"
+    )
     print("[INFO] chinese FTS probe:", (fts.stdout or "").strip())
     vec = psql("SELECT '[1,0,0]'::vector <#> '[1,0,0]'::vector")
     print("[INFO] pgvector probe:", (vec.stdout or "").strip())
@@ -122,12 +140,27 @@ def check_sql() -> None:
     $$) AS (result ag_catalog.agtype);
     ROLLBACK;
     """
-    run([
-        "docker", "exec",
-        "-e", f"PGPASSWORD={'reqradar_dev'}",
-        CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
-        "-U", DB_USER, "-d", DB_NAME, "-At", "-c", age_sql,
-    ])
+    run(
+        [
+            "docker",
+            "exec",
+            "-e",
+            f"PGPASSWORD={'reqradar_dev'}",
+            CONTAINER,
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            DB_USER,
+            "-d",
+            DB_NAME,
+            "-At",
+            "-c",
+            age_sql,
+        ]
+    )
     print("[PASS] AGE graph Cypher create + rollback")
 
     # 运行时角色连接与权限探针
@@ -142,7 +175,9 @@ def check_sql() -> None:
     print("[INFO] runtime role probe:", (role.stdout or "").strip())
 
     # 运行时角色对 knowledge schema 的 DML 权限（由默认权限自动授予）
-    psql("DROP TABLE IF EXISTS knowledge.p0a_perm_probe; CREATE TABLE knowledge.p0a_perm_probe (id int primary key);")
+    psql(
+        "DROP TABLE IF EXISTS knowledge.p0a_perm_probe; CREATE TABLE knowledge.p0a_perm_probe (id int primary key);"
+    )
     psql(
         "INSERT INTO knowledge.p0a_perm_probe VALUES (1); "
         "SELECT count(*) FROM knowledge.p0a_perm_probe; "
@@ -162,12 +197,28 @@ def check_sql() -> None:
     $$) AS (result ag_catalog.agtype);
     ROLLBACK;
     """
-    proc = run([
-        "docker", "exec",
-        "-e", f"PGPASSWORD={role_pw}",
-        CONTAINER, "psql", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
-        "-U", role_user, "-d", DB_NAME, "-At", "-c", age_role_sql,
-    ], check=False)
+    proc = run(
+        [
+            "docker",
+            "exec",
+            "-e",
+            f"PGPASSWORD={role_pw}",
+            CONTAINER,
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            role_user,
+            "-d",
+            DB_NAME,
+            "-At",
+            "-c",
+            age_role_sql,
+        ],
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             "runtime role AGE access failed（需要评估 LOAD 'age'/ag_catalog 权限或调整角色配置）"

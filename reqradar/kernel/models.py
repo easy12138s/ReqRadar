@@ -39,7 +39,6 @@ from reqradar.kernel.enums import (
     ChangeStatus,
     DimensionStatus,
     EvidenceStatus,
-    FreshnessStatus,
     ReleaseStatus,
     SessionStatus,
     TaskStatus,
@@ -369,7 +368,9 @@ class PendingChange(Base):
     status: Mapped[str] = mapped_column(
         String(20), server_default=ChangeStatus.PENDING, nullable=False
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
@@ -386,8 +387,12 @@ class SynonymMapping(Base):
     priority: Mapped[int] = mapped_column(Integer, server_default="100", nullable=False)
     source: Mapped[str] = mapped_column(String(50), server_default="user", nullable=False)
     created_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
     __table_args__ = (
         UniqueConstraint("project_id", "business_term", name="uq_synonym_project_term"),
@@ -410,7 +415,9 @@ class ReportVersion(Base):
     html_path: Mapped[str] = mapped_column(String(512), server_default="", nullable=False)
     trigger_type: Mapped[str] = mapped_column(String(50), server_default="initial", nullable=False)
     trigger_description: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
     created_by: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
 
     task: Mapped[AnalysisTask] = relationship(back_populates="versions")
@@ -429,7 +436,9 @@ class ReportChat(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_refs: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     intent_type: Mapped[str] = mapped_column(String(50), server_default="other", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
     task: Mapped[AnalysisTask] = relationship(back_populates="chats")
 
@@ -454,7 +463,9 @@ class LLMCallLog(Base):
     tool_calls_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     tool_names: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
 
 class MCPAccessKey(Base):
@@ -477,7 +488,9 @@ class MCPAccessKey(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
     user: Mapped[User | None] = relationship()
 
@@ -504,8 +517,12 @@ class RequirementRelease(Base):
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
     project: Mapped[Project] = relationship()
     user: Mapped[User] = relationship()
@@ -535,7 +552,9 @@ class MCPToolCall(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     success: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
 
     access_key: Mapped[MCPAccessKey | None] = relationship()
 
@@ -786,9 +805,7 @@ class RawContext(Base):
     size_bytes: Mapped[int] = mapped_column(nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     source: Mapped[str] = mapped_column(String(20), server_default="upload", nullable=False)
-    superseded_by: Mapped[UUID | None] = mapped_column(
-        ForeignKey("raw_context.id"), nullable=True
-    )
+    superseded_by: Mapped[UUID | None] = mapped_column(ForeignKey("raw_context.id"), nullable=True)
     ingested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -831,9 +848,7 @@ class Chunk(Base):
     embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     embedding_signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    is_stale: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -872,9 +887,7 @@ class CodeModule(Base):
     embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     embedding_signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    is_stale: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -908,9 +921,7 @@ class CodeDependency(Base):
         ForeignKey("code_modules.id", ondelete="CASCADE"), nullable=False
     )
     dep_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    is_stale: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -945,9 +956,7 @@ class GitCommit(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     changed_files: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     diff_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    is_stale: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -973,9 +982,7 @@ class RequirementCodeLink(Base):
     link_type: Mapped[str] = mapped_column(String(20), nullable=False)
     confidence: Mapped[float] = mapped_column(Float, server_default="0.5", nullable=False)
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
-    is_stale: Mapped[bool] = mapped_column(
-        Boolean, server_default=text("false"), nullable=False
-    )
+    is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -1002,7 +1009,9 @@ class OutputTask(Base):
     task_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(20), server_default="pending", nullable=False)
-    output_format: Mapped[str] = mapped_column(String(20), server_default="markdown", nullable=False)
+    output_format: Mapped[str] = mapped_column(
+        String(20), server_default="markdown", nullable=False
+    )
     template_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
     output_uri: Mapped[str | None] = mapped_column(String(500), nullable=True)
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -1082,7 +1091,7 @@ class RuntimeWiki(Base):
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
 
-    entries: Mapped[list["RuntimeWikiEntry"]] = relationship(
+    entries: Mapped[list[RuntimeWikiEntry]] = relationship(
         back_populates="wiki", cascade="all, delete-orphan"
     )
 
@@ -1114,9 +1123,7 @@ class RuntimeWikiEntry(Base):
 
     __table_args__ = (
         UniqueConstraint("wiki_id", "section", "key", name="uq_runtime_wiki_entry_key"),
-        CheckConstraint(
-            "confidence >= 0 AND confidence <= 1", name="ck_runtime_wiki_confidence"
-        ),
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="ck_runtime_wiki_confidence"),
     )
 
 
@@ -1135,6 +1142,4 @@ class RuntimeWikiRevision(Base):
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
 
-    __table_args__ = (
-        UniqueConstraint("wiki_id", "revision", name="uq_runtime_wiki_revision"),
-    )
+    __table_args__ = (UniqueConstraint("wiki_id", "revision", name="uq_runtime_wiki_revision"),)

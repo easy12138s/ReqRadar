@@ -28,12 +28,8 @@ class AuditLog(Base):
         server_default=text("gen_random_uuid()"),
     )
     actor: Mapped[str] = mapped_column(comment="操作人 Access Key 标识")
-    action: Mapped[str] = mapped_column(
-        comment="操作类型: write/update/approve/reject/archive"
-    )
-    target_type: Mapped[str] = mapped_column(
-        comment="目标类型: node/edge/access_key"
-    )
+    action: Mapped[str] = mapped_column(comment="操作类型: write/update/approve/reject/archive")
+    target_type: Mapped[str] = mapped_column(comment="目标类型: node/edge/access_key")
     target_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True, comment="目标 ID，部分操作无具体目标"
     )
@@ -42,9 +38,7 @@ class AuditLog(Base):
         nullable=True,
         comment="归属项目（节点/边写操作维度，admin/access_key 等跨项目操作留空）",
     )
-    operation_id: Mapped[str | None] = mapped_column(
-        nullable=True, comment="幂等操作标识（可选）"
-    )
+    operation_id: Mapped[str | None] = mapped_column(nullable=True, comment="幂等操作标识（可选）")
     detail: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         default=dict,
@@ -52,7 +46,10 @@ class AuditLog(Base):
         comment="操作详情",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), comment="操作时间（UTC）"
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        comment="操作时间（UTC）",
     )
 
     __table_args__ = (

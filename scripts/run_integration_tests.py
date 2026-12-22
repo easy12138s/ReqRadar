@@ -9,6 +9,7 @@
 
 安全约束：测试库名必须以 `_test` 结尾；只操作 postgres-test 容器。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -27,7 +28,9 @@ RUNTIME_URL = (
 )
 
 
-def _run(cmd: list[str], *, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def _run(
+    cmd: list[str], *, env: dict | None = None, check: bool = True
+) -> subprocess.CompletedProcess:
     print("+", " ".join(cmd), flush=True)
     proc = subprocess.run(cmd, cwd=ROOT, env=env)
     if check and proc.returncode != 0:
@@ -53,7 +56,9 @@ def _wait_healthy(timeout_s: int = 180) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-start", action="store_true", help="不启动 postgres-test（假定已运行）")
+    parser.add_argument(
+        "--no-start", action="store_true", help="不启动 postgres-test（假定已运行）"
+    )
     parser.add_argument("--skip-migrate", action="store_true", help="跳过迁移（假定已迁移）")
     parser.add_argument("pytest_args", nargs="*", help="透传给 pytest 的额外参数")
     args = parser.parse_args()

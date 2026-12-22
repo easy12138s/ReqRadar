@@ -45,12 +45,8 @@ class ReindexTask(Base):
     total: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="待重嵌节点总数（运行前统计）"
     )
-    processed: Mapped[int] = mapped_column(
-        Integer, default=0, comment="已处理节点数"
-    )
-    reindexed: Mapped[int] = mapped_column(
-        Integer, default=0, comment="成功重嵌节点数"
-    )
+    processed: Mapped[int] = mapped_column(Integer, default=0, comment="已处理节点数")
+    reindexed: Mapped[int] = mapped_column(Integer, default=0, comment="成功重嵌节点数")
     error: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="失败原因（status=failed 时填充）"
     )
@@ -66,9 +62,7 @@ class ReindexTask(Base):
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="完成/失败时间"
     )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

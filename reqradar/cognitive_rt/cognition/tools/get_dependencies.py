@@ -65,9 +65,6 @@ class GetDependenciesTool(BaseTool):
             success=True,
             data="\n".join(lines),
             structured_data={
-                "impact_modules": [
-                    {"path": p, "relevance": "medium"}
-                    for p in unique_paths
-                ]
+                "impact_modules": [{"path": p, "relevance": "medium"} for p in unique_paths]
             },
         )

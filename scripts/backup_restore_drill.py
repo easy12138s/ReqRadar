@@ -14,6 +14,7 @@
 用法：
   python scripts/backup_restore_drill.py --source-db reqradar_test --restore-db reqradar_test_restore_drill
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,7 +27,9 @@ from typing import Any
 DEFAULT_CONTAINER = "reqradar-postgres-test"
 
 
-def _docker_exec(container: str, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess:
+def _docker_exec(
+    container: str, args: list[str], *, check: bool = True
+) -> subprocess.CompletedProcess:
     cmd = ["docker", "exec", container, *args]
     proc = subprocess.run(cmd, text=True, capture_output=True)
     if check and proc.returncode != 0:
@@ -37,39 +40,36 @@ def _docker_exec(container: str, args: list[str], *, check: bool = True) -> subp
     return proc
 
 
-def _table_counts(
-    *, host: str, port: int, user: str, password: str, dbname: str
-) -> dict[str, int]:
+def _table_counts(*, host: str, port: int, user: str, password: str, dbname: str) -> dict[str, int]:
     import psycopg
 
     dsn = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
     counts: dict[str, int] = {}
-    with psycopg.connect(dsn) as conn:
-        with conn.cursor() as cur:
-            for schema, name in (
-                ("knowledge", "knowledge_node"),
-                ("knowledge", "node_embedding"),
-                ("knowledge", "audit_log"),
-                ("knowledge", "approval_batch"),
-                ("public", "projects"),
-                ("public", "runtime_wikis"),
-                ("public", "knowledge_outbox"),
-            ):
-                cur.execute(f'SELECT count(*) FROM "{schema}"."{name}"')
-                counts[f"{schema}.{name}"] = int(cur.fetchone()[0])
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        for schema, name in (
+            ("knowledge", "knowledge_node"),
+            ("knowledge", "node_embedding"),
+            ("knowledge", "audit_log"),
+            ("knowledge", "approval_batch"),
+            ("public", "projects"),
+            ("public", "runtime_wikis"),
+            ("public", "knowledge_outbox"),
+        ):
+            cur.execute(f'SELECT count(*) FROM "{schema}"."{name}"')
+            counts[f"{schema}.{name}"] = int(cur.fetchone()[0])
 
-            # AGE graph schema 行数（按 label 表求和）
-            cur.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'reqradar_knowledge' ORDER BY table_name"
-            )
-            graph_tables = [r[0] for r in cur.fetchall()]
-            graph_rows = 0
-            for table in graph_tables:
-                cur.execute(f'SELECT count(*) FROM reqradar_knowledge."{table}"')
-                graph_rows += int(cur.fetchone()[0])
-            counts["age.reqradar_knowledge_rows"] = graph_rows
-            counts["age.reqradar_knowledge_tables"] = len(graph_tables)
+        # AGE graph schema 行数（按 label 表求和）
+        cur.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'reqradar_knowledge' ORDER BY table_name"
+        )
+        graph_tables = [r[0] for r in cur.fetchall()]
+        graph_rows = 0
+        for table in graph_tables:
+            cur.execute(f'SELECT count(*) FROM reqradar_knowledge."{table}"')
+            graph_rows += int(cur.fetchone()[0])
+        counts["age.reqradar_knowledge_rows"] = graph_rows
+        counts["age.reqradar_knowledge_tables"] = len(graph_tables)
     return counts
 
 

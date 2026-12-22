@@ -257,9 +257,7 @@ def _load_session_checkpoints_from_pg(session_id: str, app_state) -> bool:
         )
         results = session.execute(stmt).scalars().all()
         # 即使为空也写入缓存，避免重复查询 PG（空列表表示该 session 无 checkpoint）
-        app_state.checkpoints[session_id] = [
-            _checkpoint_orm_to_dict(cp) for cp in results
-        ]
+        app_state.checkpoints[session_id] = [_checkpoint_orm_to_dict(cp) for cp in results]
         return True
     except Exception as e:
         logger.warning("从 PG 加载 session %s checkpoints 失败: %s", session_id, e)
@@ -288,9 +286,8 @@ def _get_pg_max_version(session_id: str, app_state) -> int:
     session = None
     try:
         session = app_state.sync_db_session_factory()
-        stmt = (
-            select(func.max(CheckpointModel.version))
-            .where(CheckpointModel.session_id == UUID(session_id))
+        stmt = select(func.max(CheckpointModel.version)).where(
+            CheckpointModel.session_id == UUID(session_id)
         )
         result = session.execute(stmt).scalar()
         return int(result) if result is not None else 0
@@ -350,6 +347,7 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
 
 async def get_db(request: Request) -> AsyncSession:
     """获取数据库会话。"""
@@ -780,8 +778,10 @@ async def search_vector(req: VectorSearchRequest, request: Request):
 
 @app.get("/internal/v2/graph/neighbors")
 async def graph_neighbors(
-    project_id: str = Query(...), node_id: str = Query(...), depth: int = Query(1),
-    db: AsyncSession = Depends(get_db) # noqa: B008
+    project_id: str = Query(...),
+    node_id: str = Query(...),
+    depth: int = Query(1),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """查询知识图谱节点邻居 (I-01 §8)。"""
     from sqlalchemy import or_
@@ -836,9 +836,7 @@ async def graph_neighbors(
         # 一次批量查下一层所有 CodeModule
         module_map: dict = {}
         if next_ids:
-            modules = await db.execute(
-                select(CodeModule).where(CodeModule.id.in_(next_ids))
-            )
+            modules = await db.execute(select(CodeModule).where(CodeModule.id.in_(next_ids)))
             module_map = {str(m.id): m for m in modules.scalars()}
 
         # 第二遍：按发现顺序构造邻居数据，并收集下一层节点
@@ -846,13 +844,15 @@ async def graph_neighbors(
         for next_id_str, dep in discovered:
             neighbor_node = module_map.get(next_id_str)
             if neighbor_node:
-                neighbors.append({
-                    "id": str(neighbor_node.id),
-                    "name": neighbor_node.short_name,
-                    "type": neighbor_node.module_type,
-                    "file_path": neighbor_node.file_path,
-                    "relationship": dep.dep_type,
-                })
+                neighbors.append(
+                    {
+                        "id": str(neighbor_node.id),
+                        "name": neighbor_node.short_name,
+                        "type": neighbor_node.module_type,
+                        "file_path": neighbor_node.file_path,
+                        "relationship": dep.dep_type,
+                    }
+                )
                 next_layer.append(next_id_str)
 
         current_layer = next_layer
@@ -868,8 +868,10 @@ async def graph_neighbors(
 
 @app.get("/internal/v2/graph/path")
 async def graph_path(
-    project_id: str = Query(...), source_id: str = Query(...), target_id: str = Query(...),
-    db: AsyncSession = Depends(get_db) # noqa: B008
+    project_id: str = Query(...),
+    source_id: str = Query(...),
+    target_id: str = Query(...),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """查询两节点间路径 (I-01 §8)。"""
     from sqlalchemy import or_
@@ -929,7 +931,12 @@ async def graph_path(
             current_layer = next_layer
 
     if not found:
-        return {"project_id": project_id, "source_id": source_id, "target_id": target_id, "path": []}
+        return {
+            "project_id": project_id,
+            "source_id": source_id,
+            "target_id": target_id,
+            "path": [],
+        }
 
     # 回溯路径节点 ID（字符串）
     path_ids: list = []
@@ -941,21 +948,21 @@ async def graph_path(
     # 一次批量查路径上所有 CodeModule
     node_map: dict = {}
     if path_ids:
-        nodes_result = await db.execute(
-            select(CodeModule).where(CodeModule.id.in_(path_ids))
-        )
+        nodes_result = await db.execute(select(CodeModule).where(CodeModule.id.in_(path_ids)))
         node_map = {str(n.id): n for n in nodes_result.scalars()}
 
     path = []
     for node_id_str in path_ids:
         node = node_map.get(node_id_str)
         if node:
-            path.append({
-                "id": str(node.id),
-                "name": node.short_name,
-                "type": node.module_type,
-                "file_path": node.file_path,
-            })
+            path.append(
+                {
+                    "id": str(node.id),
+                    "name": node.short_name,
+                    "type": node.module_type,
+                    "file_path": node.file_path,
+                }
+            )
 
     path.reverse()
     return {
@@ -968,8 +975,10 @@ async def graph_path(
 
 @app.get("/internal/v2/graph/subgraph")
 async def graph_subgraph(
-    project_id: str = Query(...), center_id: str = Query(...), radius: int = Query(2),
-    db: AsyncSession = Depends(get_db) # noqa: B008
+    project_id: str = Query(...),
+    center_id: str = Query(...),
+    radius: int = Query(2),
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ):
     """查询子图 (I-01 §8)。"""
     from sqlalchemy import or_
@@ -990,13 +999,15 @@ async def graph_subgraph(
     seen_edge_ids: set = set()
 
     # 先添加中心节点
-    nodes.append({
-        "id": str(center_node.id),
-        "name": center_node.short_name,
-        "type": center_node.module_type,
-        "file_path": center_node.file_path,
-        "is_center": True
-    })
+    nodes.append(
+        {
+            "id": str(center_node.id),
+            "name": center_node.short_name,
+            "type": center_node.module_type,
+            "file_path": center_node.file_path,
+            "is_center": True,
+        }
+    )
 
     # 按层 BFS：current_layer 为当前层节点 ID（字符串），current_depth 为当前层深度
     current_layer = [center_id]
@@ -1037,9 +1048,7 @@ async def graph_subgraph(
         # 一次批量查下一层所有 CodeModule
         module_map: dict = {}
         if next_ids:
-            modules = await db.execute(
-                select(CodeModule).where(CodeModule.id.in_(next_ids))
-            )
+            modules = await db.execute(select(CodeModule).where(CodeModule.id.in_(next_ids)))
             module_map = {str(m.id): m for m in modules.scalars()}
 
         # 第二遍：为本层所有依赖添加边（按 dep.id 去重，避免跨层重复）
@@ -1047,24 +1056,28 @@ async def graph_subgraph(
             dep_id_str = str(dep.id)
             if dep_id_str not in seen_edge_ids:
                 seen_edge_ids.add(dep_id_str)
-                edges.append({
-                    "source": str(dep.source_module_id),
-                    "target": str(dep.target_module_id),
-                    "type": dep.dep_type,
-                })
+                edges.append(
+                    {
+                        "source": str(dep.source_module_id),
+                        "target": str(dep.target_module_id),
+                        "type": dep.dep_type,
+                    }
+                )
 
         # 第三遍：按发现顺序为新发现的节点添加数据，并收集下一层
         next_layer: list = []
         for next_id_str, _dep in discovered:
             next_node = module_map.get(next_id_str)
             if next_node:
-                nodes.append({
-                    "id": str(next_node.id),
-                    "name": next_node.short_name,
-                    "type": next_node.module_type,
-                    "file_path": next_node.file_path,
-                    "is_center": False
-                })
+                nodes.append(
+                    {
+                        "id": str(next_node.id),
+                        "name": next_node.short_name,
+                        "type": next_node.module_type,
+                        "file_path": next_node.file_path,
+                        "is_center": False,
+                    }
+                )
                 next_layer.append(next_id_str)
 
         current_layer = next_layer

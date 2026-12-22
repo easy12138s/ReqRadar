@@ -8,6 +8,7 @@ Create Date: 2026-12-22
 HNSW 索引切换为 vector_ip_ops（归一化向量内积=余弦），并补充 embedding_model/
 embedding_signature 元数据列避免 profile 切换混用向量。
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -33,9 +34,7 @@ def upgrade() -> None:
     for table in ("chunks", "code_modules"):
         with op.batch_alter_table(table) as batch_op:
             batch_op.add_column(sa.Column("embedding_model", sa.String(128), nullable=True))
-            batch_op.add_column(
-                sa.Column("embedding_signature", sa.String(256), nullable=True)
-            )
+            batch_op.add_column(sa.Column("embedding_signature", sa.String(256), nullable=True))
 
     if not _is_postgres():
         return
@@ -47,9 +46,7 @@ def upgrade() -> None:
     ):
         op.execute(f"DROP INDEX IF EXISTS {index_name}")
         op.execute(f"ALTER TABLE {table} DROP COLUMN IF EXISTS embedding_vector")
-        op.execute(
-            f"ALTER TABLE {table} ADD COLUMN embedding_vector vector({VECTOR_DIMENSION})"
-        )
+        op.execute(f"ALTER TABLE {table} ADD COLUMN embedding_vector vector({VECTOR_DIMENSION})")
         op.execute(
             f"CREATE INDEX {index_name} ON {table} "
             f"USING hnsw (embedding_vector vector_ip_ops) WITH (m = 16, ef_construction = 64)"
@@ -64,9 +61,7 @@ def downgrade() -> None:
         ):
             op.execute(f"DROP INDEX IF EXISTS {index_name}")
             op.execute(f"ALTER TABLE {table} DROP COLUMN IF EXISTS embedding_vector")
-            op.execute(
-                f"ALTER TABLE {table} ADD COLUMN embedding_vector vector(384)"
-            )
+            op.execute(f"ALTER TABLE {table} ADD COLUMN embedding_vector vector(384)")
             op.execute(
                 f"CREATE INDEX {index_name} ON {table} "
                 f"USING hnsw (embedding_vector vector_cosine_ops) WITH (m = 16, ef_construction = 64)"

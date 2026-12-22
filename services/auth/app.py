@@ -8,8 +8,8 @@ import time
 from contextlib import asynccontextmanager
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
-from fastapi import FastAPI, HTTPException, Request
 import bcrypt
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -27,6 +27,7 @@ def _hash_password(password: str) -> str:
 def _verify_password(password: str, hashed: str) -> bool:
     """校验明文密码与 bcrypt 哈希是否匹配。"""
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+
 
 _start_time: float = 0.0
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
@@ -124,8 +125,12 @@ async def verify_internal_api_key(request, call_next):
     """校验入站请求的 X-Internal-API-Key 头。"""
     # 公开端点：健康检查、API 文档、前端登录与 Token 验证
     public_paths = (
-        "/health", "/docs", "/openapi.json", "/redoc",
-        "/api/v2/auth/login", "/api/v2/auth/verify",
+        "/health",
+        "/docs",
+        "/openapi.json",
+        "/redoc",
+        "/api/v2/auth/login",
+        "/api/v2/auth/verify",
     )
     if request.url.path in public_paths:
         return await call_next(request)
@@ -150,9 +155,7 @@ async def login(req: LoginRequest):
 
     async with app.state.db_session_factory() as session:
         # 通过 username 查询用户（username 有唯一约束）
-        result = await session.execute(
-            User.__table__.select().where(User.username == req.username)
-        )
+        result = await session.execute(User.__table__.select().where(User.username == req.username))
         row = result.first()
 
     if row is None or not row.is_active:

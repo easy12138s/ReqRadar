@@ -51,9 +51,7 @@ async def check_extensions(session: AsyncSession) -> dict[str, Any]:
 
 
 async def check_chinese_fts(session: AsyncSession) -> dict[str, Any]:
-    result = await session.execute(
-        text("SELECT 1 FROM pg_ts_config WHERE cfgname = 'chinese'")
-    )
+    result = await session.execute(text("SELECT 1 FROM pg_ts_config WHERE cfgname = 'chinese'"))
     return {"ok": result.first() is not None, "config": "public.chinese"}
 
 
@@ -112,8 +110,7 @@ async def check_embedding_state(
         current = compute_profile_signature(
             settings.EMBEDDING_PROFILE,
             embedding_check,
-            settings.EMBEDDING_PROFILE_VERSION
-            or str(embedding_check.get("version") or ""),
+            settings.EMBEDDING_PROFILE_VERSION or str(embedding_check.get("version") or ""),
         )
     latest_signature = row[0] if row else None
     if current is None or latest_signature is None:
@@ -131,9 +128,7 @@ async def check_embedding_state(
 async def check_migration_version(session: AsyncSession) -> dict[str, Any]:
     expected = expected_knowledge_head()
     try:
-        result = await session.execute(
-            text("SELECT version_num FROM knowledge.alembic_version")
-        )
+        result = await session.execute(text("SELECT version_num FROM knowledge.alembic_version"))
         current = [row[0] for row in result]
     except Exception:  # noqa: BLE001
         return {"ok": False, "current": [], "expected": expected}
@@ -185,9 +180,7 @@ async def check_embedding(settings: Settings) -> dict[str, Any]:
         expected_version = settings.EMBEDDING_PROFILE_VERSION
         reported_version = data.get("version")
         version_ok = not (
-            expected_version
-            and reported_version
-            and str(reported_version) != str(expected_version)
+            expected_version and reported_version and str(reported_version) != str(expected_version)
         )
         return {
             "ok": profile_ok and dimension_ok and version_ok,
@@ -221,9 +214,7 @@ async def run_health_checks(
                 checks["fts_config"] = await check_chinese_fts(session)
                 checks["age_graph"] = await check_age_graph(session, cfg.AGE_GRAPH_NAME)
                 if checks["age_graph"].get("ok"):
-                    checks["age_labels"] = await check_age_labels(
-                        session, cfg.AGE_GRAPH_NAME
-                    )
+                    checks["age_labels"] = await check_age_labels(session, cfg.AGE_GRAPH_NAME)
                 else:
                     checks["age_labels"] = {"ok": False, "skipped": True}
                 checks["migration"] = await check_migration_version(session)
@@ -261,9 +252,7 @@ async def run_health_checks(
     if checks.get("database", {}).get("ok"):
         try:
             async with session_factory() as session:
-                checks["embedding_state"] = await check_embedding_state(
-                    session, cfg, embedding
-                )
+                checks["embedding_state"] = await check_embedding_state(session, cfg, embedding)
         except Exception as exc:  # noqa: BLE001
             checks["embedding_state"] = {"ok": False, "error": type(exc).__name__}
     else:

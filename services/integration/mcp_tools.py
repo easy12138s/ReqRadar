@@ -361,7 +361,11 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                 )
                 fused = search_result.get("fused") or []
                 if not fused:
-                    result = {"project_id": effective_project, "node_id": None, "items": []}
+                    empty_result: dict[str, Any] = {
+                        "project_id": effective_project,
+                        "node_id": None,
+                        "items": [],
+                    }
                     audit_log.record(
                         tool_name=tool_name,
                         arguments=args,
@@ -369,7 +373,7 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                         duration_ms=int((time.monotonic() - start) * 1000),
                         **_audit_identity(),
                     )
-                    return result
+                    return empty_result
                 seed_id = str(fused[0].get("node_id"))
             context = await service_client.get_knowledge_context(
                 principal,
@@ -387,9 +391,7 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                         "node_id": item.get("node_id") or item.get("id"),
                         "title": item.get("title") or item.get("name"),
                         "node_type": node_type,
-                        "knowledge_type": _LEGACY_BY_CANONICAL.get(
-                            node_type, node_type.lower()
-                        ),
+                        "knowledge_type": _LEGACY_BY_CANONICAL.get(node_type, node_type.lower()),
                         "edge_types": item.get("edge_types") or [],
                         "depth": item.get("depth"),
                     }
@@ -625,9 +627,7 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
             key = require_tool_access(tool_name)
             effective_project = resolve_project_id(key, None)
             principal = build_principal_for_key(key, project_id=effective_project)
-            node = await service_client.verify_knowledge_node(
-                principal, node_id, note=note
-            )
+            node = await service_client.verify_knowledge_node(principal, node_id, note=note)
             if str(node.get("project_id")) != effective_project:
                 raise MCPIdentityError(
                     "MCP_PROJECT_FORBIDDEN",

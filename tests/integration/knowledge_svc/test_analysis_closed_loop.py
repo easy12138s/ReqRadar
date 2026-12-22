@@ -8,9 +8,7 @@ import uuid
 import httpx
 import pytest
 
-DEFAULT_ADMIN_DSN = (
-    "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
-)
+DEFAULT_ADMIN_DSN = "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
 ADMIN_DSN = os.environ.get("TEST_ADMIN_DATABASE_URL", DEFAULT_ADMIN_DSN)
 
 
@@ -104,10 +102,14 @@ async def test_analysis_candidate_outbox_approval_and_cross_agent_retrieval(
             from sqlalchemy import select
 
             rows = (
-                await session.execute(
-                    select(KnowledgeOutbox).where(KnowledgeOutbox.project_id == project_id)
+                (
+                    await session.execute(
+                        select(KnowledgeOutbox).where(KnowledgeOutbox.project_id == project_id)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             assert rows
             assert all(row.status == "delivered" for row in rows)
 
@@ -165,9 +167,7 @@ async def test_analysis_candidate_outbox_approval_and_cross_agent_retrieval(
             ],
         )
         assert submit["status"] == "pending_review"
-        before = await mcp_client.search(
-            agent_b, str(project_id), "未审批闭环术语", top_k=5
-        )
+        before = await mcp_client.search(agent_b, str(project_id), "未审批闭环术语", top_k=5)
         assert all(item["title"] != "未审批闭环术语" for item in before["fused"])
     finally:
         await cognitive.close()

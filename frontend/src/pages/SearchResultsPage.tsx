@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Spin, Empty } from 'antd';
-import { Search, Activity, FolderKanban, ArrowRight } from 'lucide-react';
+import { Activity, FolderKanban, ArrowRight } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
 import { listProjects } from '@/api/projects';
 import { sessionStatusConfig } from '@/constants/statusMappings';

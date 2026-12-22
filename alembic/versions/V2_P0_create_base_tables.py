@@ -5,6 +5,7 @@ Revises: None
 Create Date: 2026-06-08
 
 """
+
 from collections.abc import Sequence
 from typing import Union
 

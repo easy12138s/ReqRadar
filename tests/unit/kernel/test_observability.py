@@ -75,9 +75,7 @@ def test_configure_service_logging_json_contains_context(monkeypatch):
         tokens = set_request_context("rid-log", "tid-log", "test-svc")
         try:
             handler = root.handlers[0]
-            record = logging.LogRecord(
-                "test.logger", logging.INFO, __file__, 1, "hello", (), None
-            )
+            record = logging.LogRecord("test.logger", logging.INFO, __file__, 1, "hello", (), None)
             handler.filter(record)
             formatted = handler.format(record)
         finally:

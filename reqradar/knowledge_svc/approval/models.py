@@ -47,8 +47,12 @@ class ApprovalBatch(Base):
         nullable=False,
         comment="批次类型: publish_requirement/submit_dev_artifacts/update_requirement_relations/update_node",
     )
-    submitted_by: Mapped[str] = mapped_column(String(128), nullable=False, comment="提交者 actor（user_id/MCP key ID/system:*）")
-    submitter_role: Mapped[str] = mapped_column(String(16), nullable=False, comment="提交者角色: pm/dev")
+    submitted_by: Mapped[str] = mapped_column(
+        String(128), nullable=False, comment="提交者 actor（user_id/MCP key ID/system:*）"
+    )
+    submitter_role: Mapped[str] = mapped_column(
+        String(16), nullable=False, comment="提交者角色: pm/dev"
+    )
     summary: Mapped[str] = mapped_column(
         Text,
         nullable=False,
@@ -66,13 +70,21 @@ class ApprovalBatch(Base):
     submitted_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="提交时间"
     )
-    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="审核人 Access Key ID")
-    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, comment="审核时间")
-    review_comment: Mapped[str | None] = mapped_column(Text, nullable=True, comment="审核意见（拒绝时填写）")
+    reviewed_by: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="审核人 Access Key ID"
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="审核时间"
+    )
+    review_comment: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="审核意见（拒绝时填写）"
+    )
     conflict_hint: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB, nullable=True, comment="冲突检测提示（审批通过时生成）"
     )
-    operation_id: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="幂等操作标识")
+    operation_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="幂等操作标识"
+    )
 
     items: Mapped[list["ApprovalItem"]] = relationship(
         back_populates="batch",
@@ -127,14 +139,20 @@ class ApprovalItem(Base):
         comment="关联的审批批次 ID",
     )
     seq: Mapped[int] = mapped_column(Integer, nullable=False, comment="批次内序号，从 1 开始")
-    item_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="item 类型: node/edge")
-    action: Mapped[str] = mapped_column(String(16), nullable=False, comment="操作: create/update/delete")
+    item_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, comment="item 类型: node/edge"
+    )
+    action: Mapped[str] = mapped_column(
+        String(16), nullable=False, comment="操作: create/update/delete"
+    )
     entity_type: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
         comment="节点类型（Requirement/CodeSnippet/...）或关系类型（implements/conflicts_with/...）",
     )
-    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, comment="完整内容（审批通过后写入正式存储）")
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, comment="完整内容（审批通过后写入正式存储）"
+    )
     target_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True, comment="审批通过后写入的实际节点 ID（回填）"
     )

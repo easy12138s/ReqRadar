@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from reqradar.knowledge_svc.application.principal import PrincipalContext
 from reqradar.knowledge_svc.application.submit import _prepare_items
@@ -33,7 +33,7 @@ def _batch(items: list[ApprovalItem], **kw) -> ApprovalBatch:
         submitted_by="user-1",
         submitter_role="pm",
         status=kw.get("status", "pending_review"),
-        submitted_at=datetime.now(timezone.utc),
+        submitted_at=datetime.now(UTC),
         summary="",
         conflict_hint=kw.get("conflict_hint"),
     )
@@ -51,7 +51,7 @@ def _item(**kw) -> ApprovalItem:
         action=kw.get("action", "create"),
         entity_type=kw.get("entity_type", "Glossary"),
         payload=kw.get("payload", {}),
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 

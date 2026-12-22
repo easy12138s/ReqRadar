@@ -101,9 +101,7 @@ class CodeParser:
         else:
             return self._parse_with_tree_sitter(file_path, source, suffix)
 
-    def parse_directory(
-        self, dir_path: Path, max_files: int | None = None
-    ) -> list[CodeModuleData]:
+    def parse_directory(self, dir_path: Path, max_files: int | None = None) -> list[CodeModuleData]:
         """递归解析目录下所有支持的代码文件。
 
         Args:
@@ -224,7 +222,7 @@ class CodeParser:
         if node_type in ("class_declaration", "class"):
             name_node = node.child_by_field_name("name")
             if name_node:
-                class_name = source[name_node.start_byte:name_node.end_byte]
+                class_name = source[name_node.start_byte : name_node.end_byte]
                 qualified = f"{parent_name}.{class_name}"
 
                 # 提取类签名
@@ -262,7 +260,7 @@ class CodeParser:
         ):
             name_node = node.child_by_field_name("name")
             if name_node:
-                func_name = source[name_node.start_byte:name_node.end_byte]
+                func_name = source[name_node.start_byte : name_node.end_byte]
                 qualified = f"{parent_name}.{func_name}"
 
                 # 判断是方法还是函数
@@ -301,7 +299,7 @@ class CodeParser:
                     ):
                         name_node = child.child_by_field_name("name")
                         if name_node:
-                            func_name = source[name_node.start_byte:name_node.end_byte]
+                            func_name = source[name_node.start_byte : name_node.end_byte]
                             qualified = f"{parent_name}.{func_name}"
                             signature = self._extract_ts_signature(node, source)
 
@@ -325,7 +323,7 @@ class CodeParser:
                     name_node = child.child_by_field_name("name")
                     type_node = child.child_by_field_name("type")
                     if name_node and type_node:
-                        type_name = source[name_node.start_byte:name_node.end_byte]
+                        type_name = source[name_node.start_byte : name_node.end_byte]
                         qualified = f"{parent_name}.{type_name}"
 
                         if type_node.type == "struct_type":
@@ -359,7 +357,7 @@ class CodeParser:
         elif node_type == "function_declaration":
             name_node = node.child_by_field_name("name")
             if name_node:
-                func_name = source[name_node.start_byte:name_node.end_byte]
+                func_name = source[name_node.start_byte : name_node.end_byte]
                 qualified = f"{parent_name}.{func_name}"
                 signature = self._extract_ts_signature(node, source)
 
@@ -385,7 +383,7 @@ class CodeParser:
         """提取 tree-sitter 节点的签名。"""
         try:
             # 提取到第一个 { 或 : 之前的内容作为签名
-            text = source[node.start_byte:node.end_byte]
+            text = source[node.start_byte : node.end_byte]
             # 限制签名长度
             lines = text.split("\n")
             sig_lines = []
@@ -403,7 +401,7 @@ class CodeParser:
             # 查找前一个兄弟节点是否是注释
             prev_sibling = node.prev_sibling
             if prev_sibling and prev_sibling.type in ("comment", "block_comment"):
-                comment_text = source[prev_sibling.start_byte:prev_sibling.end_byte]
+                comment_text = source[prev_sibling.start_byte : prev_sibling.end_byte]
                 # 清理注释标记
                 for prefix in ("/**", "/*", "//", "*/", "*"):
                     comment_text = comment_text.replace(prefix, "")
@@ -431,7 +429,7 @@ class CodeParser:
             # Java import
             for child in node.children:
                 if child.type == "scoped_identifier":
-                    imports.append(source[child.start_byte:child.end_byte])
+                    imports.append(source[child.start_byte : child.end_byte])
 
         elif node.type == "import_spec":
             # Go import
@@ -478,8 +476,7 @@ class CodeParser:
 
         elif isinstance(node, ast.FunctionDef):
             parent_is_class = (
-                hasattr(node, "_parent_is_class")
-                or parent_name.split(".")[-1][0].isupper()
+                hasattr(node, "_parent_is_class") or parent_name.split(".")[-1][0].isupper()
                 if parent_name
                 else False
             )

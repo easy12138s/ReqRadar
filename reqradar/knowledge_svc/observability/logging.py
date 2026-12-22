@@ -43,9 +43,7 @@ def configure_logging(level: int = logging.INFO, fmt: str | None = None) -> None
     )
 
     renderer = (
-        structlog.processors.JSONRenderer()
-        if fmt == "json"
-        else structlog.dev.ConsoleRenderer()
+        structlog.processors.JSONRenderer() if fmt == "json" else structlog.dev.ConsoleRenderer()
     )
     handler = logging.StreamHandler()
     handler.setFormatter(

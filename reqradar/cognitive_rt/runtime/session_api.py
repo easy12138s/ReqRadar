@@ -180,7 +180,9 @@ class SessionService:
         if self._llm_client is not None:
             api_key = getattr(self._llm_client, "_api_key", "")
             if not api_key:
-                raise LLMError("LLM_API_KEY 未配置，无法创建分析任务。请在设置页面配置 LLM 后重试。")
+                raise LLMError(
+                    "LLM_API_KEY 未配置，无法创建分析任务。请在设置页面配置 LLM 后重试。"
+                )
 
         session_config = dict(config or {})
         if requirement_text:
@@ -269,9 +271,7 @@ class SessionService:
         if requirement_text is not None:
             merged_config["requirement_text"] = requirement_text
         sm.state.config = merged_config
-        effective_requirement = str(
-            merged_config.get("requirement_text", "") or ""
-        )
+        effective_requirement = str(merged_config.get("requirement_text", "") or "")
 
         sm.transition(SessionStatus.RUNNING)
 
@@ -398,7 +398,9 @@ class SessionService:
 
         return self._to_info(sm)
 
-    async def fail(self, session_id: str, error_message: str, error_type: str = "unknown") -> SessionInfo:
+    async def fail(
+        self, session_id: str, error_message: str, error_type: str = "unknown"
+    ) -> SessionInfo:
         """标记 Session 失败。
 
         Args:
@@ -418,9 +420,7 @@ class SessionService:
             SessionStatus.TIMEOUT,
             SessionStatus.ABORTED,
         ):
-            logger.warning(
-                "Session 已处于终态 %s，跳过 fail 转换: %s", sm.status.value, session_id
-            )
+            logger.warning("Session 已处于终态 %s，跳过 fail 转换: %s", sm.status.value, session_id)
             return self._to_info(sm)
         sm.transition(SessionStatus.FAILED, error_message=error_message, error_type=error_type)
 
@@ -856,9 +856,7 @@ class SessionService:
             async with self._db_session_factory() as db_session:
                 db_row = (
                     await db_session.execute(
-                        select(CognitiveSession).where(
-                            CognitiveSession.session_id == session_uuid
-                        )
+                        select(CognitiveSession).where(CognitiveSession.session_id == session_uuid)
                     )
                 ).scalar_one_or_none()
                 if db_row is None:
@@ -927,9 +925,7 @@ class SessionService:
             payload={
                 "checkpoint_version": version,
                 "wiki_revision": wiki_target_revision,
-                "wiki_rolled_back": bool(
-                    wiki_restore and wiki_restore.get("rolled_back")
-                ),
+                "wiki_rolled_back": bool(wiki_restore and wiki_restore.get("rolled_back")),
             },
         )
 
@@ -978,9 +974,7 @@ class SessionService:
 
         if not evidence and self._db_session_factory:
             try:
-                evidence = await self._query_evidence_from_pg(
-                    session_id, evidence_type, limit
-                )
+                evidence = await self._query_evidence_from_pg(session_id, evidence_type, limit)
             except Exception as e:
                 logger.warning("PG 证据查询失败: %s", e, exc_info=True)
 
@@ -997,9 +991,7 @@ class SessionService:
         session_uuid = _safe_uuid(session_id)
         if session_uuid is None:
             return []
-        statement = select(EvidenceRecord).where(
-            EvidenceRecord.session_id == session_uuid
-        )
+        statement = select(EvidenceRecord).where(EvidenceRecord.session_id == session_uuid)
         if evidence_type:
             statement = statement.where(EvidenceRecord.type == evidence_type)
         statement = statement.order_by(EvidenceRecord.created_at).limit(limit)
@@ -1090,9 +1082,7 @@ class SessionService:
         session_uuid = _safe_uuid(session_id)
         if session_uuid is None:
             return {}
-        statement = select(DimensionResult).where(
-            DimensionResult.session_id == session_uuid
-        )
+        statement = select(DimensionResult).where(DimensionResult.session_id == session_uuid)
         async with self._db_session_factory() as db_session:
             rows = (await db_session.execute(statement)).scalars().all()
         return {row.dimension_id: row.status for row in rows}
@@ -1167,9 +1157,7 @@ class SessionService:
                         session_id,
                     )
                     return
-                finalized = await self._finalize_completed_session(
-                    session_id, agent, report_data
-                )
+                finalized = await self._finalize_completed_session(session_id, agent, report_data)
                 if not finalized:
                     return
                 await self.complete(session_id, persist=False)
@@ -1179,9 +1167,7 @@ class SessionService:
             try:
                 await self.fail(session_id, str(e), error_type=type(e).__name__)
             except Exception:
-                logger.error(
-                    "Session fail 转换也失败: session=%s", session_id, exc_info=True
-                )
+                logger.error("Session fail 转换也失败: session=%s", session_id, exc_info=True)
         finally:
             self._active_agents.pop(session_id, None)
 
@@ -1193,9 +1179,7 @@ class SessionService:
             except Exception as e:
                 logger.debug("失败路径 drain 异常: %s", e)
 
-    async def _finalize_completed_session(
-        self, session_id: str, agent, report_data: dict
-    ) -> bool:
+    async def _finalize_completed_session(self, session_id: str, agent, report_data: dict) -> bool:
         """在单一事务中完成 Session、证据与七维状态的持久化。
 
         完成字段使用带终态条件的单次 UPDATE；只有命中 1 行才继续写入证据和
@@ -1226,9 +1210,7 @@ class SessionService:
         tool_count = len(agent.tool_call_history)
 
         if not self._db_session_factory:
-            self._apply_completion_to_memory(
-                sm, snapshot, report_data, step_count, tool_count, now
-            )
+            self._apply_completion_to_memory(sm, snapshot, report_data, step_count, tool_count, now)
             return True
 
         session_uuid = UUID(session_id)
@@ -1375,9 +1357,7 @@ class SessionService:
                 )
             )
             if result.rowcount != 1:
-                logger.info(
-                    "Session 状态已被其他事务改变，回滚完成写入: %s", session_id
-                )
+                logger.info("Session 状态已被其他事务改变，回滚完成写入: %s", session_id)
                 await db_session.rollback()
                 return False
 
@@ -1385,8 +1365,7 @@ class SessionService:
                 select(EvidenceRecord).where(EvidenceRecord.session_id == session_uuid)
             )
             existing_evidence = {
-                record.id: record
-                for record in existing_evidence_result.scalars().all()
+                record.id: record for record in existing_evidence_result.scalars().all()
             }
 
             for item in prepared["evidence_items"]:
@@ -1411,21 +1390,16 @@ class SessionService:
                 record.updated_at = prepared["updated_at"]
 
             existing_dimension_result = await db_session.execute(
-                select(DimensionResult).where(
-                    DimensionResult.session_id == session_uuid
-                )
+                select(DimensionResult).where(DimensionResult.session_id == session_uuid)
             )
             existing_dimensions = {
-                record.dimension_id: record
-                for record in existing_dimension_result.scalars().all()
+                record.dimension_id: record for record in existing_dimension_result.scalars().all()
             }
 
             for dimension_id, dimension in prepared["dimensions"].items():
                 record = existing_dimensions.get(dimension_id)
                 if record is None:
-                    record = DimensionResult(
-                        session_id=session_uuid, dimension_id=dimension_id
-                    )
+                    record = DimensionResult(session_id=session_uuid, dimension_id=dimension_id)
                     db_session.add(record)
                     existing_dimensions[dimension_id] = record
                 record.status = dimension["status"]
@@ -1466,7 +1440,9 @@ class SessionService:
             sm = await self._get(session_id)
             # 若 Session 已处于终态（CANCELLED/FAILED），不再转换
             if sm.status in (SessionStatus.CANCELLED, SessionStatus.FAILED):
-                logger.info("Session 已处于终态 %s，跳过 complete 转换: %s", sm.status.value, session_id)
+                logger.info(
+                    "Session 已处于终态 %s，跳过 complete 转换: %s", sm.status.value, session_id
+                )
                 return
             await self.complete(session_id)
         except Exception as e:
@@ -1558,9 +1534,7 @@ class SessionService:
                 if session_uuid is None:
                     return None
                 result = db_session.execute(
-                    select(CognitiveSession).where(
-                        CognitiveSession.session_id == session_uuid
-                    )
+                    select(CognitiveSession).where(CognitiveSession.session_id == session_uuid)
                 )
                 row = result.scalar_one_or_none()
 
@@ -1571,11 +1545,11 @@ class SessionService:
                         user_id=str(row.user_id) if row.user_id else "",
                         status=SessionStatus(row.status),
                         created_at=row.created_at or datetime.now(UTC),
-                        updated_at=getattr(row, 'updated_at', None) or datetime.now(UTC),
-                        started_at=getattr(row, 'started_at', None),
-                        finished_at=getattr(row, 'finished_at', None),
-                        config=getattr(row, 'config', None) or {},
-                        state=getattr(row, 'state', None) or {},
+                        updated_at=getattr(row, "updated_at", None) or datetime.now(UTC),
+                        started_at=getattr(row, "started_at", None),
+                        finished_at=getattr(row, "finished_at", None),
+                        config=getattr(row, "config", None) or {},
+                        state=getattr(row, "state", None) or {},
                         error_message=getattr(row, "error_message", None),
                         last_checkpoint_version=getattr(row, "last_checkpoint_version", 0) or 0,
                         total_reasoning_steps=getattr(row, "total_reasoning_steps", 0) or 0,
@@ -1786,9 +1760,9 @@ class SessionService:
                         select(
                             CheckpointModel.session_id,
                             func.max(CheckpointModel.version).label("max_version"),
-                        ).where(
-                            CheckpointModel.session_id.in_(session_uuids)
-                        ).group_by(CheckpointModel.session_id)
+                        )
+                        .where(CheckpointModel.session_id.in_(session_uuids))
+                        .group_by(CheckpointModel.session_id)
                     )
                     for version_row in version_result:
                         sid = str(version_row.session_id)

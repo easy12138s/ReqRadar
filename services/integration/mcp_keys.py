@@ -135,7 +135,9 @@ class KeyManager:
             key_prefix=raw_key[:10],
             scopes=list(scopes or ["read"]),
             user_id=str(user_uuid) if user_uuid else (str(user_id) if user_id else None),
-            project_id=str(project_uuid) if project_uuid else (str(project_id) if project_id else None),
+            project_id=str(project_uuid)
+            if project_uuid
+            else (str(project_id) if project_id else None),
             role=normalize_mcp_role(role),
         )
         self._keys[ak.key_id] = ak
@@ -209,7 +211,9 @@ class KeyManager:
                             created_at=pg_key.created_at,
                             revoked_at=pg_key.revoked_at,
                             last_used_at=pg_key.last_used_at,
-                            user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
+                            user_id=str(pg_key.user_id)
+                            if getattr(pg_key, "user_id", None)
+                            else None,
                             project_id=(
                                 str(pg_key.project_id)
                                 if getattr(pg_key, "project_id", None)
@@ -301,9 +305,7 @@ class KeyManager:
                     last_used_at=pg_key.last_used_at,
                     user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
                     project_id=(
-                        str(pg_key.project_id)
-                        if getattr(pg_key, "project_id", None)
-                        else None
+                        str(pg_key.project_id) if getattr(pg_key, "project_id", None) else None
                     ),
                     role=getattr(pg_key, "role", None) or "dev",
                 )

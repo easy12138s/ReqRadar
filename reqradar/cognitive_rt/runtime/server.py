@@ -177,9 +177,7 @@ async def lifespan(app: FastAPI):
         sync_engine_kwargs["max_overflow"] = 10
         sync_engine_kwargs["pool_pre_ping"] = True
     sync_engine = create_sync_engine(sync_database_url, **sync_engine_kwargs)
-    app.state.sync_db_session_factory = sync_sessionmaker(
-        bind=sync_engine, expire_on_commit=False
-    )
+    app.state.sync_db_session_factory = sync_sessionmaker(bind=sync_engine, expire_on_commit=False)
 
     app.state.llm_client = LiteLLMClient()
 
@@ -199,9 +197,7 @@ async def lifespan(app: FastAPI):
 
     from reqradar.infrastructure.knowledge import build_service_principal
 
-    async def _wiki_reference_checker(
-        session_id: str, wiki_revision: int, project_id: str
-    ) -> bool:
+    async def _wiki_reference_checker(session_id: str, wiki_revision: int, project_id: str) -> bool:
         """check knowledge-service 是否有长期知识来源引用该 Wiki 快照。"""
         try:
             principal = build_service_principal(
@@ -343,9 +339,7 @@ async def create_session(body: CreateSessionRequest):
 
 
 @app.get("/internal/v2/sessions")
-async def list_sessions(
-    project_id: str | None = None, status: str | None = None, limit: int = 50
-):
+async def list_sessions(project_id: str | None = None, status: str | None = None, limit: int = 50):
     """列出 Session，可选按项目、状态过滤；历史记录来自 PG。"""
     from reqradar.kernel.enums import SessionStatus
 
@@ -615,9 +609,7 @@ async def get_session_wiki(session_id: str, project_id: str | None = None):
 
     resolved_project = await _resolve_wiki_project(session_id, project_id)
     try:
-        return await _service.get_wiki_service().get_wiki(
-            session_id, project_id=resolved_project
-        )
+        return await _service.get_wiki_service().get_wiki(session_id, project_id=resolved_project)
     except WikiError as e:
         raise _wiki_http_error(e) from e
 
@@ -662,9 +654,7 @@ async def write_session_wiki_document(session_id: str, body: WikiDocumentRequest
 
 
 @app.delete("/internal/v2/sessions/{session_id}/wiki/entries/{entry_id}")
-async def archive_session_wiki_entry(
-    session_id: str, entry_id: str, project_id: str | None = None
-):
+async def archive_session_wiki_entry(session_id: str, entry_id: str, project_id: str | None = None):
     """归档 Runtime Wiki 条目（软删除，保留条目记录）。"""
     from reqradar.cognitive_rt.runtime.wiki import WikiError
 

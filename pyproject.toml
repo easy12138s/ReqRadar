@@ -61,7 +61,37 @@ exclude = ["reqradar/kernel"]
 line-length = 100
 target-version = "py312"
 lint.select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
-lint.ignore = ["E501", "E402", "RUF001", "RUF002", "RUF003", "RUF012", "RUF013", "N818", "SIM102", "SIM114", "UP007"]
+lint.ignore = [
+    "E501",
+    "E402",
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    "RUF012",
+    "RUF013",
+    "N818",
+    "SIM102",
+    "SIM114",
+    "UP007",
+    # FastAPI 依赖注入惯用写法（Depends 作为参数默认值）
+    "B008",
+    # 历史 noqa 注释保留（BLE001 未启用时 RUF100 会误报）
+    "RUF100",
+    # 既有代码风格兼容（不改变运行时行为）
+    "UP042",
+    "UP031",
+    "SIM105",
+    "SIM103",
+    "SIM108",
+    "SIM401",
+    "SIM118",
+    "B905",
+    "RUF005",
+    "RUF059",
+    "RUF046",
+    "RUF022",
+    "N806",
+]
 lint.isort.known-first-party = ["reqradar"]
 
 [tool.ruff.format]
@@ -70,6 +100,23 @@ quote-style = "double"
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
+explicit_package_bases = true
+# P5：类型检查覆盖 MemLake 融合核心（knowledge-service / 共享 embedding / 统一 MCP /
+# knowledge client / BFF knowledge proxy / Runtime Wiki 等新模块）；历史业务模块
+# （api app / index legacy / cognitive runtime / output / ingestion parser）待后续补齐。
+files = [
+    "reqradar/knowledge_svc",
+    "reqradar/infrastructure",
+    "reqradar/kernel",
+    "reqradar/index_svc/vector_store.py",
+    "services/integration/mcp_identity.py",
+    "services/integration/mcp_audit.py",
+    "services/integration/mcp_tools.py",
+    "services/integration/mcp_keys.py",
+    "services/api/knowledge_proxy.py",
+    "services/knowledge",
+    "infra/embedding/embedding_server.py",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

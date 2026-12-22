@@ -37,7 +37,11 @@ from reqradar.knowledge_svc.knowledge.schema import (
     validate_edge_type,
     validate_node,
 )
-from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy, node_active_approved
+from reqradar.knowledge_svc.search.filters import (
+    FilterSpec,
+    compile_sqlalchemy,
+    node_active_approved,
+)
 
 
 class NodeNotFoundError(Exception):
@@ -57,9 +61,7 @@ def _graph_props(node: KnowledgeNode) -> dict[str, Any]:
     }
 
 
-async def _node_write_audit_detail(
-    session: AsyncSession, node: KnowledgeNode
-) -> dict[str, Any]:
+async def _node_write_audit_detail(session: AsyncSession, node: KnowledgeNode) -> dict[str, Any]:
     """构造节点创建审计 detail（create_node 与 batch_insert_requirements 共用）。
 
     vector_generated 判定基于 NodeEmbedding 记录存在性（检索主路径走
@@ -139,9 +141,7 @@ async def create_node(
     # 多向量 facet 写入：generate_vector 必须提供 embedding_client 才可写。
     if generate_vector:
         if embedding_client is None:
-            raise ValueError(
-                "generate_vector=True 时必须提供 embedding_client"
-            )
+            raise ValueError("generate_vector=True 时必须提供 embedding_client")
         await _store_facet_vectors(
             session,
             node_id=node.id,
@@ -205,9 +205,7 @@ async def _write_facets_batch(
 
     vectors = await embedding_client.embed(all_texts)
     # 幂等：先按节点批量删旧行，再插入新行
-    await session.execute(
-        delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(all_node_ids))
-    )
+    await session.execute(delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(all_node_ids)))
     for (node_id, fname), vec in zip(meta, vectors):
         session.add(
             NodeEmbedding(
@@ -266,9 +264,7 @@ async def get_node(
     return node
 
 
-async def delete_node_embeddings(
-    session: AsyncSession, *, node_ids: list[uuid.UUID]
-) -> int:
+async def delete_node_embeddings(session: AsyncSession, *, node_ids: list[uuid.UUID]) -> int:
     """删除指定节点的全部 facet 向量（不 commit）。
 
     用于“内容已更新、向量稍后异步补”的场景：先清掉旧向量，避免后台任务
@@ -276,9 +272,7 @@ async def delete_node_embeddings(
     """
     if not node_ids:
         return 0
-    result = await session.execute(
-        delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(node_ids))
-    )
+    result = await session.execute(delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(node_ids)))
     return int(result.rowcount or 0)  # type: ignore[attr-defined]
 
 
@@ -293,11 +287,7 @@ async def get_node_ids_with_vectors(
     """
     if not node_ids:
         return set()
-    stmt = (
-        select(NodeEmbedding.node_id)
-        .where(NodeEmbedding.node_id.in_(node_ids))
-        .distinct()
-    )
+    stmt = select(NodeEmbedding.node_id).where(NodeEmbedding.node_id.in_(node_ids)).distinct()
     result = await session.execute(stmt)
     return set(result.scalars().all())
 
@@ -421,8 +411,7 @@ async def regenerate_node_vectors_batch(
     return await _write_facets_batch(
         session,
         node_meta=[
-            (node.id, node.type, node.title, node.content, node.properties or {})
-            for node in nodes
+            (node.id, node.type, node.title, node.content, node.properties or {}) for node in nodes
         ],
         embedding_client=embedding_client,
     )
@@ -461,9 +450,7 @@ async def update_node(
 
     不存在抛 NodeNotFoundError。不 commit。
     """
-    node = await get_node(
-        session, node_id, for_update=expected_version is not None
-    )
+    node = await get_node(session, node_id, for_update=expected_version is not None)
     if expected_version is not None and node.version != expected_version:
         raise VersionConflictError(
             f"节点 {node_id} 版本冲突：期望 {expected_version}，当前 {node.version}，"
@@ -505,9 +492,7 @@ async def update_node(
     node.version += 1
 
     # 标题/正文/属性任一变更时重生成 facet 向量（embed 输入含属性段，属性变更影响向量）。
-    if regenerate_vector and any(
-        k in changes for k in ("title", "content", "properties")
-    ):
+    if regenerate_vector and any(k in changes for k in ("title", "content", "properties")):
         if embedding_client is None:
             raise ValueError(
                 "regenerate_vector=True 且 title/content/properties 变更时必须提供 embedding_client"
@@ -592,9 +577,7 @@ async def add_edge(
     )
 
 
-def _apply_status_filter(
-    stmt: Select, status: str | None
-) -> Select:
+def _apply_status_filter(stmt: Select, status: str | None) -> Select:
     """status 过滤（list/count_nodes_by_project 共用口径，防两处漂移）。
 
     status=None 返回所有节点（含 archived），不过滤状态与软删除；
@@ -687,9 +670,7 @@ async def list_requirements(
     if module is not None:
         clauses.append(KnowledgeNode.properties["module"].astext == module)
     if source_doc_prefix is not None:
-        clauses.append(
-            KnowledgeNode.properties["source_doc"].astext.like(source_doc_prefix + "%")
-        )
+        clauses.append(KnowledgeNode.properties["source_doc"].astext.like(source_doc_prefix + "%"))
     if requirement_key is not None:
         # requirement_key 直查（已知唯一 ID 免翻分页）
         clauses.append(KnowledgeNode.requirement_key == requirement_key)
@@ -699,14 +680,13 @@ async def list_requirements(
     if tags:
         # 复用 FilterSpec 的 tags AND/OR 编译（其自带 status/is_deleted 子句与
         # 上方 clauses 重复但语义一致，无害）
-        clauses.extend(
-            compile_sqlalchemy(FilterSpec(tags=tuple(tags), tags_op=tags_op))
-        )
+        clauses.extend(compile_sqlalchemy(FilterSpec(tags=tuple(tags), tags_op=tags_op)))
 
     total = (
         await session.execute(select(func.count()).select_from(KnowledgeNode).where(*clauses))
     ).scalar_one()
 
+    primary_order: Any
     if order_by == "requirement_key":
         primary_order = (
             KnowledgeNode.requirement_key.desc().nullslast()
@@ -715,9 +695,7 @@ async def list_requirements(
         )
     elif order_by == "created_at":
         primary_order = (
-            KnowledgeNode.created_at.desc()
-            if order == "desc"
-            else KnowledgeNode.created_at.asc()
+            KnowledgeNode.created_at.desc() if order == "desc" else KnowledgeNode.created_at.asc()
         )
     else:
         last_update_at = (
@@ -731,9 +709,7 @@ async def list_requirements(
             .scalar_subquery()
         )
         updated_at = func.coalesce(last_update_at, KnowledgeNode.created_at)
-        primary_order = (
-            updated_at.desc() if order == "desc" else updated_at.asc()
-        )
+        primary_order = updated_at.desc() if order == "desc" else updated_at.asc()
 
     tie_breakers: list[Any] = []
     if order_by != "requirement_key":
@@ -743,7 +719,7 @@ async def list_requirements(
     tie_breakers.append(KnowledgeNode.id.asc())
 
     # fields 仅作签名透传——SQL 层不做列投影
-    #（scalars() 会把多列 Row 坍缩为首列），出参裁剪由工具层按 fields 过滤
+    # （scalars() 会把多列 Row 坍缩为首列），出参裁剪由工具层按 fields 过滤
     stmt = (
         select(KnowledgeNode)
         .where(*clauses)
@@ -789,9 +765,7 @@ async def batch_regenerate_vectors(
     # 收敛到 _write_facets_batch 单一实现（批量 embed、幂等写回）。
     await _write_facets_batch(
         session,
-        node_meta=[
-            (n.id, n.type, n.title, n.content, n.properties) for n in nodes
-        ],
+        node_meta=[(n.id, n.type, n.title, n.content, n.properties) for n in nodes],
         embedding_client=embedding_client,
     )
 
@@ -833,9 +807,7 @@ async def batch_insert_requirements(
     if embedding_client:
         await _write_facets_batch(
             session,
-            node_meta=[
-                (n.id, n.type, n.title, n.content, n.properties) for n in nodes
-            ],
+            node_meta=[(n.id, n.type, n.title, n.content, n.properties) for n in nodes],
             embedding_client=embedding_client,
         )
 
@@ -1000,9 +972,7 @@ async def list_graph_nodes(
         )
     total = int(
         (
-            await session.execute(
-                select(func.count()).select_from(KnowledgeNode).where(*clauses)
-            )
+            await session.execute(select(func.count()).select_from(KnowledgeNode).where(*clauses))
         ).scalar_one()
     )
     stmt = (

@@ -31,6 +31,10 @@ from reqradar.kernel.models import KnowledgeOutbox
 
 logger = logging.getLogger("reqradar.infrastructure.knowledge_outbox")
 
+OUTBOX_DELIVERIES: Any = None
+OUTBOX_DEAD_LETTER_ALERTS: Any = None
+OUTBOX_REQUEUES: Any = None
+OUTBOX_CLEANUP: Any = None
 try:  # 指标可选：未安装 prometheus_client 时降级 no-op
     from prometheus_client import Counter
 
@@ -53,10 +57,7 @@ try:  # 指标可选：未安装 prometheus_client 时降级 no-op
         ["action"],
     )
 except Exception:  # pragma: no cover - 可选依赖
-    OUTBOX_DELIVERIES = None
-    OUTBOX_DEAD_LETTER_ALERTS = None
-    OUTBOX_REQUEUES = None
-    OUTBOX_CLEANUP = None
+    pass
 
 
 def _inc(metric, *labels: str) -> None:
@@ -234,9 +235,7 @@ async def deliver_item(
                     row.next_retry_at = None
                 else:
                     row.status = "pending"
-                    row.next_retry_at = current + timedelta(
-                        seconds=_backoff_seconds(retry_count)
-                    )
+                    row.next_retry_at = current + timedelta(seconds=_backoff_seconds(retry_count))
                 await session.commit()
         if dead:
             logger.error(
@@ -274,9 +273,7 @@ async def deliver_item(
                 row.updated_at = current
                 row.status = "dead_letter" if dead else "pending"
                 row.next_retry_at = (
-                    None
-                    if dead
-                    else current + timedelta(seconds=_backoff_seconds(retry_count))
+                    None if dead else current + timedelta(seconds=_backoff_seconds(retry_count))
                 )
                 await session.commit()
         _inc(OUTBOX_DELIVERIES, "dead_letter" if dead else "pending")

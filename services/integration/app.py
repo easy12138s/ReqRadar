@@ -12,15 +12,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
 from services.integration.client import ServiceClient
 from services.integration.mcp_audit import AuditLog
 from services.integration.mcp_keys import KeyManager
 from services.integration.mcp_server import MCPServerManager
 from services.integration.mcp_tools import register_tools
-from reqradar.kernel.observability import (
-    configure_service_logging,
-    observe_request,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +94,9 @@ def _ensure_sqlite_mcp_schema(sync_engine) -> None:
             conn.execute(text("ALTER TABLE mcp_access_keys ADD COLUMN project_id CHAR(36)"))
         if "role" not in key_cols:
             conn.execute(
-                text("ALTER TABLE mcp_access_keys ADD COLUMN role VARCHAR(16) DEFAULT 'dev' NOT NULL")
+                text(
+                    "ALTER TABLE mcp_access_keys ADD COLUMN role VARCHAR(16) DEFAULT 'dev' NOT NULL"
+                )
             )
         if "request_id" not in call_cols:
             conn.execute(text("ALTER TABLE mcp_tool_calls ADD COLUMN request_id VARCHAR(64)"))
@@ -179,7 +181,6 @@ async def metrics():
     """Prometheus 指标（MCP 调用/耗时等；内网可达）。"""
     try:
         from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-
         from starlette.responses import Response
 
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
@@ -204,7 +205,9 @@ async def create_mcp_key(req: CreateKeyRequest):
     except (ValueError, TypeError) as exc:
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": "INVALID_PROJECT_ID", "message": "project_id 必须为合法 UUID"}},
+            detail={
+                "error": {"code": "INVALID_PROJECT_ID", "message": "project_id 必须为合法 UUID"}
+            },
         ) from exc
     raw_key, ak = _key_manager.generate_key(
         req.name,

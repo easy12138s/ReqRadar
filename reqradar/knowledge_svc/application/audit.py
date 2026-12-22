@@ -71,9 +71,7 @@ async def query_audit(
 
     total = int(
         (
-            await session.execute(
-                select(func.count()).select_from(AuditLog).where(*clauses)
-            )
+            await session.execute(select(func.count()).select_from(AuditLog).where(*clauses))
         ).scalar_one()
     )
     stmt = (

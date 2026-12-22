@@ -109,9 +109,7 @@ def build_service_principal(
     key_id: str | None = None,
     request_id: str | None = None,
 ) -> PrincipalContext:
-    scope = (
-        frozenset({uuid.UUID(str(project_id))}) if project_id is not None else frozenset()
-    )
+    scope = frozenset({uuid.UUID(str(project_id))}) if project_id is not None else frozenset()
     return PrincipalContext(
         actor_id=actor_id,
         role=role,
@@ -136,15 +134,15 @@ class KnowledgeServiceClient:
         settings: Settings | None = None,
     ) -> None:
         self.service_id = service_id
-        self.base_url = (base_url or os.environ.get("KNOWLEDGE_SERVICE_URL") or "http://knowledge-service:8006").rstrip("/")
+        self.base_url = (
+            base_url or os.environ.get("KNOWLEDGE_SERVICE_URL") or "http://knowledge-service:8006"
+        ).rstrip("/")
         self._credential = credential or resolve_service_credential(service_id)
         self._settings = settings or Settings(
             KNOWLEDGE_SERVICE_CREDENTIALS={service_id: self._credential},
             KNOWLEDGE_TRUSTED_SERVICES=[service_id],
             INTERNAL_API_KEY=os.environ.get("INTERNAL_API_KEY", "dev-internal-key"),
-            PRINCIPAL_TOKEN_TTL_SECONDS=int(
-                os.environ.get("PRINCIPAL_TOKEN_TTL_SECONDS", "120")
-            ),
+            PRINCIPAL_TOKEN_TTL_SECONDS=int(os.environ.get("PRINCIPAL_TOKEN_TTL_SECONDS", "120")),
             INTERNAL_SIGNATURE_TOLERANCE_SECONDS=int(
                 os.environ.get("INTERNAL_SIGNATURE_TOLERANCE_SECONDS", "300")
             ),
@@ -298,7 +296,9 @@ class KnowledgeServiceClient:
             payload["min_score"] = min_score
         if fields is not None:
             payload["fields"] = fields
-        return await self.request("POST", f"{API_PREFIX}/search", principal=principal, payload=payload)
+        return await self.request(
+            "POST", f"{API_PREFIX}/search", principal=principal, payload=payload
+        )
 
     async def submit(
         self,
@@ -318,7 +318,9 @@ class KnowledgeServiceClient:
         }
         if submission_id:
             payload["submission_id"] = submission_id
-        return await self.request("POST", f"{API_PREFIX}/submit", principal=principal, payload=payload)
+        return await self.request(
+            "POST", f"{API_PREFIX}/submit", principal=principal, payload=payload
+        )
 
     async def get_node(self, principal: PrincipalContext, node_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes/{node_id}", principal=principal)
@@ -356,10 +358,18 @@ class KnowledgeServiceClient:
             },
         )
 
-    async def list_nodes(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def list_nodes(
+        self, principal: PrincipalContext, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes", principal=principal, params=params)
 
-    async def archive_node(self, principal: PrincipalContext, node_id: str, reason: str | None = None, freshness: str | None = None) -> dict[str, Any]:
+    async def archive_node(
+        self,
+        principal: PrincipalContext,
+        node_id: str,
+        reason: str | None = None,
+        freshness: str | None = None,
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if reason:
             params["reason"] = reason
@@ -372,7 +382,9 @@ class KnowledgeServiceClient:
             params=params or None,
         )
 
-    async def verify_node(self, principal: PrincipalContext, node_id: str, note: str | None = None) -> dict[str, Any]:
+    async def verify_node(
+        self, principal: PrincipalContext, node_id: str, note: str | None = None
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if note:
             payload["note"] = note
@@ -388,7 +400,9 @@ class KnowledgeServiceClient:
             "GET", f"{API_PREFIX}/stats", principal=principal, params={"project_id": project_id}
         )
 
-    async def stats_batch(self, principal: PrincipalContext, project_ids: list[str]) -> dict[str, Any]:
+    async def stats_batch(
+        self, principal: PrincipalContext, project_ids: list[str]
+    ) -> dict[str, Any]:
         return await self.request(
             "POST",
             f"{API_PREFIX}/stats/batch",
@@ -399,10 +413,16 @@ class KnowledgeServiceClient:
     async def get_batch(self, principal: PrincipalContext, batch_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/batches/{batch_id}", principal=principal)
 
-    async def list_pending(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await self.request("GET", f"{API_PREFIX}/pending", principal=principal, params=params)
+    async def list_pending(
+        self, principal: PrincipalContext, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET", f"{API_PREFIX}/pending", principal=principal, params=params
+        )
 
-    async def approve(self, principal: PrincipalContext, batch_id: str, review_comment: str | None = None) -> dict[str, Any]:
+    async def approve(
+        self, principal: PrincipalContext, batch_id: str, review_comment: str | None = None
+    ) -> dict[str, Any]:
         return await self.request(
             "POST",
             f"{API_PREFIX}/batches/{batch_id}/approve",
@@ -410,7 +430,9 @@ class KnowledgeServiceClient:
             payload={"review_comment": review_comment},
         )
 
-    async def reject(self, principal: PrincipalContext, batch_id: str, review_comment: str) -> dict[str, Any]:
+    async def reject(
+        self, principal: PrincipalContext, batch_id: str, review_comment: str
+    ) -> dict[str, Any]:
         return await self.request(
             "POST",
             f"{API_PREFIX}/batches/{batch_id}/reject",
@@ -468,7 +490,16 @@ class KnowledgeServiceClient:
             payload=payload,
         )
 
-    async def graph_neighbors(self, principal: PrincipalContext, *, project_id: str, node_id: str, edge_type: str | None = None, depth: int = 1, limit: int = 100) -> dict[str, Any]:
+    async def graph_neighbors(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_id: str,
+        edge_type: str | None = None,
+        depth: int = 1,
+        limit: int = 100,
+    ) -> dict[str, Any]:
         return await self.request(
             "GET",
             f"{API_PREFIX}/graph/neighbors",
@@ -482,7 +513,17 @@ class KnowledgeServiceClient:
             },
         )
 
-    async def graph_path(self, principal: PrincipalContext, *, project_id: str, from_id: str, to_id: str, max_depth: int = 5, limit: int = 5, edge_type: str | None = None) -> dict[str, Any]:
+    async def graph_path(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        from_id: str,
+        to_id: str,
+        max_depth: int = 5,
+        limit: int = 5,
+        edge_type: str | None = None,
+    ) -> dict[str, Any]:
         return await self.request(
             "GET",
             f"{API_PREFIX}/graph/path",
@@ -497,7 +538,15 @@ class KnowledgeServiceClient:
             },
         )
 
-    async def graph_subgraph(self, principal: PrincipalContext, *, project_id: str, node_id: str, depth: int = 2, max_nodes: int = 200) -> dict[str, Any]:
+    async def graph_subgraph(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_id: str,
+        depth: int = 2,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
         return await self.request(
             "GET",
             f"{API_PREFIX}/graph/subgraph",
@@ -510,7 +559,18 @@ class KnowledgeServiceClient:
             },
         )
 
-    async def graph_traverse(self, principal: PrincipalContext, *, project_id: str, node_id: str, edge_types: list[str] | None = None, node_types: list[str] | None = None, depth: int = 2, limit: int = 100, barrier_node_types: list[str] | None = None) -> dict[str, Any]:
+    async def graph_traverse(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_id: str,
+        edge_types: list[str] | None = None,
+        node_types: list[str] | None = None,
+        depth: int = 2,
+        limit: int = 100,
+        barrier_node_types: list[str] | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "project_id": project_id,
             "node_id": node_id,
@@ -523,9 +583,18 @@ class KnowledgeServiceClient:
             payload["node_types"] = node_types
         if barrier_node_types:
             payload["barrier_node_types"] = barrier_node_types
-        return await self.request("POST", f"{API_PREFIX}/graph/traverse", principal=principal, payload=payload)
+        return await self.request(
+            "POST", f"{API_PREFIX}/graph/traverse", principal=principal, payload=payload
+        )
 
-    async def create_reindex(self, principal: PrincipalContext, *, project_id: str | None = None, node_ids: list[str] | None = None, batch_size: int | None = None) -> dict[str, Any]:
+    async def create_reindex(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str | None = None,
+        node_ids: list[str] | None = None,
+        batch_size: int | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if project_id is not None:
             payload["project_id"] = project_id
@@ -533,15 +602,23 @@ class KnowledgeServiceClient:
             payload["node_ids"] = node_ids
         if batch_size is not None:
             payload["batch_size"] = batch_size
-        return await self.request("POST", f"{API_PREFIX}/reindex", principal=principal, payload=payload)
+        return await self.request(
+            "POST", f"{API_PREFIX}/reindex", principal=principal, payload=payload
+        )
 
     async def get_reindex(self, principal: PrincipalContext, task_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/reindex/{task_id}", principal=principal)
 
-    async def list_reindex(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        return await self.request("GET", f"{API_PREFIX}/reindex", principal=principal, params=params)
+    async def list_reindex(
+        self, principal: PrincipalContext, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET", f"{API_PREFIX}/reindex", principal=principal, params=params
+        )
 
-    async def query_audit(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def query_audit(
+        self, principal: PrincipalContext, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/audit", principal=principal, params=params)
 
     async def get_profile(self, principal: PrincipalContext, project_id: str) -> dict[str, Any]:
@@ -549,7 +626,18 @@ class KnowledgeServiceClient:
             "GET", f"{API_PREFIX}/profile", principal=principal, params={"project_id": project_id}
         )
 
-    async def put_profile(self, principal: PrincipalContext, *, project_id: str, operation_id: str, profile: dict[str, Any], tags: list[str] | None = None, title: str | None = None, content: str | None = None, source: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def put_profile(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        operation_id: str,
+        profile: dict[str, Any],
+        tags: list[str] | None = None,
+        title: str | None = None,
+        content: str | None = None,
+        source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "project_id": project_id,
             "operation_id": operation_id,
@@ -569,9 +657,20 @@ class KnowledgeServiceClient:
             payload["content"] = content
         if source:
             payload["source"] = source
-        return await self.request("PUT", f"{API_PREFIX}/profile", principal=principal, payload=payload)
+        return await self.request(
+            "PUT", f"{API_PREFIX}/profile", principal=principal, payload=payload
+        )
 
-    async def sync_requirement(self, principal: PrincipalContext, *, project_id: str, operation_id: str, external_id: str, requirement: dict[str, Any] | None = None, archived: bool = False) -> dict[str, Any]:
+    async def sync_requirement(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        operation_id: str,
+        external_id: str,
+        requirement: dict[str, Any] | None = None,
+        archived: bool = False,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "project_id": project_id,
             "operation_id": operation_id,

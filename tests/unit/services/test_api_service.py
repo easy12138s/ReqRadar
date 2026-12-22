@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -611,9 +611,7 @@ class TestSessionRoutes:
         assert args[2] is None
         assert args[3] is None
 
-    def test_list_sessions_forwards_project_id(
-        self, mock_client: AsyncMock, client: TestClient
-    ):
+    def test_list_sessions_forwards_project_id(self, mock_client: AsyncMock, client: TestClient):
         resp = client.get(
             "/api/v2/sessions?project_id=p-001&status=COMPLETED&limit=10",
             headers=AUTH_HEADER,
@@ -1094,9 +1092,7 @@ class TestMCPProxyRoutes:
         assert call_kwargs["user_id"] == "u-001"
         assert call_kwargs["role"] == "pm"
 
-    def test_create_mcp_key_requires_project_id(
-        self, mock_client: AsyncMock, client: TestClient
-    ):
+    def test_create_mcp_key_requires_project_id(self, mock_client: AsyncMock, client: TestClient):
         resp = client.post(
             "/api/v2/mcp/keys",
             json={"name": "test"},
@@ -1396,9 +1392,7 @@ class TestKnowledgeApprovalRoutes:
         assert resp.json()["batch_id"] == "b-001"
         mock_knowledge.get_batch.assert_called_once()
 
-    def test_get_batch_other_project_not_found(
-        self, mock_knowledge: AsyncMock, client: TestClient
-    ):
+    def test_get_batch_other_project_not_found(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
             "/api/v2/projects/22222222-2222-2222-2222-222222222222/knowledge/batches/b-001",
             headers=AUTH_HEADER,
@@ -1435,9 +1429,7 @@ class TestKnowledgeApprovalRoutes:
         assert resp.json()["processed"] == 1
         mock_knowledge.process_batch_ids.assert_called_once()
 
-    def test_process_batches_requires_ids(
-        self, mock_knowledge: AsyncMock, client: TestClient
-    ):
+    def test_process_batches_requires_ids(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.post(
             f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/process",
             json={"action": "approve"},
@@ -1468,9 +1460,7 @@ class TestKnowledgeApprovalRoutes:
 
         fake_session = AsyncMock()
         fake_session.execute.return_value = SimpleNamespace(
-            scalar_one_or_none=lambda: SimpleNamespace(
-                id=uuid.UUID(PROJECT_ID), is_active=True
-            )
+            scalar_one_or_none=lambda: SimpleNamespace(id=uuid.UUID(PROJECT_ID), is_active=True)
         )
         fake_session.commit = AsyncMock()
 

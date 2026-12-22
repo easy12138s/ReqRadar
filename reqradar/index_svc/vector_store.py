@@ -21,6 +21,8 @@ from typing import Any
 
 logger = logging.getLogger("reqradar.vector_store")
 
+VECTOR_SEARCH_REQUESTS: Any = None
+VECTOR_SEARCH_DURATION: Any = None
 try:  # 可选指标：未安装 prometheus_client 时 no-op
     from prometheus_client import Counter, Histogram
 
@@ -36,8 +38,7 @@ try:  # 可选指标：未安装 prometheus_client 时 no-op
         buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5),
     )
 except Exception:  # pragma: no cover
-    VECTOR_SEARCH_REQUESTS = None
-    VECTOR_SEARCH_DURATION = None
+    pass
 
 
 def _inc_counter(metric, **labels: str) -> None:
@@ -208,7 +209,7 @@ class PgVectorStore(VectorStore):
             table = self._table_name
             id_col = self._id_col
             embed_col = self._embedding_col
-            for i, doc in enumerate(docs):
+            for i in range(len(docs)):
                 doc_id = ids[i]
                 vec = self._coerce_vector(vectors[i]) if i < len(vectors) else []
                 if not vec:
@@ -380,9 +381,7 @@ class PgVectorStore(VectorStore):
             clauses.append("is_stale = false")
         if project_id is not None:
             clauses.append("project_id = :project_id")
-            params["project_id"] = (
-                str(project_id) if is_pg else str(project_id).replace("-", "")
-            )
+            params["project_id"] = str(project_id) if is_pg else str(project_id).replace("-", "")
         where_sql = " AND ".join(clauses)
         sql = text(
             f"""

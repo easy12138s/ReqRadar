@@ -800,19 +800,32 @@ class ContextPipeline:
         effective_budget = int(context_budget * 0.45)
 
         # 从策略获取配置
-        strategy_weights = self.strategy.get_score_weights() if hasattr(self.strategy, 'get_score_weights') else None
-        select_min_score = self.strategy.get_select_min_score() if hasattr(self.strategy, 'get_select_min_score') else 0.3
-        quality_gate_thresholds = self.strategy.get_quality_gate_thresholds() if hasattr(self.strategy, 'get_quality_gate_thresholds') else None
+        strategy_weights = (
+            self.strategy.get_score_weights()
+            if hasattr(self.strategy, "get_score_weights")
+            else None
+        )
+        select_min_score = (
+            self.strategy.get_select_min_score()
+            if hasattr(self.strategy, "get_select_min_score")
+            else 0.3
+        )
+        quality_gate_thresholds = (
+            self.strategy.get_quality_gate_thresholds()
+            if hasattr(self.strategy, "get_quality_gate_thresholds")
+            else None
+        )
 
         # 使用策略的 Quality Gate 阈值
-        if quality_gate_thresholds and hasattr(self.quality_gate, 'thresholds'):
+        if quality_gate_thresholds and hasattr(self.quality_gate, "thresholds"):
             self.quality_gate.thresholds = quality_gate_thresholds
 
         collected = await self._collect(session_id, project_id, query)
 
         # Collect 阶段完成后，发布 CONTEXT_COLLECTED 事件
         self._publish_event(
-            event_publisher, session_id,
+            event_publisher,
+            session_id,
             EventType.CONTEXT_COLLECTED,
             {"collected_count": len(collected)},
         )
@@ -833,7 +846,8 @@ class ContextPipeline:
             "max_score": max((s.composite_score for s in scored), default=0.0),
         }
         self._publish_event(
-            event_publisher, session_id,
+            event_publisher,
+            session_id,
             EventType.CONTEXT_SCORED,
             score_summary,
         )
@@ -951,9 +965,7 @@ class ContextPipeline:
                 return []
 
         # 并行调用各数据源，总延迟 ≈ max(单源延迟)，单源失败降级为空列表
-        source_results = await asyncio.gather(
-            *(_collect_one(source) for source in self.sources)
-        )
+        source_results = await asyncio.gather(*(_collect_one(source) for source in self.sources))
         for items in source_results:
             for item in items or []:
                 content = _get_attr(item, "content", "")

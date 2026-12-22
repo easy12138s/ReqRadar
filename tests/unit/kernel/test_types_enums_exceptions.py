@@ -227,9 +227,9 @@ class TestExceptionHierarchy:
             ContextBudgetExceededException,
         ]
         for cls in subclasses:
-            assert issubclass(
-                cls, ReqRadarException
-            ), f"{cls.__name__} should inherit ReqRadarException"
+            assert issubclass(cls, ReqRadarException), (
+                f"{cls.__name__} should inherit ReqRadarException"
+            )
 
     def test_fatal_error_is_exception(self):
         with pytest.raises(ReqRadarException):

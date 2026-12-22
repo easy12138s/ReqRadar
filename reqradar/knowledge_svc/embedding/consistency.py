@@ -17,9 +17,7 @@ def compute_signature(health: dict) -> str:
     return f"{provider}:{model}"
 
 
-def compute_profile_signature(
-    profile_id: str, health: dict, profile_version: str = ""
-) -> str:
+def compute_profile_signature(profile_id: str, health: dict, profile_version: str = "") -> str:
     """按 Profile 契约构造签名：profile:provider:model:dimension[@version]。"""
     provider = health.get("provider") or "local"
     model = health.get("model") or ""
@@ -75,20 +73,12 @@ async def sync_embedding_state(
             "signature": None,
             "reason": "profile_mismatch",
         }
-    version = (
-        health_data.get("version")
-        or settings.EMBEDDING_PROFILE_VERSION
-        or None
-    )
-    current_signature = compute_profile_signature(
-        expected_profile, health_data, version or ""
-    )
+    version = health_data.get("version") or settings.EMBEDDING_PROFILE_VERSION or None
+    current_signature = compute_profile_signature(expected_profile, health_data, version or "")
     async with session_factory() as session:
         latest = (
             await session.execute(
-                select(EmbeddingState)
-                .order_by(EmbeddingState.detected_at.desc())
-                .limit(1)
+                select(EmbeddingState).order_by(EmbeddingState.detected_at.desc()).limit(1)
             )
         ).scalar_one_or_none()
         action, changed = decide_embedding_change(

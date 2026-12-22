@@ -99,7 +99,7 @@ class EventPublisher:
 
         # 驱逐旧事件，防止内存无限增长
         if len(self._events[session_id]) > self._max_events_per_session:
-            self._events[session_id] = self._events[session_id][-self._max_events_per_session:]
+            self._events[session_id] = self._events[session_id][-self._max_events_per_session :]
 
         # 推送到外部总线（兼容同步/异步 bus）
         if self._bus is not None:
@@ -113,9 +113,7 @@ class EventPublisher:
                     def _bus_done(done_task: asyncio.Task) -> None:
                         self._bus_tasks.discard(done_task)
                         if not done_task.cancelled() and done_task.exception() is not None:
-                            logger.warning(
-                                "事件总线异步推送失败: %s", done_task.exception()
-                            )
+                            logger.warning("事件总线异步推送失败: %s", done_task.exception())
 
                     task.add_done_callback(_bus_done)
             except Exception as e:
@@ -167,9 +165,7 @@ class EventPublisher:
 
     async def drain(self, session_id: str | None = None) -> None:
         """等待关键事件持久化任务；只传播指定 Session 的首个异常。"""
-        session_ids = (
-            [session_id] if session_id is not None else list(self._pending_tasks)
-        )
+        session_ids = [session_id] if session_id is not None else list(self._pending_tasks)
 
         errors: list[BaseException] = []
         for current_session in session_ids:
@@ -177,9 +173,7 @@ class EventPublisher:
             if not pending:
                 continue
             results = await asyncio.gather(*pending, return_exceptions=True)
-            errors.extend(
-                result for result in results if isinstance(result, BaseException)
-            )
+            errors.extend(result for result in results if isinstance(result, BaseException))
 
         if errors:
             raise errors[0]

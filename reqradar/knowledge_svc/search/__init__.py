@@ -12,11 +12,11 @@ from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 __all__ = [
     "FilterSpec",
-    "compile_sqlalchemy",
-    "SearchResult",
-    "hybrid_search",
-    "rrf_fuse",
     "FullTextSearcher",
     "GraphSearcher",
+    "SearchResult",
     "VectorSearcher",
+    "compile_sqlalchemy",
+    "hybrid_search",
+    "rrf_fuse",
 ]

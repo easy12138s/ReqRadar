@@ -95,9 +95,7 @@ class TestRuntimeWikiTools:
         missing = await write_tool.execute(section="", key="k", content="v")
         assert missing.success is False
 
-        await tool_env["wiki_service"].ensure_wiki(
-            tool_env["session_id"], tool_env["project_id"]
-        )
+        await tool_env["wiki_service"].ensure_wiki(tool_env["session_id"], tool_env["project_id"])
         await tool_env["wiki_service"].freeze_wiki(tool_env["session_id"])
         frozen = await write_tool.execute(section="s", key="k", content="v")
         assert frozen.success is False
@@ -180,16 +178,12 @@ class TestRuntimeWikiTools:
             wiki_service=tool_env["wiki_service"],
             knowledge_client=client,
         )
-        result = await tool.execute(
-            entry_id=entry_id, entity_type="Glossary", title="x"
-        )
+        result = await tool.execute(entry_id=entry_id, entity_type="Glossary", title="x")
         assert result.success is False
         assert "WIKI_NOT_FOUND" in result.error
         assert client.calls == []
 
-    async def test_runner_factory_registers_wiki_tools(
-        self, tool_env, scripted_llm_client
-    ):
+    async def test_runner_factory_registers_wiki_tools(self, tool_env, scripted_llm_client):
         from reqradar.cognitive_rt.runtime.runner_factory import create_runner_components
 
         _, _, registry = create_runner_components(

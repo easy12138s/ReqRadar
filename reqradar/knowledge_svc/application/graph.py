@@ -21,7 +21,7 @@ from reqradar.knowledge_svc.application.serializers import node_to_dict
 from reqradar.knowledge_svc.errors import NotFoundError, UserInputError
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
-from reqradar.knowledge_svc.knowledge.registry import NODE_TYPES, CONTEXT_BARRIER_TYPES
+from reqradar.knowledge_svc.knowledge.registry import CONTEXT_BARRIER_TYPES, NODE_TYPES
 from reqradar.knowledge_svc.knowledge.repository import NodeNotFoundError, get_node
 from reqradar.knowledge_svc.knowledge.schema import MAX_TRAVERSAL_DEPTH
 
@@ -93,18 +93,14 @@ async def graph_neighbors(
     limit = max(1, min(int(limit), 500))
 
     if edge_type is not None:
-        dicts = await graph_store.neighbors(
-            session, node_id, edge_type=edge_type, depth=depth
-        )
+        dicts = await graph_store.neighbors(session, node_id, edge_type=edge_type, depth=depth)
         contexts = [
             {"node": d, "edge_types": [edge_type], "depth": None}
             for d in dicts
             if isinstance(d, dict)
         ]
     else:
-        contexts = await graph_store.neighbors_with_context(
-            session, node_id, depth=depth
-        )
+        contexts = await graph_store.neighbors_with_context(session, node_id, depth=depth)
 
     ordered: list[tuple[uuid.UUID, dict[str, Any]]] = []
     seen: set[uuid.UUID] = set()
@@ -286,9 +282,7 @@ async def graph_path(
                 if isinstance(rn, dict) and rn.get("id") is not None:
                     id_by_graphid[str(rn.get("id"))] = str(nid)
         hydrated = await _hydrate_nodes(session, project_id, ordered_ids)
-        node_list = [
-            _node_summary(hydrated[nid]) for nid in ordered_ids if nid in hydrated
-        ]
+        node_list = [_node_summary(hydrated[nid]) for nid in ordered_ids if nid in hydrated]
         edge_list = []
         for e in raw.get("edges") or []:
             if not isinstance(e, dict):

@@ -26,16 +26,18 @@ from reqradar.knowledge_svc.audit.service import write_audit_log
 from reqradar.knowledge_svc.config import get_settings
 
 # 批次类型白名单（PDD 3.4）
-BATCH_TYPES: frozenset[str] = frozenset({
-    "publish_requirement",
-    "submit_dev_artifacts",
-    "update_requirement_relations",
-    "update_node",
-    "bind_requirement",  # 需求 ↔ 项目归属绑定
-    "generate_rule_edges",  # 规则边生成器提交的边批次
-    "submit_knowledge",  # 通用知识候选提交（ReqRadar 知识沉淀）
-    "sync_requirement",  # Requirement 投影同步（需求发布/更新/归档）
-})
+BATCH_TYPES: frozenset[str] = frozenset(
+    {
+        "publish_requirement",
+        "submit_dev_artifacts",
+        "update_requirement_relations",
+        "update_node",
+        "bind_requirement",  # 需求 ↔ 项目归属绑定
+        "generate_rule_edges",  # 规则边生成器提交的边批次
+        "submit_knowledge",  # 通用知识候选提交（ReqRadar 知识沉淀）
+        "sync_requirement",  # Requirement 投影同步（需求发布/更新/归档）
+    }
+)
 
 # 状态机常量
 STATUS_PENDING_REVIEW = "pending_review"
@@ -95,9 +97,7 @@ async def submit_batch(
     """
     # 1. batch_type 白名单校验
     if batch_type not in BATCH_TYPES:
-        raise PayloadValidationError(
-            f"非法批次类型: {batch_type}，合法类型: {sorted(BATCH_TYPES)}"
-        )
+        raise PayloadValidationError(f"非法批次类型: {batch_type}，合法类型: {sorted(BATCH_TYPES)}")
 
     # 2. 幂等校验（先查询，命中直接返回已有批次）
     if operation_id is not None:
@@ -260,13 +260,9 @@ async def list_pending_batches(
     收缩导致跳批）。默认不预加载 items（列表场景只需批次元数据），
     with_items=True 时 selectinload items；limit=None 表示不分页取全量。
     """
-    stmt = select(ApprovalBatch).where(
-        ApprovalBatch.status == STATUS_PENDING_REVIEW
-    )
+    stmt = select(ApprovalBatch).where(ApprovalBatch.status == STATUS_PENDING_REVIEW)
     if order_asc:
-        stmt = stmt.order_by(
-            ApprovalBatch.submitted_at.asc(), ApprovalBatch.id.asc()
-        )
+        stmt = stmt.order_by(ApprovalBatch.submitted_at.asc(), ApprovalBatch.id.asc())
         if after_submitted_at is not None and after_batch_id is not None:
             stmt = stmt.where(
                 or_(
@@ -321,8 +317,10 @@ async def count_pending_batches(
     batch_type: str | None = None,
 ) -> int:
     """待审批批次总数（可选 project/submission/batch_ids/batch_type 过滤）。"""
-    stmt = select(func.count()).select_from(ApprovalBatch).where(
-        ApprovalBatch.status == STATUS_PENDING_REVIEW
+    stmt = (
+        select(func.count())
+        .select_from(ApprovalBatch)
+        .where(ApprovalBatch.status == STATUS_PENDING_REVIEW)
     )
     stmt = _apply_pending_filters(
         stmt,

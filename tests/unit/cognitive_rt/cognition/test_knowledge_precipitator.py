@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 from sqlalchemy import select
 
@@ -18,9 +16,24 @@ class FakeClient:
         self.fail = fail
         self.calls: list[dict] = []
 
-    async def submit(self, principal, *, project_id, operation_id, items, batch_type="submit_knowledge", submission_id=None):
+    async def submit(
+        self,
+        principal,
+        *,
+        project_id,
+        operation_id,
+        items,
+        batch_type="submit_knowledge",
+        submission_id=None,
+    ):
         self.calls.append(
-            {"principal": principal, "project_id": project_id, "operation_id": operation_id, "items": items, "batch_type": batch_type}
+            {
+                "principal": principal,
+                "project_id": project_id,
+                "operation_id": operation_id,
+                "items": items,
+                "batch_type": batch_type,
+            }
         )
         if self.fail:
             raise KnowledgeServiceError("down", status_code=503, code="KNOWLEDGE_UNAVAILABLE")
@@ -58,7 +71,11 @@ def _agent_data():
         "dimension_status": {"risk": {"status": "sufficient"}},
         "final_report_data": {
             "risks": [
-                {"description": "刷新令牌未绑定设备", "severity": "high", "mitigation": "增加设备指纹"},
+                {
+                    "description": "刷新令牌未绑定设备",
+                    "severity": "high",
+                    "mitigation": "增加设备指纹",
+                },
             ],
             "structured_constraints": [
                 {
@@ -70,13 +87,21 @@ def _agent_data():
             ],
             "constraints": ["密码必须使用 bcrypt 存储"],
             "impact_modules": [
-                {"path": "src/auth", "module": "auth", "relevance": "high", "relevance_reason": "登录鉴权核心模块"},
+                {
+                    "path": "src/auth",
+                    "module": "auth",
+                    "relevance": "high",
+                    "relevance_reason": "登录鉴权核心模块",
+                },
                 {"path": "docs", "relevance": "low", "relevance_reason": "文档"},
             ],
             "decision_summary": {
                 "summary": "采用短期 access token + refresh token",
                 "decisions": [
-                    {"decision": "采用短期 access token + refresh token", "context": "降低泄露风险"},
+                    {
+                        "decision": "采用短期 access token + refresh token",
+                        "context": "降低泄露风险",
+                    },
                     "登录接口统一限流",
                 ],
             },
@@ -86,9 +111,7 @@ def _agent_data():
 
 def test_extract_candidates_covers_new_types_and_provenance():
     p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
-    candidates = p.extract_candidates(
-        _agent_data(), project_id="p1", session_id="s1", user_id="u1"
-    )
+    candidates = p.extract_candidates(_agent_data(), project_id="p1", session_id="s1", user_id="u1")
     by_type: dict[str, list[dict]] = {}
     for c in candidates:
         by_type.setdefault(c["entity_type"], []).append(c)
@@ -105,7 +128,10 @@ def test_extract_candidates_covers_new_types_and_provenance():
     assert len(by_type["Decision"]) == 2
     assert by_type["Decision"][0]["properties"]["stage"] == "analysis"
     assert by_type["Decision"][0]["properties"]["status"] == "proposed"
-    assert all(c["properties"]["severity"] in {"low", "medium", "high", "critical"} for c in by_type["Risk"])
+    assert all(
+        c["properties"]["severity"] in {"low", "medium", "high", "critical"}
+        for c in by_type["Risk"]
+    )
 
 
 @pytest.mark.asyncio
@@ -136,7 +162,9 @@ async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg,
 
 
 @pytest.mark.asyncio
-async def test_precipitate_keeps_pending_when_service_unavailable_then_worker_delivers(runtime_pg, seed_project):
+async def test_precipitate_keeps_pending_when_service_unavailable_then_worker_delivers(
+    runtime_pg, seed_project
+):
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory)
     failing = FakeClient(fail=True)
@@ -152,6 +180,7 @@ async def test_precipitate_keeps_pending_when_service_unavailable_then_worker_de
     good = FakeClient()
     # 把 next_retry_at 提前以立即重试
     from datetime import UTC, datetime
+
     async with factory() as session:
         for r in (await session.execute(select(KnowledgeOutbox))).scalars().all():
             r.next_retry_at = datetime.now(UTC)
@@ -193,14 +222,10 @@ async def test_runner_completes_when_knowledge_service_unavailable(
 
     class DownKnowledgeClient:
         async def search(self, *args, **kwargs):
-            raise KnowledgeServiceError(
-                "down", status_code=503, code="KNOWLEDGE_UNAVAILABLE"
-            )
+            raise KnowledgeServiceError("down", status_code=503, code="KNOWLEDGE_UNAVAILABLE")
 
         async def submit(self, *args, **kwargs):
-            raise KnowledgeServiceError(
-                "down", status_code=503, code="KNOWLEDGE_UNAVAILABLE"
-            )
+            raise KnowledgeServiceError("down", status_code=503, code="KNOWLEDGE_UNAVAILABLE")
 
         async def close(self):
             return None

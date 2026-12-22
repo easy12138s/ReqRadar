@@ -163,9 +163,7 @@ class EmbeddingClient:
                 if attempt < MAX_RETRIES:
                     await asyncio.sleep(RETRY_BASE_DELAY * (2**attempt))
                     continue
-                raise EmbeddingError(
-                    f"Embedding 服务连接失败: {exc}", retryable=True
-                ) from exc
+                raise EmbeddingError(f"Embedding 服务连接失败: {exc}", retryable=True) from exc
             except httpx.HTTPError as exc:
                 # 超时/读中断等：请求可能已到达服务端并在计算，重试会造成服务端
                 # 同一请求并发叠压（实测 OOM 诱因），故不重试，直接失败。
@@ -180,14 +178,10 @@ class EmbeddingClient:
                 data = self._json_object(resp)
                 dim = data.get("dimension")
                 if dim != self._dimension:
-                    raise EmbeddingError(
-                        f"Embedding 维度不符: 期望 {self._dimension}, 实际 {dim}"
-                    )
+                    raise EmbeddingError(f"Embedding 维度不符: 期望 {self._dimension}, 实际 {dim}")
                 embeddings = data.get("embeddings")
                 if not isinstance(embeddings, list) or len(embeddings) != len(texts):
-                    raise EmbeddingError(
-                        f"Embedding 响应格式错误: embeddings={embeddings}"
-                    )
+                    raise EmbeddingError(f"Embedding 响应格式错误: embeddings={embeddings}")
                 return embeddings
 
             # 429/5xx 视为瞬时错误可退避重试；其余（如 422 契约不符）直接失败
@@ -278,9 +272,7 @@ class EmbeddingClient:
                 )
 
         if resp.status_code != 200:
-            raise EmbeddingError(
-                f"Rerank 返回非 200: status={resp.status_code} body={resp.text}"
-            )
+            raise EmbeddingError(f"Rerank 返回非 200: status={resp.status_code} body={resp.text}")
 
         data = self._json_object(resp)
         scores = data.get("scores")

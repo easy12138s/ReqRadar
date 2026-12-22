@@ -58,9 +58,7 @@ TOOL_REQUIRED_ROLES: dict[str, frozenset[str]] = {
 }
 
 
-def set_mcp_context(
-    access_key: AccessKey | None, request_id: str
-) -> tuple[Token, Token]:
+def set_mcp_context(access_key: AccessKey | None, request_id: str) -> tuple[Token, Token]:
     return (
         _current_access_key.set(access_key),
         _current_request_id.set(request_id or ""),
@@ -109,9 +107,7 @@ def require_tool_access(
     """校验当前 MCP Key 的 scope/角色/项目归属；返回绑定的 AccessKey。"""
     key = get_current_access_key()
     if key is None:
-        raise MCPIdentityError(
-            "MCP_UNAUTHENTICATED", "缺少有效的 MCP 身份上下文", status_code=401
-        )
+        raise MCPIdentityError("MCP_UNAUTHENTICATED", "缺少有效的 MCP 身份上下文", status_code=401)
     if key.revoked:
         raise MCPIdentityError("MCP_KEY_REVOKED", "MCP Key 已撤销", status_code=401)
     if not key.project_id:
@@ -223,9 +219,7 @@ class AuthFailureLimiter:
         current = time.monotonic() if now is None else now
         with self._lock:
             timestamps = [
-                t
-                for t in self._failures.get(client, [])
-                if current - t < self.window_seconds
+                t for t in self._failures.get(client, []) if current - t < self.window_seconds
             ]
             self._failures[client] = timestamps
             return len(timestamps) >= self.max_failures
@@ -234,9 +228,7 @@ class AuthFailureLimiter:
         current = time.monotonic() if now is None else now
         with self._lock:
             timestamps = [
-                t
-                for t in self._failures.get(client, [])
-                if current - t < self.window_seconds
+                t for t in self._failures.get(client, []) if current - t < self.window_seconds
             ]
             timestamps.append(current)
             self._failures[client] = timestamps[-self.max_failures :]

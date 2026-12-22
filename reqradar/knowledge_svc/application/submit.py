@@ -24,7 +24,6 @@ from reqradar.knowledge_svc.application.serializers import (
 from reqradar.knowledge_svc.approval.conflict import detect_conflicts  # noqa: F401
 from reqradar.knowledge_svc.approval.executor import review_approve, review_reject
 from reqradar.knowledge_svc.approval.models import (
-    ApprovalBatch,
     collect_created_node_ids,
 )
 from reqradar.knowledge_svc.approval.pending import (
@@ -44,7 +43,6 @@ from reqradar.knowledge_svc.approval.repository import (
     list_pending_batches,
 )
 from reqradar.knowledge_svc.approval.validation import PayloadValidationError
-from reqradar.knowledge_svc.config import get_settings
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient
 from reqradar.knowledge_svc.errors import (
     ConflictError,
@@ -53,7 +51,6 @@ from reqradar.knowledge_svc.errors import (
 )
 from reqradar.knowledge_svc.indexing.background_tasks import start_embed_nodes_task
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
-from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.repository import (
     NodeNotFoundError,
     VersionConflictError,
@@ -124,9 +121,7 @@ def _prepare_items(
             payload["quality"] = quality
         elif item_type == "node" and action == "update":
             if "project_id" in payload:
-                raise UserInputError(
-                    f"items[{idx}] 不允许通过 update 变更节点归属项目"
-                )
+                raise UserInputError(f"items[{idx}] 不允许通过 update 变更节点归属项目")
             if isinstance(payload.get("source"), dict):
                 source = dict(payload["source"])
                 source.setdefault("project_id", str(project_id))
@@ -186,9 +181,9 @@ async def _validate_project_refs(
     for item in items:
         if item.get("item_type") == "node" and item.get("action") == "update":
             nid = _parse_uuid((item.get("payload") or {}).get("node_id"))
-            node = node_map.get(nid) if nid else None
-            if node is not None:
-                target_types.append(node.type)
+            target_node = node_map.get(nid) if nid else None
+            if target_node is not None:
+                target_types.append(target_node.type)
     return target_types
 
 
@@ -237,9 +232,7 @@ async def submit_knowledge(
     create_types = [
         str(it.get("entity_type"))
         for it in items
-        if isinstance(it, dict)
-        and it.get("item_type") == "node"
-        and it.get("action") == "create"
+        if isinstance(it, dict) and it.get("item_type") == "node" and it.get("action") == "create"
     ]
     policy.require_submit(principal, project_id, batch_type, create_types)
 
@@ -263,9 +256,7 @@ async def submit_knowledge(
             embedding_client=embedding_client,
             vector_searcher=vector_searcher,
         )
-        created_ids = (
-            collect_created_node_ids(batch) if decision == "auto_approved" else []
-        )
+        created_ids = collect_created_node_ids(batch) if decision == "auto_approved" else []
         await session.commit()
     except PayloadValidationError as exc:
         await session.rollback()
@@ -284,9 +275,7 @@ async def submit_knowledge(
             session_factory=session_factory,
             embedding_client=embedding_client,
         )
-    return approval_result_to_dict(
-        batch, decision=decision, conflict_hint=conflict_hint
-    )
+    return approval_result_to_dict(batch, decision=decision, conflict_hint=conflict_hint)
 
 
 async def get_batch(
@@ -354,9 +343,7 @@ async def list_pending(
         with_items=True,
     )
     accessible = [b for b in all_pending if policy.can_view(principal, b.project_id)]
-    enrichment = await enrich_pending_batches(
-        session, accessible, all_pending=accessible
-    )
+    enrichment = await enrich_pending_batches(session, accessible, all_pending=accessible)
     summary = summarize_pending_queue(accessible, enrichment)
     page = accessible[offset : offset + limit]
     batches: list[dict[str, Any]] = []
@@ -597,9 +584,7 @@ async def review_submission(
                 created_by_project.setdefault(project_id, []).extend(
                     collect_created_node_ids(batch)
                 )
-                results.append(
-                    approval_result_to_dict(batch, conflict_hint=batch.conflict_hint)
-                )
+                results.append(approval_result_to_dict(batch, conflict_hint=batch.conflict_hint))
             else:
                 batch = await review_reject(
                     session,

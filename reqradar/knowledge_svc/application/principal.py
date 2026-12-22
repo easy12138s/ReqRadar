@@ -16,8 +16,9 @@ knowledge-service；knowledge-service 独立校验项目范围、角色与读写
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable, Literal
+from typing import Literal
 
 from reqradar.knowledge_svc.errors import ForbiddenError, UnauthorizedError
 
@@ -127,12 +128,8 @@ class PrincipalContext:
             raise UnauthorizedError("PrincipalContext 缺少 actor_id")
         if self.role not in KNOWN_ROLES:
             raise UnauthorizedError(f"未知角色: {self.role}")
-        if self.project_scope is not None and not isinstance(
-            self.project_scope, frozenset
-        ):
-            object.__setattr__(
-                self, "project_scope", frozenset(self.project_scope)
-            )
+        if self.project_scope is not None and not isinstance(self.project_scope, frozenset):
+            object.__setattr__(self, "project_scope", frozenset(self.project_scope))
 
     @property
     def effective_read_only(self) -> bool:
@@ -150,9 +147,7 @@ class PrincipalContext:
 class AuthorizationPolicy:
     """knowledge-service 独立执行的权限策略（集中规则，不散落路由）。"""
 
-    def require_project_view(
-        self, principal: PrincipalContext, project_id: uuid.UUID
-    ) -> None:
+    def require_project_view(self, principal: PrincipalContext, project_id: uuid.UUID) -> None:
         if not principal.has_project_access(project_id):
             raise ForbiddenError(
                 "无权访问该项目知识",
@@ -163,9 +158,7 @@ class AuthorizationPolicy:
     def can_view(self, principal: PrincipalContext, project_id: uuid.UUID) -> bool:
         return principal.has_project_access(project_id)
 
-    def require_write(
-        self, principal: PrincipalContext, project_id: uuid.UUID
-    ) -> None:
+    def require_write(self, principal: PrincipalContext, project_id: uuid.UUID) -> None:
         self.require_project_view(principal, project_id)
         if principal.effective_read_only:
             raise ForbiddenError(
@@ -216,9 +209,7 @@ class AuthorizationPolicy:
                 details={"batch_type": batch_type, "role": principal.role},
             )
 
-    def require_review(
-        self, principal: PrincipalContext, project_id: uuid.UUID
-    ) -> None:
+    def require_review(self, principal: PrincipalContext, project_id: uuid.UUID) -> None:
         self.require_project_view(principal, project_id)
         if principal.effective_read_only or principal.role not in REVIEW_ROLES:
             raise ForbiddenError(
@@ -234,9 +225,7 @@ class AuthorizationPolicy:
             and principal.role in REVIEW_ROLES
         )
 
-    def require_manage(
-        self, principal: PrincipalContext, project_id: uuid.UUID
-    ) -> None:
+    def require_manage(self, principal: PrincipalContext, project_id: uuid.UUID) -> None:
         self.require_project_view(principal, project_id)
         if principal.effective_read_only or principal.role not in MANAGE_ROLES:
             raise ForbiddenError(

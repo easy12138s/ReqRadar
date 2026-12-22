@@ -21,25 +21,31 @@ class FakeKnowledgeClient:
     def __init__(self, *, fail=False, items=None):
         self.fail = fail
         self.calls: list[dict] = []
-        self.items = items if items is not None else [
-            {
-                "node_id": "11111111-1111-1111-1111-111111111111",
-                "title": "访问令牌",
-                "content": "用于身份认证的短期令牌",
-                "node_type": "Glossary",
-                "score": 0.88,
-                "rank_score": 0.03,
-                "rank_score_kind": "rrf",
-                "score_kind": "vector",
-                "vector_ready": True,
-                "confidence_score": 0.85,
-                "properties": {"term": "访问令牌"},
-                "tags": ["auth"],
-            }
-        ]
+        self.items = (
+            items
+            if items is not None
+            else [
+                {
+                    "node_id": "11111111-1111-1111-1111-111111111111",
+                    "title": "访问令牌",
+                    "content": "用于身份认证的短期令牌",
+                    "node_type": "Glossary",
+                    "score": 0.88,
+                    "rank_score": 0.03,
+                    "rank_score_kind": "rrf",
+                    "score_kind": "vector",
+                    "vector_ready": True,
+                    "confidence_score": 0.85,
+                    "properties": {"term": "访问令牌"},
+                    "tags": ["auth"],
+                }
+            ]
+        )
 
     async def search(self, principal, project_id, query, **kwargs):
-        self.calls.append({"principal": principal, "project_id": project_id, "query": query, **kwargs})
+        self.calls.append(
+            {"principal": principal, "project_id": project_id, "query": query, **kwargs}
+        )
         if self.fail:
             raise KnowledgeServiceError("down", status_code=503, code="KNOWLEDGE_UNAVAILABLE")
         return {"fused": self.items, "degraded": False, "query_terms": ["访问"]}

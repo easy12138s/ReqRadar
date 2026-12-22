@@ -210,7 +210,15 @@ async def test_graph_wrappers_add_compat_fields(mock_k):
     mock_k.graph_neighbors.return_value = {
         "project_id": pid,
         "node_id": "n1",
-        "items": [{"node_id": "n2", "title": "邻居", "type": "Risk", "edge_types": ["impacts"], "depth": 1}],
+        "items": [
+            {
+                "node_id": "n2",
+                "title": "邻居",
+                "type": "Risk",
+                "edge_types": ["impacts"],
+                "depth": 1,
+            }
+        ],
     }
     out = await knowledge_proxy.graph_neighbors(USER, pid, node_id="n1")
     assert out["total"] == 1

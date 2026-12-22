@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 import time
+from typing import Any
 
 import numpy as np
 import structlog
@@ -56,9 +57,7 @@ structlog.configure(
 )
 
 _renderer = (
-    structlog.processors.JSONRenderer()
-    if _LOG_FMT == "json"
-    else structlog.dev.ConsoleRenderer()
+    structlog.processors.JSONRenderer() if _LOG_FMT == "json" else structlog.dev.ConsoleRenderer()
 )
 _handler = logging.StreamHandler()
 _handler.setFormatter(
@@ -87,9 +86,7 @@ logger = logging.getLogger("embedding_server")
 app = FastAPI(title="Mem Lake Embedding Service")
 
 # 进程内指标（与服务进程独立命名，字符串名即可，不 import app 的 metrics 模块）
-EMBED_EMBED_CALLS = Counter(
-    "memlake_embedding_embed_calls_total", "embedding 服务 /embed 调用次数"
-)
+EMBED_EMBED_CALLS = Counter("memlake_embedding_embed_calls_total", "embedding 服务 /embed 调用次数")
 EMBED_RERANK_CALLS = Counter(
     "memlake_embedding_rerank_calls_total", "embedding 服务 /rerank 调用次数"
 )
@@ -105,6 +102,7 @@ device = os.environ.get("DEVICE", "cpu")
 
 # remote 模式：不加载本地模型，/embed 转发第三方 API（同步 httpx 客户端延迟初始化）。
 # local 模式：加载 SentenceTransformer 本地推理（现状）。
+model: Any = None
 if PROVIDER == "remote":
     model = None
     _remote_client = None
@@ -137,8 +135,8 @@ def _model_dimension() -> int:
     """
     if PROVIDER == "remote":
         return REMOTE_DIMENSION
-    getter = getattr(model, "get_embedding_dimension", None) or getattr(
-        model, "get_sentence_embedding_dimension"
+    getter = (
+        getattr(model, "get_embedding_dimension", None) or model.get_sentence_embedding_dimension
     )
     return int(getter())
 
@@ -146,7 +144,7 @@ def _model_dimension() -> int:
 # 可选 rerank 模型：仅 local 模式且 RERANK_MODEL_PATH 非空时加载（不阻断启动）。
 # remote 模式无本地 CrossEncoder，禁用精排（has_rerank 恒 False，app 侧回退 RRF 原序）。
 rerank_model_path = os.environ.get("RERANK_MODEL_PATH", "")
-_reranker = None
+_reranker: Any = None
 if PROVIDER != "remote" and rerank_model_path:
     try:
         _reranker = CrossEncoder(rerank_model_path, device=device)
@@ -154,9 +152,7 @@ if PROVIDER != "remote" and rerank_model_path:
         _reranker = None
         import logging
 
-        logging.getLogger("embedding_server").warning(
-            "rerank 模型加载失败: %s，精排不可用", exc
-        )
+        logging.getLogger("embedding_server").warning("rerank 模型加载失败: %s，精排不可用", exc)
 
 
 class EmbedRequest(BaseModel):
@@ -247,7 +243,7 @@ if PROVIDER != "remote":
 if _reranker is not None:
     _serialize_tokenizer_calls(_reranker.tokenizer, _rerank_tokenizer_lock, "rerank")
 
-MAX_EMBED_TEXTS = 128   # 单次 embed 文本数上限（防超大请求 OOM）
+MAX_EMBED_TEXTS = 128  # 单次 embed 文本数上限（防超大请求 OOM）
 MAX_TEXT_CHARS = 32000  # 单条文本字符硬上限（兜底，防极端超长输入拖垮推理）
 
 # 32k 适配：字符 ≠ token，字符级截断会"隐形误切"（中英文 token 比不同），
@@ -319,9 +315,7 @@ def _remote_embed(texts: list[str]) -> EmbedResponse:
             json=body,
         )
     except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=502, detail=f"第三方 embedding 请求失败: {exc}"
-        ) from exc
+        raise HTTPException(status_code=502, detail=f"第三方 embedding 请求失败: {exc}") from exc
 
     if resp.status_code != 200:
         raise HTTPException(
@@ -332,9 +326,7 @@ def _remote_embed(texts: list[str]) -> EmbedResponse:
     try:
         payload = resp.json()
     except ValueError as exc:
-        raise HTTPException(
-            status_code=502, detail=f"第三方 embedding 响应非 JSON: {exc}"
-        ) from exc
+        raise HTTPException(status_code=502, detail=f"第三方 embedding 响应非 JSON: {exc}") from exc
 
     try:
         embeddings = parse_embeddings_response(payload, len(clipped), REMOTE_DIMENSION)
@@ -349,9 +341,7 @@ def _embed_impl(req: EmbedRequest) -> EmbedResponse:
         # 空列表短路：encode([]) 返回 (0,) 无第二维，embs.shape[1] 会 IndexError
         return EmbedResponse(embeddings=[], dimension=_model_dimension())
     if len(req.texts) > MAX_EMBED_TEXTS:
-        raise HTTPException(
-            status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}"
-        )
+        raise HTTPException(status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}")
 
     if PROVIDER == "remote":
         return _remote_embed(req.texts)
@@ -412,17 +402,13 @@ def _rerank_impl(req: RerankRequest) -> RerankResponse:
     if not req.texts:
         return RerankResponse(scores=[], order=[])
     if len(req.texts) > MAX_EMBED_TEXTS:
-        raise HTTPException(
-            status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}"
-        )
+        raise HTTPException(status_code=422, detail=f"texts 数量超过上限 {MAX_EMBED_TEXTS}")
     max_length = int(getattr(_reranker, "max_length", 512) or 512)
     # 截断准备与 predict 的分词核心都由 tokenizer._encode_plus 内的锁保护；
     # 模型 forward 保持并发。
     try:
         pairs = [
-            truncate_rerank_pair(
-                _reranker.tokenizer, req.query, text, max_length=max_length
-            )
+            truncate_rerank_pair(_reranker.tokenizer, req.query, text, max_length=max_length)
             for text in req.texts
         ]
     except ValueError as exc:

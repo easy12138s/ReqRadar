@@ -122,7 +122,9 @@ class OutputTaskStore:
                             "content": row.content or "",
                             "size_bytes": row.size_bytes or 0,
                             "created_at": row.created_at.isoformat() if row.created_at else None,
-                            "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+                            "completed_at": row.completed_at.isoformat()
+                            if row.completed_at
+                            else None,
                             "error": row.error or "",
                         }
                         # 写入内存缓存
@@ -250,7 +252,9 @@ class OutputTaskStore:
                             "content": row.content or "",
                             "size_bytes": row.size_bytes or 0,
                             "created_at": row.created_at.isoformat() if row.created_at else None,
-                            "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+                            "completed_at": row.completed_at.isoformat()
+                            if row.completed_at
+                            else None,
                             "error": row.error or "",
                         }
             except Exception as e:

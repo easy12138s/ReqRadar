@@ -16,8 +16,9 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
-from typing import Any, Iterable, Iterator, cast
+from typing import Any, cast
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,9 +96,7 @@ class AGEGraphStore(GraphStore):
         """
         await self._ensure_age_session(session)
         # 图查询事务级超时：避免畸形/高连接度遍历长期占用连接。
-        await session.execute(
-            text(f"SET LOCAL statement_timeout = {GRAPH_STATEMENT_TIMEOUT_MS}")
-        )
+        await session.execute(text(f"SET LOCAL statement_timeout = {GRAPH_STATEMENT_TIMEOUT_MS}"))
         dollar_cypher = f"$age$ {cypher_stmt} $age$"
         # graph_name 从 config 读取（非用户输入），安全嵌入为字面量
         graph_literal = f"'{self._graph_name}'"
@@ -177,14 +176,10 @@ class AGEGraphStore(GraphStore):
     def _parse_node_rows(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
         """agtype 行解析为节点 dict 列表（None 剔除）。"""
         return [
-            cast(dict[str, Any], p)
-            for p in (self._parse_agtype(r) for r in rows)
-            if p is not None
+            cast(dict[str, Any], p) for p in (self._parse_agtype(r) for r in rows) if p is not None
         ]
 
-    def _iter_path_results(
-        self, rows: Iterable[Any]
-    ) -> Iterator[tuple[dict[str, Any], list[Any]]]:
+    def _iter_path_results(self, rows: Iterable[Any]) -> Iterator[tuple[dict[str, Any], list[Any]]]:
         """路径行（{node, edges}）解析生成器：yield (node, edges)，跳过非法行。"""
         for row in rows:
             parsed = self._parse_agtype(row)
@@ -211,8 +206,7 @@ class AGEGraphStore(GraphStore):
         """
         validate_node_type(label)
         cypher = (
-            f"CREATE (n:{label} {{id: $node_id, project_id: $project_id, title: $title}}) "
-            f"RETURN n"
+            f"CREATE (n:{label} {{id: $node_id, project_id: $project_id, title: $title}}) RETURN n"
         )
         params = {
             "node_id": str(node_id),
@@ -246,9 +240,7 @@ class AGEGraphStore(GraphStore):
             if key in _RESERVED_EDGE_PROP_KEYS:
                 # 保留字检查——from_id/to_id 已在 params 命名空间占用，
                 # 允许覆盖会静默替换端点参数，抛 ValueError 拒绝。
-                raise ValueError(
-                    f"非法边属性键: {key}，from_id/to_id 为保留字（防参数覆盖）"
-                )
+                raise ValueError(f"非法边属性键: {key}，from_id/to_id 为保留字（防参数覆盖）")
             if not _EDGE_PROP_KEY_RE.match(key):
                 raise ValueError(
                     f"非法边属性键: {key}，仅允许字母/数字/下划线且首字符为字母或下划线"
@@ -257,10 +249,7 @@ class AGEGraphStore(GraphStore):
         # 动态构建 SET 子句：r.key1 = $key1, r.key2 = $key2
         set_clauses = ", ".join(f"r.{k} = ${k}" for k in properties) if properties else ""
 
-        cypher = (
-            f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}) "
-            f"CREATE (a)-[r:{edge_type}]->(b)"
-        )
+        cypher = f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}) CREATE (a)-[r:{edge_type}]->(b)"
         if set_clauses:
             cypher += f" SET {set_clauses}"
         # RETURN r 使 SET 不再是 terminal clause：MATCH 失败时返回 0 行，
@@ -352,10 +341,7 @@ class AGEGraphStore(GraphStore):
                 seen: set[str] = set()
                 for node, edges in self._iter_path_results(rows):
                     # 检查路径中所有边类型都匹配（边 dict 的 label 字段即边类型）
-                    if not all(
-                        isinstance(e, dict) and e.get("label") == edge_type
-                        for e in edges
-                    ):
+                    if not all(isinstance(e, dict) and e.get("label") == edge_type for e in edges):
                         continue
                     nid = node.get("properties", {}).get("id")
                     if nid and nid not in seen:
@@ -407,8 +393,7 @@ class AGEGraphStore(GraphStore):
             # 因此屏障类型作为终点仍可返回，但不会经由它继续向外扩展。
             match_prefix = f"MATCH p=(n {{id: $node_id}})-[r*1..{depth}]-(m) "
             barrier_clause = (
-                "WHERE size([x IN nodes(p)[1..-1] "
-                f"WHERE label(x) IN [{labels_literal}]]) = 0 "
+                f"WHERE size([x IN nodes(p)[1..-1] WHERE label(x) IN [{labels_literal}]]) = 0 "
             )
         cypher = (
             f"{match_prefix}{barrier_clause}"
@@ -420,11 +405,7 @@ class AGEGraphStore(GraphStore):
             nid = node.get("properties", {}).get("id")
             if not nid:
                 continue
-            edge_types = [
-                e.get("label")
-                for e in edges
-                if isinstance(e, dict) and e.get("label")
-            ]
+            edge_types = [e.get("label") for e in edges if isinstance(e, dict) and e.get("label")]
             hop = len(edges)
             # 去重：保留最短路径
             if nid in seen:
@@ -464,9 +445,7 @@ class AGEGraphStore(GraphStore):
             "RETURN {source: n.id, target: m.id, edge_type: type(r), "
             "properties: properties(r)} AS e"
         )
-        rows = await self._exec_cypher(
-            session, cypher, {"ids": [str(i) for i in node_ids]}
-        )
+        rows = await self._exec_cypher(session, cypher, {"ids": [str(i) for i in node_ids]})
         edges: list[dict[str, Any]] = []
         for row in rows:
             parsed = self._parse_agtype(row)
@@ -510,9 +489,7 @@ class AGEGraphStore(GraphStore):
                 continue
             if edge_type is not None:
                 edges = parsed.get("edges") or []
-                labels = [
-                    e.get("label") for e in edges if isinstance(e, dict)
-                ]
+                labels = [e.get("label") for e in edges if isinstance(e, dict)]
                 if not labels or any(label != edge_type for label in labels):
                     continue
             paths.append(parsed)
@@ -539,9 +516,7 @@ class AGEGraphStore(GraphStore):
             "RETURN {source: n.id, target: m.id, edge_type: type(r), "
             "properties: properties(r)} AS e"
         )
-        rows = await self._exec_cypher(
-            session, cypher, {"ids": [str(i) for i in node_ids]}
-        )
+        rows = await self._exec_cypher(session, cypher, {"ids": [str(i) for i in node_ids]})
         edges: list[dict[str, Any]] = []
         for row in rows:
             parsed = self._parse_agtype(row)

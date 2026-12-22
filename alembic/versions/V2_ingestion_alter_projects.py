@@ -1,14 +1,15 @@
 """V2 Ingestion: ALTER TABLE projects — 补充项目管理字段 + owner_id 改为可空。
 
-    新增字段：source_type, source_config, status, profile_data, indexed_at, last_sync_at
-    修改字段：owner_id 从 NOT NULL 改为 nullable (ondelete SET NULL)
+新增字段：source_type, source_config, status, profile_data, indexed_at, last_sync_at
+修改字段：owner_id 从 NOT NULL 改为 nullable (ondelete SET NULL)
 
-    依赖：V2_P1_create_l2_core_tables（head: b5d8e3f2a1c6）
+依赖：V2_P1_create_l2_core_tables（head: b5d8e3f2a1c6）
 
-    Revision ID: e7f1a4c3d9b2
-    Revises: b5d8e3f2a1c6
-    Create Date: 2026-06-08
+Revision ID: e7f1a4c3d9b2
+Revises: b5d8e3f2a1c6
+Create Date: 2026-06-08
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -35,12 +36,8 @@ def upgrade() -> None:
         sa.Column("status", sa.String(20), server_default="creating", nullable=False),
     )
     op.add_column("projects", sa.Column("profile_data", sa.JSON(), nullable=True))
-    op.add_column(
-        "projects", sa.Column("indexed_at", sa.DateTime(timezone=True), nullable=True)
-    )
-    op.add_column(
-        "projects", sa.Column("last_sync_at", sa.DateTime(timezone=True), nullable=True)
-    )
+    op.add_column("projects", sa.Column("indexed_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column("projects", sa.Column("last_sync_at", sa.DateTime(timezone=True), nullable=True))
 
     # owner_id 改为可空（SQLite 不支持直接 ALTER COLUMN，需重建表）
     # SQLite 不支持 alter_column，跳过（ORM 层保证 nullable）

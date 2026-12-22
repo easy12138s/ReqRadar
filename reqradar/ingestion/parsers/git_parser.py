@@ -30,9 +30,7 @@ class GitParser:
 
     MAX_COMMITS: int = 1000
 
-    def parse_repo(
-        self, repo_path: Path, max_commits: int | None = None
-    ) -> list[GitCommitData]:
+    def parse_repo(self, repo_path: Path, max_commits: int | None = None) -> list[GitCommitData]:
         """解析 Git 仓库的提交历史。
 
         Args:

@@ -164,7 +164,7 @@ async def enrich_pending_batches(
 
     approved_title_keys: set[tuple[str, str, str]] = set()
     if titles:
-        result = await session.execute(
+        title_rows = await session.execute(
             select(
                 KnowledgeNode.type,
                 KnowledgeNode.title,
@@ -174,7 +174,8 @@ async def enrich_pending_batches(
                 KnowledgeNode.title.in_(titles),
             )
         )
-        for node_type, title, node_project_id in result.all():
+        for row in title_rows.all():
+            node_type, title, node_project_id = row[0], row[1], row[2]
             domain = str(node_project_id or "")
             approved_title_keys.add((str(node_type), str(title).strip(), domain))
 

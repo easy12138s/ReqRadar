@@ -104,12 +104,11 @@ async def list_nodes(
 
     total = int(
         (
-            await session.execute(
-                select(func.count()).select_from(KnowledgeNode).where(*clauses)
-            )
+            await session.execute(select(func.count()).select_from(KnowledgeNode).where(*clauses))
         ).scalar_one()
     )
 
+    sort_col: Any
     if order_by == "updated_at":
         last_update_at = (
             select(func.max(AuditLog.created_at))
@@ -139,8 +138,7 @@ async def list_nodes(
     ready_ids = await get_node_ids_with_vectors(session, [n.id for n in rows])
     return {
         "items": [
-            node_to_dict(n, vector_ready=n.id in ready_ids, include_content=True)
-            for n in rows
+            node_to_dict(n, vector_ready=n.id in ready_ids, include_content=True) for n in rows
         ],
         "total": total,
         "limit": limit,
@@ -170,11 +168,7 @@ async def find_wiki_references(
         KnowledgeNode.source["session_id"].astext == str(session_id),
         KnowledgeNode.source["wiki_revision"].astext == str(int(wiki_revision)),
     ]
-    rows = (
-        await session.execute(
-            select(KnowledgeNode.id).where(*clauses).limit(20)
-        )
-    ).all()
+    rows = (await session.execute(select(KnowledgeNode.id).where(*clauses).limit(20))).all()
     node_ids = [str(row[0]) for row in rows]
     return {
         "project_id": str(project_id),

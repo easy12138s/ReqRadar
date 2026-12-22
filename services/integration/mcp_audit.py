@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
+MCP_TOOL_CALLS: Any = None
+MCP_TOOL_DURATION: Any = None
 try:  # 可选指标
     from prometheus_client import Counter, Histogram
 
@@ -23,8 +26,7 @@ try:  # 可选指标
         buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
     )
 except Exception:  # pragma: no cover
-    MCP_TOOL_CALLS = None
-    MCP_TOOL_DURATION = None
+    pass
 
 _SENSITIVE_KEYWORDS = frozenset(
     {
@@ -81,7 +83,7 @@ class AuditLog:
         self._entries: list[AuditEntry] = []
         self._max_entries = max_entries
         self._retention_hours = retention_hours
-        self._db_session_factory = None
+        self._db_session_factory: Any = None
 
     def set_session_factory(self, factory):
         self._db_session_factory = factory
@@ -140,9 +142,7 @@ class AuditLog:
                 session = self._db_session_factory()
                 access_key_db_id = None
                 if key_id:
-                    ak_db = (
-                        session.query(MCPAccessKey).filter_by(key_id=key_id).first()
-                    )
+                    ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
                     if ak_db is not None:
                         access_key_db_id = ak_db.id
                 session.add(
@@ -300,9 +300,7 @@ class AuditLog:
                 from reqradar.kernel.models import MCPToolCall
 
                 session = self._db_session_factory()
-                result = session.execute(
-                    delete(MCPToolCall).where(MCPToolCall.created_at < cutoff)
-                )
+                result = session.execute(delete(MCPToolCall).where(MCPToolCall.created_at < cutoff))
                 session.commit()
                 removed += result.rowcount or 0
             except Exception as e:

@@ -76,9 +76,7 @@ def create_pipeline(
         from reqradar.infrastructure.knowledge import KnowledgeServiceClient
 
         knowledge_url = (
-            service_url
-            or os.environ.get("KNOWLEDGE_SERVICE_URL")
-            or "http://localhost:8006"
+            service_url or os.environ.get("KNOWLEDGE_SERVICE_URL") or "http://localhost:8006"
         )
         shared_client = client or KnowledgeServiceClient(
             service_id="cognitive-rt",
@@ -113,8 +111,6 @@ def create_pipeline(
     except Exception as e:
         logger.warning("Context Pipeline 创建失败, 将使用 f-string 模式: %s", e)
         return None
-
-
 
 
 class AnalysisSessionLogger:
@@ -632,8 +628,7 @@ async def _execute_tool_calls(
 
         if tracker.is_tool_over_limit(tc_name):
             error_message = (
-                f"Tool '{tc_name}' has reached its call limit "
-                f"({tracker.max_calls_per_tool})"
+                f"Tool '{tc_name}' has reached its call limit ({tracker.max_calls_per_tool})"
             )
             content = f"Error: {error_message}"
             _publish_tool_event(
@@ -779,7 +774,9 @@ async def run_react_analysis(
             pipeline = create_pipeline(client=knowledge_client)
             pipeline_owned = pipeline is not None
             if pipeline is not None:
-                logger.info("Context Pipeline 已自动接入分析循环 (session=%s)", effective_session_id)
+                logger.info(
+                    "Context Pipeline 已自动接入分析循环 (session=%s)", effective_session_id
+                )
 
         tool_schemas = tool_registry.get_schemas(tool_registry.list_names())
         tracker = ToolCallTracker()
@@ -790,9 +787,7 @@ async def run_react_analysis(
             """步骤收尾：无论本步是工具调用还是最终回答，都发布 STEP_COMPLETED 并按间隔创建检查点。"""
             session.round_end(agent.step_count, tokens_used)
             if progress_callback is not None:
-                await progress_callback(
-                    agent.step_count, agent.dimension_tracker.status_summary()
-                )
+                await progress_callback(agent.step_count, agent.dimension_tracker.status_summary())
 
             if event_publisher is None:
                 return
@@ -896,7 +891,7 @@ async def run_react_analysis(
             if pipeline is not None:
                 # 检查是否需要重新执行 Pipeline
                 should_execute_pipeline = (
-                    not hasattr(agent, '_pipeline_cache')
+                    not hasattr(agent, "_pipeline_cache")
                     or agent._pipeline_cache is None
                     or agent.step_count % 3 == 1  # 每 3 步执行一次
                     or agent.step_count == 1  # 第一步必须执行
@@ -913,10 +908,10 @@ async def run_react_analysis(
                         )
                         # 缓存结果
                         agent._pipeline_cache = {
-                            'context': pipeline_result.context,
-                            'strategy_name': pipeline_result.strategy_name,
-                            'token_count': pipeline_result.token_count,
-                            'step': agent.step_count,
+                            "context": pipeline_result.context,
+                            "strategy_name": pipeline_result.strategy_name,
+                            "token_count": pipeline_result.token_count,
+                            "step": agent.step_count,
                         }
                         pipeline_context = pipeline_result.context
                         logger.info(
@@ -927,13 +922,16 @@ async def run_react_analysis(
                     except Exception as e:
                         logger.warning("Context Pipeline 执行失败, 回退到 f-string: %s", e)
                         # 使用缓存（如果有）
-                        if hasattr(agent, '_pipeline_cache') and agent._pipeline_cache:
-                            pipeline_context = agent._pipeline_cache['context']
+                        if hasattr(agent, "_pipeline_cache") and agent._pipeline_cache:
+                            pipeline_context = agent._pipeline_cache["context"]
                 else:
                     # 使用缓存
-                    pipeline_context = agent._pipeline_cache['context']
-                    logger.debug("Pipeline 使用缓存 (step=%d, cached_at=%d)",
-                               agent.step_count, agent._pipeline_cache['step'])
+                    pipeline_context = agent._pipeline_cache["context"]
+                    logger.debug(
+                        "Pipeline 使用缓存 (step=%d, cached_at=%d)",
+                        agent.step_count,
+                        agent._pipeline_cache["step"],
+                    )
 
             system_prompt = build_dynamic_system_prompt(
                 dimension_status=ds,
@@ -1046,9 +1044,7 @@ async def run_react_analysis(
                 try:
                     parsed = _parse_json_response(response["content"])
                     if not isinstance(parsed, dict):
-                        raise ValueError(
-                            "step 评估不是 JSON 对象: %s" % type(parsed).__name__
-                        )
+                        raise ValueError("step 评估不是 JSON 对象: %s" % type(parsed).__name__)
                     update_agent_from_step_result(agent, parsed)
                     _publish_new_evidence(
                         event_publisher,

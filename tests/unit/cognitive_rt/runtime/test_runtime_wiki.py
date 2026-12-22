@@ -111,9 +111,7 @@ class TestRuntimeWikiService:
         revisions = await service.list_revisions(session_id, project_id=project_id)
         assert [r["revision"] for r in revisions] == [3, 2, 1, 0]
 
-        snapshot1 = await service.get_revision_snapshot(
-            session_id, 1, project_id=project_id
-        )
+        snapshot1 = await service.get_revision_snapshot(session_id, 1, project_id=project_id)
         assert len(snapshot1["snapshot"]["entries"]) == 1
         assert snapshot1["snapshot"]["entries"][0]["key"] == "auth"
 
@@ -191,9 +189,7 @@ class TestRuntimeWikiService:
         assert frozen["frozen_at"] is not None
 
         with pytest.raises(WikiFrozenError) as exc_info:
-            await service.upsert_entry(
-                session_id, project_id, section="s", key="k2", content="x"
-            )
+            await service.upsert_entry(session_id, project_id, section="s", key="k2", content="x")
         assert exc_info.value.status_code == 409
         assert exc_info.value.code == "WIKI_FROZEN"
 
@@ -216,16 +212,10 @@ class TestRuntimeWikiService:
         session_id = wiki_env["session_id"]
         project_id = wiki_env["project_id"]
         await service.ensure_wiki(session_id, project_id)
-        await service.upsert_entry(
-            session_id, project_id, section="s", key="a", content="v1"
-        )
-        await service.upsert_entry(
-            session_id, project_id, section="s", key="b", content="v2"
-        )
+        await service.upsert_entry(session_id, project_id, section="s", key="a", content="v1")
+        await service.upsert_entry(session_id, project_id, section="s", key="b", content="v2")
         # 追加第三个条目并冻结，模拟结束后恢复旧检查点
-        await service.upsert_entry(
-            session_id, project_id, section="s", key="c", content="v3"
-        )
+        await service.upsert_entry(session_id, project_id, section="s", key="c", content="v3")
         await service.freeze_wiki(session_id)
 
         # C == R：直接复用并保持冻结
@@ -259,9 +249,7 @@ class TestRuntimeWikiService:
         assert exc_info.value.status_code == 409
         assert exc_info.value.code == "WIKI_REVISION_MISMATCH"
 
-    async def test_cross_session_and_cross_project_access_denied(
-        self, wiki_env, seed_project
-    ):
+    async def test_cross_session_and_cross_project_access_denied(self, wiki_env, seed_project):
         service = wiki_env["service"]
         factory = wiki_env["factory"]
         session_id = wiki_env["session_id"]
@@ -269,9 +257,7 @@ class TestRuntimeWikiService:
         other_project = await seed_project(factory, name="other-project")
         other_session = await _seed_session(factory, project_id)
 
-        await service.upsert_entry(
-            session_id, project_id, section="s", key="k", content="secret"
-        )
+        await service.upsert_entry(session_id, project_id, section="s", key="k", content="secret")
 
         # 跨项目读取/写入拒绝
         with pytest.raises(WikiAccessError):
@@ -345,9 +331,7 @@ class TestRuntimeWikiService:
         factory = wiki_env["factory"]
         session_id = wiki_env["session_id"]
         project_id = wiki_env["project_id"]
-        await service.upsert_entry(
-            session_id, project_id, section="s", key="k", content="v"
-        )
+        await service.upsert_entry(session_id, project_id, section="s", key="k", content="v")
         await service.freeze_wiki(session_id)
         old_time = datetime.now(UTC) - timedelta(days=60)
         # 直接改 frozen_at 模拟过期
@@ -358,9 +342,7 @@ class TestRuntimeWikiService:
         async with factory() as session:
             wiki = (
                 await session.execute(
-                    select(RuntimeWiki).where(
-                        RuntimeWiki.session_id == UUID(session_id)
-                    )
+                    select(RuntimeWiki).where(RuntimeWiki.session_id == UUID(session_id))
                 )
             ).scalar_one()
             wiki.frozen_at = old_time
@@ -470,9 +452,7 @@ class TestRuntimeWikiSessionIntegration:
         # 人为制造检查点 wiki_revision=5，但当前 Wiki 只有 0
         async with factory() as session:
             await session.execute(
-                update(CheckpointModel)
-                .where(CheckpointModel.version == 1)
-                .values(wiki_revision=5)
+                update(CheckpointModel).where(CheckpointModel.version == 1).values(wiki_revision=5)
             )
             await session.commit()
 
@@ -492,10 +472,6 @@ class TestRuntimeWikiSessionIntegration:
             info.session_id, project_id, section="findings", key="a", content="v1"
         )
 
-        from reqradar.cognitive_rt.runtime.session import (
-            SessionStateMachine,
-            create_session,
-        )
         from reqradar.kernel.enums import SessionStatus
 
         sm = await service._get(info.session_id)

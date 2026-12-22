@@ -221,15 +221,9 @@ class EmbeddingState(Base):
     profile_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, comment="embedding profile（knowledge_default 等）"
     )
-    model: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, comment="模型名"
-    )
-    dimension: Mapped[int | None] = mapped_column(
-        Integer, nullable=True, comment="向量维度"
-    )
-    version: Mapped[str | None] = mapped_column(
-        String(32), nullable=True, comment="profile 版本"
-    )
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="模型名")
+    dimension: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="向量维度")
+    version: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="profile 版本")
     detected_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

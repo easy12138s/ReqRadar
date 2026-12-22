@@ -153,9 +153,7 @@ async def detect_conflicts(
         if existing_node is None:
             continue
 
-        matched_attrs = _match_key_attrs(
-            properties, existing_node.properties or {}, node_type
-        )
+        matched_attrs = _match_key_attrs(properties, existing_node.properties or {}, node_type)
 
         # L2 未通过（关键属性不同）→ 不同实体，不构成冲突
         if matched_attrs is None:
@@ -276,17 +274,11 @@ def _match_key_attrs(
     return matched
 
 
-async def get_node_for_conflict(
-    session: AsyncSession, node_id: uuid.UUID
-) -> KnowledgeNode | None:
+async def get_node_for_conflict(session: AsyncSession, node_id: uuid.UUID) -> KnowledgeNode | None:
     """查询节点用于冲突检测（只查 approved 且未删除的节点）。
 
     与 repository.get_node 不同：不抛异常，返回 None 表示节点不存在或已归档。
     """
-    stmt = (
-        select(KnowledgeNode)
-        .where(KnowledgeNode.id == node_id)
-        .where(*node_active_approved())
-    )
+    stmt = select(KnowledgeNode).where(KnowledgeNode.id == node_id).where(*node_active_approved())
     result = await session.execute(stmt)
     return result.scalar_one_or_none()

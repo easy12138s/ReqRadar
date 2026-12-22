@@ -20,7 +20,9 @@ def build_trigger_function_sql() -> str:
         if not defn.fts_fields:
             continue
         fields = ", ".join(f"NEW.properties->>'{field}'" for field in defn.fts_fields)
-        branches.append(f"WHEN '{name}' THEN\n                props_text := concat_ws(' ', {fields});")
+        branches.append(
+            f"WHEN '{name}' THEN\n                props_text := concat_ws(' ', {fields});"
+        )
     case_sql = "\n                    ".join(branches)
     return f"""
 CREATE OR REPLACE FUNCTION knowledge.{TRIGGER_FUNCTION}() RETURNS trigger AS $$

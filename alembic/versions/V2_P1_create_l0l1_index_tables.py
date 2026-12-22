@@ -10,6 +10,7 @@ Revision ID: a3f7c2e1b9d4
 Revises: V2_P1_create_base_tables
 Create Date: 2026-06-04
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence

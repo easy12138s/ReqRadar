@@ -5,6 +5,7 @@
 - TEST_ADMIN_DATABASE_URL 默认 postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test；
 - 可选 EMBEDDING_SERVICE_URL（可达时采样 /embed 延迟；不可达跳过）。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -27,9 +28,7 @@ if str(ROOT) not in sys.path:
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-DEFAULT_ADMIN_DSN = (
-    "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
-)
+DEFAULT_ADMIN_DSN = "postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:5433/reqradar_test"
 
 
 def _p(values: list[float], q: float) -> float:
@@ -97,7 +96,9 @@ async def _bench_vector(dsn: str, *, queries: int) -> dict[str, Any]:
                 )
             session.add_all(rows)
             await session.commit()
-        store = PgVectorStore(factory, collection_name="requirements", embedding_fn=_FakeEmbedding())
+        store = PgVectorStore(
+            factory, collection_name="requirements", embedding_fn=_FakeEmbedding()
+        )
         from reqradar.index_svc.vector_store import Document
 
         await store.add_documents(
@@ -121,38 +122,36 @@ async def _bench_vector(dsn: str, *, queries: int) -> dict[str, Any]:
 def _bench_age(dsn: str, *, iterations: int) -> dict[str, Any]:
     import psycopg
 
-    sync_dsn = (
-        dsn.replace("postgresql+psycopg_async://", "postgresql://")
-        .replace("postgresql+asyncpg://", "postgresql://")
+    sync_dsn = dsn.replace("postgresql+psycopg_async://", "postgresql://").replace(
+        "postgresql+asyncpg://", "postgresql://"
     )
     latencies: list[float] = []
     try:
-        with psycopg.connect(sync_dsn) as conn:
-            with conn.cursor() as cur:
+        with psycopg.connect(sync_dsn) as conn, conn.cursor() as cur:
+            cur.execute("SET search_path = ag_catalog, public, knowledge")
+            # 首连预热（AGE 扩展首次 cypher 调用会触发加载，不计入基线）
+            try:
+                cur.execute(
+                    "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
+                    "MATCH (n:Glossary) RETURN n LIMIT 1 $$) AS (n agtype)"
+                )
+                cur.fetchall()
+            except Exception:  # noqa: BLE001
+                conn.rollback()
                 cur.execute("SET search_path = ag_catalog, public, knowledge")
-                # 首连预热（AGE 扩展首次 cypher 调用会触发加载，不计入基线）
-                try:
-                    cur.execute(
-                        "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
-                        "MATCH (n:Glossary) RETURN n LIMIT 1 $$) AS (n agtype)"
-                    )
-                    cur.fetchall()
-                except Exception:  # noqa: BLE001
-                    conn.rollback()
-                    cur.execute("SET search_path = ag_catalog, public, knowledge")
-                    cur.execute(
-                        "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
-                        "MATCH (n:Glossary) RETURN n LIMIT 1 $$) AS (n agtype)"
-                    )
-                    cur.fetchall()
-                for _ in range(iterations):
-                    start = time.perf_counter()
-                    cur.execute(
-                        "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
-                        "MATCH (n:Glossary) RETURN n LIMIT 20 $$) AS (n agtype)"
-                    )
-                    cur.fetchall()
-                    latencies.append((time.perf_counter() - start) * 1000)
+                cur.execute(
+                    "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
+                    "MATCH (n:Glossary) RETURN n LIMIT 1 $$) AS (n agtype)"
+                )
+                cur.fetchall()
+            for _ in range(iterations):
+                start = time.perf_counter()
+                cur.execute(
+                    "SELECT * FROM ag_catalog.cypher('reqradar_knowledge', $$ "
+                    "MATCH (n:Glossary) RETURN n LIMIT 20 $$) AS (n agtype)"
+                )
+                cur.fetchall()
+                latencies.append((time.perf_counter() - start) * 1000)
     except Exception as exc:  # noqa: BLE001
         return {"skipped": True, "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
     return {"cypher_glossary_limit20": _stats(latencies)}

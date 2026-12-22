@@ -1,6 +1,7 @@
 """代码标识符精确检索：name/file_path 精确匹配，signature 支持函数前缀。"""
 
 from collections.abc import Sequence
+from typing import Any
 
 from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,7 +34,7 @@ class ExactIdentifierSearcher:
         name = KnowledgeNode.properties["name"].astext
         file_path = KnowledgeNode.properties["file_path"].astext
         signature = KnowledgeNode.properties["signature"].astext
-        match_count = None
+        match_count: Any = None
         for term in exact_terms:
             condition = or_(
                 name == term,

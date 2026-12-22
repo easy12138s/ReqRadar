@@ -8,8 +8,6 @@ import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import pytest
-
 from reqradar.knowledge_svc.application.internal_auth import build_signed_headers
 from reqradar.knowledge_svc.application.principal import PrincipalContext
 
@@ -68,7 +66,21 @@ def _call(
     raise ValueError(method)
 
 
-def _submit_node(client, settings, principal, project_id, *, entity_type, title, content, properties, tags=None, operation_id=None, batch_type="submit_knowledge", source=None):
+def _submit_node(
+    client,
+    settings,
+    principal,
+    project_id,
+    *,
+    entity_type,
+    title,
+    content,
+    properties,
+    tags=None,
+    operation_id=None,
+    batch_type="submit_knowledge",
+    source=None,
+):
     return _call(
         client,
         settings,
@@ -226,9 +238,7 @@ def test_internal_auth_forgery_and_cross_project_denied(client, settings, projec
 
     # 伪造签名
     pm = _principal(project_id)
-    bad = _call(
-        client, settings, "GET", f"{BASE}/whoami", pm, credential="wrong-secret"
-    )
+    bad = _call(client, settings, "GET", f"{BASE}/whoami", pm, credential="wrong-secret")
     assert bad.status_code == 401
 
     other = _principal(uuid.uuid4())
@@ -323,7 +333,9 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
         source={"origin": "import", "release_id": str(uuid.uuid4())},
     )
     assert req_resp.status_code == 200, req_resp.text
-    req_node = _approve(client, settings, pm, req_resp.json()["batch_id"]).json()["created"][0]["node_id"]
+    req_node = _approve(client, settings, pm, req_resp.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
 
     code_resp = _submit_node(
         client,
@@ -341,7 +353,9 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
             "language": "python",
         },
     )
-    code_node = _approve(client, settings, pm, code_resp.json()["batch_id"]).json()["created"][0]["node_id"]
+    code_node = _approve(client, settings, pm, code_resp.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
 
     edge_resp = _call(
         client,
@@ -478,11 +492,21 @@ def test_reject_profile_update_and_state_errors(client, settings, project_id):
     )
     batch_id = submitted.json()["batch_id"]
     empty_reject = _call(
-        client, settings, "POST", f"{BASE}/batches/{batch_id}/reject", pm, payload={"review_comment": ""}
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{batch_id}/reject",
+        pm,
+        payload={"review_comment": ""},
     )
     assert empty_reject.status_code == 422
     rejected = _call(
-        client, settings, "POST", f"{BASE}/batches/{batch_id}/reject", pm, payload={"review_comment": "证据不足"}
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{batch_id}/reject",
+        pm,
+        payload={"review_comment": "证据不足"},
     )
     assert rejected.status_code == 200
     assert rejected.json()["status"] == "rejected"
@@ -580,12 +604,16 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         "document_id": document_id,
         "tags": ["login"],
     }
-    first = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload)
+    first = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload
+    )
     assert first.status_code == 200, first.text
     assert first.json()["status"] == "pending_review"
     batch1 = first.json()["batch_id"]
     # 同 operation_id 重放幂等
-    replay = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload)
+    replay = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload
+    )
     assert replay.status_code == 200
     assert replay.json()["batch_id"] == batch1
     approved1 = _approve(client, settings, pm, batch1)
@@ -604,7 +632,9 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     payload_update = dict(payload)
     payload_update["operation_id"] = f"sync-{uuid.uuid4()}"
     payload_update["content"] = "支持邮箱登录 + 限流"
-    second = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_update)
+    second = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_update
+    )
     assert second.status_code == 200, second.text
     assert second.json()["items"][0]["action"] == "update"
     assert second.json()["items"][0]["payload"]["node_id"] == node1
@@ -627,7 +657,9 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         "release_id": str(uuid.uuid4()),
         "supersedes_external_id": external_id,
     }
-    third = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=third_payload)
+    third = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=third_payload
+    )
     assert third.status_code == 200, third.text
     approved3 = _approve(client, settings, pm, third.json()["batch_id"])
     assert approved3.status_code == 200, approved3.text
@@ -657,7 +689,9 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         "external_id": external_id,
         "archived": True,
     }
-    archived = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=archive_payload)
+    archived = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=archive_payload
+    )
     assert archived.status_code == 200, archived.text
     assert archived.json()["status"] == "archived"
     archived_detail = _call(client, settings, "GET", f"{BASE}/nodes/{node1}", pm)
@@ -668,7 +702,9 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     # 已归档投影禁止被非归档同步自动恢复
     payload_again = dict(payload_update)
     payload_again["operation_id"] = f"sync-{uuid.uuid4()}"
-    conflict = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_again)
+    conflict = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_again
+    )
     assert conflict.status_code == 409
     assert conflict.json()["error"]["code"] == "REQUIREMENT_PROJECTION_ARCHIVED"
 
@@ -709,13 +745,9 @@ def test_embedding_state_migration_and_consistency(session_factory, settings):
     expected_sig = compute_profile_signature(profile, health, "v-test")
 
     async def _run():
-        first = await sync_embedding_state(
-            session_factory, test_settings, health_data=health
-        )
+        first = await sync_embedding_state(session_factory, test_settings, health_data=health)
         assert first["signature"] == expected_sig
-        second = await sync_embedding_state(
-            session_factory, test_settings, health_data=health
-        )
+        second = await sync_embedding_state(session_factory, test_settings, health_data=health)
         assert second["action"] == "unchanged"
         assert second["changed"] is False
         changed_health = dict(health, model="fake-model-v2")
@@ -726,12 +758,16 @@ def test_embedding_state_migration_and_consistency(session_factory, settings):
         assert third["changed"] is True
         async with session_factory() as session:
             rows = (
-                await session.execute(
-                    select(EmbeddingState)
-                    .where(EmbeddingState.profile_id == profile)
-                    .order_by(EmbeddingState.detected_at.asc())
+                (
+                    await session.execute(
+                        select(EmbeddingState)
+                        .where(EmbeddingState.profile_id == profile)
+                        .order_by(EmbeddingState.detected_at.asc())
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
         assert len(rows) == 2
         assert rows[0].signature == expected_sig
         assert rows[0].dimension == 1024
@@ -741,7 +777,9 @@ def test_embedding_state_migration_and_consistency(session_factory, settings):
     asyncio.run(_run())
 
 
-def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_factory, fake_embedding):
+def test_reindex_api_and_task_claim_cas(
+    client, settings, project_id, session_factory, fake_embedding
+):
     import asyncio
 
     from sqlalchemy import delete, select
@@ -765,7 +803,9 @@ def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_fa
         content="重嵌内容",
         properties={"term": "重嵌节点", "definition": "重嵌内容"},
     )
-    node_id = _approve(client, settings, pm, resp.json()["batch_id"]).json()["created"][0]["node_id"]
+    node_id = _approve(client, settings, pm, resp.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
     _wait_vector_ready(client, settings, pm, node_id)
 
     # 删除向量后通过 API 触发节点级补向量
@@ -821,10 +861,14 @@ def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_fa
             assert task.status == "failed"
             assert "重启" in (task.error or "")
             rows = (
-                await session.execute(
-                    select(ReindexTask).where(ReindexTask.project_id == project_id)
+                (
+                    await session.execute(
+                        select(ReindexTask).where(ReindexTask.project_id == project_id)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             assert len(rows) >= 1
 
     asyncio.run(_claim_and_reconcile())
@@ -903,9 +947,7 @@ def test_wiki_references_protection_query(client, settings, project_id):
     assert denied.status_code == 403
 
 
-def _submit_with_source(
-    client, settings, principal, project_id, *, source, title="来源测试术语"
-):
+def _submit_with_source(client, settings, principal, project_id, *, source, title="来源测试术语"):
     return _submit_node(
         client,
         settings,
@@ -931,16 +973,12 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     pm = _principal(project_id)
 
     # 1) 来源确定性初始置信度 + quality
-    user_resp = _submit_with_source(
-        client, settings, pm, project_id, source={}, title="人工术语"
-    )
+    user_resp = _submit_with_source(client, settings, pm, project_id, source={}, title="人工术语")
     assert user_resp.status_code == 200, user_resp.text
     user_batch = _approve(client, settings, pm, user_resp.json()["batch_id"])
     assert user_batch.status_code == 200, user_batch.text
     user_node_id = user_batch.json()["created"][0]["node_id"]
-    user_node = _call(
-        client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm
-    ).json()
+    user_node = _call(client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm).json()
     assert user_node["source"]["origin"] == "user"
     assert user_node["confidence_score"] == 0.9
     assert user_node["quality"]["human_verified"] is True
@@ -958,9 +996,7 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     assert analysis_no_ev.status_code == 200, analysis_no_ev.text
     analysis_batch = _approve(client, settings, pm, analysis_no_ev.json()["batch_id"])
     analysis_node_id = analysis_batch.json()["created"][0]["node_id"]
-    analysis_node = _call(
-        client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm
-    ).json()
+    analysis_node = _call(client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm).json()
     assert analysis_node["confidence_score"] == 0.45
     assert analysis_node["quality"]["human_verified"] is False
 
@@ -990,9 +1026,7 @@ def test_governance_confidence_verify_freshness_and_supersedes(
         async with session_factory() as session:
             node_row = (
                 await session.execute(
-                    select(KnowledgeNode).where(
-                        KnowledgeNode.id == uuid.UUID(analysis_node_id)
-                    )
+                    select(KnowledgeNode).where(KnowledgeNode.id == uuid.UUID(analysis_node_id))
                 )
             ).scalar_one()
             quality = dict(node_row.quality or {})
@@ -1022,9 +1056,7 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     assert sweep.status_code == 200, sweep.text
     assert analysis_node_id in sweep.json()["node_ids"]
 
-    stale_node = _call(
-        client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm
-    ).json()
+    stale_node = _call(client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm).json()
     assert stale_node["freshness"] == "stale"
     assert stale_node["status"] == "approved"
 
@@ -1054,12 +1086,10 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     assert denied_sweep.json()["error"]["code"] == "GOVERNANCE_FORBIDDEN"
 
     # 4) supersedes 边审批通过 → 旧节点 freshness=superseded（不删除）
-    new_resp = _submit_with_source(
-        client, settings, pm, project_id, source={}, title="替代术语"
-    )
-    new_node_id = _approve(
-        client, settings, pm, new_resp.json()["batch_id"]
-    ).json()["created"][0]["node_id"]
+    new_resp = _submit_with_source(client, settings, pm, project_id, source={}, title="替代术语")
+    new_node_id = _approve(client, settings, pm, new_resp.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
     edge_resp = _call(
         client,
         settings,
@@ -1088,9 +1118,7 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     edge_approved = _approve(client, settings, pm, edge_resp.json()["batch_id"])
     assert edge_approved.status_code == 200, edge_approved.text
 
-    old_node = _call(
-        client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm
-    ).json()
+    old_node = _call(client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm).json()
     assert old_node["freshness"] == "superseded"
     assert old_node["status"] == "approved"
 
@@ -1190,7 +1218,7 @@ def test_cross_agent_submit_approve_retrieve_closed_loop(client, settings, proje
         payload={"project_id": str(project_id), "query": "会话令牌", "top_k": 5},
     )
     assert before.status_code == 200, before.text
-    assert all("会话令牌" != item["title"] for item in before.json()["fused"])
+    assert all(item["title"] != "会话令牌" for item in before.json()["fused"])
 
     # 审批通过
     approved = _approve(client, settings, pm, submit_data["batch_id"])
@@ -1304,24 +1332,18 @@ def test_lax_mode_project_policy_and_analysis_guard(client, settings, project_id
         get_settings.cache_clear()
 
 
-def test_pending_conflict_snapshot_auto_process_and_batch_review(
-    client, settings, project_id
-):
+def test_pending_conflict_snapshot_auto_process_and_batch_review(client, settings, project_id):
     pm = _principal(project_id)
 
     # 1) 先审批一个术语节点
-    first = _submit_with_source(
-        client, settings, pm, project_id, source={}, title="冲突术语"
-    )
+    first = _submit_with_source(client, settings, pm, project_id, source={}, title="冲突术语")
     assert first.status_code == 200, first.text
     approved = _approve(client, settings, pm, first.json()["batch_id"])
     assert approved.status_code == 200, approved.text
     existing_node_id = approved.json()["created"][0]["node_id"]
 
     # 2) 提交同 key 标识候选：待审队列应标记同名已入库/重复
-    second = _submit_with_source(
-        client, settings, pm, project_id, source={}, title="冲突术语"
-    )
+    second = _submit_with_source(client, settings, pm, project_id, source={}, title="冲突术语")
     assert second.status_code == 200, second.text
     second_batch = second.json()["batch_id"]
     pending = _call(
@@ -1352,9 +1374,7 @@ def test_pending_conflict_snapshot_auto_process_and_batch_review(
     assert auto_data["conflict_hint"]["has_conflict"] is True
     assert auto_data["status"] == "pending_review"
 
-    batch_detail = _call(
-        client, settings, "GET", f"{BASE}/batches/{second_batch}", pm
-    )
+    batch_detail = _call(client, settings, "GET", f"{BASE}/batches/{second_batch}", pm)
     assert batch_detail.status_code == 200, batch_detail.text
     detail = batch_detail.json()
     assert detail["conflict_hint"]["has_conflict"] is True
@@ -1409,18 +1429,14 @@ def test_pending_conflict_snapshot_auto_process_and_batch_review(
     assert all(item["status"] == "approved" for item in processed_data["items"])
 
     # 已存在节点未被自动废弃
-    existing = _call(
-        client, settings, "GET", f"{BASE}/nodes/{existing_node_id}", pm
-    ).json()
+    existing = _call(client, settings, "GET", f"{BASE}/nodes/{existing_node_id}", pm).json()
     assert existing["status"] == "approved"
     assert existing["freshness"] == "active"
 
 
 def test_project_archive_soft_deletes_knowledge_and_audits(client, settings, project_id):
     pm = _principal(project_id)
-    submitted = _submit_with_source(
-        client, settings, pm, project_id, source={}, title="待归档术语"
-    )
+    submitted = _submit_with_source(client, settings, pm, project_id, source={}, title="待归档术语")
     node_id = _approve(client, settings, pm, submitted.json()["batch_id"]).json()["created"][0][
         "node_id"
     ]

@@ -6,8 +6,8 @@ import pytest
 
 from reqradar.knowledge_svc.knowledge import schema
 from reqradar.knowledge_svc.knowledge.fts import (
-    build_trigger_function_sql,
     build_create_trigger_sql,
+    build_trigger_function_sql,
 )
 from reqradar.knowledge_svc.knowledge.registry import (
     EDGE_TYPE_DEFS,
@@ -39,7 +39,7 @@ def test_edge_endpoint_constraints_declared_and_valid():
         assert defn.allowed_targets is not None, name
         assert defn.allowed_sources <= NODE_TYPES, name
         assert defn.allowed_targets <= NODE_TYPES, name
-    assert EDGE_TYPES == frozenset(EDGE_TYPE_DEFS)
+    assert frozenset(EDGE_TYPE_DEFS) == EDGE_TYPES
 
 
 def test_new_reqradar_node_types_registered():

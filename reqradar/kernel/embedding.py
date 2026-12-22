@@ -21,6 +21,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_EMBED_CALLS: Any = None
+_EMBED_DURATION: Any = None
 try:  # 可选指标：未安装 prometheus_client 时 no-op
     from prometheus_client import Counter, Histogram
 
@@ -35,8 +37,7 @@ try:  # 可选指标：未安装 prometheus_client 时 no-op
         buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
     )
 except Exception:  # pragma: no cover
-    _EMBED_CALLS = None
-    _EMBED_DURATION = None
+    pass
 
 # 与服务端 infra/embedding/embedding_server.py MAX_EMBED_TEXTS 对齐
 MAX_TEXTS_PER_REQUEST = 128
@@ -92,21 +93,16 @@ class ReqRadarEmbeddingFunction:
             else _getenv("EMBEDDING_DIMENSION", default=str(DEFAULT_DIMENSION))
         )
         self.timeout = float(
-            timeout
-            if timeout is not None
-            else _getenv("EMBEDDING_TIMEOUT", default="600")
+            timeout if timeout is not None else _getenv("EMBEDDING_TIMEOUT", default="600")
         )
         # 延迟创建 httpx.Client（构造阶段不发起网络/不校验远端，修复懒加载失败）
         self._client = client
         self._owns_client = client is None
         self._model = model or (
-            f"{self.profile}:{self.profile_version}"
-            if self.profile_version
-            else self.profile
+            f"{self.profile}:{self.profile_version}" if self.profile_version else self.profile
         )
-        self._signature = (
-            f"{self.profile}:{self.dimension}"
-            + (f"@{self.profile_version}" if self.profile_version else "")
+        self._signature = f"{self.profile}:{self.dimension}" + (
+            f"@{self.profile_version}" if self.profile_version else ""
         )
         self._name = f"reqradar-embedding-{self.profile}"
 

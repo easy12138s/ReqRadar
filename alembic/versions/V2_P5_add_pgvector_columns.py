@@ -1,19 +1,20 @@
 """V2 P5: pgvector 集成 — embedding JSON 列 + vector 列 + HNSW 索引。
 
-    将 chunks、code_modules 的 embedding_id (String) 替换为 embedding (JSON)，
-    并在 PostgreSQL 上创建 vector(384) 列和 HNSW 索引。
+将 chunks、code_modules 的 embedding_id (String) 替换为 embedding (JSON)，
+并在 PostgreSQL 上创建 vector(384) 列和 HNSW 索引。
 
-    注意：
-    - embedding JSON 列在 SQLite 和 PG 上同时创建，用于应用层余弦计算
-    - embedding_vector vector(384) 列和 HNSW 索引只在 PG 上创建
-    - pgvector 扩展只在 PG 上创建（SQLite 跳过）
+注意：
+- embedding JSON 列在 SQLite 和 PG 上同时创建，用于应用层余弦计算
+- embedding_vector vector(384) 列和 HNSW 索引只在 PG 上创建
+- pgvector 扩展只在 PG 上创建（SQLite 跳过）
 
-    依赖：V2_ingestion_alter_projects（head: e7f1a4c3d9b2）
+依赖：V2_ingestion_alter_projects（head: e7f1a4c3d9b2）
 
-    Revision ID: a9b2c3d4e5f6
-    Revises: e7f1a4c3d9b2
-    Create Date: 2026-06-12
+Revision ID: a9b2c3d4e5f6
+Revises: e7f1a4c3d9b2
+Create Date: 2026-06-12
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence

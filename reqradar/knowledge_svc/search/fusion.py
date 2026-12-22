@@ -188,9 +188,7 @@ def _apply_vector_scores(
     排序仍由 RRF 决定（fused 已按 RRF 排好），此处仅替换展示/阈值用的 score。
     无向量分（仅全文命中）的节点保留原 RRF 分（不入 map）。
     """
-    vector_score_map = {
-        r.node_id: r.score for r in vector_results if r.score is not None
-    }
+    vector_score_map = {r.node_id: r.score for r in vector_results if r.score is not None}
     exact_ids = {result.node_id for result in exact_results or []}
     return [
         replace(r, score=vector_score_map[r.node_id], score_kind="vector")
@@ -267,9 +265,9 @@ async def _apply_rerank(
             if timing is not None:
                 timing.rerank_status = "executed"
         except Exception as exc:  # noqa: BLE001 - 可选精排失败必须回退，不阻断检索
+            error_code = getattr(exc, "error_code", "")
             budget_exceeded = (
-                isinstance(exc, EmbeddingInputError)
-                and exc.error_code == QUERY_TOKEN_BUDGET_EXCEEDED
+                isinstance(exc, EmbeddingInputError) and error_code == QUERY_TOKEN_BUDGET_EXCEEDED
             )
             if timing is not None:
                 timing.rerank_status = (
@@ -280,7 +278,7 @@ async def _apply_rerank(
                 # 输入预算问题：明确降级，不打印误导性的未处理异常堆栈。
                 logger.warning(
                     "rerank query 超出 token 预算，明确降级为 RRF 原序: code=%s",
-                    exc.error_code,
+                    error_code,
                 )
             else:
                 # 真实服务/网络/响应异常：保留诊断堆栈。
@@ -294,9 +292,7 @@ async def _apply_rerank(
 
         order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         reranked = [
-            replace(
-                rerank_candidate[i], rank_score=scores[i], rank_score_kind="rerank"
-            )
+            replace(rerank_candidate[i], rank_score=scores[i], rank_score_kind="rerank")
             for i in order
         ]
         return (reranked + fused[settings.RERANK_TOP_K :])[:top_n]

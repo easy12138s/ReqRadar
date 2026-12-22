@@ -32,6 +32,7 @@ class KnowledgeError(Exception):
         self.message = message
         if code is not None:
             self.code = code
+        self.details: dict[str, Any] | None
         if details is not None:
             self.details = details
         else:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from reqradar.knowledge_svc.approval.models import ApprovalBatch
@@ -60,7 +60,7 @@ def build_conflict_snapshot(
         if (result.get("conflict") or {}).get("has_conflict")
     ]
     has_conflict = bool(details)
-    timestamp = (checked_at or datetime.now(timezone.utc)).isoformat()
+    timestamp = (checked_at or datetime.now(UTC)).isoformat()
     return {
         "schema": SNAPSHOT_SCHEMA,
         "has_conflict": has_conflict,

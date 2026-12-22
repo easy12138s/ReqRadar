@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Mapping
+from typing import Literal
 
 Severity = Literal["low", "medium", "high", "critical"]
 
@@ -63,9 +64,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
     "Requirement": NodeTypeDef(
         name="Requirement",
         required_fields=frozenset({"priority", "module"}),
-        optional_fields=frozenset(
-            {"acceptance_criteria", "source_doc", "version", "external_id"}
-        ),
+        optional_fields=frozenset({"acceptance_criteria", "source_doc", "version", "external_id"}),
         enums={"priority": PRIORITY_ENUM},
         key_allocator="project_requirement_key",
         embed_fields=("priority", "module", "acceptance_criteria"),
@@ -314,7 +313,15 @@ EDGE_TYPE_DEFS: dict[str, EdgeTypeDef] = {
     "derived_from": EdgeTypeDef(
         "derived_from",
         allowed_sources=frozenset(
-            {"Requirement", "Risk", "Incident", "Decision", "Glossary", "ModuleProfile", "Constraint"}
+            {
+                "Requirement",
+                "Risk",
+                "Incident",
+                "Decision",
+                "Glossary",
+                "ModuleProfile",
+                "Constraint",
+            }
         ),
         allowed_targets=_ALL_NODE_TYPES,
     ),
@@ -363,8 +370,7 @@ NODE_SCHEMA: dict[str, set[str]] = {
     name: set(defn.required_fields) for name, defn in NODE_TYPE_DEFS.items()
 }
 ALLOWED_FIELDS: dict[str, set[str]] = {
-    name: set(defn.required_fields | defn.optional_fields)
-    for name, defn in NODE_TYPE_DEFS.items()
+    name: set(defn.required_fields | defn.optional_fields) for name, defn in NODE_TYPE_DEFS.items()
 }
 EMBED_PROPERTY_FIELDS: dict[str, list[str]] = {
     name: list(defn.embed_fields) for name, defn in NODE_TYPE_DEFS.items()

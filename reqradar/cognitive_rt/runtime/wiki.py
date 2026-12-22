@@ -14,8 +14,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
@@ -511,9 +512,7 @@ class RuntimeWikiService:
 
             snapshot_row = await self._get_revision_orm(session, wiki.id, target)
             if snapshot_row is None:
-                raise WikiRevisionMismatchError(
-                    f"Wiki revision {target} 的快照不存在，无法恢复"
-                )
+                raise WikiRevisionMismatchError(f"Wiki revision {target} 的快照不存在，无法恢复")
             snapshot = dict(snapshot_row.snapshot or {})
             now = datetime.now(UTC)
 
@@ -606,9 +605,7 @@ class RuntimeWikiService:
                         )
                     except TypeError:
                         # 兼容旧两参数 checker
-                        result = reference_checker(
-                            str(wiki.session_id), int(wiki.revision or 0)
-                        )
+                        result = reference_checker(str(wiki.session_id), int(wiki.revision or 0))
                     if hasattr(result, "__await__"):
                         result = await result
                     is_referenced = bool(result)
@@ -636,13 +633,9 @@ class RuntimeWikiService:
         if wiki.project_id != project_uuid:
             raise WikiAccessError("Wiki 不属于当前项目")
 
-    async def _get_wiki_orm(
-        self, session: AsyncSession, session_uuid: UUID
-    ) -> RuntimeWiki | None:
+    async def _get_wiki_orm(self, session: AsyncSession, session_uuid: UUID) -> RuntimeWiki | None:
         return (
-            await session.execute(
-                select(RuntimeWiki).where(RuntimeWiki.session_id == session_uuid)
-            )
+            await session.execute(select(RuntimeWiki).where(RuntimeWiki.session_id == session_uuid))
         ).scalar_one_or_none()
 
     @staticmethod
@@ -698,9 +691,7 @@ class RuntimeWikiService:
         )
         return wiki
 
-    async def _load_entries(
-        self, session: AsyncSession, wiki_id: UUID
-    ) -> list[RuntimeWikiEntry]:
+    async def _load_entries(self, session: AsyncSession, wiki_id: UUID) -> list[RuntimeWikiEntry]:
         return list(
             (
                 await session.execute(
@@ -739,9 +730,7 @@ class RuntimeWikiService:
         entries = await self._load_entries(session, wiki.id)
         new_revision = int(wiki.revision or 0) + 1
         content = (
-            dict(content_override)
-            if content_override is not None
-            else _build_content(entries)
+            dict(content_override) if content_override is not None else _build_content(entries)
         )
         wiki.revision = new_revision
         wiki.content = content
@@ -786,7 +775,8 @@ def build_wiki_promotion_item(
     evidence_ids = [
         str(ref.get("evidence_id") or ref.get("id") or ref.get("source_ref"))
         for ref in source_refs
-        if isinstance(ref, dict) and (ref.get("evidence_id") or ref.get("id") or ref.get("source_ref"))
+        if isinstance(ref, dict)
+        and (ref.get("evidence_id") or ref.get("id") or ref.get("source_ref"))
     ]
     source: dict[str, Any] = {
         "origin": "analysis",

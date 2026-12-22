@@ -1,4 +1,5 @@
 """knowledge-service Alembic 环境（独立迁移域：knowledge schema / 独立版本表）。"""
+
 from __future__ import annotations
 
 import os
@@ -9,9 +10,7 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 
-ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.insert(0, ROOT)
 
 import reqradar.knowledge_svc.approval.models  # noqa: F401,E402
@@ -27,9 +26,7 @@ if config.config_file_name is not None:
 database_url = os.environ.get("KNOWLEDGE_DATABASE_URL") or os.environ.get("DATABASE_URL")
 if not database_url:
     database_url = "postgresql+psycopg_async://reqradar:reqradar_dev@localhost:5432/reqradar"
-database_url = database_url.replace("+psycopg_async", "+psycopg").replace(
-    "+asyncpg", "+psycopg"
-)
+database_url = database_url.replace("+psycopg_async", "+psycopg").replace("+asyncpg", "+psycopg")
 config.set_main_option("sqlalchemy.url", database_url)
 
 target_metadata = Base.metadata

@@ -30,7 +30,8 @@ import json
 import secrets
 import time
 import uuid
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from reqradar.knowledge_svc.application.principal import PrincipalContext
 from reqradar.knowledge_svc.config import Settings, get_settings
@@ -58,17 +59,13 @@ def _body_sha256(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def resolve_service_credential(
-    service_id: str, settings: Settings | None = None
-) -> str:
+def resolve_service_credential(service_id: str, settings: Settings | None = None) -> str:
     """解析调用方服务凭据：显式配置优先，否则由 INTERNAL_API_KEY 派生开发凭据。"""
     cfg = settings or get_settings()
     configured = cfg.KNOWLEDGE_SERVICE_CREDENTIALS or {}
-    if service_id in configured and configured[service_id]:
+    if configured.get(service_id):
         return configured[service_id]
-    return hashlib.sha256(
-        f"{cfg.INTERNAL_API_KEY}:{service_id}".encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(f"{cfg.INTERNAL_API_KEY}:{service_id}".encode()).hexdigest()
 
 
 def _canonical_string(

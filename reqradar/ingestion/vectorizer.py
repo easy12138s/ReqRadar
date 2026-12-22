@@ -47,6 +47,7 @@ class IngestionVectorizer:
     def _get_embedding_fn(self):
         if self._embedding_fn is None:
             from reqradar.kernel.embedding import ReqRadarEmbeddingFunction
+
             self._embedding_fn = ReqRadarEmbeddingFunction()
         return self._embedding_fn
 
@@ -76,7 +77,4 @@ class IngestionVectorizer:
         ef = self._get_embedding_fn()
         vectors = ef(texts)
 
-        return [
-            VectorizeResult(id=inputs[i].id, vector=vectors[i])
-            for i in range(len(inputs))
-        ]
+        return [VectorizeResult(id=inputs[i].id, vector=vectors[i]) for i in range(len(inputs))]

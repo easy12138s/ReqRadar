@@ -77,9 +77,7 @@ async def _ensure_ef_search(session: AsyncSession, ef_search: int) -> None:
     SET 不支持绑定参数，值由受控整数内联（无注入面）；超出上限钳制后
     planner 会自行改选 Sort（同样正确，仅慢）。
     """
-    await session.execute(
-        text(f"SET LOCAL hnsw.ef_search = {min(int(ef_search), _EF_SEARCH_MAX)}")
-    )
+    await session.execute(text(f"SET LOCAL hnsw.ef_search = {min(int(ef_search), _EF_SEARCH_MAX)}"))
 
 
 def _select_best_facets(evidence: Iterable[tuple[UUID, str, float]]) -> dict[UUID, str]:
@@ -188,9 +186,7 @@ class VectorSearcher:
             return []
         # 空表短路：不做全表 count（count(*) 无法用 HNSW，是每次检索的 O(N) 成本）。
         has_any = await session.scalar(
-            select(NodeEmbedding.id)
-            .where(NodeEmbedding.content_vector.isnot(None))
-            .limit(1)
+            select(NodeEmbedding.id).where(NodeEmbedding.content_vector.isnot(None)).limit(1)
         )
         if has_any is None:
             return []
@@ -233,10 +229,7 @@ class VectorSearcher:
         """
         # HNSW 索引扫前置：ef_search ≥ 窗口规模（见 _ensure_ef_search）
         await _ensure_ef_search(session, row_limit)
-        rows = (
-            (await session.execute(build_hits_statement(query_vector, row_limit)))
-            .all()
-        )
+        rows = (await session.execute(build_hits_statement(query_vector, row_limit))).all()
         # max-pooling：同一节点多 facet 取最大相似度
         best: dict[UUID, float] = {}
         facet_evidence: list[tuple[UUID, str, float]] = []

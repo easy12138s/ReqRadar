@@ -17,9 +17,7 @@ def test_initial_confidence_by_origin():
 
 
 def test_analysis_confidence_depends_on_evidence():
-    conf, basis = initial_confidence_for_source(
-        {"origin": "analysis", "evidence_id": "ev-1"}
-    )
+    conf, basis = initial_confidence_for_source({"origin": "analysis", "evidence_id": "ev-1"})
     assert conf == 0.7
     assert basis == "analysis_with_evidence"
     low, low_basis = initial_confidence_for_source({"origin": "analysis"})

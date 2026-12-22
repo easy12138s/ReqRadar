@@ -203,7 +203,9 @@ async def mark_stale_nodes(
     from reqradar.knowledge_svc.errors import ForbiddenError
 
     if principal.role not in {"admin", "service"}:
-        raise ForbiddenError("仅管理员/服务主体可执行 freshness 标记任务", code="GOVERNANCE_FORBIDDEN")
+        raise ForbiddenError(
+            "仅管理员/服务主体可执行 freshness 标记任务", code="GOVERNANCE_FORBIDDEN"
+        )
     if project_id is not None:
         policy.require_project_view(principal, project_id)
     elif not (principal.role == "admin" and principal.project_scope is None):
@@ -535,9 +537,7 @@ async def graph_traverse(
         node_types=tuple(body.node_types) if body.node_types else None,
         depth=body.depth,
         limit=body.limit,
-        barrier_node_types=(
-            tuple(body.barrier_node_types) if body.barrier_node_types else None
-        ),
+        barrier_node_types=(tuple(body.barrier_node_types) if body.barrier_node_types else None),
         policy=policy,
     )
 
@@ -568,9 +568,7 @@ async def get_reindex(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    return await reindex_app.get_reindex_task(
-        session, principal, task_id, policy=policy
-    )
+    return await reindex_app.get_reindex_task(session, principal, task_id, policy=policy)
 
 
 @router.get("/reindex")
@@ -630,9 +628,7 @@ async def get_profile(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    return await profile_app.get_profile(
-        session, principal, project_id, policy=policy
-    )
+    return await profile_app.get_profile(session, principal, project_id, policy=policy)
 
 
 @router.put("/profile")
@@ -646,9 +642,7 @@ async def put_profile(
     vector_searcher: VectorSearcher = Depends(get_vector_searcher),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    payload = body.model_dump(
-        exclude={"project_id", "operation_id"}, exclude_none=True
-    )
+    payload = body.model_dump(exclude={"project_id", "operation_id"}, exclude_none=True)
     return await profile_app.put_profile(
         session,
         principal=principal,
@@ -670,9 +664,7 @@ async def get_stats(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    return await stats_app.get_project_stats(
-        session, principal, project_id, policy=policy
-    )
+    return await stats_app.get_project_stats(session, principal, project_id, policy=policy)
 
 
 @router.post("/stats/batch")
@@ -682,9 +674,7 @@ async def get_stats_batch(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    return await stats_app.get_projects_stats(
-        session, principal, body.project_ids, policy=policy
-    )
+    return await stats_app.get_projects_stats(session, principal, body.project_ids, policy=policy)
 
 
 @router.post("/requirements/sync")

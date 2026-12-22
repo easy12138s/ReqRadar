@@ -33,9 +33,7 @@ def parse_embeddings_response(
         raise ValueError("embedding 响应缺少 data 数组")
 
     if len(data) != expected_count:
-        raise ValueError(
-            f"embedding 响应数量不符: 期望 {expected_count}, 实际 {len(data)}"
-        )
+        raise ValueError(f"embedding 响应数量不符: 期望 {expected_count}, 实际 {len(data)}")
 
     by_index: dict[int, list[float]] = {}
     for item in data:
@@ -45,9 +43,7 @@ def parse_embeddings_response(
             raise ValueError(f"embedding 响应项缺少合法 index: {item!r}")
         if not isinstance(vec, list) or len(vec) != expected_dim:
             actual = len(vec) if isinstance(vec, list) else type(vec).__name__
-            raise ValueError(
-                f"embedding 维度不符: 期望 {expected_dim}, 实际 {actual}"
-            )
+            raise ValueError(f"embedding 维度不符: 期望 {expected_dim}, 实际 {actual}")
         by_index[idx] = [float(x) for x in vec]
 
     if len(by_index) != expected_count:

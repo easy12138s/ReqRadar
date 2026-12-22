@@ -14,7 +14,7 @@ import logging
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, func, or_, select, update
@@ -134,12 +134,10 @@ async def _patch_task(
     **fields: Any,
 ) -> None:
     """补丁式更新任务字段（统一带 updated_at）。独立事务。"""
-    fields["updated_at"] = datetime.now(timezone.utc)
+    fields["updated_at"] = datetime.now(UTC)
     factory = session_factory or _default_session_factory
     async with factory() as session:
-        await session.execute(
-            update(ReindexTask).where(ReindexTask.id == task_id).values(**fields)
-        )
+        await session.execute(update(ReindexTask).where(ReindexTask.id == task_id).values(**fields))
         await session.commit()
 
 
@@ -159,8 +157,8 @@ async def _claim_task(
             )
             .values(
                 status=TASK_STATUS_RUNNING,
-                started_at=datetime.now(timezone.utc),
-                updated_at=datetime.now(timezone.utc),
+                started_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
             )
         )
         await session.commit()
@@ -196,9 +194,7 @@ async def _reindex_worker(
             return
 
         async with factory() as session:
-            total = await count_nodes_by_project(
-                session, project_id=project_id, status="approved"
-            )
+            total = await count_nodes_by_project(session, project_id=project_id, status="approved")
         await _patch_task(task_id, session_factory=factory, total=total)
 
         processed = 0
@@ -233,11 +229,9 @@ async def _reindex_worker(
             session_factory=factory,
             status=TASK_STATUS_DONE,
             reindexed=processed,
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
         )
-        logger.info(
-            "reindex task %s done: project=%s reindexed=%d", task_id, project_id, processed
-        )
+        logger.info("reindex task %s done: project=%s reindexed=%d", task_id, project_id, processed)
         REINDEX_TASKS.labels(status="done").inc()
     except Exception as exc:  # noqa: BLE001
         logger.exception("reindex task %s failed: %s", task_id, exc)
@@ -246,7 +240,7 @@ async def _reindex_worker(
             session_factory=factory,
             status=TASK_STATUS_FAILED,
             error=str(exc)[:2000],
-            finished_at=datetime.now(timezone.utc),
+            finished_at=datetime.now(UTC),
         )
         REINDEX_TASKS.labels(status="failed").inc()
 
@@ -288,7 +282,7 @@ async def _embed_specific_nodes(
         session_factory=session_factory,
         status=TASK_STATUS_DONE,
         reindexed=processed,
-        finished_at=datetime.now(timezone.utc),
+        finished_at=datetime.now(UTC),
     )
     logger.info(
         "embed-nodes task %s done: project=%s embedded=%d",
@@ -308,9 +302,7 @@ def _spawn_worker(
     session_factory: SessionFactory | None = None,
 ) -> asyncio.Task[Any]:
     task = asyncio.create_task(
-        _reindex_worker(
-            project_id, task_id, actor, batch_size, embedding_client, session_factory
-        )
+        _reindex_worker(project_id, task_id, actor, batch_size, embedding_client, session_factory)
     )
     ACTIVE_TASKS.add(task)
     task.add_done_callback(ACTIVE_TASKS.discard)
@@ -394,9 +386,7 @@ async def start_reindex_task(
         )
         _spawn_worker(None, task_id, actor, size, client, factory)
         REINDEX_TASKS.labels(status="started").inc()
-    logger.info(
-        "reindex task %s started: project=%s batch_size=%d", task_id, project_id, size
-    )
+    logger.info("reindex task %s started: project=%s batch_size=%d", task_id, project_id, size)
     return task_id
 
 
@@ -426,16 +416,14 @@ async def reconcile_orphan_tasks(
                 error=None,
                 finished_at=None,
             )
-            _spawn_worker(
-                t.project_id, t.id, t.created_by, DEFAULT_BATCH_SIZE, client, factory
-            )
+            _spawn_worker(t.project_id, t.id, t.created_by, DEFAULT_BATCH_SIZE, client, factory)
         else:
             await _patch_task(
                 t.id,
                 session_factory=factory,
                 status=TASK_STATUS_FAILED,
                 error="服务器重启前 worker 未结束，已置为失败，请重新发起",
-                finished_at=datetime.now(timezone.utc),
+                finished_at=datetime.now(UTC),
             )
         reconciled += 1
     logger.info("reconciled %d orphan reindex tasks", reconciled)

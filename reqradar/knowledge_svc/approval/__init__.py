@@ -26,16 +26,16 @@ from reqradar.knowledge_svc.approval.service import (
 )
 
 __all__ = [
-    "ApprovalBatch",
-    "ApprovalItem",
     "BATCH_TYPES",
-    "BatchNotFoundError",
-    "BatchStatusError",
-    "PayloadValidationError",
     "STATUS_APPROVED",
     "STATUS_PENDING_REVIEW",
     "STATUS_REJECTED",
     "TERMINAL_STATUSES",
+    "ApprovalBatch",
+    "ApprovalItem",
+    "BatchNotFoundError",
+    "BatchStatusError",
+    "PayloadValidationError",
     "detect_conflicts",
     "get_batch_detail",
     "get_pending_batch",

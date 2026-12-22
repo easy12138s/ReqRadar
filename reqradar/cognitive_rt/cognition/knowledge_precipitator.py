@@ -20,7 +20,6 @@ from typing import Any
 
 from reqradar.infrastructure.knowledge import (
     KnowledgeServiceClient,
-    KnowledgeServiceError,
 )
 from reqradar.infrastructure.knowledge_outbox import (
     DEFAULT_MAX_RETRIES,
@@ -32,7 +31,17 @@ from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError, valid
 logger = logging.getLogger("reqradar.cognitive_rt.cognition.knowledge_precipitator")
 
 _RISK_KEYWORDS = (
-    "risk", "danger", "warning", "caution", "风险", "隐患", "警告", "注意", "谨慎", "危险", "警惕",
+    "risk",
+    "danger",
+    "warning",
+    "caution",
+    "风险",
+    "隐患",
+    "警告",
+    "注意",
+    "谨慎",
+    "危险",
+    "警惕",
 )
 _INCIDENT_KEYWORDS = ("incident", "outage", "故障", "事故", "宕机", "中断", "不可用")
 _SEVERITY_MAP = {
@@ -174,9 +183,7 @@ class KnowledgePrecipitator:
                 if item.status != "pending":
                     continue
                 try:
-                    result = await deliver_item(
-                        self._session_factory, item, self._client
-                    )
+                    result = await deliver_item(self._session_factory, item, self._client)
                 except Exception as exc:  # noqa: BLE001 - 投递失败留待 worker
                     logger.warning("outbox 立即投递异常，留待 worker 重试: %s", exc)
                     retried += 1
@@ -291,9 +298,7 @@ class KnowledgePrecipitator:
                         tags=["analysis", "glossary"],
                         source=ev_source,
                     )
-            elif ev_type == "analysis" and any(
-                kw in content.lower() for kw in _RISK_KEYWORDS
-            ):
+            elif ev_type == "analysis" and any(kw in content.lower() for kw in _RISK_KEYWORDS):
                 add(
                     "Risk",
                     _short_title(content),
@@ -311,9 +316,7 @@ class KnowledgePrecipitator:
                     tags=["analysis", "risk"],
                     source=ev_source,
                 )
-            elif ev_type == "history" and any(
-                kw in content.lower() for kw in _INCIDENT_KEYWORDS
-            ):
+            elif ev_type == "history" and any(kw in content.lower() for kw in _INCIDENT_KEYWORDS):
                 add(
                     "Incident",
                     _short_title(content),
@@ -331,9 +334,8 @@ class KnowledgePrecipitator:
         dimension_status = agent_data.get("dimension_status") or {}
         risk_dim = dimension_status.get("risk")
         risk_sufficient = (
-            (isinstance(risk_dim, dict) and risk_dim.get("status") == "sufficient")
-            or risk_dim == "sufficient"
-        )
+            isinstance(risk_dim, dict) and risk_dim.get("status") == "sufficient"
+        ) or risk_dim == "sufficient"
         if risk_sufficient:
             count = 0
             for ev in evidence_list:
@@ -376,9 +378,7 @@ class KnowledgePrecipitator:
             if isinstance(r, str):
                 desc, severity, mitigation = r, "medium", None
             elif isinstance(r, dict):
-                desc = str(
-                    r.get("description") or r.get("risk") or r.get("title") or ""
-                ).strip()
+                desc = str(r.get("description") or r.get("risk") or r.get("title") or "").strip()
                 severity = _severity(r.get("severity") or r.get("level"))
                 mitigation = r.get("mitigation") or r.get("suggestion")
             else:
@@ -388,7 +388,9 @@ class KnowledgePrecipitator:
             props: dict[str, Any] = {
                 "risk_description": desc[:1000],
                 "severity": severity,
-                "risk_type": str(r.get("risk_type") or "analysis") if isinstance(r, dict) else "analysis",
+                "risk_type": str(r.get("risk_type") or "analysis")
+                if isinstance(r, dict)
+                else "analysis",
                 "status": "open",
             }
             if mitigation:
@@ -458,9 +460,7 @@ class KnowledgePrecipitator:
             relevance = str(m.get("relevance") or "").lower()
             if relevance not in ("high", "medium"):
                 continue
-            module_name = str(
-                m.get("module") or m.get("path") or m.get("name") or ""
-            ).strip()
+            module_name = str(m.get("module") or m.get("path") or m.get("name") or "").strip()
             if not module_name:
                 continue
             responsibility = str(
@@ -485,7 +485,7 @@ class KnowledgePrecipitator:
         if isinstance(decision_summary, dict):
             decisions.extend(decision_summary.get("decisions") or [])
         decisions.extend(report.get("decision_highlights") or [])
-        for idx, d in enumerate(decisions, start=1):
+        for d in decisions:
             if isinstance(d, str):
                 decision_text = d.strip()
                 d_id = ""
@@ -496,7 +496,11 @@ class KnowledgePrecipitator:
                 )
             elif isinstance(d, dict):
                 decision_text = str(
-                    d.get("decision") or d.get("description") or d.get("text") or d.get("summary") or ""
+                    d.get("decision")
+                    or d.get("description")
+                    or d.get("text")
+                    or d.get("summary")
+                    or ""
                 ).strip()
                 d_id = str(d.get("id") or d.get("decision_id") or "")
                 context_text = str(d.get("context") or d.get("rationale") or "")
@@ -505,9 +509,7 @@ class KnowledgePrecipitator:
             if not decision_text:
                 continue
             if not d_id:
-                digest = hashlib.sha256(
-                    f"{session_id}:{decision_text}".encode("utf-8")
-                ).hexdigest()[:10]
+                digest = hashlib.sha256(f"{session_id}:{decision_text}".encode()).hexdigest()[:10]
                 d_id = f"ANA-{digest}"
             props = {
                 "decision_id": d_id,

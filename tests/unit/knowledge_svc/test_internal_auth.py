@@ -53,8 +53,15 @@ def _principal(service: str = "api-service", **kwargs) -> PrincipalContext:
     )
 
 
-def _headers(principal, settings, method="POST", path="/internal/v2/knowledge/submit",
-             query="", body=b"{}", now=None):
+def _headers(
+    principal,
+    settings,
+    method="POST",
+    path="/internal/v2/knowledge/submit",
+    query="",
+    body=b"{}",
+    now=None,
+):
     return build_signed_headers(
         principal,
         method=method,
@@ -66,8 +73,15 @@ def _headers(principal, settings, method="POST", path="/internal/v2/knowledge/su
     )
 
 
-def _verify(headers, settings, method="POST", path="/internal/v2/knowledge/submit",
-            query="", body=b"{}", now=None):
+def _verify(
+    headers,
+    settings,
+    method="POST",
+    path="/internal/v2/knowledge/submit",
+    query="",
+    body=b"{}",
+    now=None,
+):
     return verify_internal_request(
         method=method,
         path=path,
@@ -133,9 +147,7 @@ def test_tampered_query_rejected(settings):
 
 def test_untrusted_caller_rejected(settings):
     p = _principal("rogue-service")
-    token = issue_principal_token(
-        p, service_id="rogue-service", credential="x", ttl_seconds=120
-    )
+    token = issue_principal_token(p, service_id="rogue-service", credential="x", ttl_seconds=120)
     headers = {
         HEADER_SERVICE: "rogue-service",
         HEADER_TIMESTAMP: str(int(time.time())),
