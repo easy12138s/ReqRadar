@@ -616,6 +616,119 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
             return {"error": msg, "code": code}
 
     @mcp_server.tool()
+    async def verify_knowledge_node(node_id: str, note: str | None = None) -> dict:
+        """人工验证知识节点（提升置信度/刷新 last_verified_at；仅限绑定项目）。"""
+        tool_name = "verify_knowledge_node"
+        start = time.monotonic()
+        args = {"node_id": node_id, "note": note}
+        try:
+            key = require_tool_access(tool_name)
+            effective_project = resolve_project_id(key, None)
+            principal = build_principal_for_key(key, project_id=effective_project)
+            node = await service_client.verify_knowledge_node(
+                principal, node_id, note=note
+            )
+            if str(node.get("project_id")) != effective_project:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "知识节点不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            duration_ms = int((time.monotonic() - start) * 1000)
+            audit_log.record(
+                tool_name=tool_name,
+                arguments=args,
+                result_summary=f"verified confidence={node.get('confidence_score')}",
+                duration_ms=duration_ms,
+                **_audit_identity(),
+            )
+            return {
+                "node_id": node.get("node_id"),
+                "project_id": node.get("project_id"),
+                "freshness": node.get("freshness"),
+                "confidence_score": node.get("confidence_score"),
+                "version": node.get("version"),
+                "quality": node.get("quality") or {},
+            }
+        except Exception as exc:  # noqa: BLE001
+            duration_ms = int((time.monotonic() - start) * 1000)
+            code, msg = _error_code(exc), _error_message(exc)
+            audit_log.record(
+                tool_name=tool_name,
+                arguments=args,
+                result_summary="error",
+                duration_ms=duration_ms,
+                success=False,
+                error=f"{code}: {msg}",
+                **_audit_identity(),
+            )
+            return {"error": msg, "code": code}
+
+    @mcp_server.tool()
+    async def review_knowledge_batch(
+        batch_id: str,
+        action: str,
+        review_comment: str | None = None,
+    ) -> dict:
+        """审批知识候选批次（approve/reject；仅 admin 角色 + admin scope 可用）。"""
+        tool_name = "review_knowledge_batch"
+        start = time.monotonic()
+        args = {"batch_id": batch_id, "action": action, "review_comment": review_comment}
+        try:
+            key = require_tool_access(tool_name)
+            effective_project = resolve_project_id(key, None)
+            if action not in {"approve", "reject"}:
+                raise MCPIdentityError(
+                    "INVALID_ARGUMENTS", "action 必须为 approve 或 reject", status_code=400
+                )
+            if action == "reject" and not (review_comment or "").strip():
+                raise MCPIdentityError(
+                    "INVALID_ARGUMENTS", "reject 必须提供 review_comment", status_code=400
+                )
+            principal = build_principal_for_key(key, project_id=effective_project)
+            batch = await service_client.review_knowledge_batch(
+                principal,
+                batch_id,
+                action=action,
+                review_comment=review_comment,
+            )
+            if str(batch.get("project_id")) != effective_project:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "审批批次不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            duration_ms = int((time.monotonic() - start) * 1000)
+            audit_log.record(
+                tool_name=tool_name,
+                arguments=args,
+                result_summary=f"batch status={batch.get('status')}",
+                duration_ms=duration_ms,
+                **_audit_identity(),
+            )
+            return {
+                "batch_id": batch.get("batch_id"),
+                "project_id": batch.get("project_id"),
+                "status": batch.get("status"),
+                "decision": batch.get("decision"),
+                "created": batch.get("created") or [],
+                "conflict_hint": batch.get("conflict_hint"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            duration_ms = int((time.monotonic() - start) * 1000)
+            code, msg = _error_code(exc), _error_message(exc)
+            audit_log.record(
+                tool_name=tool_name,
+                arguments=args,
+                result_summary="error",
+                duration_ms=duration_ms,
+                success=False,
+                error=f"{code}: {msg}",
+                **_audit_identity(),
+            )
+            return {"error": msg, "code": code}
+
+    @mcp_server.tool()
     async def get_session_detail(session_id: str) -> dict:
         """获取分析 Session 详情（校验 Session 归属当前 Key 绑定项目）。"""
         tool_name = "get_session_detail"

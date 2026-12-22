@@ -370,6 +370,28 @@ class FakeServiceClient:
         self.calls.append(("sessions", project_id))
         return {"sessions": [{"session_id": "s-own", "project_id": project_id}]}
 
+    async def verify_knowledge_node(self, principal, node_id, *, note=None):
+        self.calls.append(("verify", node_id, note, principal))
+        return {
+            "node_id": node_id,
+            "project_id": PROJECT_A,
+            "freshness": "active",
+            "confidence_score": 0.9,
+            "version": 2,
+            "quality": {"verification_count": 1},
+        }
+
+    async def review_knowledge_batch(self, principal, batch_id, *, action, review_comment=None):
+        self.calls.append(("review", batch_id, action, review_comment, principal))
+        return {
+            "batch_id": batch_id,
+            "project_id": PROJECT_A,
+            "status": "approved" if action == "approve" else "rejected",
+            "decision": None,
+            "created": [],
+            "conflict_hint": None,
+        }
+
 
 def _register_fake_tools():
     from services.integration.mcp_tools import register_tools
@@ -490,7 +512,7 @@ class TestMcpToolsIdentity:
 
     def test_list_knowledge_context_batch_submission_tools(self):
         tools, client, audit = _register_fake_tools()
-        key = _key(scopes=["read"])
+        key = _key(scopes=["read", "write"])
         tokens = set_mcp_context(key, "req-5")
         try:
             listed = asyncio.run(tools["list_knowledge"](node_type="Glossary"))
@@ -506,5 +528,40 @@ class TestMcpToolsIdentity:
             submission = asyncio.run(tools["get_submission"](submission_id="sub-1"))
             assert submission["total"] == 1
             assert submission["batches"][0]["batch_id"] == "b-1"
+
+            verified = asyncio.run(
+                tools["verify_knowledge_node"](node_id="n-1", note="复核")
+            )
+            assert verified["confidence_score"] == 0.9
+        finally:
+            reset_mcp_context(tokens)
+
+    def test_admin_review_tool_requires_admin_role_and_scope(self):
+        tools, client, audit = _register_fake_tools()
+        pm_key = _key(scopes=["read", "write"], role="pm")
+        tokens = set_mcp_context(pm_key, "req-6")
+        try:
+            denied = asyncio.run(
+                tools["review_knowledge_batch"](batch_id="b-1", action="approve")
+            )
+            assert denied["code"] == "MCP_SCOPE_FORBIDDEN"
+            assert client.calls == []
+        finally:
+            reset_mcp_context(tokens)
+
+        admin_key = _key(scopes=["read", "write", "admin"], role="admin")
+        tokens = set_mcp_context(admin_key, "req-7")
+        try:
+            approved = asyncio.run(
+                tools["review_knowledge_batch"](
+                    batch_id="b-1", action="approve", review_comment="ok"
+                )
+            )
+            assert approved["status"] == "approved"
+            no_reason = asyncio.run(
+                tools["review_knowledge_batch"](batch_id="b-1", action="reject")
+            )
+            assert no_reason["code"] == "INVALID_ARGUMENTS"
+            assert audit.query(tool_name="review_knowledge_batch")[-1]["key_id"] == "k-1"
         finally:
             reset_mcp_context(tokens)

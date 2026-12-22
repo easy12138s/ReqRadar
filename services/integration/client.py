@@ -174,6 +174,31 @@ class ServiceClient:
     ) -> dict:
         return await self._knowledge.get_batch(principal, batch_id)
 
+    async def review_knowledge_batch(
+        self,
+        principal: PrincipalContext,
+        batch_id: str,
+        *,
+        action: str,
+        review_comment: str | None = None,
+    ) -> dict:
+        if action == "approve":
+            return await self._knowledge.approve(
+                principal, batch_id, review_comment=review_comment
+            )
+        return await self._knowledge.reject(
+            principal, batch_id, review_comment=review_comment or ""
+        )
+
+    async def verify_knowledge_node(
+        self,
+        principal: PrincipalContext,
+        node_id: str,
+        *,
+        note: str | None = None,
+    ) -> dict:
+        return await self._knowledge.verify_node(principal, node_id, note=note)
+
     async def list_submission_batches(
         self, principal: PrincipalContext, submission_id: str
     ) -> dict:
