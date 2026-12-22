@@ -8,6 +8,10 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from reqradar.knowledge_svc.application.governance import (
+    build_initial_quality,
+    initial_confidence_for_source,
+)
 from reqradar.knowledge_svc.application.principal import (
     DEFAULT_POLICY,
     AuthorizationPolicy,
@@ -103,6 +107,21 @@ def _prepare_items(
             if principal.request_id:
                 source.setdefault("request_id", principal.request_id)
             payload["source"] = source
+            # 初始置信度/质量规则：按来源确定性赋值（调用方显式值需在 0~1 内）
+            if payload.get("confidence_score") is None:
+                confidence, basis = initial_confidence_for_source(source)
+                payload["confidence_score"] = confidence
+            else:
+                confidence = float(payload["confidence_score"])
+                if not 0.0 <= confidence <= 1.0:
+                    raise UserInputError(f"items[{idx}].payload.confidence_score 必须在 0~1")
+                payload["confidence_score"] = confidence
+                _, basis = initial_confidence_for_source(source)
+            quality = dict(payload.get("quality") or {})
+            initial_quality = build_initial_quality(source, confidence, basis)
+            for key, value in initial_quality.items():
+                quality.setdefault(key, value)
+            payload["quality"] = quality
         elif item_type == "node" and action == "update":
             if "project_id" in payload:
                 raise UserInputError(

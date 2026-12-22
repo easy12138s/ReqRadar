@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
@@ -38,6 +39,33 @@ def _error_response(
     if details:
         error["details"] = details
     return JSONResponse(status_code=status_code, content={"error": error})
+
+
+async def _stale_sweep_loop(
+    session_factory: Callable[[], Any],
+    settings: Settings,
+    stop_event: asyncio.Event,
+) -> None:
+    """周期执行 freshness 标记任务（启动后先等待一个周期，失败记录告警不退出）。"""
+    interval = max(1, int(settings.STALE_SWEEP_INTERVAL_SECONDS))
+    from reqradar.knowledge_svc.application.governance import mark_stale_nodes
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            async with session_factory() as session:
+                result = await mark_stale_nodes(
+                    session, stale_after_days=settings.STALE_AFTER_DAYS
+                )
+                await session.commit()
+            if result.get("marked"):
+                logger.info("freshness sweep marked %d nodes stale", result["marked"])
+        except Exception as exc:  # noqa: BLE001 - 后台任务失败不退出循环
+            logger.warning("freshness sweep failed: %s", exc)
 
 
 def create_app(
@@ -77,7 +105,18 @@ def create_app(
             except Exception as exc:  # noqa: BLE001 - 状态记录失败不阻断启动
                 logger.warning("embedding_state 记录失败: %s", exc)
         logger.info("knowledge-service 启动 (health=%s)", health["status"])
-        yield
+        stale_stop = asyncio.Event()
+        stale_task: asyncio.Task[Any] | None = None
+        if cfg.STALE_SWEEP_ENABLED:
+            stale_task = asyncio.create_task(_stale_sweep_loop(sf, cfg, stale_stop))
+        try:
+            yield
+        finally:
+            stale_stop.set()
+            if stale_task is not None:
+                stale_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await stale_task
         await engine.dispose()
         logger.info("knowledge-service 关闭")
 

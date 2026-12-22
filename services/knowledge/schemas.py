@@ -50,6 +50,12 @@ class RejectRequest(BaseModel):
     review_comment: str = Field(min_length=1)
 
 
+class VerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: str | None = None
+
+
 class SubmissionProcessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

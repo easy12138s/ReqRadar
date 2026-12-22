@@ -391,6 +391,9 @@ async def _execute_node_create(
         source=payload.get("source", {}),
         created_by=payload["created_by"],
         requirement_key=payload.get("requirement_key"),
+        freshness="active",
+        confidence_score=float(payload.get("confidence_score", 0.5)),
+        quality=dict(payload.get("quality") or {}),
         generate_vector=False,  # 延迟生成：审批通过后由 reindex worker 补向量
     )
 
@@ -496,6 +499,27 @@ async def _execute_edge_create(
         properties=payload.get("properties", {}),
         actor=actor,
     )
+
+    # 冲突处理矩阵：supersedes 边审批通过时同事务将旧节点标记 superseded（不删除）
+    if item.entity_type == "supersedes" and to_node.freshness != "superseded":
+        previous_freshness = to_node.freshness
+        to_node.freshness = "superseded"
+        to_node.version += 1
+        await session.flush()
+        await write_audit_log(
+            session,
+            actor=actor,
+            action="supersede",
+            target_type="node",
+            target_id=to_node.id,
+            project_id=to_node.project_id,
+            detail={
+                "node_type": to_node.type,
+                "previous_freshness": previous_freshness,
+                "freshness": "superseded",
+                "superseded_by": str(from_id),
+            },
+        )
 
 
 async def _resolve_ref(

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.application import audit as audit_app
+from reqradar.knowledge_svc.application import governance as governance_app
 from reqradar.knowledge_svc.application import graph as graph_app
 from reqradar.knowledge_svc.application import nodes as nodes_app
 from reqradar.knowledge_svc.application import profile as profile_app
@@ -44,6 +45,7 @@ from services.knowledge.schemas import (
     StatsBatchRequest,
     SubmissionProcessRequest,
     SubmitRequest,
+    VerifyRequest,
 )
 
 router = APIRouter()
@@ -174,6 +176,46 @@ async def wiki_references(
         wiki_revision=wiki_revision,
         policy=policy,
     )
+
+
+@router.post("/nodes/{node_id}/verify")
+async def verify_node(
+    node_id: uuid.UUID,
+    body: VerifyRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await governance_app.verify_node(
+        session, principal, node_id, note=body.note, policy=policy
+    )
+
+
+@router.post("/governance/mark-stale")
+async def mark_stale_nodes(
+    project_id: uuid.UUID | None = None,
+    stale_after_days: int | None = None,
+    limit: int = Query(default=500, ge=1, le=2000),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    from reqradar.knowledge_svc.errors import ForbiddenError
+
+    if principal.role not in {"admin", "service"}:
+        raise ForbiddenError("仅管理员/服务主体可执行 freshness 标记任务", code="GOVERNANCE_FORBIDDEN")
+    if project_id is not None:
+        policy.require_project_view(principal, project_id)
+    elif not (principal.role == "admin" and principal.project_scope is None):
+        policy.require_any_project(principal)
+    result = await governance_app.mark_stale_nodes(
+        session,
+        stale_after_days=stale_after_days,
+        project_id=project_id,
+        limit=limit,
+    )
+    await session.commit()
+    return result
 
 
 @router.post("/nodes/{node_id}/archive")

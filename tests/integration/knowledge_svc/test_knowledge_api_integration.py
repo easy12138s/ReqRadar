@@ -6,6 +6,7 @@ import json
 import time
 import urllib.parse
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -165,7 +166,9 @@ def test_submit_approve_async_embed_search_audit_flow(client, settings, project_
     assert node["project_id"] == str(project_id)
     assert node["status"] == "approved"
     assert node["freshness"] == "active"
-    assert node["confidence_score"] == 1.0
+    assert node["confidence_score"] == 0.9
+    assert node["quality"]["human_verified"] is True
+    assert node["quality"]["confidence_basis"] == "human_confirmed"
     assert node["source"]["origin"] == "user"
     assert node["source"]["project_id"] == str(project_id)
     assert node["source"]["created_by"] == "user-1"
@@ -898,3 +901,223 @@ def test_wiki_references_protection_query(client, settings, project_id):
         },
     )
     assert denied.status_code == 403
+
+
+def _submit_with_source(
+    client, settings, principal, project_id, *, source, title="来源测试术语"
+):
+    return _submit_node(
+        client,
+        settings,
+        principal,
+        project_id,
+        entity_type="Glossary",
+        title=title,
+        content=f"{title} 内容",
+        properties={"term": title, "definition": f"{title} 内容"},
+        source=source,
+    )
+
+
+def test_governance_confidence_verify_freshness_and_supersedes(
+    client, settings, project_id, session_factory
+):
+    import asyncio
+
+    from sqlalchemy import update
+
+    from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
+
+    pm = _principal(project_id)
+
+    # 1) 来源确定性初始置信度 + quality
+    user_resp = _submit_with_source(
+        client, settings, pm, project_id, source={}, title="人工术语"
+    )
+    assert user_resp.status_code == 200, user_resp.text
+    user_batch = _approve(client, settings, pm, user_resp.json()["batch_id"])
+    assert user_batch.status_code == 200, user_batch.text
+    user_node_id = user_batch.json()["created"][0]["node_id"]
+    user_node = _call(
+        client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm
+    ).json()
+    assert user_node["source"]["origin"] == "user"
+    assert user_node["confidence_score"] == 0.9
+    assert user_node["quality"]["human_verified"] is True
+    assert user_node["quality"]["verification_count"] == 0
+    assert user_node["quality"]["last_verified_at"]
+
+    analysis_no_ev = _submit_with_source(
+        client,
+        settings,
+        pm,
+        project_id,
+        source={"origin": "analysis", "session_id": str(uuid.uuid4())},
+        title="推断术语",
+    )
+    assert analysis_no_ev.status_code == 200, analysis_no_ev.text
+    analysis_batch = _approve(client, settings, pm, analysis_no_ev.json()["batch_id"])
+    analysis_node_id = analysis_batch.json()["created"][0]["node_id"]
+    analysis_node = _call(
+        client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm
+    ).json()
+    assert analysis_node["confidence_score"] == 0.45
+    assert analysis_node["quality"]["human_verified"] is False
+
+    # 2) 人工验证提升置信度并记录 quality/audit
+    verified = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/nodes/{analysis_node_id}/verify",
+        pm,
+        payload={"note": "人工复核通过"},
+    )
+    assert verified.status_code == 200, verified.text
+    vdata = verified.json()
+    assert vdata["confidence_score"] == 0.5
+    assert vdata["quality"]["verification_count"] == 1
+    assert vdata["quality"]["human_verified"] is True
+    assert vdata["quality"]["last_verified_at"]
+    assert vdata["version"] == 2
+
+    # 3) freshness 后台标记：超期节点 -> stale，验证后恢复 active
+    old_time = datetime.now(UTC) - timedelta(days=200)
+
+    async def _age_node():
+        from sqlalchemy import select
+
+        async with session_factory() as session:
+            node_row = (
+                await session.execute(
+                    select(KnowledgeNode).where(
+                        KnowledgeNode.id == uuid.UUID(analysis_node_id)
+                    )
+                )
+            ).scalar_one()
+            quality = dict(node_row.quality or {})
+            quality["last_verified_at"] = old_time.isoformat()
+            await session.execute(
+                update(KnowledgeNode)
+                .where(KnowledgeNode.id == uuid.UUID(analysis_node_id))
+                .values(created_at=old_time, quality=quality)
+            )
+            await session.commit()
+
+    asyncio.run(_age_node())
+    admin = PrincipalContext(
+        actor_id="admin-1",
+        role="admin",
+        project_scope=frozenset({project_id}),
+        caller_service="api-service",
+    )
+    sweep = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/governance/mark-stale",
+        admin,
+        params={"project_id": str(project_id), "stale_after_days": 90},
+    )
+    assert sweep.status_code == 200, sweep.text
+    assert analysis_node_id in sweep.json()["node_ids"]
+
+    stale_node = _call(
+        client, settings, "GET", f"{BASE}/nodes/{analysis_node_id}", pm
+    ).json()
+    assert stale_node["freshness"] == "stale"
+    assert stale_node["status"] == "approved"
+
+    # stale 节点验证后恢复 active
+    reverified = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/nodes/{analysis_node_id}/verify",
+        pm,
+        payload={"note": "复核后恢复"},
+    )
+    assert reverified.status_code == 200, reverified.text
+    assert reverified.json()["freshness"] == "active"
+    assert reverified.json()["confidence_score"] == 0.55
+
+    # 非 admin/service 不允许执行 mark-stale
+    denied_sweep = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/governance/mark-stale",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert denied_sweep.status_code == 403
+    assert denied_sweep.json()["error"]["code"] == "GOVERNANCE_FORBIDDEN"
+
+    # 4) supersedes 边审批通过 → 旧节点 freshness=superseded（不删除）
+    new_resp = _submit_with_source(
+        client, settings, pm, project_id, source={}, title="替代术语"
+    )
+    new_node_id = _approve(
+        client, settings, pm, new_resp.json()["batch_id"]
+    ).json()["created"][0]["node_id"]
+    edge_resp = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"op-supersede-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "edge",
+                    "action": "create",
+                    "entity_type": "supersedes",
+                    "payload": {
+                        "from_ref": new_node_id,
+                        "to_ref": user_node_id,
+                        "properties": {"reason": "新术语替代旧术语"},
+                    },
+                }
+            ],
+        },
+    )
+    assert edge_resp.status_code == 200, edge_resp.text
+    edge_approved = _approve(client, settings, pm, edge_resp.json()["batch_id"])
+    assert edge_approved.status_code == 200, edge_approved.text
+
+    old_node = _call(
+        client, settings, "GET", f"{BASE}/nodes/{user_node_id}", pm
+    ).json()
+    assert old_node["freshness"] == "superseded"
+    assert old_node["status"] == "approved"
+
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={"project_id": str(project_id), "action": "supersede"},
+    )
+    assert audit.status_code == 200
+    assert any(item["target_id"] == user_node_id for item in audit.json()["items"])
+
+    # 5) superseded 节点不进入默认上下文检索（freshness=active 过滤）
+    search = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "query": "人工术语",
+            "freshness": "active",
+            "confidence_min": 0.6,
+        },
+    )
+    assert search.status_code == 200, search.text
+    assert all(item["node_id"] != user_node_id for item in search.json()["fused"])
