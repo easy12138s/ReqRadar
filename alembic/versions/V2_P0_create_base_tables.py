@@ -42,6 +42,28 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "report_templates",
+        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+        sa.Column("name", sa.String(100), unique=True, nullable=False),
+        sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("definition", sa.Text(), nullable=False),
+        sa.Column("render_template", sa.Text(), nullable=False),
+        sa.Column("is_default", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("CURRENT_TIMESTAMP"),
+        ),
+        sa.Column(
+            "updated_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.text("CURRENT_TIMESTAMP"),
+        ),
+    )
+
+    op.create_table(
         "projects",
         sa.Column("id", sa.Uuid(), primary_key=True),
         sa.Column("name", sa.String(100), nullable=False),
@@ -128,28 +150,6 @@ def upgrade() -> None:
         sa.Column("config_value", sa.Text(), nullable=False),
         sa.Column("value_type", sa.String(20), nullable=False, server_default="string"),
         sa.Column("description", sa.Text(), nullable=True),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text("CURRENT_TIMESTAMP"),
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.text("CURRENT_TIMESTAMP"),
-        ),
-    )
-
-    op.create_table(
-        "report_templates",
-        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column("name", sa.String(100), unique=True, nullable=False),
-        sa.Column("description", sa.Text(), nullable=True),
-        sa.Column("definition", sa.Text(), nullable=False),
-        sa.Column("render_template", sa.Text(), nullable=False),
-        sa.Column("is_default", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -526,9 +526,9 @@ def downgrade() -> None:
     op.drop_table("analysis_tasks")
     op.drop_table("requirement_documents")
     op.drop_table("project_configs")
-    op.drop_table("report_templates")
     op.drop_table("system_configs")
     op.drop_table("user_configs")
     op.drop_table("revoked_tokens")
     op.drop_table("projects")
+    op.drop_table("report_templates")
     op.drop_table("users")

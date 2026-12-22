@@ -181,18 +181,20 @@ def upgrade() -> None:
     op.create_index("idx_events_session_type", "events", ["session_id", "event_type"])
     op.create_index("idx_events_session_level", "events", ["session_id", "event_level"])
     op.create_index("idx_events_session_timestamp", "events", ["session_id", "timestamp"])
-    # JSONB 表达式索引（仅 PostgreSQL 生效）
+    # JSON 表达式/部分索引（仅 PostgreSQL 生效）
+    # 注意：PG 的 json 类型不支持 ? 运算符（仅 jsonb 支持），这里显式转 jsonb，
+    # 保持列类型不变且兼容 PostgreSQL 17。
     op.create_index(
         "idx_events_payload_step",
         "events",
         [sa.text("(payload->>'step')")],
-        postgresql_where=sa.text("payload ? 'step'"),
+        postgresql_where=sa.text("(payload::jsonb) ? 'step'"),
     )
     op.create_index(
         "idx_events_payload_dimension",
         "events",
         [sa.text("(payload->>'dimension')")],
-        postgresql_where=sa.text("payload ? 'dimension'"),
+        postgresql_where=sa.text("(payload::jsonb) ? 'dimension'"),
     )
 
     # 3.3 checkpoints — 检查点表（会话状态快照）
@@ -373,12 +375,19 @@ def upgrade() -> None:
         ["session_id", "status"],
     )
     # GIN 索引（仅 PostgreSQL 生效）
-    op.create_index(
-        "idx_evidence_dimension",
-        "evidence_records",
-        ["dimension_refs"],
-        postgresql_using="gin",
-    )
+    # 注意：PG 的 json 类型没有默认 GIN operator class，需显式转 jsonb 建表达式索引。
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute(
+            "CREATE INDEX idx_evidence_dimension ON evidence_records "
+            "USING gin ((dimension_refs::jsonb))"
+        )
+        op.execute(
+            "CREATE INDEX idx_evidence_detail ON evidence_records "
+            "USING gin ((detail::jsonb))"
+        )
+    else:
+        op.create_index("idx_evidence_dimension", "evidence_records", ["dimension_refs"])
+        op.create_index("idx_evidence_detail", "evidence_records", ["detail"])
     op.create_index(
         "idx_evidence_confidence",
         "evidence_records",
@@ -386,13 +395,6 @@ def upgrade() -> None:
     )
     op.create_index("idx_evidence_source_uri", "evidence_records", ["source_uri"])
     op.create_index("idx_evidence_created", "evidence_records", ["created_at"])
-    # GIN 索引（仅 PostgreSQL 生效）
-    op.create_index(
-        "idx_evidence_detail",
-        "evidence_records",
-        ["detail"],
-        postgresql_using="gin",
-    )
 
     # 3.5 evidence_relations — 证据关系表
     # id 使用 String(32)，非 UUID（与 ORM EvidenceRelation.id: str 一致）

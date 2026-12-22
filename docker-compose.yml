@@ -30,23 +30,66 @@ services:
 
   # ── PostgreSQL ────────────────────────────────────────────
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./infra/postgres
+      dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-}
+        AGE_VERSION: ${AGE_VERSION:-PG17/v1.7.0-rc0}
+        PGVECTOR_VERSION: ${PGVECTOR_VERSION:-v0.8.6}
+    image: reqradar-postgres:17
     container_name: reqradar-postgres
+    restart: unless-stopped
     environment:
       POSTGRES_DB: reqradar
       POSTGRES_USER: reqradar
       POSTGRES_PASSWORD: reqradar_dev
+      KNOWLEDGE_DB_USER: ${KNOWLEDGE_DB_USER:-knowledge_runtime}
+      KNOWLEDGE_DB_PASSWORD: ${KNOWLEDGE_DB_PASSWORD:-knowledge_runtime_dev}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
     networks:
       - reqradar-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U reqradar"]
+      test: ["CMD-SHELL", "pg_isready -U reqradar -d reqradar"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
+
+  postgres-test:
+    profiles: ["test"]
+    build:
+      context: ./infra/postgres
+      dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-}
+        AGE_VERSION: ${AGE_VERSION:-PG17/v1.7.0-rc0}
+        PGVECTOR_VERSION: ${PGVECTOR_VERSION:-v0.8.6}
+    image: reqradar-postgres:17
+    container_name: reqradar-postgres-test
+    environment:
+      POSTGRES_DB: reqradar_test
+      POSTGRES_USER: reqradar
+      POSTGRES_PASSWORD: reqradar_dev
+      KNOWLEDGE_DB_USER: ${KNOWLEDGE_DB_USER:-knowledge_runtime}
+      KNOWLEDGE_DB_PASSWORD: ${KNOWLEDGE_DB_PASSWORD:-knowledge_runtime_dev}
+    ports:
+      - "127.0.0.1:${POSTGRES_TEST_PORT:-5433}:5432"
+    volumes:
+      - pg_test_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - reqradar-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reqradar -d reqradar_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   # ── Redis ─────────────────────────────────────────────────
   redis:
@@ -263,6 +306,7 @@ services:
 
 volumes:
   pgdata:
+  pg_test_data:
   redisdata:
   project-data:
 
