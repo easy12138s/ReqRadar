@@ -17,6 +17,10 @@ from services.integration.mcp_audit import AuditLog
 from services.integration.mcp_keys import KeyManager
 from services.integration.mcp_server import MCPServerManager
 from services.integration.mcp_tools import register_tools
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +104,7 @@ def _ensure_sqlite_mcp_schema(sync_engine) -> None:
 async def lifespan(app: FastAPI):
     global _start_time
     _start_time = time.time()
+    configure_service_logging("integration-service")
     # 初始化同步 DB 会话工厂
     database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
     sync_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
@@ -136,7 +141,7 @@ app = FastAPI(
 @app.middleware("http")
 async def verify_internal_api_key(request, call_next):
     """校验入站请求的 X-Internal-API-Key 头。"""
-    if request.url.path in ("/health", "/docs", "/openapi.json", "/redoc"):
+    if request.url.path in ("/health", "/metrics", "/docs", "/openapi.json", "/redoc"):
         return await call_next(request)
     api_key = request.headers.get("X-Internal-API-Key", "")
     if api_key != INTERNAL_API_KEY:
@@ -147,6 +152,11 @@ async def verify_internal_api_key(request, call_next):
             content={"error": {"code": "UNAUTHORIZED", "message": "Invalid Internal API Key"}},
         )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def request_context_middleware(request, call_next):
+    return await observe_request(request, call_next, service="integration-service")
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +172,21 @@ async def health():
         "service": "integration",
         "uptime_seconds": int(time.time() - _start_time),
     }
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 指标（MCP 调用/耗时等；内网可达）。"""
+    try:
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+        from starlette.responses import Response
+
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    except Exception:  # noqa: BLE001
+        from starlette.responses import PlainTextResponse
+
+        return PlainTextResponse("", media_type="text/plain")
 
 
 # ---------------------------------------------------------------------------

@@ -35,6 +35,7 @@ from reqradar.knowledge_svc.knowledge.repository import (
     get_nodes_by_ids,
     list_nodes_by_project,
 )
+from reqradar.knowledge_svc.observability.metrics import REINDEX_TASKS
 
 logger = logging.getLogger("reqradar.knowledge_svc.indexing.background_tasks")
 
@@ -237,6 +238,7 @@ async def _reindex_worker(
         logger.info(
             "reindex task %s done: project=%s reindexed=%d", task_id, project_id, processed
         )
+        REINDEX_TASKS.labels(status="done").inc()
     except Exception as exc:  # noqa: BLE001
         logger.exception("reindex task %s failed: %s", task_id, exc)
         await _patch_task(
@@ -246,6 +248,7 @@ async def _reindex_worker(
             error=str(exc)[:2000],
             finished_at=datetime.now(timezone.utc),
         )
+        REINDEX_TASKS.labels(status="failed").inc()
 
 
 async def _embed_specific_nodes(
@@ -293,6 +296,7 @@ async def _embed_specific_nodes(
         task.project_id,
         processed,
     )
+    REINDEX_TASKS.labels(status="embed_done").inc()
 
 
 def _spawn_worker(
@@ -329,6 +333,7 @@ async def _start_task(
         project_id, actor, target_node_ids=target_node_ids, session_factory=factory
     )
     _spawn_worker(project_id, task_id, actor, size, client, factory)
+    REINDEX_TASKS.labels(status="started").inc()
     return task_id, size
 
 
@@ -388,6 +393,7 @@ async def start_reindex_task(
             None, actor, target_node_ids=None, session_factory=factory
         )
         _spawn_worker(None, task_id, actor, size, client, factory)
+        REINDEX_TASKS.labels(status="started").inc()
     logger.info(
         "reindex task %s started: project=%s batch_size=%d", task_id, project_id, size
     )

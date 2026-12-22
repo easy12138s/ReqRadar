@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 from typing import Any
 
@@ -22,7 +24,8 @@ from fastapi import FastAPI, Request
 
 DEFAULT_REQUIREMENT_TEXT = "实现邮箱登录并限制连续失败次数"
 AUTH_FILE_SENTINEL = "RR_AUTH_SENTINEL_7F3A9C"
-EMBEDDING_DIMENSIONS = 384
+# 与生产共享 embedding profile 默认维度一致（1024）；可通过环境变量显式隔离
+EMBEDDING_DIMENSIONS = int(os.environ.get("EMBEDDING_DIMENSION", "1024"))
 
 DIMENSION_IDS = [
     "understanding",
@@ -250,9 +253,11 @@ def _chat_completion(
 
 
 def _embedding_vector(text: str, index: int) -> list[float]:
-    """根据输入文本和索引生成确定性 384 维向量。"""
+    """根据输入文本和索引生成确定性归一化向量（默认 1024 维）。"""
     digest = hashlib.sha256(f"{index}:{text}".encode()).digest()
-    return [round(digest[i % len(digest)] / 127.5 - 1.0, 6) for i in range(EMBEDDING_DIMENSIONS)]
+    raw = [digest[i % len(digest)] / 127.5 - 1.0 for i in range(EMBEDDING_DIMENSIONS)]
+    norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+    return [round(v / norm, 6) for v in raw]
 
 
 class ScriptedLLMClient:
@@ -369,6 +374,25 @@ def create_mock_openai_app() -> FastAPI:
                 }
             ],
             "usage": usage,
+        }
+
+    @mock_app.post("/embed")
+    async def embed_contract(request: Request) -> dict[str, Any]:
+        """共享 embedding 服务 `/embed` 契约（ingestion/index 统一走此端点）。"""
+        body = await request.json()
+        texts = list(body.get("texts") or [])
+        calls.append(
+            {
+                "kind": "embed",
+                "input_count": len(texts),
+                "prompt_preview": str(texts[0])[:200] if texts else "",
+            }
+        )
+        return {
+            "embeddings": [
+                _embedding_vector(text, index) for index, text in enumerate(texts)
+            ],
+            "dimension": EMBEDDING_DIMENSIONS,
         }
 
     @mock_app.post("/v1/embeddings")

@@ -24,6 +24,11 @@ from reqradar.knowledge_svc.config import Settings, get_settings
 from reqradar.knowledge_svc.db.session import AsyncSessionLocal, engine
 from reqradar.knowledge_svc.errors import KnowledgeError
 from reqradar.knowledge_svc.health import run_health_checks
+from reqradar.knowledge_svc.observability.logging import (
+    bind_request_context,
+    clear_request_context,
+    configure_logging,
+)
 from services.knowledge.api import router as api_router
 
 logger = logging.getLogger("reqradar.knowledge_service")
@@ -79,8 +84,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        import os
+
         app.state.session_factory = sf
         app.state.settings = cfg
+        configure_logging(
+            level=getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO),
+            fmt=cfg.OBS_LOG_FORMAT,
+        )
         cfg.validate_runtime()
         health = await run_health_checks(sf, cfg)
         app.state.startup_health = health
@@ -134,9 +145,21 @@ def create_app(
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):
         request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        trace_id = request.headers.get("X-Trace-Id") or request_id
         request.state.request_id = request_id
-        response = await call_next(request)
+        request.state.trace_id = trace_id
+        bind_request_context(
+            request_id=request_id,
+            trace_id=trace_id,
+            method=request.method,
+            path=request.url.path,
+        )
+        try:
+            response = await call_next(request)
+        finally:
+            clear_request_context()
         response.headers["X-Request-Id"] = request_id
+        response.headers["X-Trace-Id"] = trace_id
         return response
 
     @app.exception_handler(KnowledgeError)

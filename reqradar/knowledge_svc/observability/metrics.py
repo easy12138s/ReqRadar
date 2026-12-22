@@ -94,6 +94,13 @@ RERANK_FALLBACK = Counter(
     "rerank 精排降级回退次数",
 )
 
+# reindex / embed 后台任务状态计数
+REINDEX_TASKS = Counter(
+    "memlake_reindex_tasks_total",
+    "reindex/embed 后台任务状态计数",
+    ["status"],
+)
+
 
 def get_metrics_body() -> bytes:
     """返回 Prometheus 文本格式的指标输出。"""

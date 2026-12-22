@@ -37,7 +37,7 @@ services:
       OUTPUT_SERVICE_URL: http://output-service:8004
       INGESTION_SERVICE_URL: http://ingestion-service:8007
       MOCK_LLM_URL: http://mock-llm:8000
-      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
     networks:
       - reqradar-net
     depends_on:
@@ -74,7 +74,12 @@ services:
 
   ingestion-service:
     environment:
-      - EMBEDDING__API_KEY=test-embedding-key
-      - EMBEDDING__API_BASE=http://mock-llm:8000/v1
-      - EMBEDDING__MODEL=mock-embedding
-      - EMBEDDING__DIMENSIONS=384
+      EMBEDDING_SERVICE_URL: http://mock-llm:8000
+      EMBEDDING_PROFILE: test_embedding
+      EMBEDDING_DIMENSION: "1024"
+
+  index-service:
+    environment:
+      EMBEDDING_SERVICE_URL: http://mock-llm:8000
+      EMBEDDING_PROFILE: test_embedding
+      EMBEDDING_DIMENSION: "1024"

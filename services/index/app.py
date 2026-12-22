@@ -22,6 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from reqradar.kernel.database import create_engine, create_session_factory
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +310,7 @@ async def lifespan(app: FastAPI):
     """初始化/清理服务资源。"""
     global _start_time
     _start_time = time.time()
+    configure_service_logging("index-service")
     logger.info("Index Service 启动 (port 8003)")
     app.state.checkpoints = {}  # session_id -> list[dict]
 
@@ -365,7 +370,7 @@ INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
 @app.middleware("http")
 async def verify_internal_api_key(request: Request, call_next):
     """校验入站请求的 X-Internal-API-Key 头。"""
-    if request.url.path in ("/health", "/docs", "/openapi.json", "/redoc"):
+    if request.url.path in ("/health", "/metrics", "/docs", "/openapi.json", "/redoc"):
         return await call_next(request)
     api_key = request.headers.get("X-Internal-API-Key", "")
     if api_key != INTERNAL_API_KEY:
@@ -376,6 +381,11 @@ async def verify_internal_api_key(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    return await observe_request(request, call_next, service="index-service")
+
+
 # ── 健康检查 ────────────────────────────────────────────────────────────
 
 
@@ -383,6 +393,20 @@ async def verify_internal_api_key(request: Request, call_next):
 async def health():
     """服务健康检查。"""
     return {"status": "ok", "service": "index", "uptime_seconds": int(time.time() - _start_time)}
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 指标（向量检索/embedding 调用等；内网可达）。"""
+    try:
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        from starlette.responses import Response
+
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    except Exception:  # noqa: BLE001
+        from starlette.responses import PlainTextResponse
+
+        return PlainTextResponse("", media_type="text/plain")
 
 
 # ── Checkpoint 端点 (§3.1-3.4) ──────────────────────────────────────────
@@ -730,6 +754,7 @@ async def search_vector(req: VectorSearchRequest, request: Request):
         search_results = await store.search(
             query=req.query_text,
             top_k=req.top_k,
+            project_id=req.project_id,
         )
     except Exception as e:
         logger.warning("向量检索执行失败: %s", e)

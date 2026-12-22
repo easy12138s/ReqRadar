@@ -50,6 +50,16 @@ class IngestionVectorizer:
             self._embedding_fn = ReqRadarEmbeddingFunction()
         return self._embedding_fn
 
+    @property
+    def model(self) -> str:
+        fn = self._get_embedding_fn()
+        return str(getattr(fn, "model", "") or getattr(fn, "name", lambda: "unknown")())
+
+    @property
+    def signature(self) -> str:
+        fn = self._get_embedding_fn()
+        return str(getattr(fn, "signature", "") or self.model)
+
     def vectorize(self, inputs: list[VectorizeInput]) -> list[VectorizeResult]:
         """计算一批文本的嵌入向量。
 

@@ -254,6 +254,12 @@ app = FastAPI(
 
 from fastapi.middleware.cors import CORSMiddleware
 
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
+
+configure_service_logging("api-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
@@ -261,6 +267,25 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    return await observe_request(request, call_next, service="api-service")
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 指标（内网可达）。"""
+    try:
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+        from starlette.responses import Response
+
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    except Exception:  # noqa: BLE001
+        from starlette.responses import PlainTextResponse
+
+        return PlainTextResponse("", media_type="text/plain")
 
 CurrentUser = Annotated[dict, Depends(get_current_user)]
 

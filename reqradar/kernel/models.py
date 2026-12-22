@@ -829,6 +829,8 @@ class Chunk(Base):
     page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     section_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    embedding_signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
     is_stale: Mapped[bool] = mapped_column(
         Boolean, server_default=text("false"), nullable=False
     )
@@ -868,6 +870,8 @@ class CodeModule(Base):
     signature: Mapped[str | None] = mapped_column(Text, nullable=True)
     docstring: Mapped[str | None] = mapped_column(Text, nullable=True)
     embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    embedding_signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
     is_stale: Mapped[bool] = mapped_column(
         Boolean, server_default=text("false"), nullable=False
     )

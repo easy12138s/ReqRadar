@@ -8,6 +8,24 @@ from datetime import UTC, datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
+try:  # 可选指标
+    from prometheus_client import Counter, Histogram
+
+    MCP_TOOL_CALLS = Counter(
+        "reqradar_mcp_tool_calls_total",
+        "MCP 工具调用次数",
+        ["tool", "status"],
+    )
+    MCP_TOOL_DURATION = Histogram(
+        "reqradar_mcp_tool_duration_seconds",
+        "MCP 工具调用耗时（秒）",
+        ["tool"],
+        buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),
+    )
+except Exception:  # pragma: no cover
+    MCP_TOOL_CALLS = None
+    MCP_TOOL_DURATION = None
+
 _SENSITIVE_KEYWORDS = frozenset(
     {
         "token",
@@ -101,6 +119,18 @@ class AuditLog:
         self._entries.append(entry)
         if len(self._entries) > self._max_entries:
             self._entries = self._entries[-self._max_entries :]
+        if MCP_TOOL_CALLS is not None:
+            try:
+                MCP_TOOL_CALLS.labels(
+                    tool=tool_name, status="success" if success else "error"
+                ).inc()
+            except Exception:  # noqa: BLE001
+                pass
+        if MCP_TOOL_DURATION is not None:
+            try:
+                MCP_TOOL_DURATION.labels(tool=tool_name).observe(max(0.0, duration_ms / 1000.0))
+            except Exception:  # noqa: BLE001
+                pass
         # PG 持久化
         if self._db_session_factory:
             session = None

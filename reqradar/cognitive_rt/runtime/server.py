@@ -34,6 +34,10 @@ from reqradar.cognitive_rt.runtime.session_api import (
     SessionService,
 )
 from reqradar.kernel.database import create_engine, create_session_factory
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +158,7 @@ class EventResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_service_logging("cognitive-rt")
     logger.info("Cognitive-RT Service 启动")
 
     engine = create_engine(DATABASE_URL)
@@ -263,6 +268,11 @@ async def verify_internal_api_key(request: Request, call_next):
             content={"error": {"code": "UNAUTHORIZED", "message": "Invalid Internal API Key"}},
         )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    return await observe_request(request, call_next, service="cognitive-rt")
 
 
 # ── 共享基础设施（单例）─────────────────────────────────────────────────

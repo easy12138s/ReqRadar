@@ -31,11 +31,40 @@ from reqradar.ingestion.parsers.code_parser import CodeParser
 from reqradar.ingestion.parsers.document_parser import DocumentParser
 from reqradar.ingestion.parsers.git_parser import GitParser
 from reqradar.ingestion.vectorizer import IngestionVectorizer, VectorizeInput, VectorizeResult
+from reqradar.kernel.observability import (
+    configure_service_logging,
+    observe_request,
+)
 
 logger = logging.getLogger(__name__)
 
 _start_time: float = 0.0
-INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "change-me-to-a-random-internal-key")
+INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+
+
+def _vector_literal(vec: list[float]) -> str:
+    return "[" + ",".join(f"{float(x):.9g}" for x in vec) + "]"
+
+
+async def _apply_pg_vectors(
+    session: AsyncSession,
+    request: Request,
+    table: str,
+    vectors_by_id: dict[str, list[float]],
+) -> None:
+    """PostgreSQL 专用：参数化写入 embedding_vector（vector_ip_ops 检索列）。"""
+    if not vectors_by_id or not getattr(request.app.state, "is_postgres", False):
+        return
+    from sqlalchemy import text
+
+    for row_id, vec in vectors_by_id.items():
+        await session.execute(
+            text(
+                f"UPDATE {table} SET embedding_vector = CAST(:vec AS vector) "
+                "WHERE id = :id"
+            ),
+            {"vec": _vector_literal(vec), "id": UUID(row_id)},
+        )
 
 
 # ── Pydantic 模型 ───────────────────────────────────────────────────────
@@ -72,6 +101,7 @@ async def lifespan(app: FastAPI):
     """初始化/清理服务资源。"""
     global _start_time
     _start_time = time.time()
+    configure_service_logging("ingestion-service")
     logger.info("Ingestion Service 启动 (port 8007)")
 
     database_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///./reqradar_dev.db")
@@ -79,6 +109,7 @@ async def lifespan(app: FastAPI):
 
     engine = create_engine(database_url)
     app.state.db_session_factory = create_session_factory(engine)
+    app.state.is_postgres = database_url.startswith("postgresql")
     app.state.vectorizer = IngestionVectorizer()
 
     l0_storage = os.environ.get("L0_STORAGE_PATH", "data/l0")
@@ -108,7 +139,7 @@ app = FastAPI(
 @app.middleware("http")
 async def verify_internal_api_key(request: Request, call_next):
     """内部 API Key 验证中间件。"""
-    if request.url.path == "/health":
+    if request.url.path in ("/health", "/metrics"):
         return await call_next(request)
 
     api_key = request.headers.get("X-Internal-API-Key", "")
@@ -123,6 +154,11 @@ async def verify_internal_api_key(request: Request, call_next):
             },
         )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    return await observe_request(request, call_next, service="ingestion-service")
 
 
 @app.exception_handler(HTTPException)
@@ -157,6 +193,21 @@ async def health():
         "service": "ingestion",
         "uptime_seconds": int(time.time() - _start_time),
     }
+
+
+@app.get("/metrics")
+async def metrics():
+    """Prometheus 指标（内网可达）。"""
+    try:
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+        from starlette.responses import Response
+
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    except Exception:  # noqa: BLE001
+        from starlette.responses import PlainTextResponse
+
+        return PlainTextResponse("", media_type="text/plain")
 
 
 # ── 摄取端点 ────────────────────────────────────────────────────────────
@@ -236,10 +287,13 @@ async def ingest_document(
     except Exception as e:
         logger.warning("向量化失败（降级跳过）: %s", e)
 
-    # 6. 写入 chunks 表
+    # 6. 写入 chunks 表（embedding JSON + PG embedding_vector + profile 元数据）
     vec_map = {vr.id: vr.vector for vr in vector_results}
+    model_name = vectorizer.model if vector_results else None
+    signature = vectorizer.signature if vector_results else None
     for i, cd in enumerate(chunk_datas):
         cid = chunk_ids[i] if i < len(chunk_ids) else str(uuid4())
+        vec = vec_map.get(cid)
         chunk = Chunk(
             id=UUID(cid),
             project_id=project_uuid,
@@ -251,10 +305,14 @@ async def ingest_document(
             offset_start=cd.offset_start,
             offset_end=cd.offset_end,
             section_path=cd.section_path,
-            embedding={"v": vec_map[cid]} if cid in vec_map else None,
+            embedding={"v": vec, "model": model_name, "signature": signature} if vec else None,
+            embedding_model=model_name if vec else None,
+            embedding_signature=signature if vec else None,
         )
         session.add(chunk)
 
+    await session.flush()
+    await _apply_pg_vectors(session, request, "chunks", vec_map)
     await session.commit()
 
     return IngestResponse(
@@ -323,8 +381,11 @@ async def ingest_code(
 
     # 4. 写入 code_modules 表
     vec_map = {vr.id: vr.vector for vr in vector_results}
+    model_name = vectorizer.model if vector_results else None
+    signature = vectorizer.signature if vector_results else None
     for i, m in enumerate(modules):
         mid = module_ids[i] if i < len(module_ids) else str(uuid4())
+        vec = vec_map.get(mid)
         code_mod = CodeModule(
             id=UUID(mid),
             project_id=project_uuid,
@@ -336,10 +397,14 @@ async def ingest_code(
             line_end=m.line_end,
             signature=m.signature,
             docstring=m.docstring,
-            embedding={"v": vec_map[mid]} if mid in vec_map else None,
+            embedding={"v": vec, "model": model_name, "signature": signature} if vec else None,
+            embedding_model=model_name if vec else None,
+            embedding_signature=signature if vec else None,
         )
         session.add(code_mod)
 
+    await session.flush()
+    await _apply_pg_vectors(session, request, "code_modules", vec_map)
     await session.commit()
 
     return IngestResponse(
