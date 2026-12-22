@@ -891,6 +891,22 @@ async def process_batches(
         raise _http_error(exc) from exc
 
 
+async def archive_project_knowledge(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    reason: str = "project_deleted",
+) -> dict[str, Any]:
+    """项目删除前归档该项目知识节点（软删除，保留审计/关系）。"""
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.archive_project_knowledge(
+            principal, project_id, reason=reason
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
 async def get_knowledge_profile(
     user: dict[str, Any], project_id: str
 ) -> dict[str, Any] | None:

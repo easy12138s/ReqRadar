@@ -1686,6 +1686,24 @@ async def delete_project(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
+    # 先归档 knowledge-service 中该项目知识（保留审计/历史，避免孤儿知识）
+    try:
+        await knowledge_proxy.archive_project_knowledge(
+            user, project_id, reason="project_deleted"
+        )
+    except HTTPException as exc:
+        logger.warning(
+            "项目删除前归档知识失败，继续停用项目并留待孤儿检查: project=%s error=%s",
+            project_id,
+            exc.detail,
+        )
+    except Exception as exc:  # noqa: BLE001 - 降级不阻塞项目停用
+        logger.warning(
+            "项目删除前归档知识异常，继续停用项目: project=%s error=%s",
+            project_id,
+            exc,
+        )
+
     project.is_active = False
     await session.commit()
 

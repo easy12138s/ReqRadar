@@ -185,6 +185,59 @@ async def find_wiki_references(
     }
 
 
+async def archive_project_nodes(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    *,
+    reason: str = "project_deleted",
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """项目删除编排：软归档该项目全部 approved 知识节点（保留审计/关系，不物理删除）。"""
+    policy.require_manage(principal, project_id)
+    nodes = list(
+        (
+            await session.execute(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.project_id == project_id,
+                    KnowledgeNode.status == "approved",
+                    KnowledgeNode.is_deleted.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    node_ids = [str(node.id) for node in nodes]
+    for node in nodes:
+        node.status = "archived"
+        node.is_deleted = True
+        node.version += 1
+    await session.flush()
+    if nodes:
+        await write_audit_log(
+            session,
+            actor=principal.actor_id,
+            action="archive_project",
+            target_type="project",
+            target_id=project_id,
+            project_id=project_id,
+            detail={
+                "reason": reason,
+                "node_count": len(nodes),
+                "node_ids": node_ids[:200],
+                "soft_delete": True,
+            },
+        )
+    await session.commit()
+    return {
+        "project_id": str(project_id),
+        "archived": len(nodes),
+        "node_ids": node_ids,
+        "reason": reason,
+    }
+
+
 async def archive_node(
     session: AsyncSession,
     principal: PrincipalContext,

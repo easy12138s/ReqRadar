@@ -218,6 +218,19 @@ async def mark_stale_nodes(
     return result
 
 
+@router.post("/projects/{project_id}/archive")
+async def archive_project(
+    project_id: uuid.UUID,
+    reason: str = "project_deleted",
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await nodes_app.archive_project_nodes(
+        session, principal, project_id, reason=reason, policy=policy
+    )
+
+
 @router.post("/nodes/{node_id}/archive")
 async def archive_node(
     node_id: uuid.UUID,

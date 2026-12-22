@@ -323,6 +323,20 @@ class KnowledgeServiceClient:
     async def get_node(self, principal: PrincipalContext, node_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes/{node_id}", principal=principal)
 
+    async def archive_project_knowledge(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        reason: str = "project_deleted",
+    ) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/projects/{project_id}/archive",
+            principal=principal,
+            params={"reason": reason},
+        )
+
     async def wiki_references(
         self,
         principal: PrincipalContext,

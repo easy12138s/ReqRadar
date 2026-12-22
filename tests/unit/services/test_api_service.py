@@ -442,6 +442,11 @@ def mock_knowledge():
         "version": 2,
         "quality": {"verification_count": 1, "last_verified_at": "2026-06-02T00:00:00+00:00"},
     }
+    k.archive_project_knowledge.return_value = {
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "archived": 3,
+        "node_ids": [],
+    }
     k.close = AsyncMock()
     k._original = knowledge_proxy.knowledge_client
     return k
@@ -1451,3 +1456,36 @@ class TestKnowledgeApprovalRoutes:
         assert body["confidence_score"] == 0.85
         assert body["quality"]["verification_count"] == 1
         mock_knowledge.verify_node.assert_called_once()
+
+    def test_delete_project_archives_knowledge_first(
+        self, mock_client: AsyncMock, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        import services.api.app as app_module
+        from services.api.app import app, get_db_session
+
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(
+            scalar_one_or_none=lambda: SimpleNamespace(
+                id=uuid.UUID(PROJECT_ID), is_active=True
+            )
+        )
+        fake_session.commit = AsyncMock()
+
+        async def _override_db():
+            yield fake_session
+
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.delete(
+                f"/api/v2/projects/{PROJECT_ID}",
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+        assert resp.status_code == 204
+        mock_knowledge.archive_project_knowledge.assert_called_once()
+        fake_session.commit.assert_awaited_once()
+        assert app_module is not None

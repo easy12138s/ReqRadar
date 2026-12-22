@@ -1414,3 +1414,63 @@ def test_pending_conflict_snapshot_auto_process_and_batch_review(
     ).json()
     assert existing["status"] == "approved"
     assert existing["freshness"] == "active"
+
+
+def test_project_archive_soft_deletes_knowledge_and_audits(client, settings, project_id):
+    pm = _principal(project_id)
+    submitted = _submit_with_source(
+        client, settings, pm, project_id, source={}, title="待归档术语"
+    )
+    node_id = _approve(client, settings, pm, submitted.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
+
+    # dev 无管理权限
+    dev = _principal(project_id, role="dev")
+    denied = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/archive",
+        dev,
+    )
+    assert denied.status_code == 403
+
+    archived = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/archive",
+        pm,
+        params={"reason": "project_deleted"},
+    )
+    assert archived.status_code == 200, archived.text
+    data = archived.json()
+    assert data["archived"] >= 1
+    assert node_id in data["node_ids"]
+
+    node = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert node["status"] == "archived"
+    assert node["is_deleted"] is True
+
+    # 默认检索不再返回
+    search = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        pm,
+        payload={"project_id": str(project_id), "query": "待归档术语"},
+    )
+    assert all(item["node_id"] != node_id for item in search.json()["fused"])
+
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={"project_id": str(project_id), "action": "archive_project"},
+    )
+    assert audit.status_code == 200
+    assert any(item["target_type"] == "project" for item in audit.json()["items"])
