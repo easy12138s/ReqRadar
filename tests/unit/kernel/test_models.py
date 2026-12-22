@@ -108,6 +108,9 @@ class TestModelMapping:
             "evidence_relations",
             "dimension_results",
             "knowledge_outbox",
+            "runtime_wikis",
+            "runtime_wiki_entries",
+            "runtime_wiki_revisions",
         }
         actual_tables = set(Base.metadata.tables.keys())
         assert expected_tables.issubset(
@@ -115,7 +118,7 @@ class TestModelMapping:
         ), f"Missing: {expected_tables - actual_tables}"
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 33
+        assert len(Base.metadata.tables) == 36
 
 
 class TestUserModel:

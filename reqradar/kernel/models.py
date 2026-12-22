@@ -639,6 +639,9 @@ class Checkpoint(Base):
         JSON, server_default='{"added":[],"removed":[],"modified":[]}', nullable=False
     )
     hot_state: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    wiki_revision: Mapped[int] = mapped_column(
+        Integer, server_default="0", nullable=False, comment="Checkpoint 对应 Runtime Wiki revision"
+    )
     full_state_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
     metadata_: Mapped[dict] = mapped_column("metadata", JSON, server_default="{}", nullable=False)
 
@@ -1037,4 +1040,92 @@ class KnowledgeOutbox(Base):
             name="ck_knowledge_outbox_status",
         ),
         Index("ix_knowledge_outbox_status_retry", "status", "next_retry_at"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runtime Wiki（ReqRadar 运行时工作记忆，与长期知识分表分生命周期）
+# ---------------------------------------------------------------------------
+
+
+class RuntimeWiki(Base):
+    """Session 级运行时工作记忆文档快照 + revision。"""
+
+    __tablename__ = "runtime_wikis"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("cognitive_sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    content: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    entries: Mapped[list["RuntimeWikiEntry"]] = relationship(
+        back_populates="wiki", cascade="all, delete-orphan"
+    )
+
+
+class RuntimeWikiEntry(Base):
+    """Runtime Wiki 条目级来源/置信度/更新时间。"""
+
+    __tablename__ = "runtime_wiki_entries"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    wiki_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime_wikis.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    section: Mapped[str] = mapped_column(String(128), nullable=False)
+    key: Mapped[str] = mapped_column(String(256), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    tags: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    source_refs: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, server_default="0.5", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), server_default="active", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    wiki: Mapped[RuntimeWiki] = relationship(back_populates="entries")
+
+    __table_args__ = (
+        UniqueConstraint("wiki_id", "section", "key", name="uq_runtime_wiki_entry_key"),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_runtime_wiki_confidence"
+        ),
+    )
+
+
+class RuntimeWikiRevision(Base):
+    """Runtime Wiki revision 快照（Checkpoint 恢复对齐用）。"""
+
+    __tablename__ = "runtime_wiki_revisions"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    wiki_id: Mapped[UUID] = mapped_column(
+        ForeignKey("runtime_wikis.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("wiki_id", "revision", name="uq_runtime_wiki_revision"),
     )
