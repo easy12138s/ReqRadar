@@ -6,7 +6,7 @@ COPY reqradar/ reqradar/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn httpx pyjwt "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary redis pydantic pyyaml
+    fastapi uvicorn httpx pyjwt "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary redis pydantic pyyaml prometheus-client
 
 EXPOSE 8002
 

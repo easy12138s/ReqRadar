@@ -8,3 +8,4 @@ psycopg2-binary>=2.9
 markitdown[pdf,docx,pptx,xlsx,html]>=0.1
 pydantic>=2.10
 python-multipart>=0.0.9
+prometheus-client>=0.20
