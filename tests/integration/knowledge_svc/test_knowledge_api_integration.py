@@ -825,3 +825,76 @@ def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_fa
             assert len(rows) >= 1
 
     asyncio.run(_claim_and_reconcile())
+
+
+def test_wiki_references_protection_query(client, settings, project_id):
+    pm = _principal(project_id)
+    session_id = str(uuid.uuid4())
+    source = {
+        "origin": "analysis",
+        "session_id": session_id,
+        "wiki_revision": 3,
+        "wiki_entry_id": str(uuid.uuid4()),
+    }
+    resp = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="Wiki 提炼术语",
+        content="来自 Runtime Wiki 的术语",
+        properties={"term": "Wiki 提炼术语", "definition": "来自 Runtime Wiki 的术语"},
+        source=source,
+    )
+    assert resp.status_code == 200, resp.text
+    approved = _approve(client, settings, pm, resp.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+
+    matched = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/wiki-references",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "session_id": session_id,
+            "wiki_revision": 3,
+        },
+    )
+    assert matched.status_code == 200, matched.text
+    data = matched.json()
+    assert data["referenced"] is True
+    assert node_id in data["node_ids"]
+
+    unmatched = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/wiki-references",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "session_id": session_id,
+            "wiki_revision": 4,
+        },
+    )
+    assert unmatched.status_code == 200
+    assert unmatched.json()["referenced"] is False
+
+    other = _principal(uuid.uuid4())
+    denied = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/wiki-references",
+        other,
+        params={
+            "project_id": str(project_id),
+            "session_id": session_id,
+            "wiki_revision": 3,
+        },
+    )
+    assert denied.status_code == 403

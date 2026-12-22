@@ -323,6 +323,25 @@ class KnowledgeServiceClient:
     async def get_node(self, principal: PrincipalContext, node_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes/{node_id}", principal=principal)
 
+    async def wiki_references(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        session_id: str,
+        wiki_revision: int,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/wiki-references",
+            principal=principal,
+            params={
+                "project_id": project_id,
+                "session_id": session_id,
+                "wiki_revision": wiki_revision,
+            },
+        )
+
     async def list_nodes(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes", principal=principal, params=params)
 

@@ -598,7 +598,17 @@ class RuntimeWikiService:
                 checked += 1
                 is_referenced = False
                 if reference_checker is not None:
-                    result = reference_checker(str(wiki.session_id), int(wiki.revision or 0))
+                    try:
+                        result = reference_checker(
+                            str(wiki.session_id),
+                            int(wiki.revision or 0),
+                            str(wiki.project_id),
+                        )
+                    except TypeError:
+                        # 兼容旧两参数 checker
+                        result = reference_checker(
+                            str(wiki.session_id), int(wiki.revision or 0)
+                        )
                     if hasattr(result, "__await__"):
                         result = await result
                     is_referenced = bool(result)

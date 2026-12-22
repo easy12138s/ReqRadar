@@ -157,6 +157,25 @@ async def list_nodes(
     )
 
 
+@router.get("/wiki-references")
+async def wiki_references(
+    project_id: uuid.UUID,
+    session_id: str,
+    wiki_revision: int,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await nodes_app.find_wiki_references(
+        session,
+        principal,
+        project_id=project_id,
+        session_id=session_id,
+        wiki_revision=wiki_revision,
+        policy=policy,
+    )
+
+
 @router.post("/nodes/{node_id}/archive")
 async def archive_node(
     node_id: uuid.UUID,

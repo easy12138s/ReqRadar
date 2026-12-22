@@ -293,6 +293,32 @@ class ServiceClient:
         )
         return resp.json()
 
+    async def get_session_wiki(
+        self,
+        session_id: str,
+        jwt: str | None = None,
+    ) -> dict:
+        """只读查询 Session Runtime Wiki。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/wiki",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_session_wiki_revisions(
+        self,
+        session_id: str,
+        jwt: str | None = None,
+    ) -> dict:
+        """只读查询 Session Runtime Wiki revision 快照列表。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/wiki/revisions",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
     # 知识域调用统一走 knowledge_proxy.KnowledgeServiceClient（不直连 index-service 旧 L3 路由）
 
     # ── Output Service ────────────────────────────────

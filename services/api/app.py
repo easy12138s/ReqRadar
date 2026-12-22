@@ -622,6 +622,34 @@ async def restore_checkpoint(
         raise await _proxy_error(exc) from exc
 
 
+@app.get("/api/v2/sessions/{session_id}/wiki")
+async def get_session_wiki(
+    session_id: str,
+    request: Request,
+    user: CurrentUser,
+):
+    """只读查询 Session Runtime Wiki（当前任务工作记忆，不写长期知识）。"""
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_session_wiki(session_id, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.get("/api/v2/sessions/{session_id}/wiki/revisions")
+async def get_session_wiki_revisions(
+    session_id: str,
+    request: Request,
+    user: CurrentUser,
+):
+    """只读查询 Session Runtime Wiki revision 快照列表。"""
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_session_wiki_revisions(session_id, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
 # ---------------------------------------------------------------------------
 # Knowledge 路由（C-04 §4.5）
 # ---------------------------------------------------------------------------

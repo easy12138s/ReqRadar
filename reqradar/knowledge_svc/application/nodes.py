@@ -149,6 +149,42 @@ async def list_nodes(
     }
 
 
+async def find_wiki_references(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    *,
+    project_id: uuid.UUID,
+    session_id: str,
+    wiki_revision: int,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """查询是否存在引用指定 Runtime Wiki 会话 revision 的长期知识节点。
+
+    用于 Runtime Wiki 过期清理的引用保护（被 source.wiki_revision 引用的快照
+    不物理删除）。
+    """
+    policy.require_project_view(principal, project_id)
+    clauses = [
+        KnowledgeNode.project_id == project_id,
+        KnowledgeNode.is_deleted.is_(False),
+        KnowledgeNode.source["session_id"].astext == str(session_id),
+        KnowledgeNode.source["wiki_revision"].astext == str(int(wiki_revision)),
+    ]
+    rows = (
+        await session.execute(
+            select(KnowledgeNode.id).where(*clauses).limit(20)
+        )
+    ).all()
+    node_ids = [str(row[0]) for row in rows]
+    return {
+        "project_id": str(project_id),
+        "session_id": str(session_id),
+        "wiki_revision": int(wiki_revision),
+        "referenced": bool(node_ids),
+        "node_ids": node_ids,
+    }
+
+
 async def archive_node(
     session: AsyncSession,
     principal: PrincipalContext,

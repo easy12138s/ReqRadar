@@ -160,6 +160,20 @@ def mock_client():
         "state": {"context_usage": 45000, "current_step": 13, "current_phase": "ANALYSIS"},
     }
 
+    client.get_session_wiki.return_value = {
+        "id": "w-001",
+        "session_id": "s-001",
+        "project_id": "p-001",
+        "revision": 2,
+        "content": {"sections": {}},
+        "entries": [],
+        "frozen": False,
+    }
+    client.get_session_wiki_revisions.return_value = {
+        "session_id": "s-001",
+        "revisions": [],
+    }
+
     client.get_trace.return_value = {
         "session_id": "s-001",
         "session_events": [],
@@ -738,6 +752,26 @@ class TestCheckpointRoutes:
         assert body["status"] == "RUNNING"
         assert body["restored_from_version"] == 3
         mock_client.restore_checkpoint.assert_called_once()
+
+    def test_get_session_wiki_readonly(self, mock_client: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/sessions/s-001/wiki",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["revision"] == 2
+        assert body["frozen"] is False
+        mock_client.get_session_wiki.assert_called_once()
+
+    def test_get_session_wiki_revisions(self, mock_client: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/sessions/s-001/wiki/revisions",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["revisions"] == []
+        mock_client.get_session_wiki_revisions.assert_called_once()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

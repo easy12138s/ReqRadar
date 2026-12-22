@@ -192,6 +192,31 @@ async def lifespan(app: FastAPI):
     outbox_worker.start()
     app.state.outbox_worker = outbox_worker
 
+    from reqradar.infrastructure.knowledge import build_service_principal
+
+    async def _wiki_reference_checker(
+        session_id: str, wiki_revision: int, project_id: str
+    ) -> bool:
+        """check knowledge-service 是否有长期知识来源引用该 Wiki 快照。"""
+        try:
+            principal = build_service_principal(
+                actor_id="system:wiki-cleanup",
+                project_id=project_id,
+                caller_service="cognitive-rt",
+            )
+            result = await knowledge_client.wiki_references(
+                principal,
+                project_id=project_id,
+                session_id=session_id,
+                wiki_revision=wiki_revision,
+            )
+            return bool(result.get("referenced"))
+        except Exception as exc:  # noqa: BLE001 - 查询失败时保守保护不删除
+            logger.warning("Wiki 引用保护检查失败，跳过清理: %s", exc)
+            return True
+
+    app.state.wiki_reference_checker = _wiki_reference_checker
+
     # 注入 db_session_factory 到所有需要 PG 持久化的组件
     _publisher.set_bus(_event_bus)
     _publisher.set_db_session_factory(app.state.db_session_factory)
