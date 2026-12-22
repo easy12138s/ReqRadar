@@ -7,9 +7,43 @@ import os
 
 import httpx
 
+from reqradar.infrastructure.knowledge import (
+    KnowledgeServiceClient,
+    build_service_principal,
+)
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 30.0
+
+_LEGACY_TYPES = {
+    "glossary": "Glossary",
+    "module_profile": "ModuleProfile",
+    "constraint": "Constraint",
+    "decision": "Decision",
+    "risk": "Risk",
+    "requirement": "Requirement",
+    "incident": "Incident",
+    "project_profile": "ProjectProfile",
+    "pattern": "ProjectProfile",
+    "code_snippet": "CodeSnippet",
+    "solution": "Solution",
+    "design_intent": "DesignIntent",
+    "pitfall": "Pitfall",
+}
+
+
+def canonical_knowledge_types(values: str | list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    raw = (
+        [v.strip() for v in values.split(",") if v.strip()]
+        if isinstance(values, str)
+        else [str(v).strip() for v in values if str(v).strip()]
+    )
+    if not raw:
+        return None
+    return list(dict.fromkeys(_LEGACY_TYPES.get(v, v) for v in raw))
 
 
 class ServiceClient:
@@ -21,6 +55,7 @@ class ServiceClient:
         self._index_url = os.environ.get("INDEX_SERVICE_URL", "http://localhost:8003")
         self._output_url = os.environ.get("OUTPUT_SERVICE_URL", "http://localhost:8004")
         self._client: httpx.AsyncClient | None = None
+        self._knowledge = KnowledgeServiceClient(service_id="integration-service")
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -33,6 +68,7 @@ class ServiceClient:
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+        await self._knowledge.close()
 
     # ── Cognitive-RT ──────────────────────────────────
     async def get_sessions(
@@ -62,16 +98,28 @@ class ServiceClient:
         )
         return resp.json()
 
-    # ── Index Service ─────────────────────────────────
-    async def query_memory(
-        self, project_id: str, query: str, knowledge_types: str | None = None, top_k: int = 10
+    # ── Knowledge Service ─────────────────────────────
+    async def query_knowledge(
+        self,
+        project_id: str,
+        query: str,
+        knowledge_types: str | list[str] | None = None,
+        top_k: int = 10,
     ) -> dict:
-        client = await self._get_client()
-        params: dict = {"project_id": project_id, "query": query, "top_k": top_k}
-        if knowledge_types:
-            params["knowledge_types"] = knowledge_types
-        resp = await client.get(f"{self._index_url}/internal/v2/memory/query", params=params)
-        return resp.json()
+        """调用 knowledge-service 混合检索（服务级签名 Principal）。"""
+        principal = build_service_principal(
+            actor_id="system:mcp",
+            project_id=project_id,
+            role="service",
+            caller_service="integration-service",
+        )
+        return await self._knowledge.search(
+            principal,
+            project_id,
+            query,
+            node_types=canonical_knowledge_types(knowledge_types),
+            top_k=top_k,
+        )
 
     # ── Output Service ────────────────────────────────
     async def get_latest_report(self, session_id: str) -> dict:

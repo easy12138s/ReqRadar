@@ -7,6 +7,53 @@ import time
 
 logger = logging.getLogger(__name__)
 
+_LEGACY_BY_CANONICAL = {
+    "Glossary": "glossary",
+    "ModuleProfile": "module_profile",
+    "Constraint": "constraint",
+    "Decision": "decision",
+    "Risk": "risk",
+    "Requirement": "requirement",
+    "Incident": "incident",
+    "ProjectProfile": "project_profile",
+    "CodeSnippet": "code_snippet",
+    "Solution": "solution",
+    "DesignIntent": "design_intent",
+    "Pitfall": "pitfall",
+}
+
+
+def _format_knowledge_items(result: dict) -> list[dict]:
+    items: list[dict] = []
+    for entry in result.get("fused") or []:
+        if not isinstance(entry, dict):
+            continue
+        node_type = str(entry.get("node_type") or "")
+        content = entry.get("content") or ""
+        title = entry.get("title") or ""
+        items.append(
+            {
+                "id": entry.get("node_id"),
+                "knowledge_id": entry.get("node_id"),
+                "knowledge_type": _LEGACY_BY_CANONICAL.get(node_type, node_type.lower()),
+                "node_type": node_type,
+                "topic": title,
+                "title": title,
+                "content": content,
+                "score": entry.get("score"),
+                "vector_score": entry.get("vector_score"),
+                "rank_score": entry.get("rank_score"),
+                "rank_score_kind": entry.get("rank_score_kind"),
+                "score_kind": entry.get("score_kind"),
+                "vector_ready": entry.get("vector_ready"),
+                "source": entry.get("source"),
+                "confidence_score": entry.get("confidence_score"),
+                "properties": entry.get("properties") or {},
+                "tags": entry.get("tags") or [],
+            }
+        )
+    return items
+
 
 def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
     """在 FastMCP 实例上注册所有 MCP 工具。"""
@@ -20,17 +67,11 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
         """搜索项目需求。按关键词在项目需求文档中语义检索。"""
         start = time.monotonic()
         try:
-            result = await service_client.query_memory(project_id, query, top_k=limit)
+            result = await service_client.query_knowledge(
+                project_id, query, knowledge_types=["Requirement"], top_k=limit
+            )
             duration_ms = int((time.monotonic() - start) * 1000)
-            # 后端 /internal/v2/memory/query 返回按知识类型分组的字典：
-            # {"project_id": "...", "glossary": [...], "module_profile": [...], ...}
-            # 这里展平为扁平列表，便于上层消费
-            items = [
-                item
-                for k, v in result.items()
-                if k != "project_id" and isinstance(v, list)
-                for item in v
-            ]
+            items = _format_knowledge_items(result)
             audit_log.record(
                 tool_name="search_requirements",
                 arguments={"project_id": project_id, "query": query, "limit": limit},
@@ -87,12 +128,21 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
         """获取项目的持久化知识库，包括术语表、模块画像、架构约束、决策记录等。"""
         start = time.monotonic()
         try:
-            result = await service_client.query_memory(
+            result = await service_client.query_knowledge(
                 project_id,
                 query=topics or "project knowledge",
                 knowledge_types=knowledge_types,
+                top_k=20,
             )
             duration_ms = int((time.monotonic() - start) * 1000)
+            items = _format_knowledge_items(result)
+            output = {
+                "project_id": project_id,
+                "items": items,
+                "total": len(items),
+                "degraded": result.get("degraded", False),
+                "query_terms": result.get("query_terms") or [],
+            }
             audit_log.record(
                 tool_name="get_project_knowledge",
                 arguments={
@@ -100,10 +150,10 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                     "knowledge_types": knowledge_types,
                     "topics": topics,
                 },
-                result_summary=f"Found {len(result.get('items', []))} items",
+                result_summary=f"Found {len(items)} items",
                 duration_ms=duration_ms,
             )
-            return result
+            return output
         except Exception as e:
             duration_ms = int((time.monotonic() - start) * 1000)
             audit_log.record(
@@ -184,23 +234,14 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
         """语义检索项目的 L3 持久化知识。支持按知识类型过滤。"""
         start = time.monotonic()
         try:
-            types_str = ",".join(knowledge_types) if knowledge_types else None
-            result = await service_client.query_memory(
+            result = await service_client.query_knowledge(
                 project_id,
                 query=query,
-                knowledge_types=types_str,
+                knowledge_types=knowledge_types,
                 top_k=top_k,
             )
             duration_ms = int((time.monotonic() - start) * 1000)
-            # 后端 /internal/v2/memory/query 返回按知识类型分组的字典：
-            # {"project_id": "...", "glossary": [...], "module_profile": [...], ...}
-            # 这里展平为扁平列表，便于上层消费
-            items = [
-                item
-                for k, v in result.items()
-                if k != "project_id" and isinstance(v, list)
-                for item in v
-            ]
+            items = _format_knowledge_items(result)
             audit_log.record(
                 tool_name="search_knowledge",
                 arguments={

@@ -843,25 +843,6 @@ async def run_react_analysis(
                 except Exception as cp_err:
                     logger.warning("Checkpoint 创建失败: %s", cp_err)
 
-        # 项目画像自动触发：首次推理时如果项目画像为空，自动构建
-        if not agent.project_memory_text and project_memory is not None:
-            try:
-                from reqradar.cognitive_rt.cognition.project_profile import (
-                    step_build_project_profile,
-                )
-
-                logger.info("Building project profile (首次推理自动触发)")
-                profile_result = await step_build_project_profile(
-                    code_graph=None,  # 会在后续步骤中通过工具获取
-                    llm_client=llm_client,
-                    project_memory=project_memory,
-                )
-                if profile_result:
-                    agent.project_memory_text = str(profile_result.get("description", ""))
-                    logger.info("项目画像构建完成")
-            except Exception as e:
-                logger.warning("项目画像自动构建失败, 继续推理: %s", e)
-
         agent.state = AgentState.ANALYZING
         session.phase("analyze")
 
@@ -1110,19 +1091,6 @@ async def run_react_analysis(
         session.report_generated(report_elapsed)
 
         agent.final_report_data = report_data
-
-        enable_memory_evolution = (
-            config and hasattr(config, "memory_evolution") and config.memory_evolution.enabled
-        )
-        if enable_memory_evolution and project_memory is not None:
-            try:
-                from reqradar.cognitive_rt.cognition.memory_evolution import (
-                    evolve_memory_after_analysis,
-                )
-
-                await evolve_memory_after_analysis(agent, project_memory, llm_client)
-            except Exception as e:
-                logger.warning("Memory evolution failed: %s", e)
 
         # 知识候选沉淀：写入 knowledge_outbox（不直接写旧 L3 / 不阻塞分析结果）
         precip_owned = False

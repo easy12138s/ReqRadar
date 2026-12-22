@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from reqradar.index_svc.context_source import L3ContextSource
 from reqradar.index_svc.knowledge.governance import (
     ConfidenceCalculator,
     FreshnessManager,
@@ -368,67 +367,3 @@ class TestRelationStore:
         assert rel1.id in related_ids
         assert rel2.id in related_ids
         assert rel3.id not in related_ids
-
-
-# ---------------------------------------------------------------------------
-# TestL3ContextSource — L3 上下文数据源测试
-# ---------------------------------------------------------------------------
-
-
-class TestL3ContextSource:
-    """L3ContextSource 的收集、过滤和空存储测试。"""
-
-    @pytest.mark.asyncio
-    async def test_collect_returns_context_items(self):
-        """collect() 返回 ContextItem 列表。"""
-        writer = L3Writer()
-        kb = _make_knowledge(
-            knowledge_type=KnowledgeNodeType.GLOSSARY,
-            confidence_score=0.8,
-            last_verified_at=datetime.now(UTC),
-        )
-        writer.append(kb)
-        source = L3ContextSource(knowledge_store=writer)
-        items = await source.collect(
-            session_id="s-1",
-            project_id="proj-1",
-            query="术语定义",
-        )
-        assert len(items) >= 1
-        assert all(isinstance(item, ContextItem) for item in items)
-        assert items[0].kind == ContextKind.MEMORY
-
-    @pytest.mark.asyncio
-    async def test_collect_filters_by_confidence(self):
-        """低于置信度阈值的条目被排除。"""
-        writer = L3Writer()
-        high_conf = _make_knowledge(
-            confidence_score=0.9,
-            last_verified_at=datetime.now(UTC),
-        )
-        low_conf = _make_knowledge(
-            confidence_score=0.3,
-            last_verified_at=datetime.now(UTC),
-        )
-        writer.append(high_conf)
-        writer.append(low_conf)
-        source = L3ContextSource(knowledge_store=writer, min_confidence=0.6)
-        items = await source.collect(
-            session_id="s-1",
-            project_id="proj-1",
-            query="测试查询",
-        )
-        returned_ids = {item.metadata.get("knowledge_id") for item in items}
-        assert high_conf.id in returned_ids
-        assert low_conf.id not in returned_ids
-
-    @pytest.mark.asyncio
-    async def test_collect_empty_when_no_store(self):
-        """无存储时 collect() 返回空列表。"""
-        source = L3ContextSource(knowledge_store=None)
-        items = await source.collect(
-            session_id="s-1",
-            project_id="proj-1",
-            query="任意查询",
-        )
-        assert items == []

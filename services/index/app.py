@@ -1128,6 +1128,7 @@ async def get_project_knowledge_detail(project_id: str, kid: str, request: Reque
 
 @app.put("/internal/v2/projects/{project_id}/knowledge/{kid}")
 async def update_project_knowledge(project_id: str, kid: str, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "update_project_knowledge 已迁移至 knowledge-service，旧接口已停用"}})
     """更新单条 L3 知识（patch 语义合并 payload）。"""
     from uuid import UUID
 
@@ -1174,6 +1175,7 @@ async def update_project_knowledge(project_id: str, kid: str, request: Request):
 
 @app.post("/internal/v2/projects/{project_id}/knowledge/{kid}/deprecate")
 async def deprecate_project_knowledge(project_id: str, kid: str, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "deprecate_project_knowledge 已迁移至 knowledge-service，旧接口已停用"}})
     """废弃单条 L3 知识。"""
     from uuid import UUID
 
@@ -1220,6 +1222,7 @@ async def deprecate_project_knowledge(project_id: str, kid: str, request: Reques
 
 @app.post("/internal/v2/knowledge/append", status_code=201, response_model=KnowledgeAppendResponse)
 async def knowledge_append(req: KnowledgeAppendRequest, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "knowledge_append 已迁移至 knowledge-service，旧接口已停用"}})
     """追加 L3 知识 (§3.6)。"""
     writer: L3Writer = request.app.state.writer
     payloads: dict[str, dict] = request.app.state.knowledge_payloads
@@ -1260,6 +1263,7 @@ async def knowledge_append(req: KnowledgeAppendRequest, request: Request):
 
 @app.post("/internal/v2/knowledge/update", response_model=KnowledgeUpdateResponse)
 async def knowledge_update(req: KnowledgeUpdateRequest, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "knowledge_update 已迁移至 knowledge-service，旧接口已停用"}})
     """更新 L3 知识 (§3.7)。"""
     writer: L3Writer = request.app.state.writer
     payloads: dict[str, dict] = request.app.state.knowledge_payloads
@@ -1292,6 +1296,7 @@ async def knowledge_update(req: KnowledgeUpdateRequest, request: Request):
 
 @app.post("/internal/v2/knowledge/deprecate", response_model=KnowledgeDeprecateResponse)
 async def knowledge_deprecate(req: KnowledgeDeprecateRequest, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "knowledge_deprecate 已迁移至 knowledge-service，旧接口已停用"}})
     """废弃 L3 知识 (§3.8)。"""
     writer: L3Writer = request.app.state.writer
 
@@ -1311,6 +1316,7 @@ async def knowledge_deprecate(req: KnowledgeDeprecateRequest, request: Request):
 
 @app.post("/internal/v2/knowledge/merge", status_code=201, response_model=KnowledgeMergeResponse)
 async def knowledge_merge(req: KnowledgeMergeRequest, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "knowledge_merge 已迁移至 knowledge-service，旧接口已停用"}})
     """合并 L3 知识 (§3.9)。"""
     writer: L3Writer = request.app.state.writer
     payloads: dict[str, dict] = request.app.state.knowledge_payloads
@@ -1504,6 +1510,7 @@ async def memory_query(
     knowledge_types: str | None = Query(None, description="知识类型，逗号分隔"),
     top_k: int = Query(10, description="返回数量"),
 ):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "memory_query 已迁移至 knowledge-service，旧接口已停用"}})
     """查询项目记忆/知识 (I-01 §8.1)。"""
     try:
         writer: L3Writer = app.state.writer
@@ -1566,6 +1573,7 @@ async def memory_query(
 
 @app.post("/internal/v2/links/create")
 async def create_link(req: EntityLinkCreate, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "create_link 已迁移至 knowledge-service，旧接口已停用"}})
     """创建一条实体链接。"""
     from reqradar.kernel.models import EntityLink as EntityLinkModel
 
@@ -1656,6 +1664,7 @@ async def get_neighbors(
 
 @app.put("/internal/v2/links/stale")
 async def mark_stale(link_id: str, request: Request):
+    raise HTTPException(status_code=410, detail={"error": {"code": "LEGACY_KNOWLEDGE_API_REMOVED", "message": "mark_stale 已迁移至 knowledge-service，旧接口已停用"}})
     """标记链接为 stale。"""
     from reqradar.kernel.models import EntityLink as EntityLinkModel
 

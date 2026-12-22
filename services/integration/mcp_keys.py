@@ -21,6 +21,23 @@ logger = logging.getLogger(__name__)
 _KEY_PREFIX = "rr_mcp_"
 
 
+def _sort_timestamp(value: datetime | None) -> float:
+    """将 datetime（可能 naive）转为可比较排序时间戳。"""
+    if value is None:
+        return 0.0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.timestamp()
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.isoformat()
+
+
 @dataclass
 class AccessKey:
     """MCP 访问密钥元数据（不存储原始密钥）。"""
@@ -246,7 +263,7 @@ class KeyManager:
                 session.close()
 
     def list_keys(self) -> list[dict]:
-        """列出所有密钥元数据。"""
+        """列出所有密钥元数据（按创建时间倒序，兼容 naive/aware datetime）。"""
         return [
             {
                 "key_id": ak.key_id,
@@ -255,9 +272,11 @@ class KeyManager:
                 "scopes": ak.scopes,
                 "status": ak.status,
                 "is_active": ak.status == "active",
-                "created_at": ak.created_at.isoformat(),
-                "last_used_at": ak.last_used_at.isoformat() if ak.last_used_at else None,
-                "revoked_at": ak.revoked_at.isoformat() if ak.revoked_at else None,
+                "created_at": _iso(ak.created_at) or "",
+                "last_used_at": _iso(ak.last_used_at),
+                "revoked_at": _iso(ak.revoked_at),
             }
-            for ak in sorted(self._keys.values(), key=lambda k: k.created_at, reverse=True)
+            for ak in sorted(
+                self._keys.values(), key=lambda k: _sort_timestamp(k.created_at), reverse=True
+            )
         ]
