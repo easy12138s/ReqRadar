@@ -168,3 +168,67 @@ async def test_precipitate_empty_or_missing_session_factory():
     p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
     assert await p.precipitate("p", "s", {"evidence_list": []}) is True
     assert await p.precipitate("p", "s", _agent_data()) is False
+
+
+@pytest.mark.asyncio
+async def test_runner_completes_when_knowledge_service_unavailable(
+    runtime_pg, seed_project, tmp_path, scripted_llm_client
+):
+    """故障隔离：knowledge-service 不可用时分析仍完成报告，候选保留 outbox 待重试。"""
+    from reqradar.cognitive_rt.cognition.runner import run_react_analysis
+    from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager
+    from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
+    from reqradar.cognitive_rt.runtime.runner_factory import create_runner_components
+    from tests.mock_llm import (
+        AUTH_FILE_SENTINEL,
+        DEFAULT_REQUIREMENT_TEXT,
+        EXPECTED_REPORT_DATA,
+    )
+
+    (tmp_path / "auth.py").write_text(
+        f'def login():\n    return "{AUTH_FILE_SENTINEL}"\n', encoding="utf-8"
+    )
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory)
+
+    class DownKnowledgeClient:
+        async def search(self, *args, **kwargs):
+            raise KnowledgeServiceError(
+                "down", status_code=503, code="KNOWLEDGE_UNAVAILABLE"
+            )
+
+        async def submit(self, *args, **kwargs):
+            raise KnowledgeServiceError(
+                "down", status_code=503, code="KNOWLEDGE_UNAVAILABLE"
+            )
+
+        async def close(self):
+            return None
+
+    agent, llm, registry = create_runner_components(
+        session_id="runner-kb-down",
+        requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        project_id=project_id,
+        user_id="user-1",
+        config={"depth": "quick"},
+        repo_path=str(tmp_path),
+        llm_client=scripted_llm_client,
+    )
+    report = await run_react_analysis(
+        agent=agent,
+        llm_client=llm,
+        tool_registry=registry,
+        config={"depth": "quick"},
+        requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        session_id="runner-kb-down",
+        checkpoint_mgr=CheckpointManager(storage=CheckpointStorage()),
+        db_session_factory=factory,
+        knowledge_client=DownKnowledgeClient(),
+    )
+    assert report == EXPECTED_REPORT_DATA
+
+    async with factory() as session:
+        rows = (await session.execute(select(KnowledgeOutbox))).scalars().all()
+        assert rows
+        assert all(r.status == "pending" and r.retry_count == 1 for r in rows)
+        assert all("KNOWLEDGE_UNAVAILABLE" in (r.last_error or "") for r in rows)
