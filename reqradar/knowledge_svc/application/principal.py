@@ -45,6 +45,7 @@ _ROLE_BATCH_TYPES: dict[str, frozenset[str]] = {
             "update_node",
             "generate_rule_edges",
             "submit_knowledge",
+            "sync_requirement",
         }
     ),
     "dev": frozenset(

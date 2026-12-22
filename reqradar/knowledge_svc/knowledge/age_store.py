@@ -484,19 +484,21 @@ class AGEGraphStore(GraphStore):
         limit: int = 5,
         edge_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        """有向路径查询（MATCH p=(a)-[*1..N]->(b)），返回 nodes/edges/length。"""
+        """有向路径查询（MATCH p=(a)-[*1..N]->(b)），返回 nodes/edges/length。
+
+        注意：Cypher 中 `[:TYPE*1..N]` 会被 SQLAlchemy text() 误解析为绑定参数，
+        因此统一查询不限边类型的路径，再在 Python 端按 edge_type 过滤边 label。
+        """
         depth = min(max(int(max_depth), 1), MAX_TRAVERSAL_DEPTH)
         lim = max(1, min(int(limit), 20))
         if edge_type is not None:
             validate_edge_type(edge_type)
-            match = f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}), p = (a)-[:{edge_type}*1..{depth}]->(b) "
-        else:
-            match = f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}), p = (a)-[*1..{depth}]->(b) "
+        fetch_limit = min(lim * 10, 200)
         cypher = (
-            match
-            + "RETURN {nodes: nodes(p), edges: relationships(p), "
-            + "length: length(p)} AS result "
-            + f"LIMIT {lim}"
+            f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}), p = (a)-[*1..{depth}]->(b) "
+            "RETURN {nodes: nodes(p), edges: relationships(p), "
+            "length: length(p)} AS result "
+            f"LIMIT {fetch_limit}"
         )
         rows = await self._exec_cypher(
             session, cypher, {"from_id": str(from_id), "to_id": str(to_id)}
@@ -504,8 +506,18 @@ class AGEGraphStore(GraphStore):
         paths: list[dict[str, Any]] = []
         for row in rows:
             parsed = self._parse_agtype(row)
-            if isinstance(parsed, dict) and parsed.get("nodes") is not None:
-                paths.append(parsed)
+            if not isinstance(parsed, dict) or parsed.get("nodes") is None:
+                continue
+            if edge_type is not None:
+                edges = parsed.get("edges") or []
+                labels = [
+                    e.get("label") for e in edges if isinstance(e, dict)
+                ]
+                if not labels or any(label != edge_type for label in labels):
+                    continue
+            paths.append(parsed)
+            if len(paths) >= lim:
+                break
         return paths
 
     async def incident_edges(

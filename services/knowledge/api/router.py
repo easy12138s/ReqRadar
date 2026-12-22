@@ -14,6 +14,7 @@ from reqradar.knowledge_svc.application import graph as graph_app
 from reqradar.knowledge_svc.application import nodes as nodes_app
 from reqradar.knowledge_svc.application import profile as profile_app
 from reqradar.knowledge_svc.application import reindex as reindex_app
+from reqradar.knowledge_svc.application import requirements as requirements_app
 from reqradar.knowledge_svc.application import search as search_app
 from reqradar.knowledge_svc.application import submit as submit_app
 from reqradar.knowledge_svc.application.principal import (
@@ -37,6 +38,7 @@ from services.knowledge.schemas import (
     ProfilePutRequest,
     ReindexRequest,
     RejectRequest,
+    RequirementSyncRequest,
     SearchRequest,
     SubmissionProcessRequest,
     SubmitRequest,
@@ -569,6 +571,52 @@ async def put_profile(
         project_id=body.project_id,
         payload=payload,
         operation_id=body.operation_id,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.post("/requirements/sync")
+async def sync_requirement(
+    body: RequirementSyncRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    requirement = {
+        key: getattr(body, key)
+        for key in (
+            "title",
+            "content",
+            "priority",
+            "module",
+            "acceptance_criteria",
+            "source_doc",
+            "version",
+            "tags",
+            "release_id",
+            "document_id",
+            "requirement_key",
+            "supersedes_external_id",
+            "version_of_external_id",
+        )
+        if getattr(body, key) is not None
+    }
+    return await requirements_app.sync_requirement(
+        session,
+        principal=principal,
+        project_id=body.project_id,
+        operation_id=body.operation_id,
+        external_id=body.external_id,
+        requirement=requirement,
+        archived=body.archived,
         graph_store=graph_store,
         embedding_client=embedding_client,
         vector_searcher=vector_searcher,

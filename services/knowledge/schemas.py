@@ -79,6 +79,28 @@ class ReindexRequest(BaseModel):
     batch_size: int | None = Field(default=None, ge=1, le=500)
 
 
+class RequirementSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: uuid.UUID
+    operation_id: str = Field(min_length=1)
+    external_id: str = Field(min_length=1)
+    archived: bool = False
+    requirement_key: str | None = None
+    title: str | None = None
+    content: str | None = None
+    priority: str | None = None
+    module: str | None = None
+    acceptance_criteria: Any | None = None
+    source_doc: str | None = None
+    version: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    release_id: str | None = None
+    document_id: str | None = None
+    supersedes_external_id: str | None = None
+    version_of_external_id: str | None = None
+
+
 class ProfilePutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

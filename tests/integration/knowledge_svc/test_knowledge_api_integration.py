@@ -551,6 +551,136 @@ def test_health_fail_fast_on_missing_graph(session_factory, settings):
         assert body["checks"]["age_labels"]["ok"] is False
 
 
+def test_requirement_projection_sync_idempotent_update_relation_archive(
+    client, settings, project_id
+):
+    pm = _principal(project_id)
+    sync_agent = PrincipalContext(
+        actor_id="system:requirement-sync",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
+    external_id = f"release-{uuid.uuid4()}"
+    release_id = str(uuid.uuid4())
+    document_id = str(uuid.uuid4())
+    op1 = f"sync-{uuid.uuid4()}"
+    payload = {
+        "project_id": str(project_id),
+        "operation_id": op1,
+        "external_id": external_id,
+        "title": "需求 A",
+        "content": "支持邮箱登录",
+        "priority": "P1",
+        "module": "auth",
+        "release_id": release_id,
+        "document_id": document_id,
+        "tags": ["login"],
+    }
+    first = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload)
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "pending_review"
+    batch1 = first.json()["batch_id"]
+    # 同 operation_id 重放幂等
+    replay = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload)
+    assert replay.status_code == 200
+    assert replay.json()["batch_id"] == batch1
+    approved1 = _approve(client, settings, pm, batch1)
+    assert approved1.status_code == 200, approved1.text
+    node1 = approved1.json()["created"][0]["node_id"]
+    detail1 = _wait_vector_ready(client, settings, pm, node1)
+    assert detail1["type"] == "Requirement"
+    assert detail1["properties"]["external_id"] == external_id
+    assert detail1["properties"]["priority"] == "P1"
+    assert detail1["properties"]["module"] == "auth"
+    assert detail1["source"]["release_id"] == release_id
+    assert detail1["source"]["document_id"] == document_id
+    assert detail1["source"]["origin"] == "import"
+
+    # 同一 external_id 再次同步 -> 更新同一投影节点
+    payload_update = dict(payload)
+    payload_update["operation_id"] = f"sync-{uuid.uuid4()}"
+    payload_update["content"] = "支持邮箱登录 + 限流"
+    second = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_update)
+    assert second.status_code == 200, second.text
+    assert second.json()["items"][0]["action"] == "update"
+    assert second.json()["items"][0]["payload"]["node_id"] == node1
+    approved2 = _approve(client, settings, pm, second.json()["batch_id"])
+    assert approved2.status_code == 200, approved2.text
+    detail2 = _call(client, settings, "GET", f"{BASE}/nodes/{node1}", pm).json()
+    assert detail2["content"] == "支持邮箱登录 + 限流"
+    assert detail2["version"] == 2
+
+    # 新版本 release -> 新投影节点 + supersedes 边指向旧节点
+    new_external_id = f"release-{uuid.uuid4()}"
+    third_payload = {
+        "project_id": str(project_id),
+        "operation_id": f"sync-{uuid.uuid4()}",
+        "external_id": new_external_id,
+        "title": "需求 A v2",
+        "content": "支持邮箱登录 + 限流 + 审计",
+        "priority": "P1",
+        "module": "auth",
+        "release_id": str(uuid.uuid4()),
+        "supersedes_external_id": external_id,
+    }
+    third = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=third_payload)
+    assert third.status_code == 200, third.text
+    approved3 = _approve(client, settings, pm, third.json()["batch_id"])
+    assert approved3.status_code == 200, approved3.text
+    assert approved3.json()["edges_created"] == 1
+    node2 = approved3.json()["created"][0]["node_id"]
+    path = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/path",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "from_id": node2,
+            "to_id": node1,
+            "edge_type": "supersedes",
+            "max_depth": 2,
+        },
+    )
+    assert path.status_code == 200, path.text
+    assert path.json()["total"] >= 1
+
+    # 废弃归档：保留节点与审计，不物理删除
+    archive_payload = {
+        "project_id": str(project_id),
+        "operation_id": f"archive-{uuid.uuid4()}",
+        "external_id": external_id,
+        "archived": True,
+    }
+    archived = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=archive_payload)
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["status"] == "archived"
+    archived_detail = _call(client, settings, "GET", f"{BASE}/nodes/{node1}", pm)
+    assert archived_detail.status_code == 200
+    assert archived_detail.json()["status"] == "archived"
+    assert archived_detail.json()["is_deleted"] is True
+
+    # 已归档投影禁止被非归档同步自动恢复
+    payload_again = dict(payload_update)
+    payload_again["operation_id"] = f"sync-{uuid.uuid4()}"
+    conflict = _call(client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=payload_again)
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "REQUIREMENT_PROJECTION_ARCHIVED"
+
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={"project_id": str(project_id), "action": "archive"},
+    )
+    assert audit.status_code == 200
+    assert any(item["target_id"] == node1 for item in audit.json()["items"])
+
+
 def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_factory, fake_embedding):
     import asyncio
 
