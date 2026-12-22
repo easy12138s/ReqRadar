@@ -57,6 +57,22 @@ class Settings(BaseSettings):
     OBS_METRICS_ENABLED: bool = True
     OBS_LOG_FORMAT: str = "console"
 
+    # 内部服务鉴权（可信调用方服务级凭据 + 短期签名 Principal token）
+    INTERNAL_API_KEY: str = "dev-internal-key"
+    KNOWLEDGE_SERVICE_CREDENTIALS: dict[str, str] = Field(default_factory=dict)
+    KNOWLEDGE_TRUSTED_SERVICES: list[str] = Field(
+        default_factory=lambda: [
+            "api-service",
+            "cognitive-rt",
+            "integration-service",
+            "auth-service",
+        ]
+    )
+    PRINCIPAL_TOKEN_TTL_SECONDS: int = 120
+    INTERNAL_SIGNATURE_TOLERANCE_SECONDS: int = 300
+    STALE_AFTER_DAYS: int = 90
+    MIN_CONTEXT_CONFIDENCE: float = 0.6
+
     def validate_runtime(self) -> None:
         if self.MAX_ITEMS_PER_BATCH < 1:
             raise ValueError("MAX_ITEMS_PER_BATCH 必须 >= 1")
