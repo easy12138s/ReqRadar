@@ -1302,3 +1302,115 @@ def test_lax_mode_project_policy_and_analysis_guard(client, settings, project_id
         monkeypatch.delenv("LAX_MODE_ENABLED", raising=False)
         monkeypatch.delenv("LAX_PROJECT_ALLOWLIST", raising=False)
         get_settings.cache_clear()
+
+
+def test_pending_conflict_snapshot_auto_process_and_batch_review(
+    client, settings, project_id
+):
+    pm = _principal(project_id)
+
+    # 1) 先审批一个术语节点
+    first = _submit_with_source(
+        client, settings, pm, project_id, source={}, title="冲突术语"
+    )
+    assert first.status_code == 200, first.text
+    approved = _approve(client, settings, pm, first.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    existing_node_id = approved.json()["created"][0]["node_id"]
+
+    # 2) 提交同 key 标识候选：待审队列应标记同名已入库/重复
+    second = _submit_with_source(
+        client, settings, pm, project_id, source={}, title="冲突术语"
+    )
+    assert second.status_code == 200, second.text
+    second_batch = second.json()["batch_id"]
+    pending = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/pending",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert pending.status_code == 200, pending.text
+    pending_data = pending.json()
+    entry = next(b for b in pending_data["batches"] if b["batch_id"] == second_batch)
+    assert entry["duplicates"]["same_title_approved"] is True
+    assert "summary" in pending_data and pending_data["summary"]["pending_total"] >= 1
+
+    # 3) 自动判定：命中冲突 → needs_human_review 且不写入新节点
+    auto = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{second_batch}/auto-process",
+        pm,
+    )
+    assert auto.status_code == 200, auto.text
+    auto_data = auto.json()
+    assert auto_data["decision"] == "needs_human_review"
+    assert auto_data["conflict_hint"]["has_conflict"] is True
+    assert auto_data["status"] == "pending_review"
+
+    batch_detail = _call(
+        client, settings, "GET", f"{BASE}/batches/{second_batch}", pm
+    )
+    assert batch_detail.status_code == 200, batch_detail.text
+    detail = batch_detail.json()
+    assert detail["conflict_hint"]["has_conflict"] is True
+    assert detail["conflict_hint"]["details"]
+
+    # 4) 拒绝批次：必须填写原因并写审计
+    rejected = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{second_batch}/reject",
+        pm,
+        payload={"review_comment": "与已有节点重复"},
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["status"] == "rejected"
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={"project_id": str(project_id), "action": "reject"},
+    )
+    assert audit.status_code == 200
+    assert any(item["target_id"] == second_batch for item in audit.json()["items"])
+
+    # 5) 批量 review：两个新候选通过 batches/process 批量通过
+    batch_ids = []
+    for idx in range(2):
+        resp = _submit_with_source(
+            client,
+            settings,
+            pm,
+            project_id,
+            source={},
+            title=f"批量审批术语{idx}-{uuid.uuid4().hex[:6]}",
+        )
+        assert resp.status_code == 200, resp.text
+        batch_ids.append(resp.json()["batch_id"])
+    processed = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/process",
+        pm,
+        payload={"action": "approve", "batch_ids": batch_ids},
+    )
+    assert processed.status_code == 200, processed.text
+    processed_data = processed.json()
+    assert processed_data["processed"] == 2
+    assert all(item["status"] == "approved" for item in processed_data["items"])
+
+    # 已存在节点未被自动废弃
+    existing = _call(
+        client, settings, "GET", f"{BASE}/nodes/{existing_node_id}", pm
+    ).json()
+    assert existing["status"] == "approved"
+    assert existing["freshness"] == "active"
