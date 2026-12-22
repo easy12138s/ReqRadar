@@ -1,0 +1,781 @@
+"""Runtime Wiki 服务 — Session 级运行时工作记忆。
+
+设计基线：`docs/07_RUNTIME_WIKI_DESIGN.md`（P3）。
+
+- 表位于 ReqRadar public schema（runtime_wikis / runtime_wiki_entries /
+  runtime_wiki_revisions），与长期知识 knowledge schema 分表分生命周期；
+- 每次条目/文档写入 revision += 1 并保存 revision 快照；
+- Session 完成后冻结（frozen_at），冻结后默认拒绝写入（WikiFrozenError）；
+- Checkpoint 记录 wiki_revision；恢复时按 revision 对齐：
+  C == R 复用；C > R 回滚到快照 R；C < R fail-fast（WikiRevisionMismatchError）；
+- 只允许当前 Session/项目读写，跨 Session/项目拒绝（WikiAccessError）。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any, Callable
+from uuid import UUID, uuid4
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.kernel.models import RuntimeWiki, RuntimeWikiEntry, RuntimeWikiRevision
+
+logger = logging.getLogger("reqradar.cognitive_rt.runtime.wiki")
+
+
+class WikiError(Exception):
+    """Runtime Wiki 基础错误。"""
+
+    code = "WIKI_ERROR"
+    status_code = 400
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+
+
+class WikiNotFoundError(WikiError, LookupError):
+    code = "WIKI_NOT_FOUND"
+    status_code = 404
+
+
+class WikiFrozenError(WikiError):
+    code = "WIKI_FROZEN"
+    status_code = 409
+
+
+class WikiRevisionMismatchError(WikiError):
+    code = "WIKI_REVISION_MISMATCH"
+    status_code = 409
+
+
+class WikiRevisionConflictError(WikiError):
+    code = "WIKI_REVISION_CONFLICT"
+    status_code = 409
+
+
+class WikiAccessError(WikiError):
+    code = "WIKI_ACCESS_DENIED"
+    status_code = 403
+
+
+class WikiValidationError(WikiError):
+    code = "WIKI_INVALID_INPUT"
+    status_code = 400
+
+
+def _to_uuid(value: str | UUID, *, label: str = "id") -> UUID:
+    if isinstance(value, UUID):
+        return value
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise WikiValidationError(f"非法 {label}: {value!r}") from exc
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.isoformat()
+
+
+def entry_to_dict(entry: RuntimeWikiEntry) -> dict[str, Any]:
+    return {
+        "id": str(entry.id),
+        "wiki_id": str(entry.wiki_id),
+        "section": entry.section,
+        "key": entry.key,
+        "content": entry.content,
+        "tags": list(entry.tags or []),
+        "source_refs": list(entry.source_refs or []),
+        "confidence": float(entry.confidence or 0.0),
+        "status": entry.status,
+        "created_at": _iso(entry.created_at),
+        "updated_at": _iso(entry.updated_at),
+    }
+
+
+def _entry_snapshot(entry: RuntimeWikiEntry) -> dict[str, Any]:
+    data = entry_to_dict(entry)
+    # 快照保留 id，便于恢复后条目 id 稳定（提炼幂等键不受恢复影响）
+    return data
+
+
+def _build_content(entries: list[RuntimeWikiEntry]) -> dict[str, Any]:
+    sections: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if entry.status == "archived":
+            continue
+        sections.setdefault(entry.section, {})[entry.key] = {
+            "content": entry.content,
+            "tags": list(entry.tags or []),
+            "source_refs": list(entry.source_refs or []),
+            "confidence": float(entry.confidence or 0.0),
+        }
+    return {"sections": sections}
+
+
+def wiki_to_dict(
+    wiki: RuntimeWiki,
+    entries: list[RuntimeWikiEntry] | None = None,
+    *,
+    include_entries: bool = True,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": str(wiki.id),
+        "session_id": str(wiki.session_id),
+        "project_id": str(wiki.project_id),
+        "revision": int(wiki.revision or 0),
+        "content": dict(wiki.content or {}),
+        "frozen": wiki.frozen_at is not None,
+        "frozen_at": _iso(wiki.frozen_at),
+        "created_at": _iso(wiki.created_at),
+        "updated_at": _iso(wiki.updated_at),
+    }
+    if include_entries:
+        data["entries"] = [entry_to_dict(e) for e in (entries or [])]
+    return data
+
+
+class RuntimeWikiService:
+    """Runtime Wiki 持久化与生命周期服务（PG/SQLite 异步会话）。"""
+
+    def __init__(self, db_session_factory: Any | None = None) -> None:
+        self._db_session_factory = db_session_factory
+
+    def set_db_session_factory(self, factory: Any | None) -> None:
+        self._db_session_factory = factory
+
+    def _session(self) -> AsyncSession:
+        if self._db_session_factory is None:
+            raise RuntimeError("RuntimeWikiService 未注入 db_session_factory")
+        return self._db_session_factory()
+
+    # ── 公开查询 API ────────────────────────────────────────────
+
+    async def ensure_wiki(self, session_id: str | UUID, project_id: str | UUID) -> dict[str, Any]:
+        """确保当前 Session 的 Wiki 存在（revision=0 空文档）。"""
+        session_uuid = _to_uuid(session_id, label="session_id")
+        project_uuid = _to_uuid(project_id, label="project_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is not None:
+                if wiki.project_id != project_uuid:
+                    raise WikiAccessError("Wiki 不属于当前项目")
+                entries = await self._load_entries(session, wiki.id)
+                return wiki_to_dict(wiki, entries)
+            now = datetime.now(UTC)
+            wiki = RuntimeWiki(
+                id=uuid4(),
+                session_id=session_uuid,
+                project_id=project_uuid,
+                revision=0,
+                content={},
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(wiki)
+            await session.flush()
+            session.add(
+                RuntimeWikiRevision(
+                    id=uuid4(),
+                    wiki_id=wiki.id,
+                    revision=0,
+                    snapshot={"content": {}, "entries": []},
+                    created_at=now,
+                )
+            )
+            await session.commit()
+            return wiki_to_dict(wiki, [])
+
+    async def get_wiki(
+        self,
+        session_id: str | UUID,
+        *,
+        project_id: str | UUID | None = None,
+        include_entries: bool = True,
+    ) -> dict[str, Any]:
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError(f"Session {session_id} 的 Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            entries = await self._load_entries(session, wiki.id)
+            return wiki_to_dict(wiki, entries, include_entries=include_entries)
+
+    async def get_entry(
+        self,
+        entry_id: str | UUID,
+        *,
+        session_id: str | UUID,
+        project_id: str | UUID | None = None,
+    ) -> dict[str, Any]:
+        entry_uuid = _to_uuid(entry_id, label="entry_id")
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            entry = (
+                await session.execute(
+                    select(RuntimeWikiEntry).where(
+                        RuntimeWikiEntry.id == entry_uuid,
+                        RuntimeWikiEntry.wiki_id == wiki.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if entry is None:
+                raise WikiNotFoundError(f"Wiki 条目不存在: {entry_id}")
+            return entry_to_dict(entry)
+
+    async def list_revisions(
+        self,
+        session_id: str | UUID,
+        *,
+        project_id: str | UUID | None = None,
+    ) -> list[dict[str, Any]]:
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            rows = (
+                (
+                    await session.execute(
+                        select(RuntimeWikiRevision)
+                        .where(RuntimeWikiRevision.wiki_id == wiki.id)
+                        .order_by(RuntimeWikiRevision.revision.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return [
+                {
+                    "id": str(row.id),
+                    "wiki_id": str(row.wiki_id),
+                    "revision": row.revision,
+                    "snapshot": row.snapshot or {},
+                    "created_at": _iso(row.created_at),
+                }
+                for row in rows
+            ]
+
+    async def get_revision_snapshot(
+        self,
+        session_id: str | UUID,
+        revision: int,
+        *,
+        project_id: str | UUID | None = None,
+    ) -> dict[str, Any]:
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            row = await self._get_revision_orm(session, wiki.id, int(revision))
+            if row is None:
+                raise WikiNotFoundError(f"Wiki revision {revision} 不存在")
+            return {
+                "wiki_id": str(wiki.id),
+                "revision": row.revision,
+                "snapshot": row.snapshot or {},
+                "created_at": _iso(row.created_at),
+            }
+
+    # ── 写入 API ────────────────────────────────────────────────
+
+    async def upsert_entry(
+        self,
+        session_id: str | UUID,
+        project_id: str | UUID,
+        *,
+        section: str,
+        key: str,
+        content: str,
+        tags: list[str] | None = None,
+        source_refs: list[Any] | None = None,
+        confidence: float | None = None,
+        expected_revision: int | None = None,
+        actor: str = "cognitive-rt",
+    ) -> dict[str, Any]:
+        """新增/更新 Wiki 条目，revision += 1 并保存快照。"""
+        section = str(section or "").strip()
+        key = str(key or "").strip()
+        if not section or not key:
+            raise WikiValidationError("section 与 key 必填")
+        if content is None:
+            raise WikiValidationError("content 必填")
+        confidence_value = 0.5 if confidence is None else float(confidence)
+        if not 0.0 <= confidence_value <= 1.0:
+            raise WikiValidationError("confidence 必须在 0~1 范围内")
+
+        session_uuid = _to_uuid(session_id, label="session_id")
+        project_uuid = _to_uuid(project_id, label="project_id")
+        async with self._session() as session:
+            wiki = await self._ensure_wiki_in_session(session, session_uuid, project_uuid)
+            if wiki.frozen_at is not None:
+                raise WikiFrozenError("Runtime Wiki 已冻结，拒绝写入")
+            if expected_revision is not None and int(wiki.revision) != int(expected_revision):
+                raise WikiRevisionConflictError(
+                    f"Wiki revision 冲突: 期望 {expected_revision}，当前 {wiki.revision}"
+                )
+            existing = (
+                await session.execute(
+                    select(RuntimeWikiEntry).where(
+                        RuntimeWikiEntry.wiki_id == wiki.id,
+                        RuntimeWikiEntry.section == section,
+                        RuntimeWikiEntry.key == key,
+                    )
+                )
+            ).scalar_one_or_none()
+            now = datetime.now(UTC)
+            if existing is None:
+                existing = RuntimeWikiEntry(
+                    id=uuid4(),
+                    wiki_id=wiki.id,
+                    section=section,
+                    key=key,
+                    content=str(content),
+                    tags=list(tags or []),
+                    source_refs=list(source_refs or []),
+                    confidence=confidence_value,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(existing)
+            else:
+                existing.content = str(content)
+                existing.tags = list(tags if tags is not None else (existing.tags or []))
+                existing.source_refs = list(
+                    source_refs if source_refs is not None else (existing.source_refs or [])
+                )
+                existing.confidence = confidence_value
+                existing.status = "active"
+                existing.updated_at = now
+            await session.flush()
+            result_wiki, entries = await self._bump_revision(
+                session, wiki, now=now, content_override=None
+            )
+            await session.commit()
+            return wiki_to_dict(result_wiki, entries)
+
+    async def write_document(
+        self,
+        session_id: str | UUID,
+        project_id: str | UUID,
+        *,
+        content: dict[str, Any],
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """整文档写入 content 快照，revision += 1。"""
+        if not isinstance(content, dict):
+            raise WikiValidationError("content 必须为对象")
+        session_uuid = _to_uuid(session_id, label="session_id")
+        project_uuid = _to_uuid(project_id, label="project_id")
+        async with self._session() as session:
+            wiki = await self._ensure_wiki_in_session(session, session_uuid, project_uuid)
+            if wiki.frozen_at is not None:
+                raise WikiFrozenError("Runtime Wiki 已冻结，拒绝写入")
+            if expected_revision is not None and int(wiki.revision) != int(expected_revision):
+                raise WikiRevisionConflictError(
+                    f"Wiki revision 冲突: 期望 {expected_revision}，当前 {wiki.revision}"
+                )
+            now = datetime.now(UTC)
+            result_wiki, entries = await self._bump_revision(
+                session, wiki, now=now, content_override=dict(content)
+            )
+            await session.commit()
+            return wiki_to_dict(result_wiki, entries)
+
+    async def archive_entry(
+        self,
+        entry_id: str | UUID,
+        *,
+        session_id: str | UUID,
+        project_id: str | UUID | None = None,
+    ) -> dict[str, Any]:
+        entry_uuid = _to_uuid(entry_id, label="entry_id")
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            if wiki.frozen_at is not None:
+                raise WikiFrozenError("Runtime Wiki 已冻结，拒绝写入")
+            entry = (
+                await session.execute(
+                    select(RuntimeWikiEntry).where(
+                        RuntimeWikiEntry.id == entry_uuid,
+                        RuntimeWikiEntry.wiki_id == wiki.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if entry is None:
+                raise WikiNotFoundError(f"Wiki 条目不存在: {entry_id}")
+            now = datetime.now(UTC)
+            entry.status = "archived"
+            entry.updated_at = now
+            await session.flush()
+            result_wiki, entries = await self._bump_revision(
+                session, wiki, now=now, content_override=None
+            )
+            await session.commit()
+            return {
+                "wiki": wiki_to_dict(result_wiki, entries),
+                "entry": entry_to_dict(entry),
+            }
+
+    async def freeze_wiki(self, session_id: str | UUID) -> dict[str, Any]:
+        """冻结 Wiki（通常由 Session 完成触发）；已冻结则幂等返回。"""
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            if wiki.frozen_at is None:
+                wiki.frozen_at = datetime.now(UTC)
+                wiki.updated_at = wiki.frozen_at
+                await session.commit()
+            entries = await self._load_entries(session, wiki.id)
+            return wiki_to_dict(wiki, entries)
+
+    async def unfreeze_wiki(self, session_id: str | UUID) -> dict[str, Any]:
+        """显式解冻 Wiki（管理员/恢复路径）。"""
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            if wiki.frozen_at is not None:
+                wiki.frozen_at = None
+                wiki.updated_at = datetime.now(UTC)
+                await session.commit()
+            entries = await self._load_entries(session, wiki.id)
+            return wiki_to_dict(wiki, entries)
+
+    async def restore_to_revision(
+        self,
+        session_id: str | UUID,
+        target_revision: int,
+        *,
+        project_id: str | UUID | None = None,
+    ) -> dict[str, Any]:
+        """将 Wiki 对齐到指定 revision（Checkpoint 恢复）。
+
+        - 当前 C == R：直接返回；
+        - C > R：按快照 R 回滚条目与 content，删除 R 之后的快照，revision 重置为 R；
+        - C < R：数据不一致，fail-fast 抛出 WikiRevisionMismatchError。
+        """
+        target = int(target_revision)
+        if target < 0:
+            raise WikiRevisionMismatchError(f"非法 wiki revision: {target}")
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            current = int(wiki.revision or 0)
+            if current < target:
+                raise WikiRevisionMismatchError(
+                    f"Wiki revision 落后于 Checkpoint: wiki={current} < checkpoint={target}"
+                )
+            if current == target:
+                entries = await self._load_entries(session, wiki.id)
+                return {
+                    "wiki": wiki_to_dict(wiki, entries),
+                    "previous_revision": current,
+                    "target_revision": target,
+                    "rolled_back": False,
+                }
+
+            snapshot_row = await self._get_revision_orm(session, wiki.id, target)
+            if snapshot_row is None:
+                raise WikiRevisionMismatchError(
+                    f"Wiki revision {target} 的快照不存在，无法恢复"
+                )
+            snapshot = dict(snapshot_row.snapshot or {})
+            now = datetime.now(UTC)
+
+            # 删除当前条目并按快照重建
+            await session.execute(
+                delete(RuntimeWikiEntry).where(RuntimeWikiEntry.wiki_id == wiki.id)
+            )
+            for raw in snapshot.get("entries") or []:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    entry_id = UUID(str(raw.get("id"))) if raw.get("id") else uuid4()
+                except (ValueError, TypeError):
+                    entry_id = uuid4()
+                session.add(
+                    RuntimeWikiEntry(
+                        id=entry_id,
+                        wiki_id=wiki.id,
+                        section=str(raw.get("section") or ""),
+                        key=str(raw.get("key") or ""),
+                        content=str(raw.get("content") or ""),
+                        tags=list(raw.get("tags") or []),
+                        source_refs=list(raw.get("source_refs") or []),
+                        confidence=float(raw.get("confidence", 0.5) or 0.0),
+                        status=str(raw.get("status") or "active"),
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            # 删除目标之后的 revision 快照，保证恢复后 revision 唯一连续
+            await session.execute(
+                delete(RuntimeWikiRevision).where(
+                    RuntimeWikiRevision.wiki_id == wiki.id,
+                    RuntimeWikiRevision.revision > target,
+                )
+            )
+            wiki.revision = target
+            wiki.content = dict(snapshot.get("content") or {})
+            wiki.frozen_at = None
+            wiki.updated_at = now
+            await session.commit()
+            entries = await self._load_entries(session, wiki.id)
+            return {
+                "wiki": wiki_to_dict(wiki, entries),
+                "previous_revision": current,
+                "target_revision": target,
+                "rolled_back": True,
+            }
+
+    # ── 生命周期 / 清理 ─────────────────────────────────────────
+
+    async def cleanup_expired(
+        self,
+        *,
+        retention_days: int = 30,
+        reference_checker: Callable[[str, int], Any] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """清理已冻结且超过保留期的 Wiki；被长期知识引用则跳过。
+
+        reference_checker(session_id, wiki_revision) 返回真值表示被引用、
+        需保留（可返回 awaitable，本方法兼容同步/异步）。
+        """
+        cutoff = (now or datetime.now(UTC)) - timedelta(days=int(retention_days))
+        checked = 0
+        deleted = 0
+        protected = 0
+        async with self._session() as session:
+            wikis = (
+                (
+                    await session.execute(
+                        select(RuntimeWiki).where(
+                            RuntimeWiki.frozen_at.is_not(None),
+                            RuntimeWiki.frozen_at < cutoff,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for wiki in wikis:
+                checked += 1
+                is_referenced = False
+                if reference_checker is not None:
+                    result = reference_checker(str(wiki.session_id), int(wiki.revision or 0))
+                    if hasattr(result, "__await__"):
+                        result = await result
+                    is_referenced = bool(result)
+                if is_referenced:
+                    protected += 1
+                    continue
+                await session.execute(
+                    delete(RuntimeWikiRevision).where(RuntimeWikiRevision.wiki_id == wiki.id)
+                )
+                await session.execute(
+                    delete(RuntimeWikiEntry).where(RuntimeWikiEntry.wiki_id == wiki.id)
+                )
+                await session.delete(wiki)
+                deleted += 1
+            await session.commit()
+        return {"checked": checked, "deleted": deleted, "protected": protected}
+
+    # ── 内部辅助 ────────────────────────────────────────────────
+
+    @staticmethod
+    def _check_project(wiki: RuntimeWiki, project_id: str | UUID | None) -> None:
+        if project_id is None:
+            return
+        project_uuid = _to_uuid(project_id, label="project_id")
+        if wiki.project_id != project_uuid:
+            raise WikiAccessError("Wiki 不属于当前项目")
+
+    async def _get_wiki_orm(
+        self, session: AsyncSession, session_uuid: UUID
+    ) -> RuntimeWiki | None:
+        return (
+            await session.execute(
+                select(RuntimeWiki).where(RuntimeWiki.session_id == session_uuid)
+            )
+        ).scalar_one_or_none()
+
+    async def _ensure_wiki_in_session(
+        self,
+        session: AsyncSession,
+        session_uuid: UUID,
+        project_uuid: UUID,
+    ) -> RuntimeWiki:
+        wiki = await self._get_wiki_orm(session, session_uuid)
+        if wiki is not None:
+            if wiki.project_id != project_uuid:
+                raise WikiAccessError("Wiki 不属于当前项目")
+            return wiki
+        now = datetime.now(UTC)
+        wiki = RuntimeWiki(
+            id=uuid4(),
+            session_id=session_uuid,
+            project_id=project_uuid,
+            revision=0,
+            content={},
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(wiki)
+        await session.flush()
+        session.add(
+            RuntimeWikiRevision(
+                id=uuid4(),
+                wiki_id=wiki.id,
+                revision=0,
+                snapshot={"content": {}, "entries": []},
+                created_at=now,
+            )
+        )
+        return wiki
+
+    async def _load_entries(
+        self, session: AsyncSession, wiki_id: UUID
+    ) -> list[RuntimeWikiEntry]:
+        return list(
+            (
+                await session.execute(
+                    select(RuntimeWikiEntry)
+                    .where(RuntimeWikiEntry.wiki_id == wiki_id)
+                    .order_by(
+                        RuntimeWikiEntry.section,
+                        RuntimeWikiEntry.key,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    async def _get_revision_orm(
+        self, session: AsyncSession, wiki_id: UUID, revision: int
+    ) -> RuntimeWikiRevision | None:
+        return (
+            await session.execute(
+                select(RuntimeWikiRevision).where(
+                    RuntimeWikiRevision.wiki_id == wiki_id,
+                    RuntimeWikiRevision.revision == revision,
+                )
+            )
+        ).scalar_one_or_none()
+
+    async def _bump_revision(
+        self,
+        session: AsyncSession,
+        wiki: RuntimeWiki,
+        *,
+        now: datetime,
+        content_override: dict[str, Any] | None,
+    ) -> tuple[RuntimeWiki, list[RuntimeWikiEntry]]:
+        entries = await self._load_entries(session, wiki.id)
+        new_revision = int(wiki.revision or 0) + 1
+        content = (
+            dict(content_override)
+            if content_override is not None
+            else _build_content(entries)
+        )
+        wiki.revision = new_revision
+        wiki.content = content
+        wiki.updated_at = now
+        session.add(
+            RuntimeWikiRevision(
+                id=uuid4(),
+                wiki_id=wiki.id,
+                revision=new_revision,
+                snapshot={
+                    "content": content,
+                    "entries": [_entry_snapshot(e) for e in entries],
+                },
+                created_at=now,
+            )
+        )
+        await session.flush()
+        return wiki, entries
+
+
+def build_wiki_promotion_item(
+    *,
+    entry: dict[str, Any],
+    session_id: str,
+    wiki_revision: int,
+    entity_type: str,
+    title: str,
+    content: str | None = None,
+    properties: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
+    requested_by: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """构造 Runtime Wiki 条目 → knowledge-service 提交候选（含幂等 operation_id）。
+
+    返回 (operation_id, items)。operation_id 固定为
+    `{session_id}:wiki:{entry_id}:{wiki_revision}`，重复提交同一 entry/revision 幂等。
+    """
+    entry_id = str(entry.get("id") or "")
+    if not entry_id:
+        raise WikiValidationError("Wiki 条目缺少 id")
+    source_refs = entry.get("source_refs") or []
+    evidence_ids = [
+        str(ref.get("evidence_id") or ref.get("id") or ref.get("source_ref"))
+        for ref in source_refs
+        if isinstance(ref, dict) and (ref.get("evidence_id") or ref.get("id") or ref.get("source_ref"))
+    ]
+    source: dict[str, Any] = {
+        "origin": "analysis",
+        "project_id": entry.get("project_id"),
+        "session_id": session_id,
+        "wiki_entry_id": entry_id,
+        "wiki_revision": int(wiki_revision),
+        "source_refs": source_refs,
+    }
+    if evidence_ids:
+        source["evidence_id"] = evidence_ids[0]
+    if requested_by:
+        source["requested_by"] = requested_by
+    item = {
+        "item_type": "node",
+        "action": "create",
+        "entity_type": entity_type,
+        "payload": {
+            "title": title,
+            "content": str(content if content is not None else entry.get("content") or ""),
+            "properties": dict(properties or {}),
+            "tags": list(tags if tags is not None else (entry.get("tags") or [])),
+            "source": source,
+        },
+    }
+    operation_id = f"{session_id}:wiki:{entry_id}:{int(wiki_revision)}"
+    return operation_id, [item]
