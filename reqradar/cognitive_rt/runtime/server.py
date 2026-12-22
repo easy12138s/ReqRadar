@@ -33,7 +33,7 @@ from reqradar.cognitive_rt.runtime.session_api import (
     SessionInfo,
     SessionService,
 )
-from reqradar.kernel.database import Base, create_engine, create_session_factory
+from reqradar.kernel.database import create_engine, create_session_factory
 
 logger = logging.getLogger(__name__)
 
@@ -118,9 +118,6 @@ async def lifespan(app: FastAPI):
 
     engine = create_engine(DATABASE_URL)
     app.state.db_session_factory = create_session_factory(engine)
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
 
     # 创建同步引擎和会话工厂（用于 asyncio.to_thread 线程中的同步 PG 查询/状态更新）
     sync_database_url = DATABASE_URL.replace("sqlite+aiosqlite", "sqlite").replace(

@@ -71,11 +71,6 @@ async def lifespan(app: FastAPI):
     database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
     sync_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
     sync_engine = create_engine(sync_url)
-    # 确保表结构存在（create_all 是幂等的；生产环境建议用 alembic 迁移）
-    from reqradar.kernel.database import Base
-    import reqradar.kernel.models  # noqa: F401 — 触发模型注册到 Base.metadata
-
-    Base.metadata.create_all(sync_engine)
     app.state.sync_db_session_factory = sessionmaker(sync_engine)
     _key_manager.set_session_factory(app.state.sync_db_session_factory)
     _audit_log.set_session_factory(app.state.sync_db_session_factory)

@@ -13,7 +13,7 @@ import bcrypt
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
-from reqradar.kernel.database import Base, create_engine, create_session_factory
+from reqradar.kernel.database import create_engine, create_session_factory
 from reqradar.kernel.models import User
 
 logger = logging.getLogger(__name__)
@@ -87,8 +87,6 @@ async def lifespan(app: FastAPI):
     database_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///./reqradar_dev.db")
     engine = create_engine(database_url)
     session_factory = create_session_factory(engine)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
     app.state.db_session_factory = session_factory
     app.state.db_engine = engine
 
