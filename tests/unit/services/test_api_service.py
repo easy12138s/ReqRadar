@@ -399,6 +399,49 @@ def mock_knowledge():
         "edges": [],
         "truncated": False,
     }
+    k.list_pending.return_value = {
+        "batches": [
+            {
+                "batch_id": "b-001",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "status": "pending_review",
+                "conflict": {"has_conflict": True, "conflicting_count": 1},
+                "duplicates": {"same_title_pending": 0, "same_title_approved": False},
+            }
+        ],
+        "total": 1,
+        "returned": 1,
+        "summary": {"pending_total": 1, "conflict_pending": 1},
+    }
+    k.get_batch.return_value = {
+        "batch_id": "b-001",
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "status": "pending_review",
+        "items": [],
+        "conflict_hint": {"has_conflict": True, "details": []},
+    }
+    k.approve.return_value = {
+        "batch_id": "b-001",
+        "status": "approved",
+        "created": [{"node_id": "k-new", "node_type": "Glossary"}],
+    }
+    k.reject.return_value = {
+        "batch_id": "b-001",
+        "status": "rejected",
+        "review_comment": "证据不足",
+    }
+    k.process_batch_ids.return_value = {
+        "action": "approve",
+        "processed": 1,
+        "items": [{"batch_id": "b-001", "status": "approved"}],
+    }
+    k.verify_node.return_value = {
+        **node,
+        "confidence_score": 0.85,
+        "freshness": "active",
+        "version": 2,
+        "quality": {"verification_count": 1, "last_verified_at": "2026-06-02T00:00:00+00:00"},
+    }
     k.close = AsyncMock()
     k._original = knowledge_proxy.knowledge_client
     return k
@@ -1297,3 +1340,96 @@ class TestSettingsRoutes:
         # 验证 URL 拼接去重了末尾斜杠
         call_args = mock_http_client.post.call_args
         assert call_args[0][0] == "https://api.openai.com/v1/chat/completions"
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# TestKnowledgeApprovalRoutes — 审批队列/批量审批/人工验证 BFF 路由
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PROJECT_ID = "11111111-1111-1111-1111-111111111111"
+
+
+class TestKnowledgeApprovalRoutes:
+    def test_list_pending(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/pending",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == 1
+        assert body["summary"]["conflict_pending"] == 1
+        mock_knowledge.list_pending.assert_called_once()
+        principal = mock_knowledge.list_pending.call_args.args[0]
+        assert principal.role == "pm"
+        assert str(next(iter(principal.project_scope))) == PROJECT_ID
+
+    def test_get_batch(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/b-001",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["batch_id"] == "b-001"
+        mock_knowledge.get_batch.assert_called_once()
+
+    def test_get_batch_other_project_not_found(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        resp = client.get(
+            "/api/v2/projects/22222222-2222-2222-2222-222222222222/knowledge/batches/b-001",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 404
+
+    def test_approve_batch(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.post(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/b-001/approve",
+            json={"review_comment": "ok"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "approved"
+        mock_knowledge.approve.assert_called_once()
+
+    def test_reject_batch(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.post(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/b-001/reject",
+            json={"review_comment": "证据不足"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "rejected"
+        mock_knowledge.reject.assert_called_once()
+
+    def test_process_batches(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.post(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/process",
+            json={"action": "approve", "batch_ids": ["b-001"], "limit": 10},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["processed"] == 1
+        mock_knowledge.process_batch_ids.assert_called_once()
+
+    def test_process_batches_requires_ids(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        resp = client.post(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/batches/process",
+            json={"action": "approve"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 400
+
+    def test_verify_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.post(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/k-001/verify",
+            json={"note": "人工复核通过"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["confidence_score"] == 0.85
+        assert body["quality"]["verification_count"] == 1
+        mock_knowledge.verify_node.assert_called_once()

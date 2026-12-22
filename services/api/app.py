@@ -89,6 +89,34 @@ class DeprecateKnowledgeRequest(BaseModel):
     reason: str = Field(description="废弃原因")
 
 
+class KnowledgeBatchApproveRequest(BaseModel):
+    """审批通过请求。"""
+
+    review_comment: str | None = Field(default=None, description="审批意见")
+
+
+class KnowledgeBatchRejectRequest(BaseModel):
+    """审批拒绝请求。"""
+
+    review_comment: str = Field(description="拒绝原因")
+
+
+class KnowledgeBatchProcessRequest(BaseModel):
+    """批量审批请求（approve/reject/auto）。"""
+
+    action: str = Field(description="动作: auto/approve/reject")
+    review_comment: str | None = Field(default=None, description="审批意见")
+    batch_ids: list[str] | None = Field(default=None, description="指定批次 ID 列表")
+    submission_id: str | None = Field(default=None, description="按提交分组 ID 处理")
+    limit: int = Field(default=200, ge=1, le=200, description="最大处理批次数")
+
+
+class KnowledgeVerifyRequest(BaseModel):
+    """人工验证知识请求。"""
+
+    note: str | None = Field(default=None, description="验证备注")
+
+
 class CreateProjectRequest(BaseModel):
     """创建项目请求。"""
 
@@ -776,6 +804,85 @@ async def put_project_knowledge_profile(
 ):
     """提交项目知识画像候选（走 knowledge-service 审批/治理规则）。"""
     return await knowledge_proxy.put_knowledge_profile(user, project_id, body)
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/pending")
+async def get_knowledge_pending(
+    project_id: str,
+    user: CurrentUser,
+    batch_type: str | None = Query(default=None, description="按批次类型过滤"),
+    limit: int = Query(default=50, ge=1, le=200, description="返回条数上限"),
+    offset: int = Query(default=0, ge=0, description="偏移量"),
+):
+    """查询待审知识候选队列（含冲突摘要/重复标记/队列汇总）。"""
+    return await knowledge_proxy.list_pending_batches(
+        user,
+        project_id,
+        batch_type=batch_type,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}")
+async def get_knowledge_batch(
+    project_id: str,
+    batch_id: str,
+    user: CurrentUser,
+):
+    """查询单个审批批次详情（含 conflict snapshot 与 items）。"""
+    return await knowledge_proxy.get_batch_detail(user, project_id, batch_id)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}/approve")
+async def approve_knowledge_batch(
+    project_id: str,
+    batch_id: str,
+    req: KnowledgeBatchApproveRequest,
+    user: CurrentUser,
+):
+    """审批通过批次（写入知识节点/图并记录审计）。"""
+    return await knowledge_proxy.approve_batch(
+        user, project_id, batch_id, review_comment=req.review_comment
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}/reject")
+async def reject_knowledge_batch(
+    project_id: str,
+    batch_id: str,
+    req: KnowledgeBatchRejectRequest,
+    user: CurrentUser,
+):
+    """拒绝审批批次（必须填写拒绝原因）。"""
+    return await knowledge_proxy.reject_batch(
+        user, project_id, batch_id, review_comment=req.review_comment
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/batches/process")
+async def process_knowledge_batches(
+    project_id: str,
+    req: KnowledgeBatchProcessRequest,
+    user: CurrentUser,
+):
+    """批量审批（approve/reject/auto），支持 batch_ids 或 submission_id。"""
+    return await knowledge_proxy.process_batches(
+        user, project_id, req.model_dump(exclude_none=True)
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/{kid}/verify")
+async def verify_knowledge(
+    project_id: str,
+    kid: str,
+    req: KnowledgeVerifyRequest,
+    user: CurrentUser,
+):
+    """人工验证知识节点：提升置信度并刷新 last_verified_at。"""
+    return await knowledge_proxy.verify_knowledge(
+        user, project_id, kid, {"note": req.note}
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/{kid}")

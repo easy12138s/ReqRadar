@@ -358,6 +358,17 @@ class KnowledgeServiceClient:
             params=params or None,
         )
 
+    async def verify_node(self, principal: PrincipalContext, node_id: str, note: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if note:
+            payload["note"] = note
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/nodes/{node_id}/verify",
+            principal=principal,
+            payload=payload,
+        )
+
     async def stats(self, principal: PrincipalContext, project_id: str) -> dict[str, Any]:
         return await self.request(
             "GET", f"{API_PREFIX}/stats", principal=principal, params={"project_id": project_id}
@@ -416,6 +427,29 @@ class KnowledgeServiceClient:
         return await self.request(
             "POST",
             f"{API_PREFIX}/batches/submission/{submission_id}/process",
+            principal=principal,
+            payload=payload,
+        )
+
+    async def process_batch_ids(
+        self,
+        principal: PrincipalContext,
+        *,
+        action: str,
+        batch_ids: list[str],
+        review_comment: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "action": action,
+            "batch_ids": batch_ids,
+            "limit": limit,
+        }
+        if review_comment is not None:
+            payload["review_comment"] = review_comment
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/batches/process",
             principal=principal,
             payload=payload,
         )

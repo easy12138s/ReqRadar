@@ -767,6 +767,130 @@ async def module_knowledge_counts(
     return counts
 
 
+async def verify_knowledge(
+    user: dict[str, Any], project_id: str, knowledge_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    """人工验证知识节点：提升置信度/刷新 last_verified_at（stale 恢复 active）。"""
+    principal = user_principal(user, project_id=project_id)
+    try:
+        node = await knowledge_client.verify_node(
+            principal, knowledge_id, note=body.get("note")
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    if str(node.get("project_id")) != str(project_id):
+        raise HTTPException(status_code=404, detail="知识不存在")
+    entry = node_to_entry(node, project_id=project_id)
+    entry["quality"] = node.get("quality") or {}
+    return entry
+
+
+async def list_pending_batches(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    batch_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """待审队列（含 conflict 摘要/重复标记/队列汇总，透传 knowledge-service）。"""
+    principal = user_principal(user, project_id=project_id)
+    params: dict[str, Any] = {
+        "project_id": project_id,
+        "limit": max(1, min(int(limit), 200)),
+        "offset": max(0, int(offset)),
+    }
+    if batch_type:
+        params["batch_type"] = batch_type
+    try:
+        return await knowledge_client.list_pending(principal, params=params)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def get_batch_detail(
+    user: dict[str, Any], project_id: str, batch_id: str
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        batch = await knowledge_client.get_batch(principal, batch_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    if str(batch.get("project_id")) != str(project_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "BATCH_NOT_FOUND", "message": "审批批次不存在"}},
+        )
+    return batch
+
+
+async def approve_batch(
+    user: dict[str, Any],
+    project_id: str,
+    batch_id: str,
+    *,
+    review_comment: str | None = None,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.approve(
+            principal, batch_id, review_comment=review_comment
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def reject_batch(
+    user: dict[str, Any],
+    project_id: str,
+    batch_id: str,
+    *,
+    review_comment: str,
+) -> dict[str, Any]:
+    if not review_comment or not review_comment.strip():
+        raise HTTPException(status_code=400, detail="review_comment 不能为空")
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.reject(
+            principal, batch_id, review_comment=review_comment
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def process_batches(
+    user: dict[str, Any],
+    project_id: str,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    action = str(body.get("action") or "")
+    review_comment = body.get("review_comment")
+    batch_ids = body.get("batch_ids")
+    limit = int(body.get("limit") or 200)
+    try:
+        if body.get("submission_id"):
+            return await knowledge_client.process_submission(
+                principal,
+                str(body["submission_id"]),
+                action=action,
+                review_comment=review_comment,
+                batch_ids=batch_ids if isinstance(batch_ids, list) else None,
+                limit=limit,
+            )
+        if not batch_ids:
+            raise HTTPException(status_code=400, detail="batch_ids 不能为空")
+        return await knowledge_client.process_batch_ids(
+            principal,
+            action=action,
+            batch_ids=batch_ids,
+            review_comment=review_comment,
+            limit=limit,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
 async def get_knowledge_profile(
     user: dict[str, Any], project_id: str
 ) -> dict[str, Any] | None:
