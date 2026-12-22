@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     INTERNAL_SIGNATURE_TOLERANCE_SECONDS: int = 300
     STALE_AFTER_DAYS: int = 90
     MIN_CONTEXT_CONFIDENCE: float = 0.6
+    HEALTH_REQUIRE_EMBEDDING: bool = True
 
     def validate_runtime(self) -> None:
         if self.MAX_ITEMS_PER_BATCH < 1:

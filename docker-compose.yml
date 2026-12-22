@@ -146,6 +146,33 @@ services:
       retries: 5
       start_period: 30s
 
+  # ── Knowledge Service (internal only) ─────────────────────
+  knowledge-service:
+    build:
+      context: .
+      dockerfile: services/knowledge/Dockerfile
+    container_name: reqradar-knowledge
+    environment:
+      KNOWLEDGE_DATABASE_URL: postgresql+psycopg_async://${KNOWLEDGE_DB_USER:-knowledge_runtime}:${KNOWLEDGE_DB_PASSWORD:-knowledge_runtime_dev}@postgres:5432/reqradar
+      EMBEDDING_HOST: embedding
+      EMBEDDING_PORT: "8001"
+      EMBEDDING_PROFILE: ${EMBEDDING_PROFILE:-knowledge_default}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      AGE_GRAPH_NAME: reqradar_knowledge
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
+      OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
+      HEALTH_REQUIRE_EMBEDDING: "true"
+      LOG_LEVEL: INFO
+    expose:
+      - "8006"
+    networks:
+      - reqradar-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      embedding:
+        condition: service_healthy
+
   # ── Auth Service ──────────────────────────────────────────
   auth-service:
     build:
@@ -184,6 +211,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       OUTPUT_SERVICE_URL: http://output-service:8004
       INTEGRATION_SERVICE_URL: http://integration-service:8005
+      KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
       LLM_API_KEY: ${LLM_API_KEY}
@@ -217,6 +245,7 @@ services:
       REDIS_URL: redis://redis:6379/1
       INDEX_SERVICE_URL: http://index-service:8003
       OUTPUT_SERVICE_URL: http://output-service:8004
+      KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-DeepSeek-Flash}
@@ -289,6 +318,7 @@ services:
       COGNITIVE_RT_URL: http://cognitive-rt:8002
       INDEX_SERVICE_URL: http://index-service:8003
       OUTPUT_SERVICE_URL: http://output-service:8004
+      KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key-change-in-production}
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "9000"

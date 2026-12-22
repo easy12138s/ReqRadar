@@ -1,0 +1,131 @@
+"""knowledge-service 内部 FastAPI 服务入口（端口 8006）。
+
+- 仅容器网络访问，不对外暴露；
+- 所有 `/internal/v2/knowledge/*` 接口强制校验服务级签名 + 短期 Principal token；
+- 启动仅做扩展/图/profile/迁移版本校验（fail-fast），不执行任何 DDL/create_all。
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Callable
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
+
+from reqradar.knowledge_svc.config import Settings, get_settings
+from reqradar.knowledge_svc.db.session import AsyncSessionLocal, engine
+from reqradar.knowledge_svc.errors import KnowledgeError
+from reqradar.knowledge_svc.health import run_health_checks
+from services.knowledge.api import router as api_router
+
+logger = logging.getLogger("reqradar.knowledge_service")
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> JSONResponse:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details:
+        error["details"] = details
+    return JSONResponse(status_code=status_code, content={"error": error})
+
+
+def create_app(
+    *,
+    session_factory: Callable[[], Any] | None = None,
+    settings: Settings | None = None,
+    run_startup_checks: bool = True,
+) -> FastAPI:
+    cfg = settings or get_settings()
+    sf = session_factory or AsyncSessionLocal
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.session_factory = sf
+        app.state.settings = cfg
+        cfg.validate_runtime()
+        health = await run_health_checks(sf, cfg)
+        app.state.startup_health = health
+        if run_startup_checks and health["status"] != "ok":
+            failed = [
+                name
+                for name, item in health["checks"].items()
+                if not item.get("ok")
+            ]
+            raise RuntimeError(f"knowledge-service 启动健康检查失败: {failed}")
+        logger.info("knowledge-service 启动 (health=%s)", health["status"])
+        yield
+        await engine.dispose()
+        logger.info("knowledge-service 关闭")
+
+    app = FastAPI(
+        title="ReqRadar Knowledge Service",
+        version="2.0.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.settings = cfg
+    app.state.session_factory = sf
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request_id
+        return response
+
+    @app.exception_handler(KnowledgeError)
+    async def handle_knowledge_error(request: Request, exc: KnowledgeError):
+        if exc.http_status >= 500:
+            logger.exception("knowledge error: %s", exc)
+        return _error_response(
+            exc.http_status, exc.code, exc.message, exc.details
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError):
+        return _error_response(
+            422, "VALIDATION_ERROR", "请求参数校验失败", {"errors": exc.errors()}
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException):
+        code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
+        return _error_response(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(request: Request, exc: Exception):
+        request_id = getattr(request.state, "request_id", None)
+        logger.exception("unhandled error (request_id=%s): %s", request_id, exc)
+        return _error_response(500, "INTERNAL_ERROR", "内部服务错误")
+
+    @app.get("/health")
+    async def health(request: Request):
+        result = await run_health_checks(
+            request.app.state.session_factory, request.app.state.settings
+        )
+        status_code = 200 if result["status"] == "ok" else 503
+        return JSONResponse(status_code=status_code, content=result)
+
+    @app.get("/metrics")
+    async def metrics():
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+    app.include_router(api_router, prefix="/internal/v2/knowledge")
+    return app
+
+
+app = create_app()
