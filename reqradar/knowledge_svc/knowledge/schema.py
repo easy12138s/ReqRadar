@@ -12,6 +12,7 @@ from reqradar.knowledge_svc.knowledge.registry import (
     ALLOWED_FIELDS,
     BASIC_SEVERITY_ENUM,
     CODE_SNIPPET_TYPE_ENUM,
+    EDGE_TYPE_DEFS,
     EDGE_TYPES,
     KEY_IDENTITY_FIELDS,
     NODE_SCHEMA,
@@ -76,6 +77,24 @@ def validate_edge_type(edge_type: str) -> None:
     if edge_type not in EDGE_TYPES:
         raise SchemaValidationError(
             f"非法边类型: {edge_type}，合法类型: {sorted(EDGE_TYPES)}"
+        )
+
+
+def validate_edge_endpoints(
+    edge_type: str, from_type: str, to_type: str
+) -> None:
+    """按注册表校验边端点类型（allowed_sources / allowed_targets）。"""
+    validate_edge_type(edge_type)
+    defn = EDGE_TYPE_DEFS[edge_type]
+    if defn.allowed_sources is not None and from_type not in defn.allowed_sources:
+        raise SchemaValidationError(
+            f"边 {edge_type} 不允许源节点类型 {from_type}，"
+            f"合法源类型: {sorted(defn.allowed_sources)}"
+        )
+    if defn.allowed_targets is not None and to_type not in defn.allowed_targets:
+        raise SchemaValidationError(
+            f"边 {edge_type} 不允许目标节点类型 {to_type}，"
+            f"合法目标类型: {sorted(defn.allowed_targets)}"
         )
 
 

@@ -141,8 +141,9 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
         )
         has_change = any(payload.get(key) is not None for key in change_keys)
         if "project_id" in payload:
-            # 归属变更/解绑（bind_requirement）：project_id 允许为 None
-            has_change = True
+            raise PayloadValidationError(
+                f"item[{idx}] node+update 不允许变更归属项目 project_id"
+            )
         if not has_change:
             raise PayloadValidationError(
                 f"item[{idx}] node+update 至少提供一个变更字段"

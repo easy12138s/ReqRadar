@@ -480,8 +480,12 @@ async def _execute_edge_create(
 
     # 前置校验：from_id/to_id 节点必须存在（PG 表）
     # 不存在抛 NodeNotFoundError，触发事务回滚
-    await get_node(session, from_id)
-    await get_node(session, to_id)
+    from_node = await get_node(session, from_id)
+    to_node = await get_node(session, to_id)
+    # 注册表边端点类型约束（避免任意边类型挂载）
+    from reqradar.knowledge_svc.knowledge.schema import validate_edge_endpoints
+
+    validate_edge_endpoints(item.entity_type, from_node.type, to_node.type)
 
     await add_edge(
         session,

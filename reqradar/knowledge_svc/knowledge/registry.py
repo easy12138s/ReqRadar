@@ -200,27 +200,160 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
     ),
 }
 
+_ALL_NODE_TYPES: frozenset[str] = frozenset(NODE_TYPE_DEFS)
+_KNOWLEDGE_ASSET_TYPES = frozenset(
+    {
+        "CodeSnippet",
+        "Solution",
+        "DesignIntent",
+        "Decision",
+        "Pitfall",
+        "Risk",
+        "Incident",
+        "Constraint",
+        "Glossary",
+        "ModuleProfile",
+        "ProjectProfile",
+        "Requirement",
+    }
+)
+_RISK_TYPES = frozenset({"Risk", "Incident", "Pitfall"})
+
 EDGE_TYPE_DEFS: dict[str, EdgeTypeDef] = {
-    "implements": EdgeTypeDef("implements"),
-    "depends_on": EdgeTypeDef("depends_on"),
-    "realized_by": EdgeTypeDef("realized_by"),
-    "embodies": EdgeTypeDef("embodies"),
-    "traces_to": EdgeTypeDef("traces_to"),
-    "conflicts_with": EdgeTypeDef("conflicts_with"),
-    "duplicates": EdgeTypeDef("duplicates"),
-    "relates_to": EdgeTypeDef("relates_to"),
-    "supersedes": EdgeTypeDef("supersedes"),
-    "version_of": EdgeTypeDef("version_of"),
-    "described_by": EdgeTypeDef("described_by"),
-    "references": EdgeTypeDef("references"),
+    "implements": EdgeTypeDef(
+        "implements",
+        allowed_sources=frozenset({"Requirement"}),
+        allowed_targets=frozenset({"CodeSnippet", "Solution"}),
+    ),
+    "depends_on": EdgeTypeDef(
+        "depends_on",
+        allowed_sources=frozenset({"ModuleProfile", "CodeSnippet", "Solution"}),
+        allowed_targets=frozenset({"ModuleProfile", "CodeSnippet", "Solution"}),
+    ),
+    "realized_by": EdgeTypeDef(
+        "realized_by",
+        allowed_sources=frozenset({"CodeSnippet"}),
+        allowed_targets=frozenset({"Solution"}),
+    ),
+    "embodies": EdgeTypeDef(
+        "embodies",
+        allowed_sources=frozenset({"Solution"}),
+        allowed_targets=frozenset({"DesignIntent"}),
+    ),
+    "traces_to": EdgeTypeDef(
+        "traces_to",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "conflicts_with": EdgeTypeDef(
+        "conflicts_with",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "duplicates": EdgeTypeDef(
+        "duplicates",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "relates_to": EdgeTypeDef(
+        "relates_to",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "supersedes": EdgeTypeDef(
+        "supersedes",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "version_of": EdgeTypeDef(
+        "version_of",
+        allowed_sources=frozenset(
+            {
+                "Requirement",
+                "ProjectProfile",
+                "ModuleProfile",
+                "Constraint",
+                "Glossary",
+                "Decision",
+                "Solution",
+            }
+        ),
+        allowed_targets=frozenset(
+            {
+                "Requirement",
+                "ProjectProfile",
+                "ModuleProfile",
+                "Constraint",
+                "Glossary",
+                "Decision",
+                "Solution",
+            }
+        ),
+    ),
+    "described_by": EdgeTypeDef(
+        "described_by",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=frozenset(
+            {
+                "Pitfall",
+                "DesignIntent",
+                "Decision",
+                "Incident",
+                "Risk",
+                "Constraint",
+                "Glossary",
+            }
+        ),
+    ),
+    "references": EdgeTypeDef(
+        "references",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
     # ReqRadar 扩展边
-    "derived_from": EdgeTypeDef("derived_from"),
-    "impacts": EdgeTypeDef("impacts"),
-    "affects": EdgeTypeDef("affects"),
-    "evolves_from": EdgeTypeDef("evolves_from"),
-    "mitigates": EdgeTypeDef("mitigates"),
-    "violates": EdgeTypeDef("violates"),
-    "corroborates": EdgeTypeDef("corroborates"),
+    "derived_from": EdgeTypeDef(
+        "derived_from",
+        allowed_sources=frozenset(
+            {"Requirement", "Risk", "Incident", "Decision", "Glossary", "ModuleProfile", "Constraint"}
+        ),
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "impacts": EdgeTypeDef(
+        "impacts",
+        allowed_sources=frozenset(
+            {"Risk", "Incident", "Constraint", "Decision", "Requirement", "ModuleProfile"}
+        ),
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "affects": EdgeTypeDef(
+        "affects",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "evolves_from": EdgeTypeDef(
+        "evolves_from",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
+    "mitigates": EdgeTypeDef(
+        "mitigates",
+        allowed_sources=frozenset(
+            {"Solution", "Decision", "Constraint", "ModuleProfile", "Requirement"}
+        ),
+        allowed_targets=_RISK_TYPES,
+    ),
+    "violates": EdgeTypeDef(
+        "violates",
+        allowed_sources=frozenset(
+            {"CodeSnippet", "Solution", "DesignIntent", "Requirement", "Decision", "ModuleProfile"}
+        ),
+        allowed_targets=frozenset({"Constraint"}),
+    ),
+    "corroborates": EdgeTypeDef(
+        "corroborates",
+        allowed_sources=_ALL_NODE_TYPES,
+        allowed_targets=_ALL_NODE_TYPES,
+    ),
 }
 
 NODE_TYPES: frozenset[str] = frozenset(NODE_TYPE_DEFS)

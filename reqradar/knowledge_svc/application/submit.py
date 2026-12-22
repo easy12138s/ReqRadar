@@ -69,9 +69,12 @@ _DEFAULT_ORIGIN_BY_CALLER = {
 
 
 def _default_origin(principal: PrincipalContext) -> str:
+    mapped = _DEFAULT_ORIGIN_BY_CALLER.get(principal.caller_service)
+    if mapped:
+        return mapped
     if principal.role == "service":
         return "import"
-    return _DEFAULT_ORIGIN_BY_CALLER.get(principal.caller_service, "user")
+    return "user"
 
 
 def _prepare_items(

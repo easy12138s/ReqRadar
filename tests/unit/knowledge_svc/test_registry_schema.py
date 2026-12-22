@@ -1,0 +1,102 @@
+"""注册表/本体/Schema/FTS 一致性单元测试。"""
+
+from __future__ import annotations
+
+import pytest
+
+from reqradar.knowledge_svc.knowledge import schema
+from reqradar.knowledge_svc.knowledge.fts import (
+    build_trigger_function_sql,
+    build_create_trigger_sql,
+)
+from reqradar.knowledge_svc.knowledge.registry import (
+    EDGE_TYPE_DEFS,
+    EDGE_TYPES,
+    NODE_TYPE_DEFS,
+    NODE_TYPES,
+    canonical_node_type,
+)
+
+
+def test_registry_field_consistency():
+    for name, defn in NODE_TYPE_DEFS.items():
+        assert defn.name == name
+        assert defn.required_fields <= defn.required_fields | defn.optional_fields
+        allowed = defn.required_fields | defn.optional_fields
+        assert set(defn.embed_fields) <= allowed, name
+        assert set(defn.fts_fields) <= allowed, name
+        assert set(defn.identity_fields) <= allowed, name
+        assert set(defn.rerank_extra_fields) <= allowed, name
+        for field_name, values in defn.enums.items():
+            assert field_name in allowed, (name, field_name)
+            assert values, (name, field_name)
+
+
+def test_edge_endpoint_constraints_declared_and_valid():
+    for name, defn in EDGE_TYPE_DEFS.items():
+        assert defn.name == name
+        assert defn.allowed_sources is not None, name
+        assert defn.allowed_targets is not None, name
+        assert defn.allowed_sources <= NODE_TYPES, name
+        assert defn.allowed_targets <= NODE_TYPES, name
+    assert EDGE_TYPES == frozenset(EDGE_TYPE_DEFS)
+
+
+def test_new_reqradar_node_types_registered():
+    for name in ("ModuleProfile", "Constraint", "Glossary", "Risk", "Incident"):
+        assert name in NODE_TYPES
+    assert canonical_node_type("module_profile") == "ModuleProfile"
+    assert canonical_node_type("architecture_constraint") == "Constraint"
+    assert canonical_node_type("historical_decision") == "Decision"
+
+
+def test_fts_trigger_sql_covers_registry_types():
+    sql = build_trigger_function_sql()
+    for name, defn in NODE_TYPE_DEFS.items():
+        if defn.fts_fields:
+            assert f"WHEN '{name}'" in sql, name
+            for field_name in defn.fts_fields:
+                assert f"NEW.properties->>'{field_name}'" in sql, (name, field_name)
+    assert "trg_knowledge_node_tsv" in build_create_trigger_sql()
+    assert "knowledge.knowledge_node" in build_create_trigger_sql()
+
+
+def test_validate_node_new_types_and_errors():
+    schema.validate_node(
+        "Glossary",
+        {"term": "令牌", "definition": "认证凭证", "aliases": ["token"]},
+    )
+    schema.validate_node(
+        "Risk",
+        {"risk_description": "数据丢失", "severity": "high", "likelihood": "medium"},
+    )
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_node("Risk", {"risk_description": "x", "severity": "P0"})
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_node("Glossary", {"term": "x"})
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_node("Glossary", {"term": "x", "definition": "y", "unknown": 1})
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_node("NotAType", {})
+
+
+def test_validate_edge_endpoints():
+    schema.validate_edge_endpoints("implements", "Requirement", "CodeSnippet")
+    schema.validate_edge_endpoints("mitigates", "Solution", "Risk")
+    schema.validate_edge_endpoints("violates", "CodeSnippet", "Constraint")
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_edge_endpoints("implements", "CodeSnippet", "Requirement")
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_edge_endpoints("mitigates", "Solution", "Constraint")
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_edge_endpoints("violates", "Constraint", "CodeSnippet")
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_edge_endpoints("not_an_edge", "Requirement", "CodeSnippet")
+
+
+def test_validate_attribution_requires_project():
+    schema.validate_attribution("Requirement", project_id="p")
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_attribution("Requirement", project_id=None)
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_attribution("Glossary", project_id="")
