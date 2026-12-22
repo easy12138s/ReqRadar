@@ -1,0 +1,268 @@
+"""知识本体注册表 — ReqRadar 单一 NodeTypeDef / EdgeTypeDef 定义。
+
+新增节点/边类型只需在此登记，schema 校验、embedding facet、rerank 字段、冲突 identity、
+图屏障等由注册表派生，避免多处硬编码漂移。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, Mapping
+
+Severity = Literal["low", "medium", "high", "critical"]
+
+
+@dataclass(frozen=True)
+class NodeTypeDef:
+    name: str
+    required_fields: frozenset[str]
+    optional_fields: frozenset[str]
+    enums: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    attribution: Literal["project_required", "optional"] = "project_required"
+    project_nullable: bool = False
+    key_allocator: str | None = None
+    embed_fields: tuple[str, ...] = ()
+    rerank_extra_fields: tuple[str, ...] = ()
+    fts_fields: tuple[str, ...] = ()
+    identity_fields: tuple[str, ...] = ()
+    identity_normalizer: Literal["exact", "casefold_trim"] = "exact"
+    context_barrier: bool = False
+    searchable: bool = True
+    approvable: bool = True
+    legacy_aliases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EdgeTypeDef:
+    name: str
+    allowed_sources: frozenset[str] | None = None
+    allowed_targets: frozenset[str] | None = None
+    property_keys: frozenset[str] | None = None
+    directed: bool = True
+    participates_in_impact: bool = False
+
+
+PRIORITY_ENUM = frozenset({"P0", "P1", "P2", "P3"})
+SEVERITY_ENUM = frozenset({"P0", "P1", "P2", "P3"})
+BASIC_SEVERITY_ENUM = frozenset({"low", "medium", "high", "critical"})
+CODE_SNIPPET_TYPE_ENUM = frozenset({"class", "function", "module"})
+
+NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
+    # ── MemLake 保留类型 ──────────────────────────────────────────────
+    "ProjectProfile": NodeTypeDef(
+        name="ProjectProfile",
+        required_fields=frozenset({"name", "description", "tech_stack", "architecture"}),
+        optional_fields=frozenset({"conventions", "team", "work_dir", "repo"}),
+        embed_fields=("name", "description", "tech_stack", "architecture", "work_dir", "repo"),
+        fts_fields=("name", "description", "tech_stack", "architecture", "work_dir", "repo"),
+        identity_fields=("name",),
+        identity_normalizer="casefold_trim",
+        context_barrier=True,
+        legacy_aliases=(),
+    ),
+    "Requirement": NodeTypeDef(
+        name="Requirement",
+        required_fields=frozenset({"priority", "module"}),
+        optional_fields=frozenset(
+            {"acceptance_criteria", "source_doc", "version", "external_id"}
+        ),
+        enums={"priority": PRIORITY_ENUM},
+        key_allocator="project_requirement_key",
+        embed_fields=("priority", "module", "acceptance_criteria"),
+        fts_fields=("module", "acceptance_criteria", "external_id"),
+        identity_fields=(),
+    ),
+    "CodeSnippet": NodeTypeDef(
+        name="CodeSnippet",
+        required_fields=frozenset({"name", "type", "responsibility", "file_path"}),
+        optional_fields=frozenset({"signature", "snippet", "language"}),
+        enums={"type": CODE_SNIPPET_TYPE_ENUM},
+        embed_fields=("name", "type", "responsibility", "file_path", "language"),
+        rerank_extra_fields=("signature", "snippet"),
+        fts_fields=("name", "signature", "file_path", "responsibility", "language", "snippet"),
+        identity_fields=("name", "file_path"),
+        legacy_aliases=(),
+    ),
+    "Solution": NodeTypeDef(
+        name="Solution",
+        required_fields=frozenset({"approach", "version"}),
+        optional_fields=frozenset({"alternatives"}),
+        embed_fields=("approach", "version", "alternatives"),
+        fts_fields=("approach", "version", "alternatives"),
+        identity_fields=("approach",),
+    ),
+    "DesignIntent": NodeTypeDef(
+        name="DesignIntent",
+        required_fields=frozenset({"rationale", "trade_offs"}),
+        optional_fields=frozenset({"references"}),
+        embed_fields=("rationale", "trade_offs", "references"),
+        fts_fields=("rationale", "trade_offs", "references"),
+        identity_fields=("rationale",),
+    ),
+    "Decision": NodeTypeDef(
+        name="Decision",
+        required_fields=frozenset({"decision_id", "decision"}),
+        optional_fields=frozenset({"context", "consequences", "status", "stage"}),
+        embed_fields=("decision_id", "decision"),
+        fts_fields=("decision_id", "decision"),
+        identity_fields=("decision_id",),
+        legacy_aliases=("decision", "historical_decision"),
+    ),
+    "Pitfall": NodeTypeDef(
+        name="Pitfall",
+        required_fields=frozenset({"symptom", "root_cause", "solution"}),
+        optional_fields=frozenset({"severity"}),
+        enums={"severity": SEVERITY_ENUM},
+        embed_fields=("symptom", "root_cause", "solution", "severity"),
+        fts_fields=("symptom", "root_cause", "solution", "severity"),
+        identity_fields=("symptom",),
+    ),
+    # ── ReqRadar 显式新增类型 ────────────────────────────────────────
+    "ModuleProfile": NodeTypeDef(
+        name="ModuleProfile",
+        required_fields=frozenset({"module_name", "responsibility"}),
+        optional_fields=frozenset(
+            {"paths", "owner", "depends_on_modules", "tech_stack", "entry_points"}
+        ),
+        embed_fields=("module_name", "responsibility", "tech_stack", "paths"),
+        fts_fields=(
+            "module_name",
+            "responsibility",
+            "paths",
+            "owner",
+            "tech_stack",
+            "entry_points",
+            "depends_on_modules",
+        ),
+        identity_fields=("module_name",),
+        legacy_aliases=("module_profile",),
+    ),
+    "Constraint": NodeTypeDef(
+        name="Constraint",
+        required_fields=frozenset({"constraint_type", "description"}),
+        optional_fields=frozenset({"scope", "rationale", "severity", "source_doc"}),
+        enums={"severity": BASIC_SEVERITY_ENUM},
+        embed_fields=("constraint_type", "description", "scope", "rationale"),
+        fts_fields=("constraint_type", "description", "scope", "rationale", "source_doc"),
+        identity_fields=("constraint_type", "scope"),
+        legacy_aliases=("constraint", "architecture_constraint"),
+    ),
+    "Glossary": NodeTypeDef(
+        name="Glossary",
+        required_fields=frozenset({"term", "definition"}),
+        optional_fields=frozenset({"aliases", "domain", "module", "examples"}),
+        embed_fields=("term", "definition", "aliases", "domain"),
+        fts_fields=("term", "definition", "aliases", "domain", "module", "examples"),
+        identity_fields=("term",),
+        identity_normalizer="casefold_trim",
+        legacy_aliases=("glossary", "GlossaryTerm"),
+    ),
+    "Risk": NodeTypeDef(
+        name="Risk",
+        required_fields=frozenset({"risk_description", "severity"}),
+        optional_fields=frozenset(
+            {"risk_type", "likelihood", "mitigation", "affected_modules", "status"}
+        ),
+        enums={"severity": BASIC_SEVERITY_ENUM},
+        embed_fields=("risk_description", "risk_type", "severity", "mitigation"),
+        fts_fields=(
+            "risk_description",
+            "risk_type",
+            "severity",
+            "likelihood",
+            "mitigation",
+            "affected_modules",
+            "status",
+        ),
+        identity_fields=("risk_description",),
+        legacy_aliases=("risk",),
+    ),
+    "Incident": NodeTypeDef(
+        name="Incident",
+        required_fields=frozenset({"incident_type", "severity", "summary"}),
+        optional_fields=frozenset(
+            {"occurred_at", "root_cause", "resolution", "affected_modules", "source_doc"}
+        ),
+        enums={"severity": BASIC_SEVERITY_ENUM},
+        embed_fields=("incident_type", "summary", "root_cause", "resolution", "severity"),
+        fts_fields=(
+            "incident_type",
+            "summary",
+            "occurred_at",
+            "root_cause",
+            "resolution",
+            "affected_modules",
+            "severity",
+            "source_doc",
+        ),
+        identity_fields=("incident_type", "summary"),
+        legacy_aliases=("incident",),
+    ),
+}
+
+EDGE_TYPE_DEFS: dict[str, EdgeTypeDef] = {
+    "implements": EdgeTypeDef("implements"),
+    "depends_on": EdgeTypeDef("depends_on"),
+    "realized_by": EdgeTypeDef("realized_by"),
+    "embodies": EdgeTypeDef("embodies"),
+    "traces_to": EdgeTypeDef("traces_to"),
+    "conflicts_with": EdgeTypeDef("conflicts_with"),
+    "duplicates": EdgeTypeDef("duplicates"),
+    "relates_to": EdgeTypeDef("relates_to"),
+    "supersedes": EdgeTypeDef("supersedes"),
+    "version_of": EdgeTypeDef("version_of"),
+    "described_by": EdgeTypeDef("described_by"),
+    "references": EdgeTypeDef("references"),
+    # ReqRadar 扩展边
+    "derived_from": EdgeTypeDef("derived_from"),
+    "impacts": EdgeTypeDef("impacts"),
+    "affects": EdgeTypeDef("affects"),
+    "evolves_from": EdgeTypeDef("evolves_from"),
+    "mitigates": EdgeTypeDef("mitigates"),
+    "violates": EdgeTypeDef("violates"),
+    "corroborates": EdgeTypeDef("corroborates"),
+}
+
+NODE_TYPES: frozenset[str] = frozenset(NODE_TYPE_DEFS)
+EDGE_TYPES: frozenset[str] = frozenset(EDGE_TYPE_DEFS)
+
+NODE_SCHEMA: dict[str, set[str]] = {
+    name: set(defn.required_fields) for name, defn in NODE_TYPE_DEFS.items()
+}
+ALLOWED_FIELDS: dict[str, set[str]] = {
+    name: set(defn.required_fields | defn.optional_fields)
+    for name, defn in NODE_TYPE_DEFS.items()
+}
+EMBED_PROPERTY_FIELDS: dict[str, list[str]] = {
+    name: list(defn.embed_fields) for name, defn in NODE_TYPE_DEFS.items()
+}
+KEY_IDENTITY_FIELDS: dict[str, list[str]] = {
+    name: list(defn.identity_fields) for name, defn in NODE_TYPE_DEFS.items()
+}
+RERANK_EXTRA_FIELDS: dict[str, tuple[str, ...]] = {
+    name: defn.rerank_extra_fields
+    for name, defn in NODE_TYPE_DEFS.items()
+    if defn.rerank_extra_fields
+}
+CONTEXT_BARRIER_TYPES: frozenset[str] = frozenset(
+    name for name, defn in NODE_TYPE_DEFS.items() if defn.context_barrier
+)
+
+# 旧类型/别名 → 规范类型名（仅兼容边界使用，存储/图 label 使用规范名）
+LEGACY_TYPE_ALIASES: dict[str, str] = {}
+for _name, _defn in NODE_TYPE_DEFS.items():
+    for _alias in _defn.legacy_aliases:
+        LEGACY_TYPE_ALIASES[_alias] = _name
+
+
+def canonical_node_type(node_type: str) -> str:
+    if node_type in NODE_TYPE_DEFS:
+        return node_type
+    return LEGACY_TYPE_ALIASES.get(node_type, node_type)
+
+
+def get_node_def(node_type: str) -> NodeTypeDef:
+    canonical = canonical_node_type(node_type)
+    if canonical not in NODE_TYPE_DEFS:
+        raise KeyError(f"未知节点类型: {node_type}")
+    return NODE_TYPE_DEFS[canonical]
