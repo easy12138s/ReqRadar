@@ -1,0 +1,615 @@
+"""知识候选提交 / 待审队列 / 审批应用服务。"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.knowledge_svc.application.principal import (
+    DEFAULT_POLICY,
+    AuthorizationPolicy,
+    PrincipalContext,
+)
+from reqradar.knowledge_svc.application.serializers import (
+    approval_result_to_dict,
+    batch_to_dict,
+)
+from reqradar.knowledge_svc.approval.conflict import detect_conflicts  # noqa: F401
+from reqradar.knowledge_svc.approval.executor import review_approve, review_reject
+from reqradar.knowledge_svc.approval.models import (
+    ApprovalBatch,
+    collect_created_node_ids,
+)
+from reqradar.knowledge_svc.approval.pending import (
+    enrich_pending_batches,
+    summarize_pending_queue,
+)
+from reqradar.knowledge_svc.approval.policy import (
+    auto_process_batch,
+    submit_batch_with_mode,
+)
+from reqradar.knowledge_svc.approval.repository import (
+    BatchNotFoundError,
+    BatchStatusError,
+    get_batch_detail,
+    get_pending_batch,
+    list_batches_by_submission,
+    list_pending_batches,
+)
+from reqradar.knowledge_svc.approval.validation import PayloadValidationError
+from reqradar.knowledge_svc.config import get_settings
+from reqradar.knowledge_svc.embedding.client import EmbeddingClient
+from reqradar.knowledge_svc.errors import (
+    ConflictError,
+    NotFoundError,
+    UserInputError,
+)
+from reqradar.knowledge_svc.indexing.background_tasks import start_embed_nodes_task
+from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
+from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
+from reqradar.knowledge_svc.knowledge.repository import (
+    NodeNotFoundError,
+    VersionConflictError,
+    get_nodes_by_ids,
+)
+from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError
+from reqradar.knowledge_svc.search.vector import VectorSearcher
+
+logger = logging.getLogger("reqradar.knowledge_svc.application.submit")
+
+_DEFAULT_ORIGIN_BY_CALLER = {
+    "integration-service": "mcp",
+    "cognitive-rt": "analysis",
+    "api-service": "user",
+    "auth-service": "user",
+}
+
+
+def _default_origin(principal: PrincipalContext) -> str:
+    if principal.role == "service":
+        return "import"
+    return _DEFAULT_ORIGIN_BY_CALLER.get(principal.caller_service, "user")
+
+
+def _prepare_items(
+    principal: PrincipalContext, project_id: uuid.UUID, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    prepared: list[dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise UserInputError(f"items[{idx}] 必须为对象")
+        item = dict(raw)
+        payload = dict(item.get("payload") or {})
+        if not isinstance(payload, dict):
+            raise UserInputError(f"items[{idx}].payload 必须为对象")
+        item_type = item.get("item_type")
+        action = item.get("action")
+        if item_type == "node" and action == "create":
+            payload["project_id"] = str(project_id)
+            payload["created_by"] = principal.actor_id
+            source = dict(payload.get("source") or {})
+            if not source.get("origin"):
+                source["origin"] = _default_origin(principal)
+            source["project_id"] = str(project_id)
+            source["created_by"] = principal.actor_id
+            if principal.key_id:
+                source.setdefault("agent_key_id", principal.key_id)
+            if principal.request_id:
+                source.setdefault("request_id", principal.request_id)
+            payload["source"] = source
+        elif item_type == "node" and action == "update":
+            if "project_id" in payload:
+                raise UserInputError(
+                    f"items[{idx}] 不允许通过 update 变更节点归属项目"
+                )
+            if isinstance(payload.get("source"), dict):
+                source = dict(payload["source"])
+                source.setdefault("project_id", str(project_id))
+                source.setdefault("created_by", principal.actor_id)
+                payload["source"] = source
+        elif item_type == "edge" and action == "create":
+            props = dict(payload.get("properties") or {})
+            props.setdefault("project_id", str(project_id))
+            payload["properties"] = props
+        item["payload"] = payload
+        prepared.append(item)
+    return prepared
+
+
+def _parse_uuid(value: Any) -> uuid.UUID | None:
+    if isinstance(value, uuid.UUID):
+        return value
+    if not value:
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+async def _validate_project_refs(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    items: list[dict[str, Any]],
+) -> list[str]:
+    """校验 update/edge 引用的已有节点均属于当前项目；返回 update 目标类型列表。"""
+    ref_ids: set[uuid.UUID] = set()
+    for item in items:
+        payload = item.get("payload") or {}
+        if item.get("item_type") == "node" and item.get("action") == "update":
+            nid = _parse_uuid(payload.get("node_id"))
+            if nid is None:
+                raise UserInputError("node+update 缺少合法 node_id")
+            ref_ids.add(nid)
+        elif item.get("item_type") == "edge" and item.get("action") == "create":
+            for key in ("from_ref", "to_ref"):
+                nid = _parse_uuid(payload.get(key))
+                if nid is not None:
+                    ref_ids.add(nid)
+    if not ref_ids:
+        return []
+    nodes = await get_nodes_by_ids(
+        session, node_ids=list(ref_ids), status=None, include_deleted=False
+    )
+    node_map = {n.id: n for n in nodes}
+    if len(node_map) != len(ref_ids):
+        raise NotFoundError("引用的知识节点不存在或已删除", code="NODE_NOT_FOUND")
+    for node in node_map.values():
+        if node.project_id != project_id:
+            raise NotFoundError("引用的知识节点不存在或已删除", code="NODE_NOT_FOUND")
+    target_types: list[str] = []
+    for item in items:
+        if item.get("item_type") == "node" and item.get("action") == "update":
+            nid = _parse_uuid((item.get("payload") or {}).get("node_id"))
+            node = node_map.get(nid) if nid else None
+            if node is not None:
+                target_types.append(node.type)
+    return target_types
+
+
+async def _safe_enqueue_embed(
+    project_id: uuid.UUID,
+    node_ids: list[uuid.UUID],
+    *,
+    session_factory: Any | None,
+    embedding_client: EmbeddingClient | None,
+) -> None:
+    if not node_ids or session_factory is None:
+        return
+    try:
+        await start_embed_nodes_task(
+            project_id,
+            node_ids,
+            actor="system:embed",
+            session_factory=session_factory,
+            embedding_client=embedding_client,
+        )
+    except Exception as exc:  # noqa: BLE001 - 入队失败不阻断已提交的审批/提交结果
+        logger.warning("enqueue embed task failed (project=%s): %s", project_id, exc)
+
+
+async def submit_knowledge(
+    session: AsyncSession,
+    *,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    items: list[dict[str, Any]],
+    operation_id: str,
+    batch_type: str = "submit_knowledge",
+    submission_id: uuid.UUID | None = None,
+    graph_store: GraphStore,
+    embedding_client: EmbeddingClient,
+    vector_searcher: VectorSearcher,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+    session_factory: Any | None = None,
+    enqueue_embed: bool = True,
+) -> dict[str, Any]:
+    if not operation_id or not str(operation_id).strip():
+        raise UserInputError("operation_id 必填（提交幂等键）")
+    if not items:
+        raise UserInputError("items 不能为空")
+
+    create_types = [
+        str(it.get("entity_type"))
+        for it in items
+        if isinstance(it, dict)
+        and it.get("item_type") == "node"
+        and it.get("action") == "create"
+    ]
+    policy.require_submit(principal, project_id, batch_type, create_types)
+
+    prepared = _prepare_items(principal, project_id, items)
+    update_types = await _validate_project_refs(session, project_id, prepared)
+    if update_types:
+        policy.require_submit(principal, project_id, batch_type, update_types)
+
+    try:
+        batch, decision, conflict_hint = await submit_batch_with_mode(
+            session,
+            project_id=project_id,
+            batch_type=batch_type,
+            submitted_by=principal.actor_id,
+            submitter_role=principal.role[:16],
+            items=prepared,
+            operation_id=str(operation_id),
+            submission_id=submission_id,
+            lax_mode=principal.lax_mode,
+            graph_store=graph_store,
+            embedding_client=embedding_client,
+            vector_searcher=vector_searcher,
+        )
+        created_ids = (
+            collect_created_node_ids(batch) if decision == "auto_approved" else []
+        )
+        await session.commit()
+    except PayloadValidationError as exc:
+        await session.rollback()
+        raise UserInputError(str(exc)) from exc
+    except SchemaValidationError as exc:
+        await session.rollback()
+        raise UserInputError(str(exc)) from exc
+    except BatchStatusError as exc:
+        await session.rollback()
+        raise ConflictError(str(exc)) from exc
+
+    if enqueue_embed and created_ids:
+        await _safe_enqueue_embed(
+            project_id,
+            created_ids,
+            session_factory=session_factory,
+            embedding_client=embedding_client,
+        )
+    return approval_result_to_dict(
+        batch, decision=decision, conflict_hint=conflict_hint
+    )
+
+
+async def get_batch(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    batch_id: uuid.UUID,
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    try:
+        batch = await get_batch_detail(session, batch_id)
+    except BatchNotFoundError as exc:
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
+    policy.require_project_view(principal, batch.project_id)
+
+    target_ids: list[uuid.UUID] = []
+    for item in batch.items:
+        if item.item_type == "node" and item.action == "update":
+            nid = _parse_uuid((item.payload or {}).get("node_id"))
+            if nid is not None:
+                target_ids.append(nid)
+    targets: dict[str, Any] = {}
+    if target_ids:
+        nodes = await get_nodes_by_ids(
+            session, node_ids=target_ids, status=None, include_deleted=True
+        )
+        targets = {
+            str(n.id): {
+                "node_id": str(n.id),
+                "type": n.type,
+                "title": n.title,
+                "status": n.status,
+                "version": n.version,
+            }
+            for n in nodes
+        }
+    return batch_to_dict(batch, include_items=True, extra={"targets": targets})
+
+
+async def list_pending(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    *,
+    project_id: uuid.UUID | None = None,
+    submission_id: uuid.UUID | None = None,
+    batch_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    if project_id is not None:
+        policy.require_project_view(principal, project_id)
+    elif not (principal.role == "admin" and principal.project_scope is None):
+        policy.require_any_project(principal)
+
+    all_pending = await list_pending_batches(
+        session,
+        project_id=project_id,
+        submission_id=submission_id,
+        batch_type=batch_type,
+        limit=None,
+        offset=0,
+        with_items=True,
+    )
+    accessible = [b for b in all_pending if policy.can_view(principal, b.project_id)]
+    enrichment = await enrich_pending_batches(
+        session, accessible, all_pending=accessible
+    )
+    summary = summarize_pending_queue(accessible, enrichment)
+    page = accessible[offset : offset + limit]
+    batches: list[dict[str, Any]] = []
+    for batch in page:
+        extra = enrichment.get(batch.id, {})
+        batches.append(batch_to_dict(batch, include_items=False, extra=extra))
+    return {
+        "batches": batches,
+        "total": len(accessible),
+        "returned": len(batches),
+        "has_more": len(accessible) > offset + limit,
+        "limit": limit,
+        "offset": offset,
+        "summary": summary,
+    }
+
+
+async def approve_batch(
+    session: AsyncSession,
+    *,
+    principal: PrincipalContext,
+    batch_id: uuid.UUID,
+    graph_store: GraphStore,
+    embedding_client: EmbeddingClient,
+    vector_searcher: VectorSearcher,
+    review_comment: str | None = None,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+    session_factory: Any | None = None,
+    enqueue_embed: bool = True,
+) -> dict[str, Any]:
+    try:
+        batch = await get_pending_batch(session, batch_id, verb="审批通过")
+        policy.require_review(principal, batch.project_id)
+        batch = await review_approve(
+            session,
+            batch_id=batch_id,
+            reviewed_by=principal.actor_id,
+            graph_store=graph_store,
+            embedding_client=embedding_client,
+            vector_searcher=vector_searcher,
+            review_comment=review_comment,
+        )
+        created_ids = collect_created_node_ids(batch)
+        await session.commit()
+    except BatchNotFoundError as exc:
+        await session.rollback()
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
+    except BatchStatusError as exc:
+        await session.rollback()
+        raise ConflictError(str(exc)) from exc
+    except PayloadValidationError as exc:
+        await session.rollback()
+        raise UserInputError(str(exc)) from exc
+    except SchemaValidationError as exc:
+        await session.rollback()
+        raise UserInputError(str(exc)) from exc
+    except NodeNotFoundError as exc:
+        await session.rollback()
+        raise NotFoundError(str(exc), code="NODE_NOT_FOUND") from exc
+    except VersionConflictError as exc:
+        await session.rollback()
+        raise ConflictError(str(exc)) from exc
+
+    if enqueue_embed and created_ids:
+        await _safe_enqueue_embed(
+            batch.project_id,
+            created_ids,
+            session_factory=session_factory,
+            embedding_client=embedding_client,
+        )
+    return approval_result_to_dict(batch, conflict_hint=batch.conflict_hint)
+
+
+async def reject_batch(
+    session: AsyncSession,
+    *,
+    principal: PrincipalContext,
+    batch_id: uuid.UUID,
+    review_comment: str,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    if not review_comment or not review_comment.strip():
+        raise UserInputError("review_comment 不能为空")
+    try:
+        batch = await get_pending_batch(session, batch_id, verb="审批退回")
+        policy.require_review(principal, batch.project_id)
+        batch = await review_reject(
+            session,
+            batch_id=batch_id,
+            reviewed_by=principal.actor_id,
+            review_comment=review_comment,
+        )
+        await session.commit()
+    except BatchNotFoundError as exc:
+        await session.rollback()
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
+    except BatchStatusError as exc:
+        await session.rollback()
+        raise ConflictError(str(exc)) from exc
+    return approval_result_to_dict(batch, conflict_hint=None)
+
+
+async def auto_process_batch_service(
+    session: AsyncSession,
+    *,
+    principal: PrincipalContext,
+    batch_id: uuid.UUID,
+    graph_store: GraphStore,
+    embedding_client: EmbeddingClient,
+    vector_searcher: VectorSearcher,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+    session_factory: Any | None = None,
+    enqueue_embed: bool = True,
+) -> dict[str, Any]:
+    try:
+        batch = await get_pending_batch(session, batch_id, verb="自动处理")
+        policy.require_review(principal, batch.project_id)
+        result = await auto_process_batch(
+            session,
+            batch_id=batch_id,
+            reviewed_by=principal.actor_id,
+            graph_store=graph_store,
+            embedding_client=embedding_client,
+            vector_searcher=vector_searcher,
+        )
+        approved_batch = result["batch"]
+        created_ids = result.get("created_node_ids") or []
+        await session.commit()
+    except BatchNotFoundError as exc:
+        await session.rollback()
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
+    except BatchStatusError as exc:
+        await session.rollback()
+        raise ConflictError(str(exc)) from exc
+
+    if enqueue_embed and created_ids:
+        await _safe_enqueue_embed(
+            approved_batch.project_id,
+            created_ids,
+            session_factory=session_factory,
+            embedding_client=embedding_client,
+        )
+    return approval_result_to_dict(
+        approved_batch,
+        decision=result["decision"],
+        conflict_hint=result.get("conflict_hint"),
+    )
+
+
+async def list_submission_batches(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    submission_id: uuid.UUID,
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    batches = await list_batches_by_submission(session, submission_id=submission_id)
+    accessible = [b for b in batches if policy.can_view(principal, b.project_id)]
+    return {
+        "submission_id": str(submission_id),
+        "batches": [batch_to_dict(b, include_items=False) for b in accessible],
+        "total": len(accessible),
+    }
+
+
+async def review_submission(
+    session: AsyncSession,
+    *,
+    principal: PrincipalContext,
+    submission_id: uuid.UUID | None,
+    action: str,
+    graph_store: GraphStore,
+    embedding_client: EmbeddingClient,
+    vector_searcher: VectorSearcher,
+    review_comment: str | None = None,
+    batch_ids: list[uuid.UUID] | None = None,
+    limit: int = 200,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+    session_factory: Any | None = None,
+    enqueue_embed: bool = True,
+) -> dict[str, Any]:
+    if action not in {"auto", "approve", "reject"}:
+        raise UserInputError(f"非法 action: {action}，合法值: auto/approve/reject")
+    if action == "reject" and (not review_comment or not review_comment.strip()):
+        raise UserInputError("action=reject 时 review_comment 不能为空")
+    if submission_id is None and not batch_ids:
+        raise UserInputError("submission_id 与 batch_ids 至少提供一个")
+    limit = max(1, min(int(limit), 200))
+
+    pending = await list_pending_batches(
+        session,
+        submission_id=submission_id,
+        batch_ids=batch_ids,
+        order_asc=True,
+        limit=limit,
+        with_items=False,
+    )
+    targets = [(b.id, b.project_id) for b in pending]
+    results: list[dict[str, Any]] = []
+    created_by_project: dict[uuid.UUID, list[uuid.UUID]] = {}
+
+    for batch_id, project_id in targets:
+        try:
+            policy.require_review(principal, project_id)
+            if action == "auto":
+                res = await auto_process_batch(
+                    session,
+                    batch_id=batch_id,
+                    reviewed_by=principal.actor_id,
+                    graph_store=graph_store,
+                    embedding_client=embedding_client,
+                    vector_searcher=vector_searcher,
+                )
+                batch = res["batch"]
+                await session.commit()
+                if res["decision"] == "auto_approved":
+                    created_by_project.setdefault(project_id, []).extend(
+                        res.get("created_node_ids") or []
+                    )
+                results.append(
+                    approval_result_to_dict(
+                        batch,
+                        decision=res["decision"],
+                        conflict_hint=res.get("conflict_hint"),
+                    )
+                )
+            elif action == "approve":
+                batch = await review_approve(
+                    session,
+                    batch_id=batch_id,
+                    reviewed_by=principal.actor_id,
+                    graph_store=graph_store,
+                    embedding_client=embedding_client,
+                    vector_searcher=vector_searcher,
+                    review_comment=review_comment,
+                )
+                await session.commit()
+                created_by_project.setdefault(project_id, []).extend(
+                    collect_created_node_ids(batch)
+                )
+                results.append(
+                    approval_result_to_dict(batch, conflict_hint=batch.conflict_hint)
+                )
+            else:
+                batch = await review_reject(
+                    session,
+                    batch_id=batch_id,
+                    reviewed_by=principal.actor_id,
+                    review_comment=review_comment or "",
+                )
+                await session.commit()
+                results.append(approval_result_to_dict(batch, conflict_hint=None))
+        except Exception as exc:  # noqa: BLE001 - 单批失败不阻断其余批次
+            await session.rollback()
+            results.append(
+                {
+                    "batch_id": str(batch_id),
+                    "project_id": str(project_id),
+                    "status": "error",
+                    "error": getattr(exc, "message", None) or "处理失败",
+                }
+            )
+
+    if enqueue_embed:
+        for project_id, node_ids in created_by_project.items():
+            if node_ids:
+                await _safe_enqueue_embed(
+                    project_id,
+                    node_ids,
+                    session_factory=session_factory,
+                    embedding_client=embedding_client,
+                )
+    return {
+        "submission_id": str(submission_id) if submission_id else None,
+        "action": action,
+        "processed": len(results),
+        "items": results,
+    }

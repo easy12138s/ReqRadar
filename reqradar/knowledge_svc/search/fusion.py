@@ -228,7 +228,7 @@ async def _apply_rerank(
     t_stage = time.perf_counter()
     try:
         settings = get_settings()
-        if not settings.ENABLE_RERANK or not settings.RERANK_MODEL_PATH:
+        if not settings.ENABLE_RERANK:
             if timing is not None:
                 timing.rerank_status = "disabled"
             return fused[:top_n]
@@ -370,6 +370,8 @@ async def hybrid_search(
     query_vector: list[float] | None = None,
     min_score: float | None = None,
     exact_terms: tuple[str, ...] = (),
+    session_factory: Any = AsyncSessionLocal,
+    content_loader: RerankContentLoader | None = None,
 ) -> dict[str, Any]:
     """并行多引擎混合检索。
 
@@ -441,7 +443,7 @@ async def hybrid_search(
         query_vector = await query_vector_task
         t = time.perf_counter()
         try:
-            async with AsyncSessionLocal() as s:
+            async with session_factory() as s:
                 return await vector_searcher.search_by_vector(
                     s, query_vector, top_k=top_k, filters=filters
                 )
@@ -456,7 +458,7 @@ async def hybrid_search(
 
         t = time.perf_counter()
         try:
-            async with AsyncSessionLocal() as s:
+            async with session_factory() as s:
                 return await ExactIdentifierSearcher().search(
                     s, exact_terms, top_k=top_k, filters=filters
                 )
@@ -466,7 +468,7 @@ async def hybrid_search(
     async def _fulltext_task() -> list[SearchResult]:
         t = time.perf_counter()
         try:
-            async with AsyncSessionLocal() as s:
+            async with session_factory() as s:
                 return await fulltext_searcher.search(s, ft_query, top_k, filters)
         finally:
             _observe_engine("fulltext", time.perf_counter() - t, timing)
@@ -474,7 +476,7 @@ async def hybrid_search(
     async def _fulltext_tsquery_task() -> str:
         t = time.perf_counter()
         try:
-            async with AsyncSessionLocal() as s:
+            async with session_factory() as s:
                 return await fulltext_searcher.explain(s, ft_query)
         finally:
             timing.observe("fulltext_explain", time.perf_counter() - t)
@@ -485,7 +487,7 @@ async def hybrid_search(
             return []
         t = time.perf_counter()
         try:
-            async with AsyncSessionLocal() as s:
+            async with session_factory() as s:
                 return await graph_searcher.traverse(
                     s, graph_node_id, depth=graph_depth, filters=filters
                 )
@@ -552,7 +554,12 @@ async def hybrid_search(
     try:
         with search_timing_scope(timing):
             fused = await _apply_rerank(
-                fused, embedding_client, top_n, query, content_loader=_load_full_contents
+                fused,
+                embedding_client,
+                top_n,
+                query,
+                content_loader=content_loader
+                or (lambda ids: _load_full_contents(ids, session_factory=session_factory)),
             )
     finally:
         # 保留替代实现的兼容：真实 _apply_rerank 自行上报；未上报的 fake/替代实现

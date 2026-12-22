@@ -1,0 +1,175 @@
+"""节点读取/列表/归档应用服务。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.knowledge_svc.application.principal import (
+    DEFAULT_POLICY,
+    AuthorizationPolicy,
+    PrincipalContext,
+)
+from reqradar.knowledge_svc.application.serializers import node_to_dict
+from reqradar.knowledge_svc.audit.models import AuditLog
+from reqradar.knowledge_svc.audit.service import write_audit_log
+from reqradar.knowledge_svc.errors import NotFoundError, UserInputError
+from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
+from reqradar.knowledge_svc.knowledge.repository import (
+    NodeNotFoundError,
+    get_node,
+    get_node_ids_with_vectors,
+)
+from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy
+
+
+async def get_node_detail(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    node_id: uuid.UUID,
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    try:
+        node = await get_node(session, node_id, include_deleted=True)
+    except NodeNotFoundError as exc:
+        raise NotFoundError("知识节点不存在", code="NODE_NOT_FOUND") from exc
+    policy.require_project_view(principal, node.project_id)
+    ready_ids = await get_node_ids_with_vectors(session, [node.id])
+    return node_to_dict(node, vector_ready=node.id in ready_ids)
+
+
+async def list_nodes(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    *,
+    project_id: uuid.UUID | None = None,
+    node_type: str | None = None,
+    title: str | None = None,
+    external_id: str | None = None,
+    tags: tuple[str, ...] | None = None,
+    tags_op: str = "all",
+    status: str = "approved",
+    freshness: str | None = None,
+    confidence_min: float | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    order_by: str = "created_at",
+    order: str = "desc",
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    if order_by not in {"created_at", "updated_at", "title"}:
+        raise UserInputError(f"非法 order_by: {order_by!r}")
+    if order not in {"asc", "desc"}:
+        raise UserInputError(f"非法 order: {order!r}")
+
+    project_ids_scope: tuple[uuid.UUID, ...] | None = None
+    if project_id is not None:
+        policy.require_project_view(principal, project_id)
+    elif not (principal.role == "admin" and principal.project_scope is None):
+        policy.require_any_project(principal)
+        project_ids_scope = tuple(principal.project_scope or ())
+
+    spec = FilterSpec(
+        project_id=project_id,
+        project_ids=project_ids_scope,
+        node_types=(node_type,) if node_type else None,
+        status=status or "",
+        freshness=freshness,
+        confidence_min=confidence_min,
+        tags=tags,
+        tags_op=tags_op,
+        created_after=created_after,
+        created_before=created_before,
+    )
+    clauses = compile_sqlalchemy(spec)
+    if title:
+        clauses.append(KnowledgeNode.title.ilike(f"%{title}%"))
+    if external_id:
+        clauses.append(KnowledgeNode.properties["external_id"].astext == external_id)
+
+    total = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(KnowledgeNode).where(*clauses)
+            )
+        ).scalar_one()
+    )
+
+    if order_by == "updated_at":
+        last_update_at = (
+            select(func.max(AuditLog.created_at))
+            .where(
+                AuditLog.target_type == "node",
+                AuditLog.action == "update",
+                AuditLog.target_id == KnowledgeNode.id,
+            )
+            .correlate(KnowledgeNode)
+            .scalar_subquery()
+        )
+        sort_col = func.coalesce(last_update_at, KnowledgeNode.created_at)
+    elif order_by == "title":
+        sort_col = KnowledgeNode.title
+    else:
+        sort_col = KnowledgeNode.created_at
+    main_order = sort_col.desc() if order == "desc" else sort_col.asc()
+
+    stmt = (
+        select(KnowledgeNode)
+        .where(*clauses)
+        .order_by(main_order, KnowledgeNode.id.asc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = list((await session.execute(stmt)).scalars().all())
+    ready_ids = await get_node_ids_with_vectors(session, [n.id for n in rows])
+    return {
+        "items": [
+            node_to_dict(n, vector_ready=n.id in ready_ids, include_content=False)
+            for n in rows
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
+    }
+
+
+async def archive_node(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    node_id: uuid.UUID,
+    *,
+    reason: str | None = None,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """归档节点（软删除，保留审计与关系；不物理删除）。"""
+    try:
+        node = await get_node(session, node_id, include_deleted=False, for_update=True)
+    except NodeNotFoundError as exc:
+        raise NotFoundError("知识节点不存在", code="NODE_NOT_FOUND") from exc
+    policy.require_manage(principal, node.project_id)
+    if node.status != "archived":
+        node.status = "archived"
+        node.is_deleted = True
+        node.version += 1
+        await write_audit_log(
+            session,
+            actor=principal.actor_id,
+            action="archive",
+            target_type="node",
+            target_id=node.id,
+            project_id=node.project_id,
+            detail={"node_type": node.type, "reason": reason},
+        )
+        await session.commit()
+    ready_ids = await get_node_ids_with_vectors(session, [node.id])
+    return node_to_dict(node, vector_ready=node.id in ready_ids)

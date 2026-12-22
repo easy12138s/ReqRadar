@@ -1,11 +1,46 @@
-"""`/internal/v2/knowledge/*` 内部 API 路由。"""
+"""`/internal/v2/knowledge/*` 内部 API 路由（全部强制可信 Principal 鉴权）。"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+import uuid
+from datetime import datetime
+from typing import Any
 
-from reqradar.knowledge_svc.application.principal import PrincipalContext
-from services.knowledge.dependencies import get_principal
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.knowledge_svc.application import audit as audit_app
+from reqradar.knowledge_svc.application import graph as graph_app
+from reqradar.knowledge_svc.application import nodes as nodes_app
+from reqradar.knowledge_svc.application import profile as profile_app
+from reqradar.knowledge_svc.application import reindex as reindex_app
+from reqradar.knowledge_svc.application import search as search_app
+from reqradar.knowledge_svc.application import submit as submit_app
+from reqradar.knowledge_svc.application.principal import (
+    AuthorizationPolicy,
+    PrincipalContext,
+)
+from reqradar.knowledge_svc.embedding.client import EmbeddingClient
+from reqradar.knowledge_svc.knowledge.age_store import AGEGraphStore
+from reqradar.knowledge_svc.search.vector import VectorSearcher
+from services.knowledge.dependencies import (
+    get_embedding_client_dep,
+    get_graph_store,
+    get_policy,
+    get_principal,
+    get_session,
+    get_vector_searcher,
+)
+from services.knowledge.schemas import (
+    ApproveRequest,
+    GraphTraverseRequest,
+    ProfilePutRequest,
+    ReindexRequest,
+    RejectRequest,
+    SearchRequest,
+    SubmissionProcessRequest,
+    SubmitRequest,
+)
 
 router = APIRouter()
 
@@ -28,3 +63,515 @@ async def whoami(principal: PrincipalContext = Depends(get_principal)) -> dict:
         "key_id": principal.key_id,
         "request_id": principal.request_id,
     }
+
+
+@router.post("/search")
+async def search(
+    body: SearchRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await search_app.search_knowledge(
+        session_factory=request.app.state.session_factory,
+        embedding_client=embedding_client,
+        graph_store=graph_store,
+        principal=principal,
+        project_id=body.project_id,
+        query=body.query,
+        node_types=tuple(body.node_types) if body.node_types else None,
+        tags=tuple(body.tags) if body.tags else None,
+        tags_op=body.tags_op,
+        freshness=body.freshness,
+        confidence_min=body.confidence_min,
+        status=body.status,
+        top_k=body.top_k,
+        min_score=body.min_score,
+        match_mode=body.match_mode,
+        fields=tuple(body.fields) if body.fields is not None else None,
+        semantic_tags=body.semantic_tags,
+        graph_node_id=body.graph_node_id,
+        graph_depth=body.graph_depth,
+        policy=policy,
+    )
+
+
+@router.get("/nodes/{node_id}")
+async def get_node(
+    node_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await nodes_app.get_node_detail(session, principal, node_id, policy=policy)
+
+
+@router.get("/nodes")
+async def list_nodes(
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+    project_id: uuid.UUID | None = None,
+    node_type: str | None = None,
+    title: str | None = None,
+    external_id: str | None = None,
+    tags: list[str] | None = Query(default=None),
+    tags_op: str = "all",
+    status: str = "approved",
+    freshness: str | None = None,
+    confidence_min: float | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    order_by: str = "created_at",
+    order: str = "desc",
+) -> dict[str, Any]:
+    return await nodes_app.list_nodes(
+        session,
+        principal,
+        project_id=project_id,
+        node_type=node_type,
+        title=title,
+        external_id=external_id,
+        tags=tuple(tags) if tags else None,
+        tags_op=tags_op,
+        status=status,
+        freshness=freshness,
+        confidence_min=confidence_min,
+        created_after=created_after,
+        created_before=created_before,
+        limit=limit,
+        offset=offset,
+        order_by=order_by,
+        order=order,
+        policy=policy,
+    )
+
+
+@router.post("/nodes/{node_id}/archive")
+async def archive_node(
+    node_id: uuid.UUID,
+    reason: str | None = None,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await nodes_app.archive_node(
+        session, principal, node_id, reason=reason, policy=policy
+    )
+
+
+@router.post("/submit")
+async def submit(
+    body: SubmitRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.submit_knowledge(
+        session,
+        principal=principal,
+        project_id=body.project_id,
+        items=body.items,
+        operation_id=body.operation_id,
+        batch_type=body.batch_type,
+        submission_id=body.submission_id,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.get("/batches/{batch_id}")
+async def get_batch(
+    batch_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.get_batch(session, principal, batch_id, policy=policy)
+
+
+@router.get("/submissions/{submission_id}/batches")
+async def list_submission_batches(
+    submission_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.list_submission_batches(
+        session, principal, submission_id, policy=policy
+    )
+
+
+@router.get("/pending")
+async def list_pending(
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+    project_id: uuid.UUID | None = None,
+    submission_id: uuid.UUID | None = None,
+    batch_type: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await submit_app.list_pending(
+        session,
+        principal,
+        project_id=project_id,
+        submission_id=submission_id,
+        batch_type=batch_type,
+        limit=limit,
+        offset=offset,
+        policy=policy,
+    )
+
+
+@router.post("/batches/{batch_id}/approve")
+async def approve_batch(
+    batch_id: uuid.UUID,
+    body: ApproveRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.approve_batch(
+        session,
+        principal=principal,
+        batch_id=batch_id,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        review_comment=body.review_comment,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.post("/batches/{batch_id}/reject")
+async def reject_batch(
+    batch_id: uuid.UUID,
+    body: RejectRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.reject_batch(
+        session,
+        principal=principal,
+        batch_id=batch_id,
+        review_comment=body.review_comment,
+        policy=policy,
+    )
+
+
+@router.post("/batches/{batch_id}/auto-process")
+async def auto_process_batch(
+    batch_id: uuid.UUID,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.auto_process_batch_service(
+        session,
+        principal=principal,
+        batch_id=batch_id,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.post("/batches/submission/{submission_id}/process")
+async def process_submission(
+    submission_id: uuid.UUID,
+    body: SubmissionProcessRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.review_submission(
+        session,
+        principal=principal,
+        submission_id=submission_id,
+        action=body.action,
+        review_comment=body.review_comment,
+        batch_ids=body.batch_ids,
+        limit=body.limit,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.post("/batches/process")
+async def process_batches(
+    body: SubmissionProcessRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.review_submission(
+        session,
+        principal=principal,
+        submission_id=None,
+        action=body.action,
+        review_comment=body.review_comment,
+        batch_ids=body.batch_ids,
+        limit=body.limit,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )
+
+
+@router.get("/graph/neighbors")
+async def graph_neighbors(
+    project_id: uuid.UUID,
+    node_id: uuid.UUID,
+    edge_type: str | None = None,
+    depth: int = Query(default=1, ge=1, le=5),
+    limit: int = Query(default=100, ge=1, le=500),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_neighbors(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        node_id=node_id,
+        edge_type=edge_type,
+        depth=depth,
+        limit=limit,
+        policy=policy,
+    )
+
+
+@router.get("/graph/path")
+async def graph_path(
+    project_id: uuid.UUID,
+    from_id: uuid.UUID,
+    to_id: uuid.UUID,
+    max_depth: int = Query(default=5, ge=1, le=5),
+    limit: int = Query(default=5, ge=1, le=20),
+    edge_type: str | None = None,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_path(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        from_id=from_id,
+        to_id=to_id,
+        max_depth=max_depth,
+        limit=limit,
+        edge_type=edge_type,
+        policy=policy,
+    )
+
+
+@router.get("/graph/subgraph")
+async def graph_subgraph(
+    project_id: uuid.UUID,
+    node_id: uuid.UUID,
+    depth: int = Query(default=2, ge=1, le=5),
+    max_nodes: int = Query(default=200, ge=1, le=1000),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_subgraph(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        node_id=node_id,
+        depth=depth,
+        max_nodes=max_nodes,
+        policy=policy,
+    )
+
+
+@router.post("/graph/traverse")
+async def graph_traverse(
+    body: GraphTraverseRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_traverse(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=body.project_id,
+        node_id=body.node_id,
+        edge_types=tuple(body.edge_types) if body.edge_types else None,
+        node_types=tuple(body.node_types) if body.node_types else None,
+        depth=body.depth,
+        limit=body.limit,
+        barrier_node_types=(
+            tuple(body.barrier_node_types) if body.barrier_node_types else None
+        ),
+        policy=policy,
+    )
+
+
+@router.post("/reindex")
+async def create_reindex(
+    body: ReindexRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await reindex_app.create_reindex_task(
+        principal=principal,
+        project_id=body.project_id,
+        node_ids=body.node_ids,
+        batch_size=body.batch_size,
+        session_factory=request.app.state.session_factory,
+        embedding_client=embedding_client,
+        policy=policy,
+    )
+
+
+@router.get("/reindex/{task_id}")
+async def get_reindex(
+    task_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await reindex_app.get_reindex_task(
+        session, principal, task_id, policy=policy
+    )
+
+
+@router.get("/reindex")
+async def list_reindex(
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+    project_id: uuid.UUID | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await reindex_app.list_reindex_tasks(
+        session,
+        principal,
+        project_id=project_id,
+        limit=limit,
+        offset=offset,
+        policy=policy,
+    )
+
+
+@router.get("/audit")
+async def audit_query(
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+    project_id: uuid.UUID | None = None,
+    actor: str | None = None,
+    action: str | None = None,
+    target_type: str | None = None,
+    target_id: uuid.UUID | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await audit_app.query_audit(
+        session,
+        principal,
+        project_id=project_id,
+        actor=actor,
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        start_time=start_time,
+        end_time=end_time,
+        limit=limit,
+        offset=offset,
+        policy=policy,
+    )
+
+
+@router.get("/profile")
+async def get_profile(
+    project_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await profile_app.get_profile(
+        session, principal, project_id, policy=policy
+    )
+
+
+@router.put("/profile")
+async def put_profile(
+    body: ProfilePutRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    payload = body.model_dump(
+        exclude={"project_id", "operation_id"}, exclude_none=True
+    )
+    return await profile_app.put_profile(
+        session,
+        principal=principal,
+        project_id=body.project_id,
+        payload=payload,
+        operation_id=body.operation_id,
+        graph_store=graph_store,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+        policy=policy,
+        session_factory=request.app.state.session_factory,
+    )

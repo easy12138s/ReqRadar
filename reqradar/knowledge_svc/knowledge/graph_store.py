@@ -65,19 +65,6 @@ class GraphStore(ABC):
         """
 
     @abstractmethod
-    async def sync_node_project_id(
-        self,
-        session: AsyncSession,
-        node_id: uuid.UUID,
-        project_id: uuid.UUID | None,
-    ) -> None:
-        """按 id 幂等更新图节点的 project_id（None=移除属性，回悬浮态）。
-
-        用于悬浮 ↔ 项目绑定时保持图投影与 PG 表一致；节点不存在静默无操作
-        （图投影非真相源，一致性以 PG 为准）。
-        """
-
-    @abstractmethod
     async def neighbors(
         self,
         session: AsyncSession,
@@ -120,3 +107,16 @@ class GraphStore(ABC):
         source/target 为图节点 id 属性字符串（与 knowledge_node.id 一致）；
         node_ids 为空返回空列表（不触 AGE）。
         """
+
+    @abstractmethod
+    async def shortest_paths(
+        self,
+        session: AsyncSession,
+        from_id: uuid.UUID,
+        to_id: uuid.UUID,
+        *,
+        max_depth: int = 5,
+        limit: int = 5,
+        edge_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """有向路径查询（最多 max_depth 跳），返回路径列表。"""

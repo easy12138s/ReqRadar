@@ -126,7 +126,9 @@ class AGEGraphStore(GraphStore):
             # EXECUTE 传 agtype map：用随机 dollar-quote 标签包裹（json.dumps 保证合法 JSON，
             # 随机标签防止 params 内容含 dollar-quote 导致碰撞）
             tag = f"p{uuid.uuid4().hex[:8]}"
-            execute_sql = text(f"EXECUTE {stmt_name}(${tag}${params_json}${tag}$)")
+            execute_sql = text(
+                f"EXECUTE {stmt_name}(${tag}${params_json}${tag}$::ag_catalog.agtype)"
+            )
             result = await session.execute(execute_sql)
         except Exception:
             # EXECUTE 失败后 PG 事务进入 aborted 状态（25P02），finally 中的 DEALLOCATE
@@ -471,6 +473,40 @@ class AGEGraphStore(GraphStore):
             if isinstance(parsed, dict) and parsed.get("source") and parsed.get("target"):
                 edges.append(parsed)
         return edges
+
+    async def shortest_paths(
+        self,
+        session: AsyncSession,
+        from_id: uuid.UUID,
+        to_id: uuid.UUID,
+        *,
+        max_depth: int = 5,
+        limit: int = 5,
+        edge_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """有向路径查询（MATCH p=(a)-[*1..N]->(b)），返回 nodes/edges/length。"""
+        depth = min(max(int(max_depth), 1), MAX_TRAVERSAL_DEPTH)
+        lim = max(1, min(int(limit), 20))
+        if edge_type is not None:
+            validate_edge_type(edge_type)
+            match = f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}), p = (a)-[:{edge_type}*1..{depth}]->(b) "
+        else:
+            match = f"MATCH (a {{id: $from_id}}), (b {{id: $to_id}}), p = (a)-[*1..{depth}]->(b) "
+        cypher = (
+            match
+            + "RETURN {nodes: nodes(p), edges: relationships(p), "
+            + "length: length(p)} AS result "
+            + f"LIMIT {lim}"
+        )
+        rows = await self._exec_cypher(
+            session, cypher, {"from_id": str(from_id), "to_id": str(to_id)}
+        )
+        paths: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = self._parse_agtype(row)
+            if isinstance(parsed, dict) and parsed.get("nodes") is not None:
+                paths.append(parsed)
+        return paths
 
     async def incident_edges(
         self,

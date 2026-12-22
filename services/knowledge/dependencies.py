@@ -14,6 +14,9 @@ from reqradar.knowledge_svc.application.principal import (
     PrincipalContext,
 )
 from reqradar.knowledge_svc.config import Settings, get_settings
+from reqradar.knowledge_svc.embedding.client import EmbeddingClient, get_embedding_client
+from reqradar.knowledge_svc.knowledge.age_store import AGEGraphStore
+from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 
 def get_app_settings() -> Settings:
@@ -32,6 +35,21 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 
 def get_policy() -> AuthorizationPolicy:
     return AuthorizationPolicy()
+
+
+def get_graph_store(request: Request) -> AGEGraphStore:
+    settings = request.app.state.settings
+    return AGEGraphStore(settings.AGE_GRAPH_NAME)
+
+
+def get_embedding_client_dep() -> EmbeddingClient:
+    return get_embedding_client()
+
+
+def get_vector_searcher(
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+) -> VectorSearcher:
+    return VectorSearcher(embedding_client)
 
 
 async def get_principal(request: Request) -> PrincipalContext:

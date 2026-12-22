@@ -68,6 +68,28 @@ async def check_age_graph(session: AsyncSession, graph_name: str) -> dict[str, A
         return {"ok": False, "graph": graph_name, "error": type(exc).__name__}
 
 
+async def check_age_labels(session: AsyncSession, graph_name: str) -> dict[str, Any]:
+    """校验注册表全部节点/边类型均已在 AGE graph 中注册为 label。"""
+    from reqradar.knowledge_svc.knowledge.registry import EDGE_TYPES, NODE_TYPES
+
+    result = await session.execute(
+        text(
+            "SELECT l.name FROM ag_catalog.ag_label l "
+            "JOIN ag_catalog.ag_graph g ON g.graphid = l.graph "
+            "WHERE g.name = :graph"
+        ),
+        {"graph": graph_name},
+    )
+    existing = {row[0] for row in result}
+    missing_nodes = sorted(set(NODE_TYPES) - existing)
+    missing_edges = sorted(set(EDGE_TYPES) - existing)
+    return {
+        "ok": not missing_nodes and not missing_edges,
+        "missing_node_labels": missing_nodes,
+        "missing_edge_labels": missing_edges,
+    }
+
+
 async def check_migration_version(session: AsyncSession) -> dict[str, Any]:
     expected = expected_knowledge_head()
     try:
@@ -149,14 +171,34 @@ async def run_health_checks(
                 checks["extensions"] = await check_extensions(session)
                 checks["fts_config"] = await check_chinese_fts(session)
                 checks["age_graph"] = await check_age_graph(session, cfg.AGE_GRAPH_NAME)
+                if checks["age_graph"].get("ok"):
+                    checks["age_labels"] = await check_age_labels(
+                        session, cfg.AGE_GRAPH_NAME
+                    )
+                else:
+                    checks["age_labels"] = {"ok": False, "skipped": True}
                 checks["migration"] = await check_migration_version(session)
                 checks["fts_trigger"] = await check_fts_trigger(session)
             else:
-                for key in ("extensions", "fts_config", "age_graph", "migration", "fts_trigger"):
+                for key in (
+                    "extensions",
+                    "fts_config",
+                    "age_graph",
+                    "age_labels",
+                    "migration",
+                    "fts_trigger",
+                ):
                     checks[key] = {"ok": False, "skipped": True}
     except Exception as exc:  # noqa: BLE001
         checks["database"] = {"ok": False, "error": type(exc).__name__}
-        for key in ("extensions", "fts_config", "age_graph", "migration", "fts_trigger"):
+        for key in (
+            "extensions",
+            "fts_config",
+            "age_graph",
+            "age_labels",
+            "migration",
+            "fts_trigger",
+        ):
             checks.setdefault(key, {"ok": False, "skipped": True})
 
     embedding = await check_embedding(cfg)

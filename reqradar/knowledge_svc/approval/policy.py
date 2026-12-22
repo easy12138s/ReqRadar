@@ -308,7 +308,18 @@ async def submit_batch_with_mode(
     """
     from reqradar.knowledge_svc.approval import service as _svc  # 门面：运行时解析，避免加载期循环依赖
 
-    lax = lax_mode and _svc.get_settings().LAX_MODE_ENABLED
+    # ReqRadar 5.4：lax 自动通过只允许高可信来源（user/import/approved-pipeline/mcp）；
+    # analysis 推断性候选即使 lax 开启也强制进入人工审批。
+    _LAX_TRUSTED_ORIGINS = {"user", "import", "approved-pipeline", "mcp"}
+    lax_eligible = True
+    for _it in items:
+        if _it.get("item_type") == "node" and _it.get("action") == "create":
+            _source = (_it.get("payload") or {}).get("source") or {}
+            _origin = str(_source.get("origin") or "") if isinstance(_source, dict) else ""
+            if _origin not in _LAX_TRUSTED_ORIGINS:
+                lax_eligible = False
+                break
+    lax = lax_mode and _svc.get_settings().LAX_MODE_ENABLED and lax_eligible
 
     batch = await _svc.submit_batch(
         session,
