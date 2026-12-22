@@ -326,12 +326,30 @@ class KnowledgeServiceClient:
     async def list_nodes(self, principal: PrincipalContext, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes", principal=principal, params=params)
 
-    async def archive_node(self, principal: PrincipalContext, node_id: str, reason: str | None = None) -> dict[str, Any]:
+    async def archive_node(self, principal: PrincipalContext, node_id: str, reason: str | None = None, freshness: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if reason:
+            params["reason"] = reason
+        if freshness:
+            params["freshness"] = freshness
         return await self.request(
             "POST",
             f"{API_PREFIX}/nodes/{node_id}/archive",
             principal=principal,
-            params={"reason": reason} if reason else None,
+            params=params or None,
+        )
+
+    async def stats(self, principal: PrincipalContext, project_id: str) -> dict[str, Any]:
+        return await self.request(
+            "GET", f"{API_PREFIX}/stats", principal=principal, params={"project_id": project_id}
+        )
+
+    async def stats_batch(self, principal: PrincipalContext, project_ids: list[str]) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/stats/batch",
+            principal=principal,
+            payload={"project_ids": project_ids},
         )
 
     async def get_batch(self, principal: PrincipalContext, batch_id: str) -> dict[str, Any]:

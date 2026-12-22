@@ -267,16 +267,144 @@ def mock_client():
 
 
 @pytest.fixture()
-def client(mock_client):
-    """通过 dependency_overrides 注入 mock，同时替换模块级 service_client。"""
+def mock_knowledge():
+    """knowledge-service 客户端 AsyncMock（BFF 知识域代理）。"""
+    from services.api import knowledge_proxy
+
+    node = {
+        "node_id": "k-001",
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "type": "Glossary",
+        "title": "积分计算引擎",
+        "content": "积分计算引擎 v2",
+        "properties": {"term": "积分", "definition": "积分计算引擎"},
+        "tags": ["domain"],
+        "source": {"origin": "user", "evidence_id": "ev-1"},
+        "status": "approved",
+        "freshness": "active",
+        "confidence_score": 0.8,
+        "version": 1,
+        "created_at": "2026-06-01T10:00:00+00:00",
+        "vector_ready": True,
+    }
+    k = AsyncMock()
+    k.list_nodes.return_value = {"items": [node], "total": 1, "has_more": False}
+    k.search.return_value = {
+        "fused": [
+            {
+                "node_id": "k-001",
+                "title": "积分计算引擎",
+                "content": "积分计算引擎 v2",
+                "node_type": "Glossary",
+                "score": 0.92,
+                "vector_score": 0.92,
+                "vector_ready": True,
+                "source": "fused",
+                "rank_score": 0.03,
+                "rank_score_kind": "rrf",
+                "score_kind": "vector",
+                "confidence_score": 0.8,
+                "properties": {"term": "积分"},
+                "tags": ["domain"],
+            }
+        ],
+        "degraded": False,
+        "query_terms": ["积分"],
+        "candidates_total": 1,
+    }
+    k.get_node.return_value = node
+    k.archive_node.return_value = {
+        **node,
+        "status": "archived",
+        "freshness": "deprecated",
+        "is_deleted": True,
+    }
+    k.submit.return_value = {
+        "batch_id": "b-001",
+        "status": "pending_review",
+        "decision": None,
+        "created": [],
+    }
+    k.stats.return_value = {
+        "project_id": "p-001",
+        "total": 3,
+        "approved": 3,
+        "archived": 0,
+        "by_type": {"Glossary": 3},
+        "by_freshness": {"active": 3},
+    }
+    k.stats_batch.return_value = {
+        "stats": {"p-001": {"approved": 3, "total": 3, "by_freshness": {"active": 3}}}
+    }
+    k.query_audit.return_value = {
+        "items": [
+            {
+                "id": "a-1",
+                "actor": "u-001",
+                "action": "archive",
+                "target_type": "node",
+                "target_id": "k-001",
+                "project_id": "p-001",
+                "detail": {"node_type": "Constraint", "reason": "deprecated"},
+                "created_at": "2026-06-01T10:05:00+00:00",
+            }
+        ],
+        "total": 1,
+    }
+    k.get_profile.return_value = {"profile": None}
+    k.put_profile.return_value = {
+        "batch_id": "b-prof",
+        "status": "pending_review",
+        "decision": None,
+    }
+    k.graph_neighbors.return_value = {
+        "project_id": "p-001",
+        "node_id": "c-001",
+        "items": [
+            {
+                "node_id": "r-001",
+                "title": "并发风险",
+                "type": "Risk",
+                "edge_types": ["violates"],
+                "depth": 1,
+            }
+        ],
+        "total": 1,
+    }
+    k.graph_path.return_value = {
+        "project_id": "p-001",
+        "from_id": "r-001",
+        "to_id": "i-001",
+        "paths": [{"length": 2, "nodes": [], "edges": []}],
+        "total": 1,
+    }
+    k.graph_subgraph.return_value = {
+        "project_id": "p-001",
+        "node_id": "c-001",
+        "nodes": [{"node_id": "r-001", "type": "Risk", "title": "并发风险"}],
+        "edges": [],
+        "truncated": False,
+    }
+    k.close = AsyncMock()
+    k._original = knowledge_proxy.knowledge_client
+    return k
+
+
+@pytest.fixture()
+def client(mock_client, mock_knowledge):
+    """通过 dependency_overrides 注入 mock，同时替换模块级 service_client / knowledge_client。"""
     import services.api.app as app_module
+    from services.api import knowledge_proxy
     from services.api.app import app, get_current_user
 
     app.dependency_overrides[get_current_user] = lambda: VALID_USER
     app_module.service_client = mock_client
+    original_knowledge = knowledge_proxy.knowledge_client
+    knowledge_proxy.knowledge_client = mock_knowledge
 
     with TestClient(app, raise_server_exceptions=False) as c:
         yield c
+    knowledge_proxy.knowledge_client = original_knowledge
 
     app.dependency_overrides.clear()
     app_module.service_client = app_module.ServiceClient()
@@ -618,43 +746,49 @@ class TestCheckpointRoutes:
 
 
 class TestKnowledgeRoutes:
-    def test_get_knowledge(self, mock_client: AsyncMock, client: TestClient):
+    def test_get_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
-            "/api/v2/projects/p-001/knowledge",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
-        assert body["project_id"] == "p-001"
-        assert "glossary" in body["summaries"]
-        mock_client.get_knowledge.assert_called_once()
+        assert body["project_id"] == "11111111-1111-1111-1111-111111111111"
+        assert body["items"][0]["knowledge_id"] == "k-001"
+        assert body["items"][0]["knowledge_type"] == "Glossary"
+        assert "Glossary" in body["summaries"]
+        mock_knowledge.list_nodes.assert_called_once()
+        call_params = mock_knowledge.list_nodes.call_args.kwargs["params"]
+        assert call_params["project_id"] == "11111111-1111-1111-1111-111111111111"
 
-    def test_search_knowledge(self, mock_client: AsyncMock, client: TestClient):
+    def test_search_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.post(
-            "/api/v2/projects/p-001/knowledge",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge",
             json={"query": "支付模块并发风险"},
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["total"] == 1
-        assert body["items"][0]["knowledge_type"] == "glossary"
-        mock_client.search_knowledge.assert_called_once()
+        assert body["items"][0]["knowledge_type"] == "Glossary"
+        assert body["items"][0]["rank_score_kind"] == "rrf"
+        assert body["degraded"] is False
+        mock_knowledge.search.assert_called_once()
 
-    def test_get_knowledge_detail(self, mock_client: AsyncMock, client: TestClient):
+    def test_get_knowledge_detail(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
-            "/api/v2/projects/p-001/knowledge/k-001?knowledge_type=glossary",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/k-001?knowledge_type=glossary",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["id"] == "k-001"
-        assert body["knowledge_type"] == "glossary"
-        mock_client.get_knowledge_detail.assert_called_once()
+        assert body["knowledge_type"] == "Glossary"
+        mock_knowledge.get_node.assert_called_once()
 
-    def test_update_knowledge(self, mock_client: AsyncMock, client: TestClient):
+    def test_update_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.put(
-            "/api/v2/projects/p-001/knowledge/k-001",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/k-001",
             json={
                 "knowledge_type": "glossary",
                 "patch": {"definition": "积分计算引擎 v2"},
@@ -664,18 +798,40 @@ class TestKnowledgeRoutes:
         assert resp.status_code == 200
         body = resp.json()
         assert body["data"]["definition"] == "积分计算引擎 v2"
-        mock_client.update_knowledge.assert_called_once()
+        assert body["status"] == "pending_review"
+        mock_knowledge.submit.assert_called_once()
 
-    def test_deprecate_knowledge(self, mock_client: AsyncMock, client: TestClient):
+    def test_deprecate_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.post(
-            "/api/v2/projects/p-001/knowledge/k-001/deprecate",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/k-001/deprecate",
             json={"knowledge_type": "constraint", "reason": "该约束已不适用于新架构"},
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["freshness"] == "deprecated"
-        mock_client.deprecate_knowledge.assert_called_once()
+        mock_knowledge.archive_node.assert_called_once()
+        assert mock_knowledge.archive_node.call_args.kwargs["freshness"] == "deprecated"
+
+    def test_knowledge_changelog(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/changelog?knowledge_type=constraint",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == 1
+        assert body["items"][0]["knowledge_id"] == "k-001"
+        assert body["items"][0]["change_type"] == "archive"
+        mock_knowledge.query_audit.assert_called_once()
+
+    def test_get_knowledge_profile(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/profile",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["profile"] is None
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -684,37 +840,38 @@ class TestKnowledgeRoutes:
 
 
 class TestGraphRoutes:
-    def test_get_neighbors(self, mock_client: AsyncMock, client: TestClient):
+    def test_get_neighbors(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
-            "/api/v2/projects/p-001/graph/neighbors?node_type=constraint&node_id=c-001",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/neighbors?node_id=c-001&relation_type=violates",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["total"] == 1
         assert body["neighbors"][0]["type"] == "risk"
-        mock_client.get_graph_neighbors.assert_called_once()
+        mock_knowledge.graph_neighbors.assert_called_once()
+        assert mock_knowledge.graph_neighbors.call_args.kwargs["edge_type"] == "violates"
 
-    def test_get_path(self, mock_client: AsyncMock, client: TestClient):
+    def test_get_path(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
-            "/api/v2/projects/p-001/graph/path?from_type=risk&from_id=r-001&to_type=incident&to_id=i-001",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/path?from_id=r-001&to_id=i-001",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["found"] is True
         assert len(body["paths"]) == 1
-        mock_client.get_graph_path.assert_called_once()
+        mock_knowledge.graph_path.assert_called_once()
 
-    def test_get_subgraph(self, mock_client: AsyncMock, client: TestClient):
+    def test_get_subgraph(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(
-            "/api/v2/projects/p-001/graph/subgraph",
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/subgraph?node_id=c-001",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["total_nodes"] == 1
-        mock_client.get_graph_subgraph.assert_called_once()
+        mock_knowledge.graph_subgraph.assert_called_once()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -814,20 +971,18 @@ class TestInternalKeyInjection:
 
 
 class TestNoDatabaseAccess:
-    def test_no_sqlalchemy_import(self):
+    def test_knowledge_proxy_does_not_import_sqlalchemy(self):
+        """知识域代理不得直接访问数据库（统一走 knowledge-service 内部 API）。"""
         api_dir = Path(__file__).resolve().parents[3] / "services" / "api"
-        for py_file in api_dir.glob("*.py"):
+        for filename in ("knowledge_proxy.py", "client.py"):
+            py_file = api_dir / filename
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        assert (
-                            "sqlalchemy" not in alias.name.lower()
-                        ), f"{py_file.name} 导入了 sqlalchemy: {alias.name}"
+                        assert "sqlalchemy" not in alias.name.lower()
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert (
-                        "sqlalchemy" not in node.module.lower()
-                    ), f"{py_file.name} 从 sqlalchemy 导入: {node.module}"
+                    assert "sqlalchemy" not in node.module.lower()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

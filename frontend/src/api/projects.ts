@@ -68,7 +68,11 @@ export async function indexProject(projectId: string): Promise<{ project_id: str
   return data;
 }
 
-export async function getProjectProfile(projectId: string): Promise<{ project_id: string; profile_data: Record<string, unknown> }> {
+export async function getProjectProfile(projectId: string): Promise<{
+  project_id: string;
+  profile_data: Record<string, unknown>;
+  knowledge_profile?: Record<string, unknown> | null;
+}> {
   const { data } = await client.get(`/projects/${projectId}/profile`);
   return data;
 }

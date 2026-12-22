@@ -41,12 +41,16 @@ export async function getHotTopics(limit = 10): Promise<HotTopic[]> {
   return data.items;
 }
 
-/** AI 重建项目知识库：基于项目画像生成/补充 L3 知识 */
+/** AI 重建项目知识库：基于项目画像提交知识候选（knowledge-service 审批流） */
 export async function rebuildProjectKnowledge(projectId: string): Promise<{
   project_id: string;
   created: number;
   considered: number;
   total: number;
+  pending?: number;
+  batch_id?: string;
+  status?: string;
+  decision?: string | null;
 }> {
   const { data } = await client.post(`/projects/${projectId}/knowledge/rebuild`);
   return data;
@@ -58,10 +62,25 @@ export async function deprecateKnowledge(
   knowledgeId: string,
   knowledgeType: string,
   reason: string,
-): Promise<{ id: string; freshness: string }> {
+): Promise<{ id: string; knowledge_id?: string; freshness: string; status?: string }> {
   const { data } = await client.post(`/projects/${projectId}/knowledge/${knowledgeId}/deprecate`, {
     knowledge_type: knowledgeType,
     reason,
   });
+  return data;
+}
+
+/** 获取项目知识画像（knowledge-service ProjectProfile） */
+export async function getKnowledgeProfile(projectId: string): Promise<{ project_id: string; profile: Record<string, unknown> | null }> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/profile`);
+  return data;
+}
+
+/** 提交项目知识画像候选（审批流） */
+export async function putKnowledgeProfile(
+  projectId: string,
+  body: Record<string, unknown>,
+): Promise<{ project_id: string; batch_id?: string; status?: string; decision?: string | null }> {
+  const { data } = await client.put(`/projects/${projectId}/knowledge/profile`, body);
   return data;
 }

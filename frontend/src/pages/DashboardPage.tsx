@@ -22,6 +22,19 @@ interface KnowledgeTypeStyle {
 }
 
 const knowledgeTypeConfig: Record<string, KnowledgeTypeStyle> = {
+  ProjectProfile: { icon: <Sparkles size={14} />, iconBg: '#F0F9FF', iconColor: '#0EA5E9', label: '项目画像' },
+  Glossary: { icon: <BookMarked size={14} />, iconBg: '#FAF5FF', iconColor: '#7C3AED', label: '术语' },
+  Decision: { icon: <GitBranch size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '决策' },
+  Constraint: { icon: <FileCheck size={14} />, iconBg: '#F0FDF4', iconColor: '#16A34A', label: '规范' },
+  Risk: { icon: <AlertTriangle size={14} />, iconBg: '#FEF2F2', iconColor: '#DC2626', label: '风险' },
+  Requirement: { icon: <FileCheck size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '需求' },
+  ModuleProfile: { icon: <BookMarked size={14} />, iconBg: '#FFF7ED', iconColor: '#EA580C', label: '模块' },
+  Incident: { icon: <AlertTriangle size={14} />, iconBg: '#FEF2F2', iconColor: '#DC2626', label: '事件' },
+  CodeSnippet: { icon: <FileCheck size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '代码' },
+  Solution: { icon: <Sparkles size={14} />, iconBg: '#ECFDF5', iconColor: '#059669', label: '方案' },
+  DesignIntent: { icon: <Sparkles size={14} />, iconBg: '#FAF5FF', iconColor: '#9333EA', label: '设计意图' },
+  Pitfall: { icon: <AlertTriangle size={14} />, iconBg: '#FFF7ED', iconColor: '#EA580C', label: '踩坑' },
+  // 兼容旧类型别名
   glossary: { icon: <BookMarked size={14} />, iconBg: '#FAF5FF', iconColor: '#7C3AED', label: '术语' },
   decision: { icon: <GitBranch size={14} />, iconBg: '#EFF6FF', iconColor: '#2563EB', label: '决策' },
   constraint: { icon: <FileCheck size={14} />, iconBg: '#F0FDF4', iconColor: '#16A34A', label: '规范' },

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
+from services.api import knowledge_proxy
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -208,6 +209,7 @@ async def lifespan(app: FastAPI):
     logger.info("API-Service BFF 启动")
     yield
     await service_client.close()
+    await knowledge_proxy.knowledge_client.close()
     await engine.dispose()
     logger.info("API-Service BFF 关闭")
 
@@ -628,37 +630,31 @@ async def restore_checkpoint(
 @app.get("/api/v2/projects/{project_id}/knowledge")
 async def get_knowledge(
     project_id: str,
-    request: Request,
     user: CurrentUser,
     freshness: str = Query(default="all", description="新鲜度过滤，all 表示全部"),
     min_confidence: float = Query(default=0.0, description="最低置信度"),
     knowledge_types: str | None = Query(default=None, description="知识类型过滤（逗号分隔）"),
 ):
-    """按项目聚合查询知识。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"freshness": freshness, "min_confidence": min_confidence}
-    if knowledge_types is not None:
-        params["knowledge_types"] = knowledge_types
-    try:
-        return await service_client.get_knowledge(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """按项目查询知识条目（代理 knowledge-service）。"""
+    return await knowledge_proxy.list_project_knowledge(
+        user,
+        project_id,
+        freshness=freshness,
+        min_confidence=min_confidence,
+        knowledge_types=knowledge_types,
+    )
 
 
 @app.post("/api/v2/projects/{project_id}/knowledge")
 async def search_knowledge(
     project_id: str,
     req: KnowledgeSearchRequest,
-    request: Request,
     user: CurrentUser,
 ):
-    """语义检索知识。"""
-    jwt = _extract_jwt(request)
-    body = req.model_dump(exclude_none=True)
-    try:
-        return await service_client.search_knowledge(project_id, body, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """混合检索项目知识（代理 knowledge-service /search）。"""
+    return await knowledge_proxy.search_project_knowledge(
+        user, project_id, req.model_dump(exclude_none=True)
+    )
 
 
 @app.post("/api/v2/projects/{project_id}/knowledge/rebuild")
@@ -667,18 +663,19 @@ async def rebuild_project_knowledge(
     session: DBSession,
     user: CurrentUser,
 ):
-    """AI 重建项目知识库：基于项目画像/仓库扫描生成 L3 知识并落库。"""
-    import json
-    from uuid import UUID, uuid4
+    """重建项目知识画像：基于项目运行画像/仓库扫描生成知识候选并提交审批。"""
+    from uuid import UUID
 
-    from reqradar.kernel.models import L3Knowledge, Project
+    from reqradar.kernel.models import Project
 
     try:
         pid = UUID(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
 
-    project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
+    project = (
+        await session.execute(select(Project).where(Project.id == pid))
+    ).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
@@ -686,7 +683,6 @@ async def rebuild_project_knowledge(
     if not profile.get("modules") or not profile.get("constraints"):
         if project.repo_path and Path(project.repo_path).exists():
             scanned = _scan_project_profile_data(Path(project.repo_path), project.name)
-            # 保留已有 LLM 总结/描述，仅补全缺失的扫描字段
             for k, v in scanned.items():
                 profile.setdefault(k, v)
             if not profile.get("modules"):
@@ -694,161 +690,23 @@ async def rebuild_project_knowledge(
             if not profile.get("constraints"):
                 profile["constraints"] = scanned.get("constraints", [])
             project.profile_data = profile
-        else:
-            raise HTTPException(status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识")
-
-    candidates: list[dict] = []
-    for mod in profile.get("modules", []) or []:
-        if not isinstance(mod, dict) or not mod.get("name"):
-            continue
-        name = str(mod["name"])
-        desc = str(mod.get("description") or "")
-        code_path = str(mod.get("code_path") or mod.get("path") or "")
-        candidates.append(
-            {
-                "knowledge_type": "module_profile",
-                "topic": name,
-                "content": f"{name}: {desc}" + (f"（{code_path}）" if code_path else ""),
-                "payload": {
-                    "topic": name,
-                    "name": name,
-                    "content": desc,
-                    "code_path": code_path,
-                },
-            }
-        )
-    for c in profile.get("constraints", []) or []:
-        if not isinstance(c, dict):
-            continue
-        text = str(c.get("text") or c.get("description") or "").strip()
-        if not text:
-            continue
-        source = str(c.get("source") or "project_profile")
-        candidates.append(
-            {
-                "knowledge_type": "constraint",
-                "topic": text[:60],
-                "content": text,
-                "payload": {"topic": text[:60], "content": text, "source": source},
-            }
-        )
-    tech_stack = profile.get("tech_stack")
-    if isinstance(tech_stack, dict) and tech_stack:
-        summary = "；".join(
-            f"{k}: {', '.join(str(i) for i in v)}"
-            for k, v in tech_stack.items()
-            if isinstance(v, list) and v
-        )
-        if summary:
-            candidates.append(
-                {
-                    "knowledge_type": "pattern",
-                    "topic": "项目技术栈",
-                    "content": summary,
-                    "payload": {"topic": "项目技术栈", "content": summary},
-                }
+            await session.commit()
+        elif not profile.get("modules") and not profile.get("constraints"):
+            raise HTTPException(
+                status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识"
             )
 
-    existing_rows = (
-        await session.execute(select(L3Knowledge).where(L3Knowledge.project_id == pid))
-    ).scalars().all()
-    existing_keys = {
-        (
-            row.knowledge_type,
-            str((row.payload or {}).get("topic") or ""),
-            str((row.payload or {}).get("content") or ""),
-        )
-        for row in existing_rows
-    }
-
-    now = datetime.now(UTC)
-    created = 0
-    for item in candidates:
-        key = (item["knowledge_type"], item["topic"], item["payload"].get("content", ""))
-        if key in existing_keys:
-            continue
-        session.add(
-            L3Knowledge(
-                id=str(uuid4()),
-                project_id=pid,
-                knowledge_type=item["knowledge_type"],
-                freshness="active",
-                confidence_score=0.8,
-                confidence_data={"verification_count": 0, "human_verified": False},
-                source_session_ids=[],
-                payload=item["payload"],
-                evidence_ref="project_profile:rebuild",
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        existing_keys.add(key)
-        created += 1
-
-    await session.commit()
-    return {
-        "project_id": project_id,
-        "created": created,
-        "considered": len(candidates),
-        "total": len(existing_rows) + created,
-    }
-
-
-@app.get("/api/v2/projects/{project_id}/knowledge/{kid}")
-async def get_knowledge_detail(
-    project_id: str,
-    kid: str,
-    request: Request,
-    user: CurrentUser,
-    knowledge_type: str = Query(description="知识类型"),
-):
-    """查询单条知识详情。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"knowledge_type": knowledge_type}
-    try:
-        return await service_client.get_knowledge_detail(project_id, kid, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
-
-
-@app.put("/api/v2/projects/{project_id}/knowledge/{kid}")
-async def update_knowledge(
-    project_id: str,
-    kid: str,
-    req: KnowledgeUpdateRequest,
-    request: Request,
-    user: CurrentUser,
-):
-    """更新知识。"""
-    jwt = _extract_jwt(request)
-    body = req.model_dump(exclude_none=True)
-    try:
-        return await service_client.update_knowledge(project_id, kid, body, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
-
-
-@app.post("/api/v2/projects/{project_id}/knowledge/{kid}/deprecate")
-async def deprecate_knowledge(
-    project_id: str,
-    kid: str,
-    req: DeprecateKnowledgeRequest,
-    request: Request,
-    user: CurrentUser,
-):
-    """废弃知识。"""
-    jwt = _extract_jwt(request)
-    body = req.model_dump(exclude_none=True)
-    try:
-        return await service_client.deprecate_knowledge(project_id, kid, body, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    return await knowledge_proxy.submit_profile_rebuild(
+        user,
+        project_id,
+        project_name=project.name,
+        profile=profile,
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/changelog")
 async def get_knowledge_changelog(
     project_id: str,
-    request: Request,
     user: CurrentUser,
     knowledge_type: str | None = Query(default=None, description="按知识类型过滤"),
     knowledge_id: str | None = Query(default=None, description="按知识 ID 过滤"),
@@ -857,8 +715,7 @@ async def get_knowledge_changelog(
     until: str | None = Query(default=None, description="截止时间"),
     limit: int = Query(default=50, description="返回条数上限"),
 ):
-    """查询知识变更日志。"""
-    jwt = _extract_jwt(request)
+    """查询知识变更日志（代理 knowledge-service 审计查询）。"""
     params: dict = {"limit": limit}
     if knowledge_type is not None:
         params["knowledge_type"] = knowledge_type
@@ -870,188 +727,296 @@ async def get_knowledge_changelog(
         params["since"] = since
     if until is not None:
         params["until"] = until
-    try:
-        return await service_client.get_knowledge_changelog(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    return await knowledge_proxy.get_knowledge_changelog(user, project_id, params)
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/profile")
+async def get_project_knowledge_profile(
+    project_id: str,
+    user: CurrentUser,
+):
+    """获取项目知识画像（ProjectProfile 节点，代理 knowledge-service）。"""
+    profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
+    return {"project_id": project_id, "profile": profile}
+
+
+@app.put("/api/v2/projects/{project_id}/knowledge/profile")
+async def put_project_knowledge_profile(
+    project_id: str,
+    body: dict,
+    user: CurrentUser,
+):
+    """提交项目知识画像候选（走 knowledge-service 审批/治理规则）。"""
+    return await knowledge_proxy.put_knowledge_profile(user, project_id, body)
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/{kid}")
+async def get_knowledge_detail(
+    project_id: str,
+    kid: str,
+    user: CurrentUser,
+    knowledge_type: str | None = Query(default=None, description="知识类型（兼容参数）"),
+):
+    """查询单条知识详情（代理 knowledge-service）。"""
+    return await knowledge_proxy.get_knowledge_detail(user, project_id, kid)
+
+
+@app.put("/api/v2/projects/{project_id}/knowledge/{kid}")
+async def update_knowledge(
+    project_id: str,
+    kid: str,
+    req: KnowledgeUpdateRequest,
+    user: CurrentUser,
+):
+    """提交知识更新候选（经 knowledge-service 待审队列）。"""
+    return await knowledge_proxy.update_knowledge(
+        user, project_id, kid, req.model_dump(exclude_none=True)
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/{kid}/deprecate")
+async def deprecate_knowledge(
+    project_id: str,
+    kid: str,
+    req: DeprecateKnowledgeRequest,
+    user: CurrentUser,
+):
+    """废弃/归档知识节点（软删除 + 审计，代理 knowledge-service）。"""
+    return await knowledge_proxy.deprecate_knowledge(
+        user, project_id, kid, req.model_dump(exclude_none=True)
+    )
 
 
 @app.get("/api/v2/knowledge/recent")
 async def get_recent_knowledge(
-    request: Request,
+    session: DBSession,
     user: CurrentUser,
     limit: int = Query(default=4, ge=1, le=50, description="返回条数上限"),
 ):
-    """查询最近更新的 L3 知识（Dashboard 用）。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"limit": limit}
-    try:
-        return await service_client.get_recent_knowledge(params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询最近更新的知识（Dashboard 用，代理 knowledge-service）。"""
+    from reqradar.kernel.models import Project
+
+    project_ids = [
+        str(pid)
+        for pid in (
+            await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
+        ).scalars().all()
+    ]
+    return await knowledge_proxy.recent_knowledge(
+        user, limit=limit, project_scope=project_ids
+    )
 
 
 @app.get("/api/v2/knowledge/topics")
 async def get_knowledge_topics(
-    request: Request,
+    session: DBSession,
     user: CurrentUser,
     limit: int = Query(default=10, ge=1, le=50, description="返回条数上限"),
 ):
-    """查询热门知识领域（Dashboard 用）。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"limit": limit}
-    try:
-        return await service_client.get_knowledge_topics(params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询热门知识领域（Dashboard 用，代理 knowledge-service）。"""
+    from reqradar.kernel.models import Project
+
+    project_ids = [
+        str(pid)
+        for pid in (
+            await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
+        ).scalars().all()
+    ]
+    return await knowledge_proxy.knowledge_topics(
+        user, limit=limit, project_scope=project_ids
+    )
 
 
 # ---------------------------------------------------------------------------
-# Graph 路由（C-04 §4.6）
+# Knowledge Outbox 运维路由（人工重投 / 过期清理 / 统计；仅管理员）
+# ---------------------------------------------------------------------------
+
+
+def _require_admin_user(user: dict) -> None:
+    if not (user.get("is_superuser") or str(user.get("role") or "").lower() == "admin"):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可执行该操作"}},
+        )
+
+
+@app.get("/api/v2/knowledge/outbox/stats")
+async def get_knowledge_outbox_stats(
+    session: DBSession,
+    user: CurrentUser,
+):
+    """知识沉淀 outbox 状态统计（dead_letter 告警运维用）。"""
+    _require_admin_user(user)
+    from reqradar.infrastructure.knowledge_outbox import outbox_stats
+
+    return {"stats": await outbox_stats(session)}
+
+
+@app.post("/api/v2/knowledge/outbox/{outbox_id}/requeue")
+async def requeue_knowledge_outbox(
+    outbox_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """人工重投 dead_letter outbox 任务。"""
+    _require_admin_user(user)
+    from uuid import UUID
+
+    from reqradar.infrastructure.knowledge_outbox import requeue_dead_letter
+
+    try:
+        oid = UUID(outbox_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的 outbox_id") from exc
+    try:
+        item = await requeue_dead_letter(session, oid)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="outbox 记录不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "id": str(item.id),
+        "operation_id": item.operation_id,
+        "status": item.status,
+        "retry_count": item.retry_count,
+        "next_retry_at": item.next_retry_at.isoformat() if item.next_retry_at else None,
+    }
+
+
+@app.post("/api/v2/knowledge/outbox/cleanup")
+async def cleanup_knowledge_outbox(
+    session: DBSession,
+    user: CurrentUser,
+):
+    """清理过期 outbox 任务（过期未完成转 dead_letter，过期终态删除）。"""
+    _require_admin_user(user)
+    from reqradar.infrastructure.knowledge_outbox import cleanup_expired_outbox
+
+    return await cleanup_expired_outbox(session)
+
+
+# ---------------------------------------------------------------------------
+# Graph 路由（C-04 §4.6；长期知识图谱统一走 knowledge-service 通用图查询）
 # ---------------------------------------------------------------------------
 
 
 @app.get("/api/v2/projects/{project_id}/graph/neighbors")
 async def get_graph_neighbors(
     project_id: str,
-    request: Request,
     user: CurrentUser,
-    node_type: str = Query(description="节点类型"),
-    node_id: str = Query(description="节点 ID"),
+    node_id: str = Query(description="知识节点 ID"),
+    node_type: str | None = Query(default=None, description="节点类型（兼容参数）"),
     relation_type: str | None = Query(default=None, description="关系类型过滤"),
-    direction: str = Query(default="both", description="遍历方向"),
+    edge_type: str | None = Query(default=None, description="边类型过滤（新契约）"),
+    direction: str = Query(default="both", description="遍历方向（兼容参数）"),
     depth: int = Query(default=1, description="遍历深度"),
     limit: int = Query(default=50, description="返回条数上限"),
 ):
-    """查询图节点邻居。"""
-    jwt = _extract_jwt(request)
-    params: dict = {
-        "node_type": node_type,
-        "node_id": node_id,
-        "direction": direction,
-        "depth": depth,
-        "limit": limit,
-    }
-    if relation_type is not None:
-        params["relation_type"] = relation_type
-    try:
-        return await service_client.get_graph_neighbors(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询知识节点邻居（代理 knowledge-service 通用图查询）。"""
+    return await knowledge_proxy.graph_neighbors(
+        user,
+        project_id,
+        node_id=node_id,
+        edge_type=edge_type or relation_type,
+        depth=depth,
+        limit=limit,
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/graph/path")
 async def get_graph_path(
     project_id: str,
-    request: Request,
     user: CurrentUser,
-    from_type: str = Query(description="起点节点类型"),
-    from_id: str = Query(description="起点节点 ID"),
-    to_type: str = Query(description="终点节点类型"),
-    to_id: str = Query(description="终点节点 ID"),
+    from_id: str | None = Query(default=None, description="起点节点 ID"),
+    source_id: str | None = Query(default=None, description="起点节点 ID（兼容别名）"),
+    to_id: str | None = Query(default=None, description="终点节点 ID"),
+    target_id: str | None = Query(default=None, description="终点节点 ID（兼容别名）"),
+    from_type: str | None = Query(default=None, description="起点类型（兼容参数）"),
+    to_type: str | None = Query(default=None, description="终点类型（兼容参数）"),
+    edge_type: str | None = Query(default=None, description="边类型过滤"),
     max_depth: int = Query(default=5, description="最大搜索深度"),
+    limit: int = Query(default=5, ge=1, le=20, description="路径数量上限"),
 ):
-    """查询图两节点间路径。"""
-    jwt = _extract_jwt(request)
-    params: dict = {
-        "from_type": from_type,
-        "from_id": from_id,
-        "to_type": to_type,
-        "to_id": to_id,
-        "max_depth": max_depth,
-    }
-    try:
-        return await service_client.get_graph_path(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询知识图谱两节点间路径（代理 knowledge-service）。"""
+    effective_from = from_id or source_id
+    effective_to = to_id or target_id
+    if not effective_from or not effective_to:
+        raise HTTPException(status_code=422, detail="from_id/source_id 与 to_id/target_id 必填")
+    return await knowledge_proxy.graph_path(
+        user,
+        project_id,
+        from_id=effective_from,
+        to_id=effective_to,
+        max_depth=max_depth,
+        limit=limit,
+        edge_type=edge_type,
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/graph/subgraph")
 async def get_graph_subgraph(
     project_id: str,
-    request: Request,
     user: CurrentUser,
-    node_types: str | None = Query(default=None, description="节点类型过滤（逗号分隔）"),
-    relation_types: str | None = Query(default=None, description="关系类型过滤（逗号分隔）"),
-    min_confidence: float = Query(default=0.0, description="最低置信度过滤"),
-    limit: int = Query(default=100, description="最大节点数"),
+    node_id: str = Query(description="中心知识节点 ID"),
+    depth: int = Query(default=2, ge=1, le=5, description="子图深度"),
+    max_nodes: int = Query(default=200, ge=1, le=1000, description="最大节点数"),
 ):
-    """查询子图。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"min_confidence": min_confidence, "limit": limit}
-    if node_types is not None:
-        params["node_types"] = node_types
-    if relation_types is not None:
-        params["relation_types"] = relation_types
-    try:
-        return await service_client.get_graph_subgraph(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询知识图谱子图（代理 knowledge-service）。"""
+    return await knowledge_proxy.graph_subgraph(
+        user, project_id, node_id=node_id, depth=depth, max_nodes=max_nodes
+    )
 
 
 # ── Entity Links ──────────────────────────────────────────────
 
 
-@app.post("/api/v2/projects/{project_id}/links", status_code=201)
+@app.post("/api/v2/projects/{project_id}/links", status_code=410)
 async def create_entity_link(
     project_id: str,
     data: dict,
-    request: Request,
     user: CurrentUser,
 ):
-    """创建实体链接。"""
-    jwt = _extract_jwt(request)
-    data["project_id"] = project_id
-    try:
-        return await service_client.create_link(project_id, data, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """旧实体链接写入接口已移除（长期知识关系请走 knowledge-service 通用图/提交 API）。"""
+    raise HTTPException(
+        status_code=410,
+        detail={
+            "error": {
+                "code": "LEGACY_LINKS_API_REMOVED",
+                "message": "实体链接旧接口已移除，请使用 /api/v2/projects/{project_id}/graph/* 或 knowledge-service 内部 API",
+            }
+        },
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/links")
 async def query_entity_links(
     project_id: str,
-    request: Request,
     user: CurrentUser,
-    source_type: str | None = None,
-    source_id: str | None = None,
-    target_type: str | None = None,
-    target_id: str | None = None,
-    relation_type: str | None = None,
 ):
-    """查询实体链接。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"project_id": project_id}
-    if source_type:
-        params["source_type"] = source_type
-    if source_id:
-        params["source_id"] = source_id
-    if target_type:
-        params["target_type"] = target_type
-    if target_id:
-        params["target_id"] = target_id
-    if relation_type:
-        params["relation_type"] = relation_type
-    try:
-        return await service_client.query_links(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """旧实体链接查询接口已移除。"""
+    raise HTTPException(
+        status_code=410,
+        detail={
+            "error": {
+                "code": "LEGACY_LINKS_API_REMOVED",
+                "message": "实体链接旧接口已移除，请使用 /api/v2/projects/{project_id}/graph/* 查询知识图谱",
+            }
+        },
+    )
 
 
 @app.get("/api/v2/graph/knowledge/neighbors")
 async def get_knowledge_neighbors(
     project_id: str,
-    request: Request,
     user: CurrentUser,
     node_id: str = Query(description="知识节点 ID"),
+    depth: int = Query(default=1, description="遍历深度"),
+    limit: int = Query(default=50, description="返回条数上限"),
 ):
-    """查询知识节点的邻域链接。"""
-    jwt = _extract_jwt(request)
-    params: dict = {"project_id": project_id, "node_type": "knowledge", "node_id": node_id}
-    try:
-        return await service_client.get_link_neighbors(project_id, params, jwt)
-    except httpx.HTTPStatusError as exc:
-        raise await _proxy_error(exc) from exc
+    """查询知识节点邻域（兼容旧路径，代理 knowledge-service 通用图查询）。"""
+    return await knowledge_proxy.graph_neighbors(
+        user, project_id, node_id=node_id, depth=depth, limit=limit
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1394,7 +1359,7 @@ async def list_projects(
 
     用 3 次 GROUP BY 查询替代前端 N 次 stats 请求，避免 N+1 问题。
     """
-    from reqradar.kernel.models import CognitiveSession, L3Knowledge, Project, RequirementRelease
+    from reqradar.kernel.models import CognitiveSession, Project, RequirementRelease
 
     stmt = select(Project).where(Project.is_active == True)  # noqa: E712
     if status:
@@ -1421,14 +1386,6 @@ async def list_projects(
         )
         session_counts = {row[0]: row[1] for row in session_rows}
 
-        # 知识数
-        knowledge_rows = await session.execute(
-            select(L3Knowledge.project_id, func.count())
-            .where(L3Knowledge.project_id.in_(project_ids))
-            .group_by(L3Knowledge.project_id)
-        )
-        knowledge_counts = {row[0]: row[1] for row in knowledge_rows}
-
         # 发布数
         release_rows = await session.execute(
             select(RequirementRelease.project_id, func.count())
@@ -1437,10 +1394,15 @@ async def list_projects(
         )
         release_counts = {row[0]: row[1] for row in release_rows}
 
+        # 知识数：批量调用 knowledge-service 统计接口（不直接 COUNT 旧 L3 表）
+        knowledge_stats = await knowledge_proxy.projects_knowledge_stats(
+            user, [str(pid) for pid in project_ids]
+        )
         for pid in project_ids:
+            kstat = knowledge_stats.get(str(pid)) or {}
             stats_map[str(pid)] = {
                 "session_count": session_counts.get(pid, 0),
-                "knowledge_count": knowledge_counts.get(pid, 0),
+                "knowledge_count": int(kstat.get("approved", kstat.get("total", 0))),
                 "release_count": release_counts.get(pid, 0),
             }
 
@@ -1478,12 +1440,12 @@ async def get_project_stats(
 ):
     """获取项目统计信息 — 会话数、知识数、发布数。
 
-    三次 COUNT 查询分别命中 cognitive_sessions / l3_knowledge / requirement_releases，
-    均按 project_id 过滤。项目不存在时返回全 0，避免额外存在性校验开销。
+    会话数/发布数按 project_id 本地 COUNT；知识数调用 knowledge-service 统计接口。
+    项目不存在时返回全 0，避免额外存在性校验开销。
     """
     from uuid import UUID
 
-    from reqradar.kernel.models import CognitiveSession, L3Knowledge, RequirementRelease
+    from reqradar.kernel.models import CognitiveSession, RequirementRelease
 
     # 校验 project_id 格式，非法 UUID 直接 400
     try:
@@ -1499,11 +1461,6 @@ async def get_project_stats(
         .select_from(CognitiveSession)
         .where(CognitiveSession.project_id == project_uuid)
     )
-    knowledge_count_stmt = (
-        select(func.count())
-        .select_from(L3Knowledge)
-        .where(L3Knowledge.project_id == project_uuid)
-    )
     release_count_stmt = (
         select(func.count())
         .select_from(RequirementRelease)
@@ -1511,8 +1468,12 @@ async def get_project_stats(
     )
 
     session_count = (await session.execute(session_count_stmt)).scalar() or 0
-    knowledge_count = (await session.execute(knowledge_count_stmt)).scalar() or 0
     release_count = (await session.execute(release_count_stmt)).scalar() or 0
+    try:
+        kstats = await knowledge_proxy.project_knowledge_stats(user, project_id)
+        knowledge_count = int(kstats.get("approved", kstats.get("total", 0)))
+    except HTTPException:
+        knowledge_count = 0
 
     return {
         "session_count": session_count,
@@ -1744,9 +1705,20 @@ async def publish_release(
 
     release.status = ReleaseStatus.PUBLISHED
     release.published_at = datetime.now(UTC)
+    operation_id = f"req-sync:release:{release.id}:v{release.version}"
+    from reqradar.infrastructure.knowledge_outbox import enqueue_outbox
+
+    await enqueue_outbox(
+        session,
+        project_id=release.project_id,
+        operation_id=operation_id,
+        payload=knowledge_proxy.build_release_sync_payload(release, user),
+    )
     await session.commit()
     await session.refresh(release)
-    return _release_to_dict(release)
+    result = _release_to_dict(release)
+    result["knowledge_sync_operation_id"] = operation_id
+    return result
 
 
 @app.get("/api/v2/releases/{release_id}/changelog")
@@ -1917,9 +1889,11 @@ async def get_project_profile(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
+    knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
     return {
         "project_id": project_id,
         "profile_data": project.profile_data or {},
+        "knowledge_profile": knowledge_profile,
     }
 
 
@@ -2186,7 +2160,7 @@ async def rebuild_project_profile(
     """重建项目画像 — 真实扫描仓库 + 知识健康统计 + LLM 增强（失败优雅降级）。"""
     from uuid import UUID
 
-    from reqradar.kernel.models import L3Knowledge, Project
+    from reqradar.kernel.models import Project
 
     stmt = select(Project).where(Project.id == UUID(project_id))
     result = await session.execute(stmt)
@@ -2208,19 +2182,19 @@ async def rebuild_project_profile(
     path = Path(repo_path)
     profile = _scan_project_profile_data(path, project.name)
 
-    # 知识健康度：来自 PG 中真实 L3 知识记录
-    l3_rows = (
-        await session.execute(
-            select(L3Knowledge.knowledge_type, L3Knowledge.freshness, L3Knowledge.payload).where(
-                L3Knowledge.project_id == UUID(project_id)
-            )
-        )
-    ).all()
-    total_knowledge = len(l3_rows)
-    active = sum(1 for r in l3_rows if (r.freshness or "active") == "active")
-    historical = sum(1 for r in l3_rows if (r.freshness or "") in ("historical", "superseded", "deprecated"))
-    stale = sum(1 for r in l3_rows if (r.freshness or "") == "stale")
-    conflicted = sum(1 for r in l3_rows if (r.freshness or "") == "conflicted")
+    # 知识健康度：来自 knowledge-service 统计（不直接查询旧 L3 表）
+    try:
+        kstats = await knowledge_proxy.project_knowledge_stats(user, project_id)
+    except HTTPException:
+        kstats = {}
+    total_knowledge = int(kstats.get("approved", kstats.get("total", 0)))
+    by_freshness = kstats.get("by_freshness") or {}
+    active = int(by_freshness.get("active", total_knowledge))
+    historical = int(by_freshness.get("superseded", 0)) + int(
+        by_freshness.get("deprecated", 0)
+    )
+    stale = int(by_freshness.get("stale", 0))
+    conflicted = int(by_freshness.get("conflicted", 0))
     score = round(active * 100 / total_knowledge) if total_knowledge else 0
     profile["health"] = {
         "total": total_knowledge,
@@ -2231,15 +2205,8 @@ async def rebuild_project_profile(
         "score": score,
     }
 
-    # 模块知识计数：按 payload 中的模块名聚合真实 L3 模块画像数量
-    module_counts: dict[str, int] = {}
-    for row in l3_rows:
-        if row.knowledge_type != "module_profile":
-            continue
-        payload = row.payload if isinstance(row.payload, dict) else {}
-        mod_name = str(payload.get("module") or payload.get("module_name") or payload.get("name") or "")
-        if mod_name:
-            module_counts[mod_name] = module_counts.get(mod_name, 0) + 1
+    # 模块知识计数：来自 knowledge-service ModuleProfile 节点
+    module_counts = await knowledge_proxy.module_knowledge_counts(user, project_id)
     for mod in profile.get("modules", []):
         mod["knowledge_count"] = module_counts.get(mod["name"], 0)
 

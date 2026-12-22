@@ -79,6 +79,12 @@ class ReindexRequest(BaseModel):
     batch_size: int | None = Field(default=None, ge=1, le=500)
 
 
+class StatsBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+
+
 class RequirementSyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -16,6 +16,7 @@ from reqradar.knowledge_svc.application import profile as profile_app
 from reqradar.knowledge_svc.application import reindex as reindex_app
 from reqradar.knowledge_svc.application import requirements as requirements_app
 from reqradar.knowledge_svc.application import search as search_app
+from reqradar.knowledge_svc.application import stats as stats_app
 from reqradar.knowledge_svc.application import submit as submit_app
 from reqradar.knowledge_svc.application.principal import (
     AuthorizationPolicy,
@@ -40,6 +41,7 @@ from services.knowledge.schemas import (
     RejectRequest,
     RequirementSyncRequest,
     SearchRequest,
+    StatsBatchRequest,
     SubmissionProcessRequest,
     SubmitRequest,
 )
@@ -117,6 +119,7 @@ async def list_nodes(
     policy: AuthorizationPolicy = Depends(get_policy),
     project_id: uuid.UUID | None = None,
     node_type: str | None = None,
+    node_types: list[str] | None = Query(default=None),
     title: str | None = None,
     external_id: str | None = None,
     tags: list[str] | None = Query(default=None),
@@ -136,6 +139,7 @@ async def list_nodes(
         principal,
         project_id=project_id,
         node_type=node_type,
+        node_types=tuple(node_types) if node_types else None,
         title=title,
         external_id=external_id,
         tags=tuple(tags) if tags else None,
@@ -157,12 +161,18 @@ async def list_nodes(
 async def archive_node(
     node_id: uuid.UUID,
     reason: str | None = None,
+    freshness: str | None = None,
     principal: PrincipalContext = Depends(get_principal),
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
     return await nodes_app.archive_node(
-        session, principal, node_id, reason=reason, policy=policy
+        session,
+        principal,
+        node_id,
+        reason=reason,
+        freshness=freshness,
+        policy=policy,
     )
 
 
@@ -576,6 +586,30 @@ async def put_profile(
         vector_searcher=vector_searcher,
         policy=policy,
         session_factory=request.app.state.session_factory,
+    )
+
+
+@router.get("/stats")
+async def get_stats(
+    project_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await stats_app.get_project_stats(
+        session, principal, project_id, policy=policy
+    )
+
+
+@router.post("/stats/batch")
+async def get_stats_batch(
+    body: StatsBatchRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await stats_app.get_projects_stats(
+        session, principal, body.project_ids, policy=policy
     )
 
 

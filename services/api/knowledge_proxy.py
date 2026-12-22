@@ -1,0 +1,854 @@
+"""BFF 知识域代理：/api/v2/** 知识/图谱/画像 → knowledge-service 内部 API。
+
+- 身份：由 BFF 已认证用户构造 PrincipalContext（项目范围收窄到目标项目），经
+  KnowledgeServiceClient 服务级签名调用 knowledge-service；
+- 响应：保留前端兼容字段（knowledge_id/knowledge_type/topic/content/confidence/
+  freshness）并附加 canonical node_type/rank 字段；
+- 权限：knowledge-service 独立做项目/角色校验，BFF 不绕过。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import HTTPException
+
+from reqradar.infrastructure.knowledge import (
+    KnowledgeServiceClient,
+    KnowledgeServiceError,
+    build_user_principal,
+)
+from reqradar.knowledge_svc.application.principal import PrincipalContext
+
+logger = logging.getLogger("reqradar.api.knowledge_proxy")
+
+knowledge_client = KnowledgeServiceClient(service_id="api-service")
+
+_CANONICAL_BY_LEGACY = {
+    "glossary": "Glossary",
+    "module_profile": "ModuleProfile",
+    "constraint": "Constraint",
+    "architecture_constraint": "Constraint",
+    "decision": "Decision",
+    "historical_decision": "Decision",
+    "risk": "Risk",
+    "requirement": "Requirement",
+    "incident": "Incident",
+    "project_profile": "ProjectProfile",
+    "pattern": "ProjectProfile",
+    "code_snippet": "CodeSnippet",
+    "solution": "Solution",
+    "design_intent": "DesignIntent",
+    "pitfall": "Pitfall",
+}
+_LEGACY_BY_CANONICAL = {
+    "Glossary": "glossary",
+    "ModuleProfile": "module_profile",
+    "Constraint": "constraint",
+    "Decision": "decision",
+    "Risk": "risk",
+    "Requirement": "requirement",
+    "Incident": "incident",
+    "ProjectProfile": "project_profile",
+    "CodeSnippet": "code_snippet",
+    "Solution": "solution",
+    "DesignIntent": "design_intent",
+    "Pitfall": "pitfall",
+}
+
+
+def legacy_type(canonical: str | None) -> str:
+    if not canonical:
+        return ""
+    return _LEGACY_BY_CANONICAL.get(canonical, canonical.lower())
+
+
+def canonical_type(value: str) -> str:
+    if not value:
+        return value
+    return _CANONICAL_BY_LEGACY.get(value.strip(), value.strip())
+
+
+def canonical_types(values: str | list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, str):
+        raw = [v.strip() for v in values.split(",") if v.strip()]
+    else:
+        raw = [str(v).strip() for v in values if str(v).strip()]
+    if not raw:
+        return None
+    return list(dict.fromkeys(canonical_type(v) for v in raw))
+
+
+def user_principal(
+    user: dict[str, Any] | None,
+    *,
+    project_id: str | None = None,
+    project_scope: set[str] | list[str] | None = None,
+) -> PrincipalContext:
+    u = user or {}
+    is_admin = bool(u.get("is_superuser")) or str(u.get("role") or "").lower() == "admin"
+    role = "admin" if is_admin else "pm"
+    actor_id = str(u.get("user_id") or u.get("username") or "unknown")
+    if project_id is not None:
+        try:
+            uuid.UUID(str(project_id))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+        scope: set[str] | None = {project_id}
+    elif project_scope is not None:
+        scope = set(project_scope)
+    else:
+        scope = None if is_admin else set()
+    return build_user_principal(
+        actor_id=actor_id,
+        role=role,
+        project_id=project_id,
+        project_scope=scope,
+        display_name=u.get("username"),
+        key_id=u.get("key_id"),
+    )
+
+
+def _http_error(exc: KnowledgeServiceError) -> HTTPException:
+    detail: dict[str, Any] = {
+        "error": {"code": exc.code, "message": exc.message}
+    }
+    if exc.details:
+        detail["error"]["details"] = exc.details
+    return HTTPException(status_code=exc.status_code, detail=detail)
+
+
+def node_to_entry(node: dict[str, Any], *, project_id: str | None = None) -> dict[str, Any]:
+    source = node.get("source") or {}
+    evidence_ids = []
+    if isinstance(source, dict) and source.get("evidence_id"):
+        evidence_ids.append(source["evidence_id"])
+    created_at = node.get("created_at") or ""
+    return {
+        "knowledge_id": node.get("node_id"),
+        "id": node.get("node_id"),
+        "project_id": node.get("project_id") or project_id,
+        "knowledge_type": node.get("type") or legacy_type(node.get("type")),
+        "legacy_knowledge_type": legacy_type(node.get("type")),
+        "node_type": node.get("type"),
+        "topic": node.get("title") or "",
+        "title": node.get("title") or "",
+        "content": node.get("content") or "",
+        "confidence": node.get("confidence_score", 1.0),
+        "confidence_score": node.get("confidence_score", 1.0),
+        "freshness": node.get("freshness") or "active",
+        "status": node.get("status"),
+        "version": node.get("version"),
+        "evidence_ids": evidence_ids,
+        "source": source,
+        "properties": node.get("properties") or {},
+        "tags": node.get("tags") or [],
+        "created_at": created_at,
+        "updated_at": created_at,
+        "vector_ready": node.get("vector_ready"),
+    }
+
+
+def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, Any]:
+    title = item.get("title") or ""
+    content = item.get("content") or ""
+    confidence = item.get("confidence_score")
+    if not isinstance(confidence, (int, float)):
+        confidence = 0.7
+    return {
+        "knowledge_id": item.get("node_id"),
+        "id": item.get("node_id"),
+        "project_id": project_id,
+        "knowledge_type": item.get("node_type") or legacy_type(item.get("node_type")),
+        "legacy_knowledge_type": legacy_type(item.get("node_type")),
+        "node_type": item.get("node_type"),
+        "topic": title,
+        "title": title,
+        "content": content,
+        "confidence": confidence,
+        "confidence_score": confidence,
+        "freshness": "active",
+        "score": item.get("score"),
+        "vector_score": item.get("vector_score"),
+        "rank_score": item.get("rank_score"),
+        "rank_score_kind": item.get("rank_score_kind"),
+        "score_kind": item.get("score_kind"),
+        "vector_ready": item.get("vector_ready"),
+        "source": item.get("source"),
+        "properties": item.get("properties") or {},
+        "tags": item.get("tags") or [],
+        "created_at": "",
+        "updated_at": "",
+    }
+
+
+async def list_project_knowledge(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    freshness: str = "all",
+    min_confidence: float = 0.0,
+    knowledge_types: str | list[str] | None = None,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    params: dict[str, Any] = {
+        "project_id": project_id,
+        "status": "approved",
+        "limit": 200,
+        "order_by": "created_at",
+        "order": "desc",
+    }
+    if freshness and freshness != "all":
+        params["freshness"] = freshness
+    if min_confidence and min_confidence > 0:
+        params["confidence_min"] = min_confidence
+    types = canonical_types(knowledge_types)
+    if types:
+        params["node_types"] = types
+    try:
+        data = await knowledge_client.list_nodes(principal, params=params)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    items = [node_to_entry(n, project_id=project_id) for n in data.get("items") or []]
+    summaries: dict[str, int] = {}
+    for item in items:
+        key = item["knowledge_type"]
+        summaries[key] = summaries.get(key, 0) + 1
+    return {
+        "project_id": project_id,
+        "items": items,
+        "total": data.get("total", len(items)),
+        "summaries": summaries,
+        "has_more": data.get("has_more", False),
+    }
+
+
+async def search_project_knowledge(
+    user: dict[str, Any], project_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    query = str(body.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query 不能为空")
+    types = canonical_types(body.get("knowledge_types"))
+    try:
+        data = await knowledge_client.search(
+            principal,
+            project_id,
+            query,
+            node_types=types,
+            freshness=body.get("freshness"),
+            confidence_min=(
+                float(body["min_confidence"])
+                if isinstance(body.get("min_confidence"), (int, float))
+                else None
+            ),
+            top_k=int(body.get("top_k") or 10),
+            tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    fused = data.get("fused") or []
+    items = [search_item_to_entry(item, project_id=project_id) for item in fused]
+    return {
+        "project_id": project_id,
+        "items": items,
+        "total": len(items),
+        "fused": fused,
+        "degraded": data.get("degraded", False),
+        "degraded_reason": data.get("degraded_reason"),
+        "query_terms": data.get("query_terms") or [],
+        "candidates_total": data.get("candidates_total", len(items)),
+    }
+
+
+async def get_knowledge_detail(
+    user: dict[str, Any], project_id: str, knowledge_id: str
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        node = await knowledge_client.get_node(principal, knowledge_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    if str(node.get("project_id")) != str(project_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "KNOWLEDGE_NOT_FOUND", "message": "知识不存在"}},
+        )
+    entry = node_to_entry(node, project_id=project_id)
+    entry["data"] = entry["properties"]
+    entry["payload"] = {
+        "topic": entry["topic"],
+        "content": entry["content"],
+        **entry["properties"],
+    }
+    return entry
+
+
+async def update_knowledge(
+    user: dict[str, Any], project_id: str, knowledge_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    """知识修订走候选审批：提交 node+update 候选（返回 pending_review 批次）。"""
+    principal = user_principal(user, project_id=project_id)
+    try:
+        node = await knowledge_client.get_node(principal, knowledge_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    if str(node.get("project_id")) != str(project_id):
+        raise HTTPException(status_code=404, detail="知识不存在")
+    patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
+    properties = {**(node.get("properties") or {}), **patch}
+    title = str(patch.get("title") or patch.get("topic") or node.get("title") or "")
+    content = str(patch.get("content") or node.get("content") or "")
+    operation_id = str(body.get("operation_id") or f"api-update:{knowledge_id}:{uuid.uuid4().hex}")
+    items = [
+        {
+            "item_type": "node",
+            "action": "update",
+            "entity_type": node.get("type"),
+            "payload": {
+                "node_id": knowledge_id,
+                "title": title,
+                "content": content,
+                "properties": properties,
+                "tags": patch.get("tags") or node.get("tags") or [],
+                "source": {
+                    "origin": "user",
+                    "source_ref": f"api://knowledge/{knowledge_id}/update",
+                },
+            },
+        }
+    ]
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=project_id,
+            operation_id=operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "id": knowledge_id,
+        "knowledge_id": knowledge_id,
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+        "batch_id": result.get("batch_id"),
+        "data": properties,
+    }
+
+
+async def deprecate_knowledge(
+    user: dict[str, Any], project_id: str, knowledge_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    reason = str(body.get("reason") or "deprecated")
+    try:
+        node = await knowledge_client.archive_node(
+            principal, knowledge_id, reason=reason, freshness="deprecated"
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "id": knowledge_id,
+        "knowledge_id": knowledge_id,
+        "freshness": node.get("freshness", "deprecated"),
+        "status": node.get("status", "archived"),
+    }
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+async def get_knowledge_changelog(
+    user: dict[str, Any], project_id: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    limit = max(1, min(int(params.get("limit") or 50), 200))
+    query_params: dict[str, Any] = {
+        "project_id": project_id,
+        "limit": limit,
+        "target_type": "node",
+    }
+    if params.get("knowledge_id"):
+        query_params["target_id"] = params["knowledge_id"]
+    start_time = _parse_dt(params.get("since"))
+    end_time = _parse_dt(params.get("until"))
+    if start_time:
+        query_params["start_time"] = start_time.isoformat()
+    if end_time:
+        query_params["end_time"] = end_time.isoformat()
+    try:
+        data = await knowledge_client.query_audit(principal, params=query_params)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    wanted_type = params.get("knowledge_type")
+    wanted_change = params.get("change_type")
+    items: list[dict[str, Any]] = []
+    for log in data.get("items") or []:
+        detail = log.get("detail") or {}
+        node_type = detail.get("node_type") or ""
+        legacy = legacy_type(node_type)
+        if wanted_type and wanted_type not in {node_type, legacy}:
+            continue
+        if wanted_change and log.get("action") != wanted_change:
+            continue
+        items.append(
+            {
+                "id": log.get("id"),
+                "knowledge_id": log.get("target_id"),
+                "knowledge_type": legacy,
+                "node_type": node_type,
+                "change_type": log.get("action"),
+                "action": log.get("action"),
+                "actor": log.get("actor"),
+                "created_at": log.get("created_at"),
+                "timestamp": log.get("created_at"),
+                "reason": detail.get("reason") or detail.get("review_comment"),
+                "detail": detail,
+            }
+        )
+    return {
+        "project_id": project_id,
+        "items": items,
+        "total": len(items),
+        "limit": limit,
+    }
+
+
+async def recent_knowledge(
+    user: dict[str, Any],
+    *,
+    limit: int = 4,
+    project_scope: set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_scope=project_scope)
+    try:
+        data = await knowledge_client.list_nodes(
+            principal,
+            params={
+                "status": "approved",
+                "limit": min(max(limit, 1), 50),
+                "order_by": "created_at",
+                "order": "desc",
+            },
+        )
+    except KnowledgeServiceError as exc:
+        logger.warning("recent knowledge degraded: %s", exc)
+        return {"items": []}
+    items = []
+    for node in data.get("items") or []:
+        entry = node_to_entry(node)
+        items.append(
+            {
+                "id": entry["knowledge_id"],
+                "knowledge_id": entry["knowledge_id"],
+                "knowledge_type": entry["knowledge_type"],
+                "node_type": entry["node_type"],
+                "freshness": entry["freshness"],
+                "updated_at": entry["updated_at"],
+                "topic": entry["topic"],
+                "payload": {
+                    "title": entry["topic"],
+                    "name": entry["topic"],
+                    "topic": entry["topic"],
+                    "content": entry["content"],
+                    **entry["properties"],
+                },
+            }
+        )
+    return {"items": items[:limit]}
+
+
+async def knowledge_topics(
+    user: dict[str, Any],
+    *,
+    limit: int = 10,
+    project_scope: set[str] | list[str] | None = None,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_scope=project_scope)
+    try:
+        data = await knowledge_client.list_nodes(
+            principal, params={"status": "approved", "limit": 200}
+        )
+    except KnowledgeServiceError as exc:
+        logger.warning("knowledge topics degraded: %s", exc)
+        return {"items": []}
+    counts: dict[str, int] = {}
+    for node in data.get("items") or []:
+        tags = node.get("tags") or []
+        keys = [str(t) for t in tags if str(t).strip()] or [legacy_type(node.get("type"))]
+        for key in keys:
+            counts[key] = counts.get(key, 0) + 1
+    items = [
+        {"topic": topic, "count": count}
+        for topic, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    ]
+    return {"items": items}
+
+
+async def submit_profile_rebuild(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    project_name: str,
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    """把项目画像重建结果作为知识候选批次提交 knowledge-service（不再直写 L3）。"""
+    principal = user_principal(user, project_id=project_id)
+    items: list[dict[str, Any]] = []
+    description = str(profile.get("description") or project_name)
+    tech_stack = profile.get("tech_stack")
+    if isinstance(tech_stack, dict):
+        tech_stack_list: list[str] = []
+        for values in tech_stack.values():
+            if isinstance(values, list):
+                tech_stack_list.extend(str(v) for v in values if v)
+        tech_stack = tech_stack_list or [str(k) for k in tech_stack]
+    architecture = str(
+        profile.get("architecture_style")
+        or profile.get("architecture")
+        or "未识别架构风格"
+    )
+    items.append(
+        {
+            "item_type": "node",
+            "action": "create",
+            "entity_type": "ProjectProfile",
+            "payload": {
+                "title": f"项目知识画像: {project_name}",
+                "content": description,
+                "properties": {
+                    "name": project_name,
+                    "description": description,
+                    "tech_stack": tech_stack or [],
+                    "architecture": architecture,
+                },
+                "tags": ["project_profile", "rebuild"],
+                "source": {"origin": "import", "source_ref": "profile:rebuild"},
+            },
+        }
+    )
+    for mod in profile.get("modules") or []:
+        if not isinstance(mod, dict) or not mod.get("name"):
+            continue
+        name = str(mod["name"])
+        desc = str(mod.get("description") or f"模块 {name}")
+        code_path = str(mod.get("code_path") or mod.get("path") or "")
+        props: dict[str, Any] = {"module_name": name, "responsibility": desc}
+        if code_path:
+            props["paths"] = [code_path]
+        items.append(
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "ModuleProfile",
+                "payload": {
+                    "title": name,
+                    "content": desc,
+                    "properties": props,
+                    "tags": ["module_profile", "rebuild"],
+                    "source": {"origin": "import", "source_ref": "profile:rebuild"},
+                },
+            }
+        )
+    for c in profile.get("constraints") or []:
+        if isinstance(c, str):
+            text, source = c.strip(), "project_profile"
+        elif isinstance(c, dict):
+            text = str(c.get("text") or c.get("description") or "").strip()
+            source = str(c.get("source") or "project_profile")
+        else:
+            continue
+        if not text:
+            continue
+        items.append(
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "Constraint",
+                "payload": {
+                    "title": text[:80],
+                    "content": text,
+                    "properties": {
+                        "constraint_type": "project_rule",
+                        "description": text,
+                        "scope": "project",
+                        "severity": "medium",
+                        "source_doc": source,
+                    },
+                    "tags": ["constraint", "rebuild"],
+                    "source": {"origin": "import", "source_ref": f"profile:{source}"},
+                },
+            }
+        )
+    if not items:
+        return {
+            "project_id": project_id,
+            "created": 0,
+            "considered": 0,
+            "total": 0,
+            "pending": 0,
+            "status": "noop",
+        }
+    digest = hashlib.sha256(
+        json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    operation_id = f"profile-rebuild:{project_id}:{digest}"
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=project_id,
+            operation_id=operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "created": len(result.get("created") or []),
+        "considered": len(items),
+        "total": len(items),
+        "pending": len(items) if result.get("status") == "pending_review" else 0,
+        "batch_id": result.get("batch_id"),
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+    }
+
+
+async def project_knowledge_stats(
+    user: dict[str, Any], project_id: str
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.stats(principal, project_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def projects_knowledge_stats(
+    user: dict[str, Any], project_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    if not project_ids:
+        return {}
+    principal = user_principal(user, project_scope=set(project_ids))
+    try:
+        data = await knowledge_client.stats_batch(principal, project_ids)
+    except KnowledgeServiceError as exc:
+        logger.warning("batch knowledge stats degraded: %s", exc)
+        return {}
+    return data.get("stats") or {}
+
+
+async def graph_neighbors(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    node_id: str,
+    edge_type: str | None = None,
+    depth: int = 1,
+    limit: int = 50,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.graph_neighbors(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            edge_type=edge_type,
+            depth=depth,
+            limit=limit,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    data["neighbors"] = [
+        {
+            "id": item.get("node_id"),
+            "name": item.get("title"),
+            "type": legacy_type(item.get("type")),
+            "node_type": item.get("type"),
+            "edge_types": item.get("edge_types") or [],
+            "depth": item.get("depth"),
+        }
+        for item in data.get("items") or []
+    ]
+    data["total"] = len(data.get("items") or [])
+    return data
+
+
+async def graph_path(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    from_id: str,
+    to_id: str,
+    max_depth: int = 5,
+    limit: int = 5,
+    edge_type: str | None = None,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.graph_path(
+            principal,
+            project_id=project_id,
+            from_id=from_id,
+            to_id=to_id,
+            max_depth=max_depth,
+            limit=limit,
+            edge_type=edge_type,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    data["found"] = bool(data.get("paths"))
+    return data
+
+
+async def graph_subgraph(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    node_id: str,
+    depth: int = 2,
+    max_nodes: int = 200,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.graph_subgraph(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            depth=depth,
+            max_nodes=max_nodes,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    data["total_nodes"] = len(data.get("nodes") or [])
+    data["total_edges"] = len(data.get("edges") or [])
+    return data
+
+
+async def module_knowledge_counts(
+    user: dict[str, Any], project_id: str
+) -> dict[str, int]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.list_nodes(
+            principal,
+            params={
+                "project_id": project_id,
+                "node_type": "ModuleProfile",
+                "status": "approved",
+                "limit": 200,
+            },
+        )
+    except KnowledgeServiceError:
+        return {}
+    counts: dict[str, int] = {}
+    for node in data.get("items") or []:
+        props = node.get("properties") or {}
+        name = str(props.get("module_name") or node.get("title") or "")
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+async def get_knowledge_profile(
+    user: dict[str, Any], project_id: str
+) -> dict[str, Any] | None:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.get_profile(principal, project_id)
+    except KnowledgeServiceError as exc:
+        logger.warning("knowledge profile unavailable: %s", exc)
+        return None
+    profile = data.get("profile")
+    return node_to_entry(profile, project_id=project_id) if isinstance(profile, dict) else None
+
+
+async def put_knowledge_profile(
+    user: dict[str, Any],
+    project_id: str,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    operation_id = str(body.get("operation_id") or f"profile:{project_id}:{uuid.uuid4().hex}")
+    profile = body.get("profile") if isinstance(body.get("profile"), dict) else body
+    try:
+        result = await knowledge_client.put_profile(
+            principal,
+            project_id=project_id,
+            operation_id=operation_id,
+            profile=profile,
+            tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
+            title=body.get("title"),
+            content=body.get("content"),
+            source=body.get("source") if isinstance(body.get("source"), dict) else None,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "batch_id": result.get("batch_id"),
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+    }
+
+
+def build_release_sync_payload(release: Any, user: dict[str, Any] | None) -> dict[str, Any]:
+    """构造 Requirement 投影同步的 outbox payload（items for /submit）。"""
+    user_id = str((user or {}).get("user_id") or "system")
+    external_id = str(release.id)
+    properties: dict[str, Any] = {
+        "priority": "P2",
+        "module": "general",
+        "external_id": external_id,
+        "source_doc": str(getattr(release, "release_code", "") or ""),
+        "version": str(getattr(release, "version", 1)),
+    }
+    return {
+        "batch_type": "sync_requirement",
+        "items": [
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "Requirement",
+                "payload": {
+                    "title": str(
+                        getattr(release, "title", "")
+                        or getattr(release, "release_code", "")
+                        or f"需求 {external_id}"
+                    ),
+                    "content": str(
+                        getattr(release, "content", "")
+                        or getattr(release, "title", "")
+                        or getattr(release, "release_code", "")
+                    ),
+                    "properties": properties,
+                    "tags": ["requirement", "release"],
+                    "requirement_key": str(getattr(release, "release_code", "") or "") or None,
+                    "source": {
+                        "origin": "import",
+                        "release_id": external_id,
+                        "document_id": str(getattr(release, "release_code", "") or ""),
+                        "source_ref": f"reqradar://releases/{external_id}",
+                        "created_by": user_id,
+                    },
+                },
+            }
+        ],
+    }

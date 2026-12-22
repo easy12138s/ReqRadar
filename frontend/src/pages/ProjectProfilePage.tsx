@@ -4,7 +4,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Spin, Empty, message } from 'antd';
 import {
   Sparkles, Server, Layout, Database, Cloud, ShieldCheck,
-  AlertTriangle, BookOpen, Activity, CheckCircle2, AlertCircle,
+  AlertTriangle, BookOpen, BookMarked, Activity, CheckCircle2, AlertCircle,
 } from 'lucide-react';
 import { getProject, getProjectProfile, rebuildProjectProfile } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
@@ -474,6 +474,55 @@ function HealthCard({ health }: { health: HealthInfo }) {
   );
 }
 
+/** 知识画像卡片：来自 knowledge-service ProjectProfile（长期知识域，走审批） */
+function KnowledgeProfileCard({ profile }: { profile: Record<string, unknown> | null | undefined }) {
+  if (!profile) {
+    return (
+      <SectionCard title="知识画像（knowledge-service）" icon={<BookMarked size={16} />}>
+        <EmptyHint text="暂无已审批的项目知识画像（可通过知识库“AI 重建”提交候选并审批）" />
+      </SectionCard>
+    );
+  }
+  const props = (profile.properties && typeof profile.properties === 'object'
+    ? (profile.properties as Record<string, unknown>)
+    : {});
+  const title = getStringField(profile, 'topic') || getStringField(profile, 'title') || getStringField(props, 'name') || '项目知识画像';
+  const description = getStringField(props, 'description') || getStringField(profile, 'content');
+  const architecture = getStringField(props, 'architecture');
+  const techGroups = parseTechStack(props);
+  return (
+    <SectionCard title="知识画像（knowledge-service）" icon={<BookMarked size={16} />}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)' }}>{title}</span>
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+            状态 {getStringField(profile, 'status') || 'approved'} · 置信度 {Math.round(getNumberField(profile, 'confidence') * 100)}%
+          </span>
+        </div>
+        {description && (
+          <p style={{ margin: 0, fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
+            {description}
+          </p>
+        )}
+        {architecture && (
+          <p style={{ margin: 0, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+            架构：{architecture}
+          </p>
+        )}
+        {techGroups.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+            {techGroups.flatMap((g) => g.items).map((tech) => (
+              <span key={tech} style={{ padding: '2px 8px', fontSize: 'var(--text-xs)', fontFamily: 'var(--font-mono)', background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-sm)' }}>
+                {tech}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </SectionCard>
+  );
+}
+
 /* ===================== 主组件 ===================== */
 
 /**
@@ -529,6 +578,7 @@ export default function ProjectProfilePage() {
   }
 
   const profile = profileData?.profile_data ?? null;
+  const knowledgeProfile = profileData?.knowledge_profile ?? null;
   const completeness = computeCompleteness(profile);
   const completenessColor = completeness >= 80 ? 'var(--state-success)' : completeness >= 50 ? 'var(--state-warning)' : 'var(--state-error)';
 
@@ -599,6 +649,7 @@ export default function ProjectProfilePage() {
           <ModuleStructureCard modules={modules} />
           <ConstraintsCard constraints={constraints} />
           <HealthCard health={health} />
+          <KnowledgeProfileCard profile={knowledgeProfile} />
         </div>
       )}
     </div>

@@ -44,6 +44,19 @@ const depthOptions: DepthOption[] = [
 ];
 
 const knowledgeTypeLabels: Record<string, string> = {
+  ProjectProfile: '项目画像',
+  Requirement: '需求',
+  ModuleProfile: '模块',
+  Constraint: '约束',
+  Glossary: '术语',
+  Risk: '风险',
+  Incident: '事件',
+  Decision: '决策',
+  CodeSnippet: '代码',
+  Solution: '方案',
+  DesignIntent: '设计意图',
+  Pitfall: '踩坑',
+  // 兼容旧类型别名
   glossary: '术语',
   module_profile: '模块',
   constraint: '约束',

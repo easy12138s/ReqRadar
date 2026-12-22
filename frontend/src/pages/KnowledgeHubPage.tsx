@@ -37,7 +37,7 @@ export default function KnowledgeHubPage() {
 
   return (
     <div>
-      <PageHeader title="知识库" subtitle="选择项目查看其持久化的 L3 知识条目" />
+      <PageHeader title="知识库" subtitle="选择项目查看其长期知识条目（knowledge-service）" />
 
       {projects.length === 0 ? (
         <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 8, padding: '48px 0' }}>

@@ -42,7 +42,6 @@ export const dimensionStatusConfig: Record<DimensionStatus, StatusConfig> = {
 
 export const freshnessConfig: Record<FreshnessStatus, StatusConfig> = {
   active: { color: '#16A34A', bg: 'rgba(22,163,74,0.1)', label: '活跃' },
-  historical: { color: '#3B82F6', bg: 'rgba(59,130,246,0.1)', label: '历史' },
   superseded: { color: '#6B7280', bg: 'rgba(107,114,128,0.1)', label: '已替代' },
   deprecated: { color: '#F97316', bg: 'rgba(249,115,22,0.1)', label: '已废弃' },
   stale: { color: '#DC2626', bg: 'rgba(220,38,38,0.1)', label: '过期' },
@@ -52,14 +51,18 @@ export const freshnessConfig: Record<FreshnessStatus, StatusConfig> = {
 /* ===================== 知识类型（仅需 color 与 label） ===================== */
 
 export const knowledgeTypeConfig: Record<KnowledgeType, { color: string; label: string }> = {
-  glossary: { color: '#3B82F6', label: '术语' },
-  module_profile: { color: '#16A34A', label: '模块' },
-  constraint: { color: '#DC2626', label: '约束' },
-  decision: { color: '#7C3AED', label: '决策' },
-  risk: { color: '#DC2626', label: '风险' },
-  requirement: { color: '#CA8A04', label: '需求' },
-  incident: { color: '#06B6D4', label: '事件' },
-  pattern: { color: '#16A34A', label: '模式' },
+  ProjectProfile: { color: '#0EA5E9', label: '项目画像' },
+  Requirement: { color: '#CA8A04', label: '需求' },
+  ModuleProfile: { color: '#16A34A', label: '模块' },
+  Constraint: { color: '#DC2626', label: '约束' },
+  Glossary: { color: '#3B82F6', label: '术语' },
+  Risk: { color: '#DC2626', label: '风险' },
+  Incident: { color: '#06B6D4', label: '事件' },
+  Decision: { color: '#7C3AED', label: '决策' },
+  CodeSnippet: { color: '#2563EB', label: '代码' },
+  Solution: { color: '#059669', label: '方案' },
+  DesignIntent: { color: '#9333EA', label: '设计意图' },
+  Pitfall: { color: '#EA580C', label: '踩坑' },
 };
 
 /* ===================== 检查点类型（仅需 color 与 label） ===================== */

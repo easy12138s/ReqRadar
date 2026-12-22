@@ -49,6 +49,7 @@ async def list_nodes(
     *,
     project_id: uuid.UUID | None = None,
     node_type: str | None = None,
+    node_types: tuple[str, ...] | None = None,
     title: str | None = None,
     external_id: str | None = None,
     tags: tuple[str, ...] | None = None,
@@ -78,10 +79,15 @@ async def list_nodes(
         policy.require_any_project(principal)
         project_ids_scope = tuple(principal.project_scope or ())
 
+    effective_types: tuple[str, ...] | None = None
+    if node_types:
+        effective_types = tuple(node_types)
+    elif node_type:
+        effective_types = (node_type,)
     spec = FilterSpec(
         project_id=project_id,
         project_ids=project_ids_scope,
-        node_types=(node_type,) if node_type else None,
+        node_types=effective_types,
         status=status or "",
         freshness=freshness,
         confidence_min=confidence_min,
@@ -133,7 +139,7 @@ async def list_nodes(
     ready_ids = await get_node_ids_with_vectors(session, [n.id for n in rows])
     return {
         "items": [
-            node_to_dict(n, vector_ready=n.id in ready_ids, include_content=False)
+            node_to_dict(n, vector_ready=n.id in ready_ids, include_content=True)
             for n in rows
         ],
         "total": total,
@@ -149,6 +155,7 @@ async def archive_node(
     node_id: uuid.UUID,
     *,
     reason: str | None = None,
+    freshness: str | None = None,
     policy: AuthorizationPolicy = DEFAULT_POLICY,
 ) -> dict[str, Any]:
     """归档节点（软删除，保留审计与关系；不物理删除）。"""
@@ -157,9 +164,19 @@ async def archive_node(
     except NodeNotFoundError as exc:
         raise NotFoundError("知识节点不存在", code="NODE_NOT_FOUND") from exc
     policy.require_manage(principal, node.project_id)
+    if freshness is not None and freshness not in {
+        "active",
+        "stale",
+        "conflicted",
+        "deprecated",
+        "superseded",
+    }:
+        raise UserInputError(f"非法 freshness: {freshness!r}")
     if node.status != "archived":
         node.status = "archived"
         node.is_deleted = True
+        if freshness is not None:
+            node.freshness = freshness
         node.version += 1
         await write_audit_log(
             session,
@@ -168,7 +185,11 @@ async def archive_node(
             target_type="node",
             target_id=node.id,
             project_id=node.project_id,
-            detail={"node_type": node.type, "reason": reason},
+            detail={
+                "node_type": node.type,
+                "reason": reason,
+                "freshness": node.freshness,
+            },
         )
         await session.commit()
     ready_ids = await get_node_ids_with_vectors(session, [node.id])

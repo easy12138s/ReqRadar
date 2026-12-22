@@ -69,8 +69,11 @@ function StatPill({ label, count, dotColor, suffix }: StatPillProps) {
 /* ===================== 知识卡片 ===================== */
 
 function KnowledgeCard({ entry }: { entry: KnowledgeEntry }) {
-  const typeCfg = knowledgeTypeConfig[entry.knowledge_type];
-  const freshCfg = freshnessConfig[entry.freshness];
+  const typeCfg = knowledgeTypeConfig[entry.knowledge_type] ?? {
+    color: '#6B7280',
+    label: entry.node_type ?? entry.knowledge_type ?? '知识',
+  };
+  const freshCfg = freshnessConfig[entry.freshness] ?? freshnessConfig.active;
   const confidencePct = Math.round(entry.confidence * 100);
 
   return (
@@ -205,7 +208,11 @@ export default function KnowledgeDashboard() {
   const rebuildMutation = useMutation({
     mutationFn: () => rebuildProjectKnowledge(projectId),
     onSuccess: (res) => {
-      message.success(`知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`);
+      message.success(
+        res.pending
+          ? `知识候选已提交审批：${res.pending} 条（批次 ${res.batch_id ?? '-'}）`
+          : `知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`,
+      );
       void queryClient.invalidateQueries({ queryKey: ['knowledge', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['projects'] });
     },
@@ -237,7 +244,8 @@ export default function KnowledgeDashboard() {
     return {
       total: allItems.length,
       active: countBy('active'),
-      historical: countBy('historical'),
+      superseded: countBy('superseded'),
+      deprecated: countBy('deprecated'),
       stale: countBy('stale'),
       conflicted: countBy('conflicted'),
     };
@@ -279,7 +287,8 @@ export default function KnowledgeDashboard() {
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '16px' }}>
         <StatPill label="共" count={stats.total} dotColor="var(--color-text-secondary)" suffix=" 条" />
         <StatPill label="活跃" count={stats.active} dotColor={freshnessConfig.active.color} />
-        <StatPill label="历史" count={stats.historical} dotColor={freshnessConfig.historical.color} />
+        <StatPill label="已替代" count={stats.superseded} dotColor={freshnessConfig.superseded.color} />
+        <StatPill label="已废弃" count={stats.deprecated} dotColor={freshnessConfig.deprecated.color} />
         <StatPill label="过期" count={stats.stale} dotColor={freshnessConfig.stale.color} />
         <StatPill label="冲突" count={stats.conflicted} dotColor={freshnessConfig.conflicted.color} />
       </div>
