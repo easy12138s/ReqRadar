@@ -108,6 +108,44 @@ services:
       timeout: 3s
       retries: 5
 
+  # ── Embedding / Rerank Service ─────────────────────────────
+  embedding:
+    build:
+      context: ./infra/embedding
+      dockerfile: Dockerfile
+      args:
+        EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+        TORCH_CUDA: ${TORCH_CUDA:-false}
+        DOWNLOAD_MODEL: ${DOWNLOAD_MODEL:-true}
+        DOWNLOAD_RERANK_MODEL: ${DOWNLOAD_RERANK_MODEL:-true}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: reqradar-embedding:latest
+    container_name: reqradar-embedding
+    restart: unless-stopped
+    environment:
+      # 服务层配置（模型加载/推理资源）；Profile 由 profiles.yaml/业务配置选择
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_PROFILE: ${EMBEDDING_PROFILE:-knowledge_default}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
+      EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
+      EMBEDDING_ENCODE_BATCH_SIZE: ${EMBEDDING_ENCODE_BATCH_SIZE:-1}
+      EMBEDDING_MAX_SEQ_LENGTH: ${EMBEDDING_MAX_SEQ_LENGTH:-2048}
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_API_MODEL: ${EMBEDDING_API_MODEL:-}
+      RERANK_MODEL_PATH: ${RERANK_MODEL_PATH:-/models/bge-reranker-base}
+      OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-console}
+    expose:
+      - "8001"
+    networks:
+      - reqradar-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
   # ── Auth Service ──────────────────────────────────────────
   auth-service:
     build:

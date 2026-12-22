@@ -1,0 +1,22 @@
+# ReqRadar Embedding Profile 契约（示例/基线）
+# - 服务配置（设备/批次/路径）由容器环境变量负责；
+# - 业务服务只选择 profile_id，不得混用不同 profile 的向量空间。
+profiles:
+  knowledge_default:
+    provider: local            # local | remote
+    model: Qwen3-Embedding-0.6B
+    dimension: 1024
+    version: "qwen3-embedding-0.6b-v1"
+    prompt_name: query         # 查询侧指令感知（Qwen3 非对称检索）
+    rerank_supported: true
+    vector_space: knowledge_v1
+
+  code_default:
+    # 默认复用 knowledge_default；未来如需代码专用模型，可独立配置并全量重建索引
+    provider: local
+    model: Qwen3-Embedding-0.6B
+    dimension: 1024
+    version: "qwen3-embedding-0.6b-v1"
+    prompt_name: null
+    rerank_supported: false
+    vector_space: code_v1
