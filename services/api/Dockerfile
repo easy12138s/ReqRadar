@@ -7,7 +7,7 @@ COPY services/api/ services/api/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn[standard] httpx pyjwt "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg redis pydantic python-multipart prometheus-client
+    fastapi uvicorn[standard] httpx pyjwt "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg redis pydantic pydantic-settings python-multipart prometheus-client
 
 EXPOSE 8000
 

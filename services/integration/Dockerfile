@@ -5,11 +5,12 @@ WORKDIR /app
 COPY reqradar/kernel/ reqradar/kernel/
 COPY reqradar/index_svc/ reqradar/index_svc/
 COPY reqradar/infrastructure/ reqradar/infrastructure/
+COPY reqradar/knowledge_svc/ reqradar/knowledge_svc/
 COPY services/integration/ services/integration/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn httpx fastmcp "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary pydantic prometheus-client
+    fastapi uvicorn httpx fastmcp "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary pydantic pydantic-settings prometheus-client
 
 EXPOSE 8005
 
