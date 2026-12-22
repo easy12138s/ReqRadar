@@ -1053,3 +1053,41 @@ class OutputTask(Base):
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class KnowledgeOutbox(Base):
+    """知识沉淀 Outbox — ReqRadar 运行时业务表（只负责可靠投递，不维护知识状态）。
+
+    P0-B 骨架：P2 由 knowledge_precipitator 写入、ReqRadar worker 使用 operation_id
+    重试投递到 knowledge-service；超过 max_retries 进入 dead_letter，支持人工重投/过期清理。
+    """
+
+    __tablename__ = "knowledge_outbox"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    operation_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, server_default="{}")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="pending")
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    max_retries: Mapped[int] = mapped_column(Integer, nullable=False, server_default="5")
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','processing','delivered','dead_letter')",
+            name="ck_knowledge_outbox_status",
+        ),
+        Index("ix_knowledge_outbox_status_retry", "status", "next_retry_at"),
+    )
