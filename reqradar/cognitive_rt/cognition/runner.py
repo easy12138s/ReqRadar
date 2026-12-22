@@ -761,6 +761,8 @@ async def run_react_analysis(
     db_session_factory: object | None = None,
     knowledge_client: object | None = None,
     knowledge_precipitator: object | None = None,
+    # ── Runtime Wiki ──
+    wiki_service: object | None = None,
 ) -> dict:
     session = AnalysisSessionLogger(task_id=task_id)
     session.enter()
@@ -826,11 +828,21 @@ async def run_react_analysis(
                             hot_state = {"agent_snapshot": agent.get_context_snapshot()}
                         except Exception:
                             hot_state = {}
+                    wiki_revision = 0
+                    if wiki_service is not None:
+                        try:
+                            wiki_data = await wiki_service.get_wiki(
+                                effective_session_id, include_entries=False
+                            )
+                            wiki_revision = int(wiki_data.get("revision", 0))
+                        except Exception:
+                            wiki_revision = 0
                     record = mgr.create_checkpoint(
                         session_id=effective_session_id,
                         checkpoint_type=CheckpointType.STEP_COMPLETE,
                         state_summary=summary,
                         hot_state=hot_state,
+                        wiki_revision=wiki_revision,
                     )
                     # create_checkpoint 内部已通过 mgr._storage.save() 持久化
                     # 此处不再重复调用 checkpoint_storage.save()

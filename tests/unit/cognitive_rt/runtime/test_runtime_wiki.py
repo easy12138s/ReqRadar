@@ -384,3 +384,133 @@ class TestRuntimeWikiService:
         with pytest.raises(Exception) as exc_info:
             await service.get_wiki(session_id, project_id=project_id)
         assert getattr(exc_info.value, "code", "") == "WIKI_NOT_FOUND"
+
+
+class TestRuntimeWikiSessionIntegration:
+    async def _make_service(self, runtime_pg, monkeypatch):
+        from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager
+        from reqradar.cognitive_rt.runtime.checkpoint_storage import CheckpointStorage
+        from reqradar.cognitive_rt.runtime.events import EventPublisher
+        from reqradar.cognitive_rt.runtime.session_api import SessionService
+
+        factory = runtime_pg["async_factory"]
+        storage = CheckpointStorage(db_session_factory=factory)
+        publisher = EventPublisher(db_session_factory=factory)
+        service = SessionService(
+            event_publisher=publisher,
+            checkpoint_manager=CheckpointManager(storage=storage),
+            checkpoint_storage=storage,
+            db_session_factory=factory,
+            sync_db_session_factory=runtime_pg["sync_factory"],
+        )
+        # 允许离线 EventPublisher 不依赖 Redis
+        monkeypatch.setattr(publisher, "drain", _noop_async)
+        return service, factory, storage
+
+    async def test_checkpoint_records_wiki_revision_and_restore_aligns(
+        self, runtime_pg, seed_project, monkeypatch
+    ):
+        service, factory, storage = await self._make_service(runtime_pg, monkeypatch)
+        project_id = await seed_project(factory)
+        info = await service.create(
+            project_id=project_id, user_id="user-1", requirement_text="需求"
+        )
+        wiki_service = service.get_wiki_service()
+        wiki = await wiki_service.get_wiki(info.session_id, project_id=project_id)
+        assert wiki["revision"] == 0
+
+        # 写入条目并创建检查点：checkpoint.wiki_revision = 1
+        await wiki_service.upsert_entry(
+            info.session_id, project_id, section="findings", key="a", content="v1"
+        )
+        cp_id = await service.checkpoint(info.session_id)
+        assert cp_id
+        await storage.drain(info.session_id)
+        cp = await service.get_checkpoint(info.session_id, 1)
+        assert cp["wiki_revision"] == 1
+
+        # 检查点之后继续写入两个 revision
+        await wiki_service.upsert_entry(
+            info.session_id, project_id, section="findings", key="b", content="v2"
+        )
+        await wiki_service.upsert_entry(
+            info.session_id, project_id, section="findings", key="c", content="v3"
+        )
+        current = await wiki_service.get_wiki(info.session_id, project_id=project_id)
+        assert current["revision"] == 3
+
+        # 恢复检查点 v1 → Wiki 回滚到 revision 1，仅保留条目 a
+        restored = await service.restore_checkpoint(info.session_id, 1)
+        assert restored["checkpoint"]["wiki_revision"] == 1
+        assert restored["wiki"]["revision"] == 1
+        assert [e["key"] for e in restored["wiki"]["entries"]] == ["a"]
+
+        # 恢复后继续写入 revision 2
+        continued = await wiki_service.upsert_entry(
+            info.session_id, project_id, section="findings", key="d", content="v4"
+        )
+        assert continued["revision"] == 2
+
+    async def test_restore_fails_fast_when_wiki_revision_behind_checkpoint(
+        self, runtime_pg, seed_project, monkeypatch
+    ):
+        from sqlalchemy import update
+
+        from reqradar.cognitive_rt.runtime.wiki import WikiRevisionMismatchError
+        from reqradar.kernel.models import Checkpoint as CheckpointModel
+
+        service, factory, storage = await self._make_service(runtime_pg, monkeypatch)
+        project_id = await seed_project(factory)
+        info = await service.create(
+            project_id=project_id, user_id="user-1", requirement_text="需求"
+        )
+        await service.checkpoint(info.session_id)
+        await storage.drain(info.session_id)
+
+        # 人为制造检查点 wiki_revision=5，但当前 Wiki 只有 0
+        async with factory() as session:
+            await session.execute(
+                update(CheckpointModel)
+                .where(CheckpointModel.version == 1)
+                .values(wiki_revision=5)
+            )
+            await session.commit()
+
+        with pytest.raises(WikiRevisionMismatchError):
+            await service.restore_checkpoint(info.session_id, 1)
+
+    async def test_session_completion_freezes_wiki(
+        self, runtime_pg, seed_project, completed_runtime_agent, monkeypatch
+    ):
+        service, factory, _ = await self._make_service(runtime_pg, monkeypatch)
+        project_id = await seed_project(factory)
+        info = await service.create(
+            project_id=project_id, user_id="user-1", requirement_text="需求"
+        )
+        wiki_service = service.get_wiki_service()
+        await wiki_service.upsert_entry(
+            info.session_id, project_id, section="findings", key="a", content="v1"
+        )
+
+        from reqradar.cognitive_rt.runtime.session import (
+            SessionStateMachine,
+            create_session,
+        )
+        from reqradar.kernel.enums import SessionStatus
+
+        sm = await service._get(info.session_id)
+        sm.transition(SessionStatus.RUNNING)
+        ok = await service._finalize_completed_session(
+            info.session_id, completed_runtime_agent, {"summary": "done"}
+        )
+        assert ok is True
+        frozen = await wiki_service.get_wiki(info.session_id, project_id=project_id)
+        assert frozen["frozen"] is True
+        with pytest.raises(WikiFrozenError):
+            await wiki_service.upsert_entry(
+                info.session_id, project_id, section="findings", key="b", content="v2"
+            )
+
+
+async def _noop_async(*args, **kwargs):
+    return None

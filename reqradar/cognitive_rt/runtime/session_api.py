@@ -17,6 +17,12 @@ from reqradar.cognitive_rt.runtime.session import (
     SessionStateMachine,
     create_session,
 )
+from reqradar.cognitive_rt.runtime.wiki import (
+    RuntimeWikiService,
+    WikiError,
+    WikiNotFoundError,
+    WikiRevisionMismatchError,
+)
 from reqradar.kernel.enums import (
     CheckpointType,
     EventLevel,
@@ -107,6 +113,7 @@ class SessionService:
         self._sync_db_session_factory = sync_db_session_factory
         self._llm_client: object | None = None
         self._knowledge_client: object | None = None
+        self._wiki_service = RuntimeWikiService(db_session_factory)
         self._sessions: dict[str, SessionStateMachine] = {}
         self._active_agents: dict[str, object] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -115,6 +122,14 @@ class SessionService:
     def set_db_session_factory(self, factory: object) -> None:
         """设置异步数据库会话工厂。"""
         self._db_session_factory = factory
+        self._wiki_service.set_db_session_factory(factory)
+
+    def set_wiki_service(self, service: RuntimeWikiService) -> None:
+        """注入 Runtime Wiki 服务（测试/自定义存储）。"""
+        self._wiki_service = service
+
+    def get_wiki_service(self) -> RuntimeWikiService:
+        return self._wiki_service
 
     def set_llm_client(self, llm_client: object) -> None:
         """设置 LLM 客户端引用（用于 create 阶段预检 LLM 是否配置）。"""
@@ -187,6 +202,10 @@ class SessionService:
             await self._persist_session_to_pg(
                 session_id, project_id, user_id, sm.status, session_config
             )
+            try:
+                await self._wiki_service.ensure_wiki(session_id, project_id)
+            except Exception as e:
+                logger.debug("Runtime Wiki 初始化跳过: session=%s error=%s", session_id, e)
 
         # Session 写入 PG 后再发布事件
         self._publisher.publish(
@@ -464,11 +483,20 @@ class SessionService:
                 hot_state = {"agent_snapshot": active_agent.get_context_snapshot()}
             except Exception as e:
                 logger.warning("收集 Agent 快照失败: session=%s error=%s", session_id, e)
+        wiki_revision = 0
+        try:
+            wiki = await self._wiki_service.get_wiki(
+                session_id, project_id=sm.state.project_id, include_entries=False
+            )
+            wiki_revision = int(wiki.get("revision", 0))
+        except Exception as e:
+            logger.debug("读取 Runtime Wiki revision 跳过: session=%s error=%s", session_id, e)
         record = self._checkpoint_mgr.create_checkpoint(
             session_id=session_id,
             checkpoint_type=checkpoint_type,
             state_summary=summary,
             hot_state=hot_state,
+            wiki_revision=wiki_revision,
         )
         # create_checkpoint 内部已通过 self._storage.save() 持久化
         # 此处不再重复调用 save() 以避免双写导致 PG UNIQUE 冲突
@@ -643,6 +671,7 @@ class SessionService:
             "state_summary": row.state_summary or {},
             "diff": row.diff or {},
             "hot_state": row.hot_state or {},
+            "wiki_revision": int(getattr(row, "wiki_revision", 0) or 0),
             "metadata": row.metadata_ or {},
             "created_by": row.created_by,
             "created_at": created_at,
@@ -743,6 +772,35 @@ class SessionService:
         cp = self._checkpoint_to_dict(row)
         summary = dict(cp.get("state_summary") or {})
         hot_state = dict(cp.get("hot_state") or {})
+        wiki_target_revision = int(cp.get("wiki_revision", 0) or 0)
+
+        # Runtime Wiki 与 Checkpoint revision 对齐（C > R 回滚，C < R fail-fast）
+        wiki_restore: dict | None = None
+        if _safe_uuid(session_id) is not None and _safe_uuid(sm.state.project_id) is not None:
+            try:
+                wiki_restore = await self._wiki_service.restore_to_revision(
+                    session_id,
+                    wiki_target_revision,
+                    project_id=sm.state.project_id,
+                )
+            except WikiNotFoundError:
+                wiki_restore = None
+            except WikiRevisionMismatchError as exc:
+                logger.error(
+                    "Runtime Wiki 与检查点 revision 不一致: session=%s target=%s error=%s",
+                    session_id,
+                    wiki_target_revision,
+                    exc.message,
+                )
+                raise
+            except WikiError as exc:
+                logger.warning(
+                    "Runtime Wiki 对齐失败: session=%s target=%s error=%s",
+                    session_id,
+                    wiki_target_revision,
+                    exc.message,
+                )
+                raise
 
         # 优先使用创建检查点时保存的完整 agent 快照，否则由 state_summary 构造
         snapshot = hot_state.get("agent_snapshot")
@@ -866,16 +924,25 @@ class SessionService:
             event_type=EventType.SESSION_RESUMED,
             event_level=EventLevel.SESSION,
             producer="session_service",
-            payload={"checkpoint_version": version},
+            payload={
+                "checkpoint_version": version,
+                "wiki_revision": wiki_target_revision,
+                "wiki_rolled_back": bool(
+                    wiki_restore and wiki_restore.get("rolled_back")
+                ),
+            },
         )
 
-        return {
+        response = {
             "message": f"已从检查点 v{version} 恢复",
             "restored_version": version,
             "status": SessionStatus.READY.value,
             "checkpoint": cp,
             "session": self._to_info(sm),
         }
+        if wiki_restore is not None:
+            response["wiki"] = wiki_restore["wiki"]
+        return response
 
     async def get_restore_snapshot(self, session_id: str) -> dict | None:
         """获取会话中保存的待恢复 agent 快照（仅恢复后的会话返回）。"""
@@ -1072,6 +1139,7 @@ class SessionService:
                 on_checkpoint=self._on_analysis_checkpoint,
                 db_session_factory=self._db_session_factory,
                 knowledge_client=self._knowledge_client,
+                wiki_service=self._wiki_service,
             )
 
             # 取消/失败竞态：Runner 返回后必须重新确认 Session 仍可完成
@@ -1257,6 +1325,12 @@ class SessionService:
         committed = await self._commit_completion(session_id, prepared)
         if not committed:
             return False
+
+        # Session 完成 → 冻结 Runtime Wiki（冻结后拒绝写入，保留只读与提炼）
+        try:
+            await self._wiki_service.freeze_wiki(session_id)
+        except Exception as e:
+            logger.debug("Runtime Wiki 冻结跳过: session=%s error=%s", session_id, e)
 
         self._apply_completion_to_memory(
             sm,

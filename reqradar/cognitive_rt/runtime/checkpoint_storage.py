@@ -180,6 +180,7 @@ class CheckpointStorage:
                         state_summary=_json_safe(state_summary),
                         diff=_json_safe(getattr(checkpoint_record, "diff", {}) or {}),
                         hot_state=_json_safe(hot_state),
+                        wiki_revision=int(getattr(checkpoint_record, "wiki_revision", 0) or 0),
                         full_state_uri=getattr(checkpoint_record, "full_state_uri", None),
                         metadata_=_json_safe(getattr(checkpoint_record, "metadata", {}) or {}),
                     )

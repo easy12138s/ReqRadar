@@ -72,6 +72,46 @@ class CheckpointRequest(BaseModel):
     dimension_status: dict | None = Field(default=None, description="维度状态")
 
 
+class WikiEntryRequest(BaseModel):
+    """Runtime Wiki 条目 upsert 请求。"""
+
+    project_id: str | None = Field(default=None, description="项目 ID（跨项目校验）")
+    section: str = Field(description="章节（findings/decisions/open_questions 等）")
+    key: str = Field(description="条目键（同 section 内唯一）")
+    content: str = Field(description="条目内容")
+    tags: list[str] = Field(default_factory=list, description="标签")
+    source_refs: list[dict] = Field(default_factory=list, description="来源引用")
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, description="置信度")
+    expected_revision: int | None = Field(default=None, description="乐观版本期望")
+
+
+class WikiDocumentRequest(BaseModel):
+    """Runtime Wiki 整文档写入请求。"""
+
+    project_id: str | None = Field(default=None, description="项目 ID（跨项目校验）")
+    content: dict = Field(description="整文档快照 content")
+    expected_revision: int | None = Field(default=None, description="乐观版本期望")
+
+
+class WikiRestoreRequest(BaseModel):
+    """Runtime Wiki 恢复到指定 revision 请求。"""
+
+    revision: int = Field(description="目标 revision")
+    project_id: str | None = Field(default=None, description="项目 ID（跨项目校验）")
+
+
+class WikiPromoteRequest(BaseModel):
+    """Runtime Wiki 条目提炼为长期知识候选请求。"""
+
+    project_id: str | None = Field(default=None, description="项目 ID（跨项目校验）")
+    entity_type: str = Field(description="目标知识节点类型（本体 canonical 名）")
+    title: str = Field(description="知识标题")
+    content: str | None = Field(default=None, description="知识正文（缺省取条目 content）")
+    properties: dict = Field(default_factory=dict, description="类型特有属性")
+    tags: list[str] | None = Field(default=None, description="标签（缺省取条目 tags）")
+    requested_by: str | None = Field(default=None, description="发起人 ID")
+
+
 class SessionResponse(BaseModel):
     """Session 信息响应。"""
 
@@ -469,7 +509,9 @@ async def get_session_checkpoint(session_id: str, version: int):
 
 @app.post("/internal/v2/sessions/{session_id}/checkpoints/{version}/restore")
 async def restore_session_checkpoint(session_id: str, version: int):
-    """从检查点恢复会话状态。"""
+    """从检查点恢复会话状态（含 Runtime Wiki revision 对齐）。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
     try:
         return await _service.restore_checkpoint(session_id, version)
     except CheckpointNotFoundError as e:
@@ -477,11 +519,251 @@ async def restore_session_checkpoint(session_id: str, version: int):
             status_code=404,
             detail={"error": {"code": "CHECKPOINT_NOT_FOUND", "message": str(e)}},
         ) from e
+    except WikiError as e:
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"error": {"code": e.code, "message": e.message}},
+        ) from e
     except RuntimeError as e:
         raise HTTPException(
             status_code=409,
             detail={"error": {"code": "SESSION_INVALID_STATE", "message": str(e)}},
         ) from e
+
+
+# ── Runtime Wiki 端点 ───────────────────────────────────────────────────
+
+
+async def _resolve_wiki_project(session_id: str, project_id: str | None) -> str:
+    """校验 Session 存在并返回 Wiki 项目范围；显式 project_id 与 Session 不一致则拒绝。"""
+    try:
+        info = await _service.get(session_id)
+    except KeyError as e:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}},
+        ) from e
+    session_project = str(getattr(info, "project_id", "") or "")
+    if project_id and session_project and str(project_id) != session_project:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": "WIKI_ACCESS_DENIED",
+                    "message": "Session 不属于指定项目",
+                }
+            },
+        )
+    return str(project_id or session_project)
+
+
+def _wiki_http_error(exc: Exception) -> HTTPException:
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    if isinstance(exc, WikiError):
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={"error": {"code": exc.code, "message": exc.message}},
+        )
+    return HTTPException(
+        status_code=500,
+        detail={"error": {"code": "WIKI_ERROR", "message": str(exc)}},
+    )
+
+
+@app.get("/internal/v2/sessions/{session_id}/wiki")
+async def get_session_wiki(session_id: str, project_id: str | None = None):
+    """读取当前 Session 的 Runtime Wiki（只读；外部 MCP 默认不写）。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, project_id)
+    try:
+        return await _service.get_wiki_service().get_wiki(
+            session_id, project_id=resolved_project
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.put("/internal/v2/sessions/{session_id}/wiki/entries")
+async def upsert_session_wiki_entry(session_id: str, body: WikiEntryRequest):
+    """写入/更新 Runtime Wiki 条目（仅 cognitive-rt 内部/工具调用）。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, body.project_id)
+    try:
+        return await _service.get_wiki_service().upsert_entry(
+            session_id,
+            resolved_project,
+            section=body.section,
+            key=body.key,
+            content=body.content,
+            tags=body.tags,
+            source_refs=body.source_refs,
+            confidence=body.confidence,
+            expected_revision=body.expected_revision,
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.put("/internal/v2/sessions/{session_id}/wiki/document")
+async def write_session_wiki_document(session_id: str, body: WikiDocumentRequest):
+    """整文档写入 Runtime Wiki content 快照。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, body.project_id)
+    try:
+        return await _service.get_wiki_service().write_document(
+            session_id,
+            resolved_project,
+            content=body.content,
+            expected_revision=body.expected_revision,
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.delete("/internal/v2/sessions/{session_id}/wiki/entries/{entry_id}")
+async def archive_session_wiki_entry(
+    session_id: str, entry_id: str, project_id: str | None = None
+):
+    """归档 Runtime Wiki 条目（软删除，保留条目记录）。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, project_id)
+    try:
+        return await _service.get_wiki_service().archive_entry(
+            entry_id, session_id=session_id, project_id=resolved_project
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.get("/internal/v2/sessions/{session_id}/wiki/revisions")
+async def list_session_wiki_revisions(session_id: str, project_id: str | None = None):
+    """列出 Runtime Wiki revision 快照。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, project_id)
+    try:
+        revisions = await _service.get_wiki_service().list_revisions(
+            session_id, project_id=resolved_project
+        )
+        return {"session_id": session_id, "revisions": revisions}
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.post("/internal/v2/sessions/{session_id}/wiki/freeze")
+async def freeze_session_wiki(session_id: str):
+    """冻结 Runtime Wiki（Session 完成自动调用；亦支持显式调用）。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    await _resolve_wiki_project(session_id, None)
+    try:
+        return await _service.get_wiki_service().freeze_wiki(session_id)
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.post("/internal/v2/sessions/{session_id}/wiki/restore")
+async def restore_session_wiki(session_id: str, body: WikiRestoreRequest):
+    """显式将 Runtime Wiki 对齐到指定 revision。"""
+    from reqradar.cognitive_rt.runtime.wiki import WikiError
+
+    resolved_project = await _resolve_wiki_project(session_id, body.project_id)
+    try:
+        return await _service.get_wiki_service().restore_to_revision(
+            session_id, body.revision, project_id=resolved_project
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+
+@app.post("/internal/v2/sessions/{session_id}/wiki/entries/{entry_id}/promote")
+async def promote_session_wiki_entry(
+    session_id: str, entry_id: str, body: WikiPromoteRequest, request: Request
+):
+    """显式提炼 Runtime Wiki 条目为长期知识候选（幂等提交 knowledge-service）。"""
+    from reqradar.cognitive_rt.runtime.wiki import (
+        WikiError,
+        build_wiki_promotion_item,
+    )
+    from reqradar.infrastructure.knowledge import (
+        KnowledgeServiceError,
+        build_service_principal,
+    )
+
+    resolved_project = await _resolve_wiki_project(session_id, body.project_id)
+    wiki_service = _service.get_wiki_service()
+    try:
+        entry = await wiki_service.get_entry(
+            entry_id, session_id=session_id, project_id=resolved_project
+        )
+        wiki = await wiki_service.get_wiki(
+            session_id, project_id=resolved_project, include_entries=False
+        )
+        entry = {**entry, "project_id": resolved_project}
+        operation_id, items = build_wiki_promotion_item(
+            entry=entry,
+            session_id=session_id,
+            wiki_revision=int(wiki.get("revision", 0)),
+            entity_type=body.entity_type,
+            title=body.title,
+            content=body.content,
+            properties=body.properties,
+            tags=body.tags,
+            requested_by=body.requested_by,
+        )
+    except WikiError as e:
+        raise _wiki_http_error(e) from e
+
+    knowledge_client = getattr(request.app.state, "knowledge_client", None)
+    if knowledge_client is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": "KNOWLEDGE_UNAVAILABLE",
+                    "message": "knowledge-service 客户端未初始化",
+                }
+            },
+        )
+    principal = build_service_principal(
+        actor_id=f"system:analysis:{session_id}",
+        project_id=resolved_project,
+        caller_service="cognitive-rt",
+        request_id=request.headers.get("X-Request-ID"),
+    )
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=resolved_project,
+            operation_id=operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+    except KnowledgeServiceError as e:
+        raise HTTPException(
+            status_code=e.status_code if e.status_code >= 400 else 503,
+            detail={"error": {"code": e.code, "message": e.message, "details": e.details}},
+        ) from e
+    return {
+        "operation_id": operation_id,
+        "wiki_revision": int(wiki.get("revision", 0)),
+        "result": result,
+    }
+
+
+@app.post("/internal/v2/wiki/cleanup")
+async def cleanup_runtime_wikis(retention_days: int = 30, request: Request = None):
+    """按保留期清理已冻结 Runtime Wiki（引用保护由注入 checker 决定）。"""
+    checker = getattr(request.app.state, "wiki_reference_checker", None)
+    return await _service.get_wiki_service().cleanup_expired(
+        retention_days=retention_days,
+        reference_checker=checker,
+    )
 
 
 @app.get("/internal/v2/sessions/{session_id}/events")

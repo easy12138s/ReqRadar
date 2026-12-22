@@ -38,6 +38,7 @@ class CheckpointRecord:
     state_summary: StateSummary
     diff: dict = field(default_factory=lambda: {"added": [], "removed": [], "modified": []})
     hot_state: dict = field(default_factory=dict)
+    wiki_revision: int = 0
     full_state_uri: str | None = None
     metadata: dict = field(default_factory=dict)
 
@@ -63,6 +64,7 @@ class CheckpointManager:
         hot_state: dict | None = None,
         created_by: str = "cognitive-rt",
         metadata: dict | None = None,
+        wiki_revision: int = 0,
     ) -> CheckpointRecord:
         """创建 Checkpoint。
 
@@ -93,6 +95,7 @@ class CheckpointManager:
             type=checkpoint_type,
             state_summary=state_summary,
             hot_state=hot_state or {},
+            wiki_revision=int(wiki_revision or 0),
             metadata=metadata or {},
         )
 
