@@ -5,6 +5,29 @@ description = "ReqRadar V2 — 项目认知运行时系统"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "httpx>=0.28",
+    "sqlalchemy[asyncio]>=2.0,<2.1",
+    "alembic>=1.13",
+    "asyncpg>=0.30",
+    "aiosqlite>=0.20",
+    "psycopg[binary,pool]>=3.2",
+    "psycopg2-binary>=2.9",
+    "greenlet>=3.0",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.0",
+    "python-multipart>=0.0.9",
+    "pyjwt>=2.8",
+    "bcrypt>=4.0",
+    "redis>=5.0",
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+    "fastmcp>=4.0.0b1",
+    "prometheus-client>=0.20",
+    "structlog>=24.0",
+]
 
 [project.optional-dependencies]
 parsers = [
@@ -13,6 +36,13 @@ parsers = [
     "tree-sitter-typescript>=0.22",
     "tree-sitter-java>=0.22",
     "tree-sitter-go>=0.22",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=5.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
 ]
 
 # 本地开发：pip install -e reqradar/kernel

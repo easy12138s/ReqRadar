@@ -91,11 +91,7 @@ reqradar-system/
 reqradar-landing/
 
 # Frontend Testing - Vitest & Testing Library
-frontend/src/**/__tests__/
-frontend/src/**/*.test.ts
-frontend/src/**/*.test.tsx
-frontend/src/**/*.spec.ts
-frontend/src/**/*.spec.tsx
+# 测试文件应纳入版本控制（P0-B 解除忽略）；仅忽略本地缓存
 frontend/.vitest-cache/
 
 # Frontend Testing - Coverage Reports

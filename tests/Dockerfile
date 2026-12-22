@@ -8,7 +8,20 @@ RUN pip install --no-cache-dir \
     httpx \
     pydantic \
     pytest \
-    uvicorn
+    pytest-asyncio \
+    uvicorn \
+    "sqlalchemy[asyncio]>=2.0,<2.1" \
+    aiosqlite \
+    asyncpg \
+    psycopg2-binary \
+    alembic \
+    redis \
+    pyjwt \
+    bcrypt \
+    pyyaml \
+    fastmcp \
+    jinja2 \
+    python-multipart
 
 COPY tests /app/tests
 
