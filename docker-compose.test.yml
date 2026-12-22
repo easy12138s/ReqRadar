@@ -38,6 +38,7 @@ services:
       INGESTION_SERVICE_URL: http://ingestion-service:8007
       MOCK_LLM_URL: http://mock-llm:8000
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      REQRADAR_E2E: "1"
     networks:
       - reqradar-net
     depends_on:

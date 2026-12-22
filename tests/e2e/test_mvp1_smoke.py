@@ -31,6 +31,12 @@ from tests.mock_llm import (
     DEFAULT_REQUIREMENT_TEXT,
 )
 
+# 仅在完整 compose 测试栈（test-runner 容器）中执行；CI 单测 job 自动跳过
+pytestmark = pytest.mark.skipif(
+    os.environ.get("REQRADAR_E2E") != "1",
+    reason="container E2E only (set REQRADAR_E2E=1 in compose test-runner)",
+)
+
 # ── 配置（由 docker-compose.test.yml 注入）────────────────────────
 
 AUTH_SERVICE_URL = os.environ.get("AUTH_SERVICE_URL", "http://auth-service:8001")
@@ -278,7 +284,8 @@ def test_mvp1_full_flow(jwt_token: str, auth_headers: dict[str, str]):
         calls = resp.json()
         kinds = {call["kind"] for call in calls["calls"]}
         assert "chat.completion" in kinds, kinds
-        assert "embeddings" in kinds, kinds
+        # 共享 embedding 契约：/embed 记为 embed（兼容旧 /v1/embeddings 记为 embeddings）
+        assert kinds & {"embed", "embeddings"}, kinds
         assert calls["total"] > 0
         print(f"[10/10] Mock 调用 ✅ total={calls['total']} kinds={sorted(kinds)}")
 
