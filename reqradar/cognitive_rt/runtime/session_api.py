@@ -106,6 +106,7 @@ class SessionService:
         self._db_session_factory = db_session_factory
         self._sync_db_session_factory = sync_db_session_factory
         self._llm_client: object | None = None
+        self._knowledge_client: object | None = None
         self._sessions: dict[str, SessionStateMachine] = {}
         self._active_agents: dict[str, object] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -118,6 +119,10 @@ class SessionService:
     def set_llm_client(self, llm_client: object) -> None:
         """设置 LLM 客户端引用（用于 create 阶段预检 LLM 是否配置）。"""
         self._llm_client = llm_client
+
+    def set_knowledge_client(self, client: object | None) -> None:
+        """设置 knowledge-service 客户端引用（供分析沉淀与上下文召回使用）。"""
+        self._knowledge_client = client
 
     def set_sync_db_session_factory(self, factory: object) -> None:
         """设置同步数据库会话工厂（用于线程池中执行的同步 PG 查询）。"""
@@ -1065,6 +1070,8 @@ class SessionService:
                 checkpoint_storage=self._checkpoint_storage,
                 progress_callback=_progress_callback,
                 on_checkpoint=self._on_analysis_checkpoint,
+                db_session_factory=self._db_session_factory,
+                knowledge_client=self._knowledge_client,
             )
 
             # 取消/失败竞态：Runner 返回后必须重新确认 Session 仍可完成

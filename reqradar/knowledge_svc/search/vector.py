@@ -363,6 +363,7 @@ class VectorSearcher:
                     tags=node.tags or [],
                     # 数据信任字段
                     version=node.version,
+                    confidence_score=node.confidence_score,
                     matched_facet=(matched_facets or {}).get(node.id),
                 )
             )

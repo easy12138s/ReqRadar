@@ -143,6 +143,15 @@ async def lifespan(app: FastAPI):
     _event_bus = InMemoryEventBus(redis_url=redis_url)
     await _event_bus.connect()
 
+    from reqradar.infrastructure.knowledge import KnowledgeServiceClient
+    from reqradar.infrastructure.knowledge_outbox import OutboxWorker
+
+    knowledge_client = KnowledgeServiceClient(service_id="cognitive-rt")
+    app.state.knowledge_client = knowledge_client
+    outbox_worker = OutboxWorker(app.state.db_session_factory, knowledge_client)
+    outbox_worker.start()
+    app.state.outbox_worker = outbox_worker
+
     # 注入 db_session_factory 到所有需要 PG 持久化的组件
     _publisher.set_bus(_event_bus)
     _publisher.set_db_session_factory(app.state.db_session_factory)
@@ -150,6 +159,7 @@ async def lifespan(app: FastAPI):
     _service.set_db_session_factory(app.state.db_session_factory)
     _service.set_sync_db_session_factory(app.state.sync_db_session_factory)
     _service.set_llm_client(app.state.llm_client)
+    _service.set_knowledge_client(knowledge_client)
 
     # 从 PG 恢复活跃 Session
     loaded_count = await _service.load_active_sessions()
@@ -158,6 +168,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    await outbox_worker.stop()
+    await knowledge_client.close()
     await _event_bus.close()
     await engine.dispose()
     sync_engine.dispose()

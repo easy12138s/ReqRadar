@@ -1,244 +1,529 @@
-"""KnowledgePrecipitator — L3 知识沉淀器。
+"""KnowledgePrecipitator — 分析结果 → 知识候选 → knowledge_outbox。
 
-负责在 Session 完成后，将推理结果中的可沉淀知识提取并写入 L3 知识库。
+P2 适配（相对旧 L3 直写 index-service）：
+- 不再直写 index-service/旧 RelationStore/旧 L3 表；
+- 从 Evidence / Dimension / Report 提取 ReqRadar 本体候选（Glossary/Risk/
+  Constraint/ModuleProfile/Decision/Incident 等），默认 `source.origin=analysis`；
+- 与 Session 完成同库写入 `knowledge_outbox`（operation_id 幂等），best-effort 立即
+  尝试投递；knowledge-service 不可用时保持 pending 由 OutboxWorker 重试，不丢候选；
+- 候选最终进入 knowledge-service 待审队列（LAX 默认关闭，analysis 来源不自动通过）。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
+import uuid
 from typing import Any
 
-import httpx
-
-from reqradar.index_svc.knowledge.relations import KnowledgeRelation, RelationStore
-from reqradar.kernel.enums import RelationType
+from reqradar.infrastructure.knowledge import (
+    KnowledgeServiceClient,
+    KnowledgeServiceError,
+)
+from reqradar.infrastructure.knowledge_outbox import (
+    DEFAULT_MAX_RETRIES,
+    deliver_item,
+    enqueue_outbox,
+)
+from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError, validate_node
 
 logger = logging.getLogger("reqradar.cognitive_rt.cognition.knowledge_precipitator")
 
-# 重试配置
-MAX_RETRIES = 3
-RETRY_BACKOFF_BASE = 0.5
+_RISK_KEYWORDS = (
+    "risk", "danger", "warning", "caution", "风险", "隐患", "警告", "注意", "谨慎", "危险", "警惕",
+)
+_INCIDENT_KEYWORDS = ("incident", "outage", "故障", "事故", "宕机", "中断", "不可用")
+_SEVERITY_MAP = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "critical": "critical",
+    "p0": "critical",
+    "p1": "high",
+    "p2": "medium",
+    "p3": "low",
+}
+_CONFIDENCE_TO_FLOAT = {"high": 0.9, "medium": 0.6, "low": 0.3}
+
+
+def _confidence_float(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return max(0.0, min(1.0, float(value)))
+    return _CONFIDENCE_TO_FLOAT.get(str(value or "medium").lower(), 0.5)
+
+
+def _severity(value: Any) -> str:
+    return _SEVERITY_MAP.get(str(value or "").strip().lower(), "medium")
+
+
+def _short_title(text: str, limit: int = 80) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return "分析候选知识"
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
 class KnowledgePrecipitator:
-    """L3 知识沉淀器 — 从推理结果中提取可沉淀知识并写入 index-service。"""
+    """将分析结果提取为知识候选并通过 outbox 可靠提交 knowledge-service。"""
 
     def __init__(
         self,
         service_url: str | None = None,
         internal_api_key: str | None = None,
-        relation_store: RelationStore | None = None,
+        relation_store: Any | None = None,  # 兼容旧构造签名，已不使用
+        *,
+        client: KnowledgeServiceClient | None = None,
+        session_factory: Any | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        deliver_now: bool = True,
     ) -> None:
-        """初始化知识沉淀器。
-
-        Args:
-            service_url: index-service 的 URL，默认从环境变量获取
-            internal_api_key: 内部 API Key，默认从环境变量获取
-            relation_store: 关系存储实例，默认自动创建
-        """
         self._service_url = (
             service_url
-            or os.environ.get("REQRADAR_INDEX_SERVICE_URL")
-            or os.environ.get("INDEX_SERVICE_URL")
-            or "http://index-service:8003"
+            or os.environ.get("KNOWLEDGE_SERVICE_URL")
+            or "http://knowledge-service:8006"
         )
-        self._internal_api_key = (
-            internal_api_key
-            or os.environ.get("REQRADAR_INTERNAL_API_KEY")
-            or os.environ.get("INTERNAL_API_KEY")
-            or ""
+        self._owns_client = client is None
+        self._client = client or KnowledgeServiceClient(
+            service_id="cognitive-rt",
+            base_url=self._service_url,
         )
-        self._relation_store = relation_store or RelationStore()
+        self._session_factory = session_factory
+        self._max_retries = max(1, int(max_retries))
+        self._deliver_now = deliver_now
+        if relation_store is not None:
+            logger.debug("KnowledgePrecipitator: relation_store 参数已废弃（P2 走 outbox）")
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.close()
 
     async def precipitate(
         self,
         project_id: str,
         session_id: str,
         agent_data: dict[str, Any],
+        *,
+        user_id: str | None = None,
     ) -> bool:
-        """将推理结果中的知识沉淀到 L3 知识库。
-
-        Args:
-            project_id: 项目 ID
-            session_id: Session ID
-            agent_data: Agent 的上下文快照数据
-
-        Returns:
-            是否成功沉淀
-        """
-        if not self._service_url:
-            logger.warning("KnowledgePrecipitator: service_url 未配置")
+        """提取候选并写入 outbox；返回候选是否成功持久化（不因服务暂不可用丢候选）。"""
+        candidates = self.extract_candidates(
+            agent_data, project_id=project_id, session_id=session_id, user_id=user_id
+        )
+        if not candidates:
+            logger.info("没有可沉淀的知识候选 (session=%s)", session_id)
+            return True
+        if self._session_factory is None:
+            logger.warning("KnowledgePrecipitator: session_factory 未注入，无法写入 outbox")
+            return False
+        try:
+            pid = uuid.UUID(str(project_id))
+        except (ValueError, TypeError):
+            logger.warning("KnowledgePrecipitator: 非法 project_id=%r，跳过沉淀", project_id)
             return False
 
-        try:
-            # 提取可沉淀知识
-            knowledge_items = self._extract_knowledge(agent_data)
-            if not knowledge_items:
-                logger.info("没有可沉淀的知识")
-                return True
-
-            # 写入 index-service
-            success_count = 0
-            for item in knowledge_items:
-                knowledge_id = await self._write_knowledge(
-                    project_id=project_id,
-                    session_id=session_id,
-                    knowledge_type=item["type"],
-                    content=item["content"],
-                    topic=item.get("topic", ""),
-                    confidence=item.get("confidence", 0.5),
-                )
-                if knowledge_id:
-                    success_count += 1
-                    link = KnowledgeRelation(
-                        project_id=project_id,
-                        source_layer="L3",
-                        source_type="knowledge",
-                        source_id=knowledge_id,
-                        target_layer="L2",
-                        target_type="evidence",
-                        target_id=session_id,
-                        relation_type=RelationType.DERIVED_FROM,
-                        confidence=0.7,
-                        evidence_ref=f"Auto-created from session {session_id}",
-                    )
-                    self._relation_store.add_batch([link])
-
-            logger.info(
-                "知识沉淀完成: project_id=%s, session_id=%s, total=%d, success=%d",
-                project_id,
-                session_id,
-                len(knowledge_items),
-                success_count,
-            )
-            return success_count > 0
-
-        except Exception as e:
-            logger.warning("知识沉淀失败: %s", e)
-            return False
-
-    def _extract_knowledge(self, agent_data: dict[str, Any]) -> list[dict[str, Any]]:
-        """从 Agent 数据中提取可沉淀知识。
-
-        Args:
-            agent_data: Agent 的上下文快照数据
-
-        Returns:
-            可沉淀知识列表
-        """
-        items = []
-
-        # 提取术语知识
-        evidence_list = agent_data.get("evidence_list", [])
-        for evidence in evidence_list:
-            if evidence.get("type") == "term":
-                items.append({
-                    "type": "glossary",
-                    "content": evidence.get("content", ""),
-                    "topic": evidence.get("source", ""),
-                    "confidence": self._confidence_to_float(evidence.get("confidence", "medium")),
-                })
-            elif evidence.get("type") == "analysis":
-                # 提取风险相关知识
-                content = evidence.get("content", "")
-                if any(keyword in content.lower() for keyword in ["risk", "danger", "warning", "caution", "风险", "隐患", "警告", "注意", "谨慎", "危险", "警惕"]):
-                    items.append({
-                        "type": "risk",
-                        "content": content,
-                        "topic": "risk_analysis",
-                        "confidence": self._confidence_to_float(evidence.get("confidence", "medium")),
-                    })
-
-        # 提取维度状态知识
-        # to_snapshot() 可能返回两种格式：
-        #   1. {"risk": "sufficient"}               — 旧格式（字符串）
-        #   2. {"risk": {"status": "sufficient", ...}} — 新格式（嵌套字典）
-        dimension_status = agent_data.get("dimension_status", {})
-        risk_dim = dimension_status.get("risk", {})
-        risk_sufficient = False
-        if isinstance(risk_dim, dict):
-            risk_sufficient = risk_dim.get("status") == "sufficient"
-        elif isinstance(risk_dim, str):
-            risk_sufficient = risk_dim == "sufficient"
-        if risk_sufficient:
-            # 提取风险维度的证据
-            risk_evidences = [
-                e for e in evidence_list
-                if "risk" in e.get("dimensions", [])
-            ]
-            for ev in risk_evidences[:3]:  # 最多取 3 条
-                items.append({
-                    "type": "risk",
-                    "content": ev.get("content", ""),
-                    "topic": "dimension_risk",
-                    "confidence": self._confidence_to_float(ev.get("confidence", "medium")),
-                })
-
-        return items
-
-    def _confidence_to_float(self, confidence: str) -> float:
-        """将置信度字符串转换为浮点数。
-
-        Args:
-            confidence: 置信度字符串 ("high", "medium", "low")
-
-        Returns:
-            浮点数置信度
-        """
-        mapping = {"high": 0.9, "medium": 0.6, "low": 0.3}
-        return mapping.get(confidence, 0.5)
-
-    async def _write_knowledge(
-        self,
-        project_id: str,
-        session_id: str,
-        knowledge_type: str,
-        content: str,
-        topic: str = "",
-        confidence: float = 0.5,
-    ) -> str | None:
-        """写入知识到 index-service。
-
-        Args:
-            project_id: 项目 ID
-            session_id: Session ID
-            knowledge_type: 知识类型
-            content: 知识内容
-            topic: 主题
-            confidence: 置信度
-
-        Returns:
-            knowledge ID string if successful, None otherwise.
-        """
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    "%s/internal/v2/knowledge/append" % self._service_url,
-                    json={
-                        "project_id": project_id,
-                        "knowledge_type": knowledge_type,
-                        "payload": {
-                            "topic": topic,
-                            "content": content,
-                            "source": "session_precipitation",
-                            "session_id": session_id,
+        enqueued = []
+        async with self._session_factory() as session:
+            for candidate in candidates:
+                fingerprint = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "type": candidate["entity_type"],
+                            "title": candidate["title"],
+                            "content": candidate["content"],
+                            "properties": candidate["properties"],
                         },
-                        "evidence_ref": f"session:{session_id}",
-                        "session_id": session_id,
-                        "confidence_score": confidence,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+                operation_id = f"analysis:{session_id}:{fingerprint}"
+                item = await enqueue_outbox(
+                    session,
+                    project_id=pid,
+                    session_id=session_id,
+                    operation_id=operation_id,
+                    payload={
+                        "batch_type": "submit_knowledge",
+                        "items": [
+                            {
+                                "item_type": "node",
+                                "action": "create",
+                                "entity_type": candidate["entity_type"],
+                                "payload": {
+                                    "title": candidate["title"],
+                                    "content": candidate["content"],
+                                    "properties": candidate["properties"],
+                                    "tags": candidate["tags"],
+                                    "source": candidate["source"],
+                                },
+                            }
+                        ],
                     },
-                    headers={"X-Internal-API-Key": self._internal_api_key},
+                    max_retries=self._max_retries,
                 )
-                if resp.status_code not in (200, 201):
-                    logger.warning(
-                        "写入知识失败: HTTP %d body=%s",
-                        resp.status_code,
-                        resp.text[:300],
+                enqueued.append(item)
+            await session.commit()
+
+        delivered = 0
+        retried = 0
+        dead = 0
+        if self._deliver_now:
+            for item in enqueued:
+                if item.status != "pending":
+                    continue
+                try:
+                    result = await deliver_item(
+                        self._session_factory, item, self._client
                     )
-                    return None
-                data = resp.json()
-                return data.get("id")
-        except Exception as e:
-            logger.warning("写入知识异常: %s", e)
-            return None
+                except Exception as exc:  # noqa: BLE001 - 投递失败留待 worker
+                    logger.warning("outbox 立即投递异常，留待 worker 重试: %s", exc)
+                    retried += 1
+                    continue
+                if result["status"] == "delivered":
+                    delivered += 1
+                elif result["status"] == "dead_letter":
+                    dead += 1
+                else:
+                    retried += 1
+
+        logger.info(
+            "知识候选已写入 outbox: project_id=%s session_id=%s candidates=%d "
+            "delivered=%d pending_retry=%d dead_letter=%d",
+            project_id,
+            session_id,
+            len(candidates),
+            delivered,
+            retried,
+            dead,
+        )
+        return True
+
+    def extract_candidates(
+        self,
+        agent_data: dict[str, Any],
+        *,
+        project_id: str = "",
+        session_id: str = "",
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """从 Agent 快照/最终报告中提取本体合规的候选节点。"""
+        evidence_list = agent_data.get("evidence_list") or []
+        report = agent_data.get("final_report_data") or agent_data.get("report_data") or {}
+        candidates: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def add(
+            entity_type: str,
+            title: str,
+            content: str,
+            properties: dict[str, Any],
+            *,
+            tags: list[str],
+            source: dict[str, Any],
+        ) -> None:
+            title = str(title or "").strip()
+            content = str(content or "").strip()
+            if not title or not content:
+                return
+            try:
+                validate_node(entity_type, properties)
+            except SchemaValidationError as exc:
+                logger.debug("候选 %s 不合规，跳过: %s", entity_type, exc)
+                return
+            key = (entity_type, title, content)
+            if key in seen:
+                return
+            seen.add(key)
+            full_source = {
+                "origin": "analysis",
+                "project_id": project_id,
+                "session_id": session_id or None,
+                "created_by": f"system:analysis:{session_id}" if session_id else "system:analysis",
+                **source,
+            }
+            if user_id:
+                full_source.setdefault("requested_by", user_id)
+            candidates.append(
+                {
+                    "entity_type": entity_type,
+                    "title": title,
+                    "content": content,
+                    "properties": properties,
+                    "tags": tags,
+                    "source": full_source,
+                }
+            )
+
+        # 1) Evidence: terms -> Glossary; analysis risk -> Risk; history incident -> Incident
+        for ev in evidence_list:
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            content = str(ev.get("content") or "").strip()
+            if not content:
+                continue
+            ev_source = {
+                "evidence_id": ev.get("id"),
+                "source_ref": f"evidence:{ev.get('id')}" if ev.get("id") else None,
+                "confidence": _confidence_float(ev.get("confidence")),
+            }
+            if ev_type == "term":
+                term = ""
+                definition = content
+                for sep in (":", "："):
+                    if sep in content:
+                        left, right = content.split(sep, 1)
+                        if left.strip() and right.strip():
+                            term, definition = left.strip(), right.strip()
+                        break
+                if not term:
+                    raw_source = str(ev.get("source") or "")
+                    if raw_source.startswith("llm_extract:"):
+                        term = raw_source.split(":", 1)[1].strip()
+                if term and definition:
+                    add(
+                        "Glossary",
+                        term,
+                        content if ":" in content or "：" in content else f"{term}: {definition}",
+                        {"term": term, "definition": definition},
+                        tags=["analysis", "glossary"],
+                        source=ev_source,
+                    )
+            elif ev_type == "analysis" and any(
+                kw in content.lower() for kw in _RISK_KEYWORDS
+            ):
+                add(
+                    "Risk",
+                    _short_title(content),
+                    content,
+                    {
+                        "risk_description": content[:1000],
+                        "severity": _severity(
+                            {"high": "high", "medium": "medium", "low": "low"}.get(
+                                str(ev.get("confidence") or "medium").lower(), "medium"
+                            )
+                        ),
+                        "risk_type": "analysis",
+                        "status": "open",
+                    },
+                    tags=["analysis", "risk"],
+                    source=ev_source,
+                )
+            elif ev_type == "history" and any(
+                kw in content.lower() for kw in _INCIDENT_KEYWORDS
+            ):
+                add(
+                    "Incident",
+                    _short_title(content),
+                    content,
+                    {
+                        "incident_type": "analysis_observed",
+                        "severity": _severity(ev.get("confidence")),
+                        "summary": content[:1000],
+                    },
+                    tags=["analysis", "incident"],
+                    source=ev_source,
+                )
+
+        # 2) Dimension risk sufficient -> 风险维度证据作为 Risk 候选
+        dimension_status = agent_data.get("dimension_status") or {}
+        risk_dim = dimension_status.get("risk")
+        risk_sufficient = (
+            (isinstance(risk_dim, dict) and risk_dim.get("status") == "sufficient")
+            or risk_dim == "sufficient"
+        )
+        if risk_sufficient:
+            count = 0
+            for ev in evidence_list:
+                if not isinstance(ev, dict):
+                    continue
+                dims = ev.get("dimensions") or []
+                if "risk" not in dims:
+                    continue
+                content = str(ev.get("content") or "").strip()
+                if not content:
+                    continue
+                add(
+                    "Risk",
+                    _short_title(content),
+                    content,
+                    {
+                        "risk_description": content[:1000],
+                        "severity": _severity(
+                            {"high": "high", "medium": "medium", "low": "low"}.get(
+                                str(ev.get("confidence") or "medium").lower(), "medium"
+                            )
+                        ),
+                        "risk_type": "dimension_risk",
+                        "status": "open",
+                    },
+                    tags=["analysis", "risk"],
+                    source={
+                        "evidence_id": ev.get("id"),
+                        "source_ref": f"evidence:{ev.get('id')}",
+                        "confidence": _confidence_float(ev.get("confidence")),
+                    },
+                )
+                count += 1
+                if count >= 3:
+                    break
+
+        # 3) Final report: risks / constraints / modules / decisions
+        report_source = {"source_ref": f"report:{session_id}" if session_id else "report:analysis"}
+        for r in report.get("risks") or []:
+            if isinstance(r, str):
+                desc, severity, mitigation = r, "medium", None
+            elif isinstance(r, dict):
+                desc = str(
+                    r.get("description") or r.get("risk") or r.get("title") or ""
+                ).strip()
+                severity = _severity(r.get("severity") or r.get("level"))
+                mitigation = r.get("mitigation") or r.get("suggestion")
+            else:
+                continue
+            if not desc:
+                continue
+            props: dict[str, Any] = {
+                "risk_description": desc[:1000],
+                "severity": severity,
+                "risk_type": str(r.get("risk_type") or "analysis") if isinstance(r, dict) else "analysis",
+                "status": "open",
+            }
+            if mitigation:
+                props["mitigation"] = str(mitigation)
+            add(
+                "Risk",
+                _short_title(desc),
+                desc,
+                props,
+                tags=["analysis", "risk"],
+                source=report_source,
+            )
+
+        for c in report.get("structured_constraints") or []:
+            if isinstance(c, str):
+                desc, ctype, scope = c, "project_rule", "project"
+                rationale = None
+                severity = "medium"
+            elif isinstance(c, dict):
+                desc = str(
+                    c.get("description") or c.get("constraint") or c.get("text") or ""
+                ).strip()
+                ctype = str(c.get("constraint_type") or c.get("type") or "project_rule")
+                scope = str(c.get("scope") or "project")
+                rationale = c.get("rationale")
+                severity = _severity(c.get("severity"))
+            else:
+                continue
+            if not desc:
+                continue
+            props = {
+                "constraint_type": ctype,
+                "description": desc[:1000],
+                "scope": scope,
+                "severity": severity,
+            }
+            if rationale:
+                props["rationale"] = str(rationale)
+            add(
+                "Constraint",
+                _short_title(desc),
+                desc,
+                props,
+                tags=["analysis", "constraint"],
+                source=report_source,
+            )
+
+        for c in report.get("constraints") or []:
+            if isinstance(c, str) and c.strip():
+                add(
+                    "Constraint",
+                    _short_title(c),
+                    c.strip(),
+                    {
+                        "constraint_type": "project_rule",
+                        "description": c.strip()[:1000],
+                        "scope": "project",
+                        "severity": "medium",
+                    },
+                    tags=["analysis", "constraint"],
+                    source=report_source,
+                )
+
+        for m in report.get("impact_modules") or []:
+            if not isinstance(m, dict):
+                continue
+            relevance = str(m.get("relevance") or "").lower()
+            if relevance not in ("high", "medium"):
+                continue
+            module_name = str(
+                m.get("module") or m.get("path") or m.get("name") or ""
+            ).strip()
+            if not module_name:
+                continue
+            responsibility = str(
+                m.get("relevance_reason") or m.get("responsibility") or f"涉及模块 {module_name}"
+            ).strip()
+            props = {
+                "module_name": module_name[:256],
+                "responsibility": responsibility[:1000],
+                "paths": [str(m.get("path"))] if m.get("path") else [module_name],
+            }
+            add(
+                "ModuleProfile",
+                _short_title(module_name),
+                responsibility,
+                props,
+                tags=["analysis", "module"],
+                source=report_source,
+            )
+
+        decision_summary = report.get("decision_summary") or {}
+        decisions: list[Any] = []
+        if isinstance(decision_summary, dict):
+            decisions.extend(decision_summary.get("decisions") or [])
+        decisions.extend(report.get("decision_highlights") or [])
+        for idx, d in enumerate(decisions, start=1):
+            if isinstance(d, str):
+                decision_text = d.strip()
+                d_id = ""
+                context_text = (
+                    str(decision_summary.get("summary") or "")
+                    if isinstance(decision_summary, dict)
+                    else ""
+                )
+            elif isinstance(d, dict):
+                decision_text = str(
+                    d.get("decision") or d.get("description") or d.get("text") or d.get("summary") or ""
+                ).strip()
+                d_id = str(d.get("id") or d.get("decision_id") or "")
+                context_text = str(d.get("context") or d.get("rationale") or "")
+            else:
+                continue
+            if not decision_text:
+                continue
+            if not d_id:
+                digest = hashlib.sha256(
+                    f"{session_id}:{decision_text}".encode("utf-8")
+                ).hexdigest()[:10]
+                d_id = f"ANA-{digest}"
+            props = {
+                "decision_id": d_id,
+                "decision": decision_text[:1000],
+                "status": "proposed",
+                "stage": "analysis",
+            }
+            if context_text:
+                props["context"] = context_text[:1000]
+            add(
+                "Decision",
+                _short_title(decision_text),
+                decision_text,
+                props,
+                tags=["analysis", "decision"],
+                source=report_source,
+            )
+
+        return candidates

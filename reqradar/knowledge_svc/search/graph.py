@@ -166,6 +166,7 @@ class GraphSearcher:
                     tags=node.tags or [],
                     # 数据信任字段
                     version=node.version,
+                    confidence_score=node.confidence_score,
                 )
             )
 
@@ -236,6 +237,7 @@ class GraphSearcher:
                     source_doc=(node.properties or {}).get("source_doc"),
                     # 数据信任字段
                     version=node.version,
+                    confidence_score=node.confidence_score,
                 )
             )
         return search_results

@@ -32,6 +32,7 @@ SEARCH_FIELDS = frozenset(
         "rank_score_kind",
         "score_kind",
         "version",
+        "confidence_score",
         "requirement_key",
         "source_doc",
     }
@@ -103,6 +104,7 @@ def search_result_to_dict(
         "rank_score_kind": result.rank_score_kind,
         "score_kind": result.score_kind,
         "version": result.version,
+        "confidence_score": result.confidence_score,
         "requirement_key": result.requirement_key,
         "source_doc": result.source_doc,
     }

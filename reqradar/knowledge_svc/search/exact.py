@@ -79,6 +79,7 @@ class ExactIdentifierSearcher:
                 properties=node.properties or {},
                 tags=node.tags or [],
                 version=node.version,
+                confidence_score=node.confidence_score,
                 score_kind="exact",
             )
             for node in result.scalars()

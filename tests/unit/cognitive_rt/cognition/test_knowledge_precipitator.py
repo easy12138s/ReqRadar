@@ -1,0 +1,170 @@
+"""KnowledgePrecipitator 候选提取 + outbox 持久化/投递测试。"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from sqlalchemy import select
+
+from reqradar.cognitive_rt.cognition.knowledge_precipitator import KnowledgePrecipitator
+from reqradar.infrastructure.knowledge import KnowledgeServiceError
+from reqradar.infrastructure.knowledge_outbox import process_outbox_batch
+from reqradar.kernel.models import KnowledgeOutbox
+
+
+class FakeClient:
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+        self.calls: list[dict] = []
+
+    async def submit(self, principal, *, project_id, operation_id, items, batch_type="submit_knowledge", submission_id=None):
+        self.calls.append(
+            {"principal": principal, "project_id": project_id, "operation_id": operation_id, "items": items, "batch_type": batch_type}
+        )
+        if self.fail:
+            raise KnowledgeServiceError("down", status_code=503, code="KNOWLEDGE_UNAVAILABLE")
+        return {"batch_id": f"b-{operation_id}", "status": "pending_review"}
+
+
+def _agent_data():
+    return {
+        "evidence_list": [
+            {
+                "id": "ev-001",
+                "type": "term",
+                "source": "llm_extract:限流",
+                "content": "限流: 限制单位时间内的请求数量",
+                "confidence": "high",
+                "dimensions": ["understanding"],
+            },
+            {
+                "id": "ev-002",
+                "type": "analysis",
+                "source": "step:1",
+                "content": "存在风险：令牌未吊销可能导致泄露风险",
+                "confidence": "high",
+                "dimensions": ["risk"],
+            },
+            {
+                "id": "ev-003",
+                "type": "history",
+                "source": "incident",
+                "content": "2026-12-01 登录服务故障导致宕机 10 分钟",
+                "confidence": "medium",
+                "dimensions": ["risk"],
+            },
+        ],
+        "dimension_status": {"risk": {"status": "sufficient"}},
+        "final_report_data": {
+            "risks": [
+                {"description": "刷新令牌未绑定设备", "severity": "high", "mitigation": "增加设备指纹"},
+            ],
+            "structured_constraints": [
+                {
+                    "description": "所有接口必须走统一鉴权中间件",
+                    "constraint_type": "architecture",
+                    "scope": "global",
+                    "severity": "high",
+                }
+            ],
+            "constraints": ["密码必须使用 bcrypt 存储"],
+            "impact_modules": [
+                {"path": "src/auth", "module": "auth", "relevance": "high", "relevance_reason": "登录鉴权核心模块"},
+                {"path": "docs", "relevance": "low", "relevance_reason": "文档"},
+            ],
+            "decision_summary": {
+                "summary": "采用短期 access token + refresh token",
+                "decisions": [
+                    {"decision": "采用短期 access token + refresh token", "context": "降低泄露风险"},
+                    "登录接口统一限流",
+                ],
+            },
+        },
+    }
+
+
+def test_extract_candidates_covers_new_types_and_provenance():
+    p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
+    candidates = p.extract_candidates(
+        _agent_data(), project_id="p1", session_id="s1", user_id="u1"
+    )
+    by_type: dict[str, list[dict]] = {}
+    for c in candidates:
+        by_type.setdefault(c["entity_type"], []).append(c)
+        assert c["source"]["origin"] == "analysis"
+        assert c["source"]["project_id"] == "p1"
+        assert c["source"]["session_id"] == "s1"
+    for required in ("Glossary", "Risk", "Constraint", "ModuleProfile", "Decision", "Incident"):
+        assert required in by_type, required
+    glossary = by_type["Glossary"][0]
+    assert glossary["properties"]["term"] == "限流"
+    assert "definition" in glossary["properties"]
+    assert glossary["source"]["evidence_id"] == "ev-001"
+    assert all(c["properties"].get("module_name") != "docs" for c in by_type["ModuleProfile"])
+    assert len(by_type["Decision"]) == 2
+    assert by_type["Decision"][0]["properties"]["stage"] == "analysis"
+    assert by_type["Decision"][0]["properties"]["status"] == "proposed"
+    assert all(c["properties"]["severity"] in {"low", "medium", "high", "critical"} for c in by_type["Risk"])
+
+
+@pytest.mark.asyncio
+async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    client = FakeClient()
+    p = KnowledgePrecipitator(client=client, session_factory=factory)
+    ok = await p.precipitate(pid, "session-1", _agent_data(), user_id="user-1")
+    assert ok is True
+    assert len(client.calls) >= 4
+    assert all(c["batch_type"] == "submit_knowledge" for c in client.calls)
+    assert all(c["principal"].role == "service" for c in client.calls)
+    assert all(c["items"][0]["payload"]["source"]["origin"] == "analysis" for c in client.calls)
+
+    async with factory() as session:
+        rows = (await session.execute(select(KnowledgeOutbox))).scalars().all()
+        assert len(rows) == len(client.calls)
+        assert all(r.status == "delivered" for r in rows)
+
+    # 重复沉淀相同数据 -> operation_id 幂等，不新增 outbox、不重复投递
+    calls_before = len(client.calls)
+    ok2 = await p.precipitate(pid, "session-1", _agent_data(), user_id="user-1")
+    assert ok2 is True
+    assert len(client.calls) == calls_before
+    async with factory() as session:
+        assert len((await session.execute(select(KnowledgeOutbox))).scalars().all()) == len(rows)
+
+
+@pytest.mark.asyncio
+async def test_precipitate_keeps_pending_when_service_unavailable_then_worker_delivers(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    failing = FakeClient(fail=True)
+    p = KnowledgePrecipitator(client=failing, session_factory=factory)
+    ok = await p.precipitate(pid, "session-down", _agent_data())
+    assert ok is True  # 持久化成功即不丢候选
+    async with factory() as session:
+        rows = (await session.execute(select(KnowledgeOutbox))).scalars().all()
+        assert len(rows) == len(failing.calls)
+        assert all(r.status == "pending" and r.retry_count == 1 for r in rows)
+        assert all("KNOWLEDGE_UNAVAILABLE" in (r.last_error or "") for r in rows)
+
+    good = FakeClient()
+    # 把 next_retry_at 提前以立即重试
+    from datetime import UTC, datetime
+    async with factory() as session:
+        for r in (await session.execute(select(KnowledgeOutbox))).scalars().all():
+            r.next_retry_at = datetime.now(UTC)
+        await session.commit()
+    result = await process_outbox_batch(factory, good, limit=50)
+    assert result["counts"]["delivered"] == len(rows)
+    async with factory() as session:
+        rows2 = (await session.execute(select(KnowledgeOutbox))).scalars().all()
+        assert all(r.status == "delivered" for r in rows2)
+
+
+@pytest.mark.asyncio
+async def test_precipitate_empty_or_missing_session_factory():
+    p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
+    assert await p.precipitate("p", "s", {"evidence_list": []}) is True
+    assert await p.precipitate("p", "s", _agent_data()) is False

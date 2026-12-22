@@ -47,13 +47,15 @@ def create_pipeline(
     strategy_name: str = "RiskAnalysisStrategy",
     service_url: str | None = None,
     internal_api_key: str | None = None,
+    *,
+    client: object | None = None,
 ) -> object | None:
-    """创建配置好的 Context Pipeline。
+    """创建配置好的 Context Pipeline（长期知识来源统一为 knowledge-service）。
 
     Args:
         strategy_name: 策略名称，支持 "RiskAnalysisStrategy" 或 "ArchitectureUnderstandingStrategy"
-        service_url: index-service 的 URL，默认从环境变量获取
-        internal_api_key: 内部 API Key，默认从环境变量获取
+        service_url: knowledge-service URL，默认从 KNOWLEDGE_SERVICE_URL 获取
+        client: 可选共享 KnowledgeServiceClient（不传则创建并由 Pipeline 负责关闭）
 
     Returns:
         配置好的 ContextPipeline 实例，如果创建失败返回 None
@@ -65,42 +67,48 @@ def create_pipeline(
             CodeGraphSource,
             GitHistorySource,
             ProjectMemorySource,
-            UserMemorySource,
             VectorResultSource,
         )
         from reqradar.cognitive_rt.cognition.context_strategies import (
             ArchitectureUnderstandingStrategy,
             RiskAnalysisStrategy,
         )
+        from reqradar.infrastructure.knowledge import KnowledgeServiceClient
 
-        # 获取服务配置
-        _service_url = service_url or os.environ.get(
-            "REQRADAR_INDEX_SERVICE_URL", "http://index-service:8003"
+        knowledge_url = (
+            service_url
+            or os.environ.get("KNOWLEDGE_SERVICE_URL")
+            or "http://localhost:8006"
         )
-        _api_key = internal_api_key or os.environ.get("REQRADAR_INTERNAL_API_KEY", "")
+        shared_client = client or KnowledgeServiceClient(
+            service_id="cognitive-rt",
+            base_url=knowledge_url,
+            timeout=2.0,
+        )
 
-        # 创建并配置 Sources
-        sources = []
-        for source_cls in [
+        source_classes = [
+            ProjectMemorySource,
+            ArchitectureDocSource,
             CodeGraphSource,
             VectorResultSource,
             GitHistorySource,
-            ProjectMemorySource,
-            UserMemorySource,
-            ArchitectureDocSource,
-        ]:
-            source = source_cls()
-            source.configure(service_url=_service_url, internal_api_key=_api_key)
-            sources.append(source)
+        ]
+        sources = [source_cls(client=shared_client, timeout=2.0) for source_cls in source_classes]
 
-        # 选择策略
         if strategy_name == "ArchitectureUnderstandingStrategy":
             strategy = ArchitectureUnderstandingStrategy()
         else:
             strategy = RiskAnalysisStrategy()
 
         pipeline = ContextPipeline(sources=sources, strategy=strategy)
-        logger.info("Context Pipeline 创建成功: strategy=%s, service_url=%s", strategy_name, _service_url)
+        if client is None:
+            pipeline.add_owned_client(shared_client)
+        logger.info(
+            "Context Pipeline 创建成功: strategy=%s, knowledge_service=%s, sources=%d",
+            strategy_name,
+            knowledge_url,
+            len(sources),
+        )
         return pipeline
     except Exception as e:
         logger.warning("Context Pipeline 创建失败, 将使用 f-string 模式: %s", e)
@@ -749,15 +757,27 @@ async def run_react_analysis(
     on_checkpoint: Callable[[str, object, int], Awaitable[None]] | None = None,
     # ── Context Pipeline ──
     pipeline: object | None = None,
+    # ── Knowledge outbox / precipitatior ──
+    db_session_factory: object | None = None,
+    knowledge_client: object | None = None,
+    knowledge_precipitator: object | None = None,
 ) -> dict:
     session = AnalysisSessionLogger(task_id=task_id)
     session.enter()
     effective_session_id = session_id or f"agent-{id(agent)}"
     report_start = time.monotonic()
+    pipeline_owned = False
 
     try:
         if requirement_text:
             agent.requirement_text = requirement_text
+
+        # 真正接通 Context Pipeline：未显式传入时自动创建（长期知识来自 knowledge-service）
+        if pipeline is None and os.environ.get("REQRADAR_CONTEXT_PIPELINE", "1") != "0":
+            pipeline = create_pipeline(client=knowledge_client)
+            pipeline_owned = pipeline is not None
+            if pipeline is not None:
+                logger.info("Context Pipeline 已自动接入分析循环 (session=%s)", effective_session_id)
 
         tool_schemas = tool_registry.get_schemas(tool_registry.list_names())
         tracker = ToolCallTracker()
@@ -1104,19 +1124,37 @@ async def run_react_analysis(
             except Exception as e:
                 logger.warning("Memory evolution failed: %s", e)
 
-        # L3 知识沉淀
+        # 知识候选沉淀：写入 knowledge_outbox（不直接写旧 L3 / 不阻塞分析结果）
+        precip_owned = False
+        precipitator = None
         try:
             from reqradar.cognitive_rt.cognition.knowledge_precipitator import KnowledgePrecipitator
 
-            precipitator = KnowledgePrecipitator()
+            precipitator = knowledge_precipitator
+            if precipitator is None:
+                precipitator = KnowledgePrecipitator(
+                    client=knowledge_client,
+                    session_factory=db_session_factory,
+                )
+                precip_owned = True
             agent_snapshot = agent.get_context_snapshot()
+            agent_snapshot["final_report_data"] = agent.final_report_data or {}
             await precipitator.precipitate(
                 project_id=str(agent.project_id),
                 session_id=effective_session_id,
                 agent_data=agent_snapshot,
+                user_id=getattr(agent, "user_id", None),
             )
         except Exception as e:
-            logger.warning("L3 知识沉淀失败: %s", e)
+            logger.warning("知识候选沉淀失败（不阻断分析）: %s", e)
+        finally:
+            if precip_owned and precipitator is not None:
+                close = getattr(precipitator, "close", None)
+                if callable(close):
+                    try:
+                        await close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         agent.state = AgentState.COMPLETED
         session.analysis_done(agent.step_count, "completed")
@@ -1130,4 +1168,11 @@ async def run_react_analysis(
             await on_fail(effective_session_id, str(e))
         raise
     finally:
+        if pipeline_owned and pipeline is not None:
+            close = getattr(pipeline, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001
+                    pass
         session.exit()

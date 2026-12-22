@@ -7,6 +7,7 @@ Context Pipeline 是 ReqRadar V2 认知运行时的核心组件，
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -734,6 +735,21 @@ class ContextPipeline:
         self.strategy = strategy
         self.token_counter = token_counter or TokenCounter()
         self.quality_gate = quality_gate or QualityGate()
+        self._owned_clients: list = []
+
+    def add_owned_client(self, client) -> None:
+        """登记需要随 Pipeline 关闭的共享客户端（如 knowledge-service 客户端）。"""
+        if client is not None and hasattr(client, "close"):
+            self._owned_clients.append(client)
+
+    async def close(self) -> None:
+        """关闭 Pipeline 持有的客户端。"""
+        for client in self._owned_clients:
+            try:
+                await client.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._owned_clients = []
 
     @staticmethod
     def _publish_event(event_publisher, session_id: str, event_type, payload: dict) -> None:
@@ -896,29 +912,54 @@ class ContextPipeline:
         """
         collected: list = []
         seen_hashes: set[str] = set()
+        budgets = (
+            self.strategy.get_source_budgets()
+            if hasattr(self.strategy, "get_source_budgets")
+            else {}
+        )
 
-        for source in self.sources:
+        async def _collect_one(source) -> list:
             try:
                 if not source.is_available(project_id):
-                    continue
-                items = await source.collect(
-                    session_id=session_id,
-                    project_id=project_id,
-                    query=query,
-                    context_kind=source.supported_kind(),
-                )
-                for item in items:
-                    content = _get_attr(item, "content", "")
-                    item_hash = compute_content_hash(content)
-                    if item_hash not in seen_hashes:
-                        seen_hashes.add(item_hash)
-                        collected.append(item)
-            except Exception:
-                source_name = type(source).__name__
+                    return []
+                kind = source.supported_kind()
+                max_items = int(budgets.get(kind, 50)) if isinstance(budgets, dict) else 50
+                collect_kwargs = {
+                    "session_id": session_id,
+                    "project_id": project_id,
+                    "query": query,
+                    "context_kind": kind,
+                }
+                try:
+                    import inspect
+
+                    params = inspect.signature(source.collect).parameters
+                    accepts_max = "max_items" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_max = False
+                if accepts_max:
+                    collect_kwargs["max_items"] = max_items
+                return await source.collect(**collect_kwargs)
+            except Exception:  # noqa: BLE001
                 logger.warning(
                     "ContextSource %s 收集失败, 跳过",
-                    source_name,
+                    type(source).__name__,
                     exc_info=True,
                 )
+                return []
+
+        # 并行调用各数据源，总延迟 ≈ max(单源延迟)，单源失败降级为空列表
+        source_results = await asyncio.gather(
+            *(_collect_one(source) for source in self.sources)
+        )
+        for items in source_results:
+            for item in items or []:
+                content = _get_attr(item, "content", "")
+                item_hash = compute_content_hash(content)
+                if item_hash not in seen_hashes:
+                    seen_hashes.add(item_hash)
+                    collected.append(item)
 
         return collected
