@@ -9,7 +9,6 @@ from reqradar.kernel.models import (
     Checkpoint,
     CognitiveSession,
     DimensionResult,
-    EntityLink,
     Event,
     EvidenceRecord,
     EvidenceRelation,
@@ -77,8 +76,7 @@ class TestModelMapping:
             EvidenceRecord,
             EvidenceRelation,
             DimensionResult,
-            EntityLink,
-        ]
+                ]
         for model in models:
             assert hasattr(model, "__tablename__"), f"{model.__name__} missing __tablename__"
 
@@ -109,7 +107,6 @@ class TestModelMapping:
             "evidence_records",
             "evidence_relations",
             "dimension_results",
-            "entity_links",
             "knowledge_outbox",
         }
         actual_tables = set(Base.metadata.tables.keys())
@@ -118,7 +115,7 @@ class TestModelMapping:
         ), f"Missing: {expected_tables - actual_tables}"
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 35
+        assert len(Base.metadata.tables) == 33
 
 
 class TestUserModel:
