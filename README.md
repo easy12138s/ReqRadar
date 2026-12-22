@@ -32,12 +32,61 @@ ReqRadar 解决的核心问题：**统一需求口径，让 AI 编码助手获�
 
 - **结构化需求分析** — AI Agent 自动提取术语、检索代码、识别风险，生成标准化需求文档
 - **自定义报告模板** — 灵活配置报告结构和内容，适配不同团队的评审流程
-- **项目记忆系统** — 积累领域知识库（术语表、模块关系、历史经验），越用越懂你的项目
+- **项目记忆系统** — 统一 `knowledge-service`（knowledge schema + AGE 图谱 + pgvector + 审批治理），支持知识候选审批、冲突快照、freshness/verify 与检索融合
+- **Runtime Wiki** — 单次分析会话的工作记忆（可读写/冻结/Checkpoint revision 对齐/显式提炼候选），与长期知识分表分生命周期
 - **多格式文档支持** — PDF / DOCX / PPTX / XLSX / HTML / Markdown 等格式自动解析
-- **隐私优先架构** — 本地部署，支持 OpenAI / Ollama / 自定义 LLM 接口
-- **MCP Server 内置** — 随 Web 服务自动启动，AI 编码工具一键接入
+- **隐私优先架构** — 本地部署，支持 OpenAI / Ollama / 自定义 LLM 接口；统一共享 embedding 服务（local/remote profile 契约）
+- **MCP Server 内置** — 随 Web 服务自动启动，AI 编码工具一键接入；MCP Key 绑定 user/project/scope/role，工具按权限裁剪并审计 request_id
 - **访问密钥管理** — 为每个开发者生成独立授权 Key，支持吊销和审计追踪
 - **需求发布机制** — 将分析报告发布为稳定版本，MCP 只能查询已确认的需求
+
+---
+
+## 架构与服务（MemLake 融合 v1.1）
+
+| 服务 | 端口 | 说明 |
+|---|---|---|
+| `api-service` | 8000 | BFF：JWT 鉴权、项目/会话/发布管理；知识域统一经 `knowledge_proxy` 代理 |
+| `auth-service` | 8001 | 用户/JWT 鉴权 |
+| `cognitive-rt` | 8002 | 分析运行时：Context Pipeline、Runtime Wiki、知识候选 Outbox worker |
+| `index-service` | 8003 | Checkpoint 与向量检索（pgvector `vector_ip_ops`，过滤 project/is_stale） |
+| `output-service` | 8004 | 报告生成 |
+| `integration-service` | 8005 / MCP 9000 | 统一 MCP 入口：Key 绑定身份/项目/scope/role、限流、审计、工具裁剪 |
+| `knowledge-service` | 8006（仅内部） | 长期知识域：`knowledge` schema + AGE 图谱 + pgvector + 审批/治理/审计/重嵌任务 |
+| `embedding` | 8001（内部） | 共享 Embedding/Rerank 服务（`/embed`、`/rerank`、`/health`） |
+| `ingestion-service` | 8007 | 文档/代码/Git 摄取，写入 chunks/code_modules 向量与 profile 元数据 |
+
+关键约定：
+- 共享 PostgreSQL 17（AGE + pgvector + zhparser）中，长期知识使用独立 `knowledge` schema；运行时角色 `knowledge_runtime` 仅 DML 权限；
+- 双迁移域：主库 Alembic（`alembic/`）+ knowledge 独立 Alembic（`services/knowledge/alembic/`），统一入口 `python scripts/migrate.py`；
+- 知识审批默认严格（`LAX_MODE_ENABLED=false`），`analysis` 来源候选强制人工审批；支持 `LAX_PROJECT_ALLOWLIST` 项目级策略；
+- 旧 index-service L3/记忆写接口、`/internal/v2/memory/query` 与旧 entity-links BFF 接口返回 `410 Gone`（`LEGACY_KNOWLEDGE_API_REMOVED` / `LEGACY_LINKS_API_REMOVED`），旧 `l3_knowledge`/`entity_links` 表已由迁移删除；
+- 所有服务支持 `OBS_LOG_FORMAT=json` 结构化日志与 `X-Request-Id`/`X-Trace-Id` 透传，并提供 `/metrics`（内网可达）。
+
+## 开发与验证命令
+
+```bash
+# 启动基础设施（含 postgres-test 集成测试库）
+docker compose up -d
+docker compose --profile test up -d postgres-test
+
+# 数据库迁移（主库 + knowledge schema）
+python scripts/migrate.py
+
+# 后端单元测试
+python -m pytest tests/unit -q
+
+# knowledge-service / 向量链路集成测试（真实 PG17 + AGE + pgvector）
+python scripts/run_integration_tests.py --no-start --skip-migrate
+
+# 前端
+cd frontend && npm run lint && npm run test && npm run build
+
+# 运维脚本
+python scripts/check_knowledge_orphans.py --json
+python scripts/backup_restore_drill.py --source-db reqradar_test --restore-db reqradar_test_restore_drill
+python scripts/benchmark_knowledge_latency.py
+```
 
 ---
 

@@ -105,8 +105,16 @@ def settings(test_dsn):
         EMBEDDING_PROFILE="knowledge_default",
         EMBEDDING_DIMENSION=1024,
         HEALTH_REQUIRE_EMBEDDING=False,
-        KNOWLEDGE_SERVICE_CREDENTIALS={"api-service": "api-secret"},
-        KNOWLEDGE_TRUSTED_SERVICES=["api-service"],
+        KNOWLEDGE_SERVICE_CREDENTIALS={
+            "api-service": "api-secret",
+            "cognitive-rt": "cognitive-secret",
+            "integration-service": "integration-secret",
+        },
+        KNOWLEDGE_TRUSTED_SERVICES=[
+            "api-service",
+            "cognitive-rt",
+            "integration-service",
+        ],
     )
 
 
