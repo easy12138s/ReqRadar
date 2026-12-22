@@ -87,6 +87,23 @@ _ROLE_NODE_TYPES: dict[str, frozenset[str] | None] = {
     "viewer": frozenset(),
 }
 
+# service 角色提交通用知识候选时允许的节点类型（不含 ProjectProfile 治理画像）
+_SERVICE_SUBMIT_KNOWLEDGE_TYPES: frozenset[str] = frozenset(
+    {
+        "Requirement",
+        "CodeSnippet",
+        "Solution",
+        "DesignIntent",
+        "Decision",
+        "Pitfall",
+        "ModuleProfile",
+        "Constraint",
+        "Glossary",
+        "Risk",
+        "Incident",
+    }
+)
+
 REVIEW_ROLES: frozenset[str] = frozenset({"admin", "pm"})
 MANAGE_ROLES: frozenset[str] = frozenset({"admin", "pm"})
 
@@ -171,7 +188,11 @@ class AuthorizationPolicy:
         allowed = _ROLE_BATCH_TYPES.get(principal.role, frozenset())
         if batch_type not in allowed:
             return False
-        allowed_types = _ROLE_NODE_TYPES.get(principal.role)
+        allowed_types = (
+            _SERVICE_SUBMIT_KNOWLEDGE_TYPES
+            if principal.role == "service" and batch_type == "submit_knowledge"
+            else _ROLE_NODE_TYPES.get(principal.role)
+        )
         if allowed_types is not None:
             for node_type in node_types:
                 if node_type not in allowed_types:

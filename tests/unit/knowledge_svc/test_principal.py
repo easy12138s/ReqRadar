@@ -89,6 +89,8 @@ def test_role_node_type_rules():
     service = _principal("service", [pid])
     assert POLICY.can_submit(service, pid, "sync_requirement", ["Requirement"])
     assert not POLICY.can_submit(service, pid, "sync_requirement", ["CodeSnippet"])
+    assert POLICY.can_submit(service, pid, "submit_knowledge", ["Glossary", "Risk"])
+    assert not POLICY.can_submit(service, pid, "submit_knowledge", ["ProjectProfile"])
 
 
 def test_review_only_admin_or_pm():
