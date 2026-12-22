@@ -84,3 +84,107 @@ export async function putKnowledgeProfile(
   const { data } = await client.put(`/projects/${projectId}/knowledge/profile`, body);
   return data;
 }
+
+/** 待审知识候选批次 */
+export interface PendingKnowledgeBatch {
+  batch_id: string;
+  project_id: string;
+  submission_id?: string | null;
+  batch_type: string;
+  status: string;
+  submitted_by?: string;
+  submitted_at?: string;
+  title?: string | null;
+  entity_types?: string[];
+  item_count?: number;
+  summary?: string;
+  conflict?: { has_conflict: boolean; conflicting_count: number; checked_at?: string | null } | null;
+  duplicates?: {
+    same_title_pending?: number;
+    same_title_approved?: boolean;
+    exact_content_pending?: boolean;
+  } | null;
+  conflict_hint?: Record<string, unknown> | null;
+  items?: Array<{
+    id: string;
+    seq: number;
+    item_type: string;
+    action: string;
+    entity_type: string;
+    payload: Record<string, unknown>;
+    target_id?: string | null;
+  }>;
+}
+
+export interface PendingKnowledgeQueue {
+  batches: PendingKnowledgeBatch[];
+  total: number;
+  returned?: number;
+  has_more?: boolean;
+  limit?: number;
+  offset?: number;
+  summary: Record<string, unknown>;
+}
+
+export async function getPendingKnowledge(
+  projectId: string,
+  params?: { limit?: number; offset?: number; batch_type?: string },
+): Promise<PendingKnowledgeQueue> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/pending`, { params });
+  return data;
+}
+
+export async function getKnowledgeBatch(
+  projectId: string,
+  batchId: string,
+): Promise<PendingKnowledgeBatch> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/batches/${batchId}`);
+  return data;
+}
+
+export async function approveKnowledgeBatch(
+  projectId: string,
+  batchId: string,
+  reviewComment?: string,
+): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/${batchId}/approve`, {
+    review_comment: reviewComment ?? null,
+  });
+  return data;
+}
+
+export async function rejectKnowledgeBatch(
+  projectId: string,
+  batchId: string,
+  reviewComment: string,
+): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/${batchId}/reject`, {
+    review_comment: reviewComment,
+  });
+  return data;
+}
+
+export async function processKnowledgeBatches(
+  projectId: string,
+  body: {
+    action: 'auto' | 'approve' | 'reject';
+    batch_ids?: string[];
+    submission_id?: string;
+    review_comment?: string;
+    limit?: number;
+  },
+): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/process`, body);
+  return data;
+}
+
+export async function verifyKnowledge(
+  projectId: string,
+  knowledgeId: string,
+  note?: string,
+): Promise<KnowledgeEntry & { quality?: Record<string, unknown> }> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/${knowledgeId}/verify`, {
+    note: note ?? null,
+  });
+  return data;
+}
