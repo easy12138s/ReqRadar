@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     EMBEDDING_HOST: str = "localhost"
     EMBEDDING_PORT: int = 8001
     EMBEDDING_PROFILE: str = "knowledge_default"
+    EMBEDDING_PROFILE_VERSION: str = ""
     EMBEDDING_DIMENSION: int = 1024
     RERANK_MODEL_PATH: str = ""
     RERANK_TOP_K: int = 10

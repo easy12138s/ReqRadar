@@ -17,6 +17,19 @@ def compute_signature(health: dict) -> str:
     return f"{provider}:{model}"
 
 
+def compute_profile_signature(
+    profile_id: str, health: dict, profile_version: str = ""
+) -> str:
+    """按 Profile 契约构造签名：profile:provider:model:dimension[@version]。"""
+    provider = health.get("provider") or "local"
+    model = health.get("model") or ""
+    dimension = health.get("dimension", "")
+    signature = f"{profile_id}:{provider}:{model}:{dimension}"
+    if profile_version:
+        signature += f"@{profile_version}"
+    return signature
+
+
 def decide_embedding_change(
     latest_signature: str | None, current_signature: str
 ) -> tuple[str, bool]:
@@ -32,3 +45,78 @@ def decide_embedding_change(
     if latest_signature == current_signature:
         return ("unchanged", False)
     return ("changed", True)
+
+
+async def sync_embedding_state(
+    session_factory,
+    settings,
+    *,
+    health_data: dict | None = None,
+) -> dict:
+    """比对/记录 embedding_state（baseline/unchanged/changed），返回动作与签名。
+
+    签名 = profile:provider:model:dimension[@version]；首次无基线写一行，签名变化再写一行
+    并标记 changed（供日志告警/重嵌提示），不变不写。
+    """
+    import logging
+
+    from sqlalchemy import select
+
+    from reqradar.knowledge_svc.knowledge.models import EmbeddingState
+
+    logger = logging.getLogger("reqradar.knowledge_svc.embedding.consistency")
+    if health_data is None:
+        return {"action": "skipped", "changed": False, "signature": None}
+    expected_profile = settings.EMBEDDING_PROFILE
+    if health_data.get("profile") != expected_profile:
+        return {
+            "action": "skipped",
+            "changed": False,
+            "signature": None,
+            "reason": "profile_mismatch",
+        }
+    version = (
+        health_data.get("version")
+        or settings.EMBEDDING_PROFILE_VERSION
+        or None
+    )
+    current_signature = compute_profile_signature(
+        expected_profile, health_data, version or ""
+    )
+    async with session_factory() as session:
+        latest = (
+            await session.execute(
+                select(EmbeddingState)
+                .order_by(EmbeddingState.detected_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        action, changed = decide_embedding_change(
+            latest.signature if latest is not None else None, current_signature
+        )
+        if action in {"baseline", "changed"}:
+            session.add(
+                EmbeddingState(
+                    signature=current_signature,
+                    profile_id=expected_profile,
+                    model=health_data.get("model"),
+                    dimension=(
+                        int(health_data["dimension"])
+                        if health_data.get("dimension") is not None
+                        else None
+                    ),
+                    version=version,
+                )
+            )
+            await session.commit()
+        if changed:
+            logger.warning(
+                "embedding signature changed: %s -> %s（存量向量可能需要重嵌）",
+                latest.signature if latest is not None else None,
+                current_signature,
+            )
+    return {
+        "action": action,
+        "changed": changed,
+        "signature": current_signature,
+    }

@@ -90,6 +90,44 @@ async def check_age_labels(session: AsyncSession, graph_name: str) -> dict[str, 
     }
 
 
+async def check_embedding_state(
+    session: AsyncSession, settings: Settings, embedding_check: dict[str, Any]
+) -> dict[str, Any]:
+    """校验 embedding_state 表可用，并报告与当前 profile 签名的基线一致性。"""
+    from reqradar.knowledge_svc.embedding.consistency import compute_profile_signature
+
+    try:
+        result = await session.execute(
+            text(
+                "SELECT signature, profile_id, model, dimension, version, detected_at "
+                "FROM knowledge.embedding_state ORDER BY detected_at DESC LIMIT 1"
+            )
+        )
+        row = result.first()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": type(exc).__name__}
+
+    current = None
+    if embedding_check.get("ok"):
+        current = compute_profile_signature(
+            settings.EMBEDDING_PROFILE,
+            embedding_check,
+            settings.EMBEDDING_PROFILE_VERSION
+            or str(embedding_check.get("version") or ""),
+        )
+    latest_signature = row[0] if row else None
+    if current is None or latest_signature is None:
+        changed = False
+    else:
+        changed = latest_signature != current
+    return {
+        "ok": True,
+        "latest_signature": latest_signature,
+        "current_signature": current,
+        "changed": changed,
+    }
+
+
 async def check_migration_version(session: AsyncSession) -> dict[str, Any]:
     expected = expected_knowledge_head()
     try:
@@ -144,10 +182,21 @@ async def check_embedding(settings: Settings) -> dict[str, Any]:
         data = resp.json()
         profile_ok = data.get("profile") == settings.EMBEDDING_PROFILE
         dimension_ok = int(data.get("dimension", -1)) == settings.EMBEDDING_DIMENSION
+        expected_version = settings.EMBEDDING_PROFILE_VERSION
+        reported_version = data.get("version")
+        version_ok = not (
+            expected_version
+            and reported_version
+            and str(reported_version) != str(expected_version)
+        )
         return {
-            "ok": profile_ok and dimension_ok,
+            "ok": profile_ok and dimension_ok and version_ok,
+            "provider": data.get("provider"),
             "profile": data.get("profile"),
+            "version": data.get("version"),
             "expected_profile": settings.EMBEDDING_PROFILE,
+            "expected_version": settings.EMBEDDING_PROFILE_VERSION or None,
+            "model": data.get("model"),
             "dimension": data.get("dimension"),
             "expected_dimension": settings.EMBEDDING_DIMENSION,
             "has_rerank": data.get("has_rerank"),
@@ -208,6 +257,17 @@ async def run_health_checks(
     else:
         embedding["required"] = cfg.HEALTH_REQUIRE_EMBEDDING
     checks["embedding"] = embedding
+
+    if checks.get("database", {}).get("ok"):
+        try:
+            async with session_factory() as session:
+                checks["embedding_state"] = await check_embedding_state(
+                    session, cfg, embedding
+                )
+        except Exception as exc:  # noqa: BLE001
+            checks["embedding_state"] = {"ok": False, "error": type(exc).__name__}
+    else:
+        checks["embedding_state"] = {"ok": False, "skipped": True}
 
     status = "ok" if all(item.get("ok") for item in checks.values()) else "unhealthy"
     return {

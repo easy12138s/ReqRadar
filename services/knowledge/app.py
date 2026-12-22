@@ -63,6 +63,19 @@ def create_app(
                 if not item.get("ok")
             ]
             raise RuntimeError(f"knowledge-service 启动健康检查失败: {failed}")
+        embedding_check = health["checks"].get("embedding") or {}
+        if embedding_check.get("ok") and embedding_check.get("profile"):
+            from reqradar.knowledge_svc.embedding.consistency import (
+                sync_embedding_state,
+            )
+
+            try:
+                state_result = await sync_embedding_state(
+                    sf, cfg, health_data=embedding_check
+                )
+                app.state.embedding_state_sync = state_result
+            except Exception as exc:  # noqa: BLE001 - 状态记录失败不阻断启动
+                logger.warning("embedding_state 记录失败: %s", exc)
         logger.info("knowledge-service 启动 (health=%s)", health["status"])
         yield
         await engine.dispose()

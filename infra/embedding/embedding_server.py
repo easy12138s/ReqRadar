@@ -26,6 +26,7 @@ from rerank_tokens import map_rerank_input_error, truncate_rerank_pair
 PROVIDER = os.environ.get("EMBEDDING_PROVIDER", "local")
 # Profile 标识（ReqRadar 适配：单实例单 profile；多 profile 通过多实例部署）
 EMBEDDING_PROFILE = os.environ.get("EMBEDDING_PROFILE", "knowledge_default")
+EMBEDDING_PROFILE_VERSION = os.environ.get("EMBEDDING_PROFILE_VERSION", "")
 # remote 模式目标向量维度（与 app 侧 config.EMBEDDING_DIMENSION 对齐）
 REMOTE_DIMENSION = int(os.environ.get("EMBEDDING_DIMENSION", "1024"))
 
@@ -199,6 +200,7 @@ def health():
         "status": "ok",
         "provider": PROVIDER,
         "profile": EMBEDDING_PROFILE,
+        "version": EMBEDDING_PROFILE_VERSION or None,
         "model": _remote_model if PROVIDER == "remote" else model_path,
         "dimension": _model_dimension(),
         "has_rerank": _reranker is not None,

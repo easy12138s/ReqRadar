@@ -681,6 +681,63 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     assert any(item["target_id"] == node1 for item in audit.json()["items"])
 
 
+def test_embedding_state_migration_and_consistency(session_factory, settings):
+    import asyncio
+
+    from sqlalchemy import select
+
+    from reqradar.knowledge_svc.embedding.consistency import (
+        compute_profile_signature,
+        sync_embedding_state,
+    )
+    from reqradar.knowledge_svc.knowledge.models import EmbeddingState
+
+    profile = f"test_profile_{uuid.uuid4().hex[:8]}"
+    test_settings = settings.model_copy(
+        update={"EMBEDDING_PROFILE": profile, "EMBEDDING_PROFILE_VERSION": "v-test"}
+    )
+    health = {
+        "profile": profile,
+        "provider": "local",
+        "model": "fake-model",
+        "dimension": 1024,
+        "version": "v-test",
+    }
+    expected_sig = compute_profile_signature(profile, health, "v-test")
+
+    async def _run():
+        first = await sync_embedding_state(
+            session_factory, test_settings, health_data=health
+        )
+        assert first["signature"] == expected_sig
+        second = await sync_embedding_state(
+            session_factory, test_settings, health_data=health
+        )
+        assert second["action"] == "unchanged"
+        assert second["changed"] is False
+        changed_health = dict(health, model="fake-model-v2")
+        third = await sync_embedding_state(
+            session_factory, test_settings, health_data=changed_health
+        )
+        assert third["action"] == "changed"
+        assert third["changed"] is True
+        async with session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(EmbeddingState)
+                    .where(EmbeddingState.profile_id == profile)
+                    .order_by(EmbeddingState.detected_at.asc())
+                )
+            ).scalars().all()
+        assert len(rows) == 2
+        assert rows[0].signature == expected_sig
+        assert rows[0].dimension == 1024
+        assert rows[0].version == "v-test"
+        assert rows[1].model == "fake-model-v2"
+
+    asyncio.run(_run())
+
+
 def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_factory, fake_embedding):
     import asyncio
 
