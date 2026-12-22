@@ -1,0 +1,640 @@
+"""knowledge-service 集成测试：真实 PG17+AGE+knowledge schema，embedding mock。"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.parse
+import uuid
+
+import pytest
+
+from reqradar.knowledge_svc.application.internal_auth import build_signed_headers
+from reqradar.knowledge_svc.application.principal import PrincipalContext
+
+BASE = "/internal/v2/knowledge"
+
+
+def _principal(project_id: uuid.UUID, role: str = "pm", **kw) -> PrincipalContext:
+    return PrincipalContext(
+        actor_id=kw.pop("actor_id", "user-1"),
+        role=role,
+        project_scope=frozenset({project_id}),
+        display_name=kw.pop("display_name", "Tester"),
+        caller_service=kw.pop("caller_service", "api-service"),
+        **kw,
+    )
+
+
+def _call(
+    client,
+    settings,
+    method: str,
+    path: str,
+    principal: PrincipalContext,
+    *,
+    payload=None,
+    params: dict | None = None,
+    credential: str = "api-secret",
+    service_id: str = "api-service",
+):
+    query = urllib.parse.urlencode(params) if params else ""
+    escaped = urllib.parse.quote(path, safe="/-._~")
+    body = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if payload is not None
+        else b""
+    )
+    headers = build_signed_headers(
+        principal,
+        method=method,
+        path=escaped,
+        query=query,
+        body=body,
+        service_id=service_id,
+        credential=credential,
+        settings=settings,
+    )
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    url = path + (("?" + query) if query else "")
+    if method == "GET":
+        return client.get(url, headers=headers)
+    if method == "POST":
+        return client.post(url, headers=headers, content=body)
+    if method == "PUT":
+        return client.put(url, headers=headers, content=body)
+    raise ValueError(method)
+
+
+def _submit_node(client, settings, principal, project_id, *, entity_type, title, content, properties, tags=None, operation_id=None, batch_type="submit_knowledge", source=None):
+    return _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        principal,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": batch_type,
+            "operation_id": operation_id or f"op-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": entity_type,
+                    "payload": {
+                        "title": title,
+                        "content": content,
+                        "properties": properties,
+                        "tags": tags or [],
+                        "source": source or {},
+                    },
+                }
+            ],
+        },
+    )
+
+
+def _approve(client, settings, principal, batch_id, comment="ok"):
+    return _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{batch_id}/approve",
+        principal,
+        payload={"review_comment": comment},
+    )
+
+
+def _wait_vector_ready(client, settings, principal, node_id, timeout=8.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        resp = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", principal)
+        assert resp.status_code == 200, resp.text
+        last = resp.json()
+        if last.get("vector_ready"):
+            return last
+        time.sleep(0.15)
+    return last
+
+
+def test_submit_approve_async_embed_search_audit_flow(client, settings, project_id):
+    pm = _principal(project_id)
+    op_id = f"op-{uuid.uuid4()}"
+    payload = dict(
+        entity_type="Glossary",
+        title="访问令牌",
+        content="用于身份认证的短期令牌",
+        properties={"term": "访问令牌", "definition": "用于身份认证的短期令牌"},
+        tags=["auth"],
+        operation_id=op_id,
+    )
+    resp = _submit_node(client, settings, pm, project_id, **payload)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["status"] == "pending_review"
+    assert data["decision"] is None
+    batch_id = data["batch_id"]
+
+    # 幂等重放返回同一批次
+    replay = _submit_node(client, settings, pm, project_id, **payload)
+    assert replay.status_code == 200
+    assert replay.json()["batch_id"] == batch_id
+
+    pending = _call(
+        client, settings, "GET", f"{BASE}/pending", pm, params={"project_id": str(project_id)}
+    )
+    assert pending.status_code == 200
+    pending_data = pending.json()
+    assert pending_data["total"] >= 1
+    assert any(b["batch_id"] == batch_id for b in pending_data["batches"])
+    assert "summary" in pending_data and "by_project" in pending_data["summary"]
+
+    approved = _approve(client, settings, pm, batch_id)
+    assert approved.status_code == 200, approved.text
+    approved_data = approved.json()
+    assert approved_data["status"] == "approved"
+    assert len(approved_data["created"]) == 1
+    node_id = approved_data["created"][0]["node_id"]
+
+    node = _wait_vector_ready(client, settings, pm, node_id)
+    assert node["vector_ready"] is True
+    assert node["type"] == "Glossary"
+    assert node["project_id"] == str(project_id)
+    assert node["status"] == "approved"
+    assert node["freshness"] == "active"
+    assert node["confidence_score"] == 1.0
+    assert node["source"]["origin"] == "user"
+    assert node["source"]["project_id"] == str(project_id)
+    assert node["source"]["created_by"] == "user-1"
+    assert node["created_by"] == "user-1"
+
+    search = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        pm,
+        payload={"project_id": str(project_id), "query": "访问令牌", "top_k": 5},
+    )
+    assert search.status_code == 200, search.text
+    search_data = search.json()
+    assert search_data["degraded"] is False
+    assert search_data["candidates_total"] >= 1
+    hit = next(item for item in search_data["fused"] if item["node_id"] == node_id)
+    assert hit["rank_score"] is not None
+    assert hit["rank_score_kind"] in {"rrf", "rerank"}
+    assert hit["score_kind"] in {"vector", "fulltext", "exact"}
+    assert isinstance(search_data["query_terms"], list)
+
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert audit.status_code == 200
+    actions = {item["action"] for item in audit.json()["items"]}
+    assert {"submit", "approve", "write"} <= actions
+
+    listed = _call(
+        client, settings, "GET", f"{BASE}/nodes", pm, params={"project_id": str(project_id)}
+    )
+    assert listed.status_code == 200
+    assert any(item["node_id"] == node_id for item in listed.json()["items"])
+
+
+def test_internal_auth_forgery_and_cross_project_denied(client, settings, project_id):
+    # 裸 Principal 头不可信
+    resp = client.get(
+        f"{BASE}/whoami",
+        headers={
+            "X-Principal-User-Id": "attacker",
+            "X-Principal-Role": "admin",
+            "X-Principal-Project-Scope": "*",
+        },
+    )
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "UNAUTHORIZED"
+
+    # 伪造签名
+    pm = _principal(project_id)
+    bad = _call(
+        client, settings, "GET", f"{BASE}/whoami", pm, credential="wrong-secret"
+    )
+    assert bad.status_code == 401
+
+    other = _principal(uuid.uuid4())
+    denied = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/search",
+        other,
+        payload={"project_id": str(project_id), "query": "x"},
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "PROJECT_FORBIDDEN"
+
+    denied_node = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/nodes/{uuid.uuid4()}",
+        other,
+    )
+    assert denied_node.status_code == 404
+
+    readonly = _principal(project_id, role="pm", read_only=True)
+    denied_submit = _submit_node(
+        client,
+        settings,
+        readonly,
+        project_id,
+        entity_type="Glossary",
+        title="x",
+        content="y",
+        properties={"term": "x", "definition": "y"},
+    )
+    assert denied_submit.status_code == 403
+    assert denied_submit.json()["error"]["code"] == "READ_ONLY_FORBIDDEN"
+
+    dev = _principal(project_id, role="dev")
+    denied_profile = _submit_node(
+        client,
+        settings,
+        dev,
+        project_id,
+        entity_type="ProjectProfile",
+        title="p",
+        content="c",
+        properties={
+            "name": "p",
+            "description": "d",
+            "tech_stack": ["python"],
+            "architecture": "mono",
+        },
+    )
+    assert denied_profile.status_code == 403
+    assert denied_profile.json()["error"]["code"] == "SUBMIT_FORBIDDEN"
+
+    # dev 可提交但不可审批
+    submitted = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="待审",
+        content="内容",
+        properties={"term": "待审", "definition": "内容"},
+    )
+    batch_id = submitted.json()["batch_id"]
+    denied_review = _approve(client, settings, dev, batch_id)
+    assert denied_review.status_code == 403
+    assert denied_review.json()["error"]["code"] == "REVIEW_FORBIDDEN"
+
+
+def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id):
+    pm = _principal(project_id)
+    sync_agent = PrincipalContext(
+        actor_id="system:requirement-sync",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
+    req_resp = _submit_node(
+        client,
+        settings,
+        sync_agent,
+        project_id,
+        entity_type="Requirement",
+        title="用户登录需求",
+        content="支持账号密码登录",
+        properties={"priority": "P0", "module": "auth", "external_id": f"REQ-{uuid.uuid4()}"},
+        batch_type="sync_requirement",
+        source={"origin": "import", "release_id": str(uuid.uuid4())},
+    )
+    assert req_resp.status_code == 200, req_resp.text
+    req_node = _approve(client, settings, pm, req_resp.json()["batch_id"]).json()["created"][0]["node_id"]
+
+    code_resp = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="CodeSnippet",
+        title="LoginService",
+        content="登录服务实现",
+        properties={
+            "name": "LoginService",
+            "type": "class",
+            "responsibility": "处理用户登录鉴权",
+            "file_path": "src/auth/login.py",
+            "language": "python",
+        },
+    )
+    code_node = _approve(client, settings, pm, code_resp.json()["batch_id"]).json()["created"][0]["node_id"]
+
+    edge_resp = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "update_requirement_relations",
+            "operation_id": f"edge-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "edge",
+                    "action": "create",
+                    "entity_type": "implements",
+                    "payload": {"from_ref": req_node, "to_ref": code_node, "properties": {}},
+                }
+            ],
+        },
+    )
+    assert edge_resp.status_code == 200, edge_resp.text
+    approved_edge = _approve(client, settings, pm, edge_resp.json()["batch_id"])
+    assert approved_edge.status_code == 200, approved_edge.text
+    assert approved_edge.json()["edges_created"] == 1
+
+    neighbors = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/neighbors",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "node_id": req_node,
+            "edge_type": "implements",
+            "depth": 1,
+        },
+    )
+    assert neighbors.status_code == 200, neighbors.text
+    assert any(item["node_id"] == code_node for item in neighbors.json()["items"])
+
+    path = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/path",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "from_id": req_node,
+            "to_id": code_node,
+            "max_depth": 2,
+        },
+    )
+    assert path.status_code == 200, path.text
+    assert path.json()["total"] >= 1
+    assert len(path.json()["paths"][0]["nodes"]) == 2
+
+    subgraph = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/subgraph",
+        pm,
+        params={"project_id": str(project_id), "node_id": req_node, "depth": 1},
+    )
+    assert subgraph.status_code == 200
+    assert len(subgraph.json()["nodes"]) >= 2
+    assert len(subgraph.json()["edges"]) >= 1
+
+    traverse = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/graph/traverse",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "node_id": req_node,
+            "edge_types": ["implements"],
+            "depth": 1,
+        },
+    )
+    assert traverse.status_code == 200
+    assert any(item["node_id"] == code_node for item in traverse.json()["items"])
+
+    # 非法边端点：implements 不允许 CodeSnippet -> Requirement
+    bad_edge = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "update_requirement_relations",
+            "operation_id": f"bad-edge-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "edge",
+                    "action": "create",
+                    "entity_type": "implements",
+                    "payload": {"from_ref": code_node, "to_ref": req_node, "properties": {}},
+                }
+            ],
+        },
+    )
+    assert bad_edge.status_code == 200
+    bad_approve = _approve(client, settings, pm, bad_edge.json()["batch_id"])
+    assert bad_approve.status_code == 400
+    assert bad_approve.json()["error"]["code"] == "INVALID_INPUT"
+    still_pending = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/batches/{bad_edge.json()['batch_id']}",
+        pm,
+    )
+    assert still_pending.json()["status"] == "pending_review"
+
+
+def test_reject_profile_update_and_state_errors(client, settings, project_id):
+    pm = _principal(project_id)
+    submitted = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="待拒绝",
+        content="内容",
+        properties={"term": "待拒绝", "definition": "内容"},
+    )
+    batch_id = submitted.json()["batch_id"]
+    empty_reject = _call(
+        client, settings, "POST", f"{BASE}/batches/{batch_id}/reject", pm, payload={"review_comment": ""}
+    )
+    assert empty_reject.status_code == 422
+    rejected = _call(
+        client, settings, "POST", f"{BASE}/batches/{batch_id}/reject", pm, payload={"review_comment": "证据不足"}
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+    assert rejected.json()["created"] == []
+    approve_rejected = _approve(client, settings, pm, batch_id)
+    assert approve_rejected.status_code == 409
+    assert approve_rejected.json()["error"]["code"] == "CONFLICT"
+
+    profile_payload = {
+        "project_id": str(project_id),
+        "operation_id": f"profile-{uuid.uuid4()}",
+        "name": "ReqRadar",
+        "description": "需求认知系统",
+        "tech_stack": ["python", "fastapi"],
+        "architecture": "microservices",
+        "tags": ["profile"],
+    }
+    created = _call(client, settings, "PUT", f"{BASE}/profile", pm, payload=profile_payload)
+    assert created.status_code == 200, created.text
+    created_batch = created.json()["batch_id"]
+    created_items = created.json()["items"]
+    assert created_items[0]["action"] == "create"
+    profile_approve = _approve(client, settings, pm, created_batch)
+    assert profile_approve.status_code == 200
+    profile_node_id = profile_approve.json()["created"][0]["node_id"]
+
+    got = _call(
+        client, settings, "GET", f"{BASE}/profile", pm, params={"project_id": str(project_id)}
+    )
+    assert got.status_code == 200
+    profile = got.json()["profile"]
+    assert profile["node_id"] == profile_node_id
+    assert profile["properties"]["description"] == "需求认知系统"
+
+    update_payload = dict(profile_payload)
+    update_payload["operation_id"] = f"profile-{uuid.uuid4()}"
+    update_payload["description"] = "更新后的描述"
+    updated = _call(client, settings, "PUT", f"{BASE}/profile", pm, payload=update_payload)
+    assert updated.status_code == 200, updated.text
+    update_items = updated.json()["items"]
+    assert update_items[0]["action"] == "update"
+    assert update_items[0]["payload"]["node_id"] == profile_node_id
+    updated_approve = _approve(client, settings, pm, updated.json()["batch_id"])
+    assert updated_approve.status_code == 200, updated_approve.text
+    got2 = _call(
+        client, settings, "GET", f"{BASE}/profile", pm, params={"project_id": str(project_id)}
+    )
+    profile2 = got2.json()["profile"]
+    assert profile2["node_id"] == profile_node_id
+    assert profile2["properties"]["description"] == "更新后的描述"
+    assert profile2["version"] == 2
+
+
+def test_health_fail_fast_on_missing_graph(session_factory, settings):
+    from fastapi.testclient import TestClient
+
+    from services.knowledge.app import create_app
+
+    bad_settings = settings.model_copy(update={"AGE_GRAPH_NAME": "missing_graph_xyz"})
+    app = create_app(
+        session_factory=session_factory, settings=bad_settings, run_startup_checks=False
+    )
+    with TestClient(app) as client:
+        resp = client.get("/health")
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["status"] == "unhealthy"
+        assert body["checks"]["age_graph"]["ok"] is False
+        assert body["checks"]["age_labels"]["ok"] is False
+
+
+def test_reindex_api_and_task_claim_cas(client, settings, project_id, session_factory, fake_embedding):
+    import asyncio
+
+    from sqlalchemy import delete, select
+
+    from reqradar.knowledge_svc.indexing.background_tasks import (
+        _claim_task,
+        create_task_record,
+        reconcile_orphan_tasks,
+    )
+    from reqradar.knowledge_svc.indexing.models import ReindexTask
+    from reqradar.knowledge_svc.knowledge.models import NodeEmbedding
+
+    pm = _principal(project_id)
+    resp = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="重嵌节点",
+        content="重嵌内容",
+        properties={"term": "重嵌节点", "definition": "重嵌内容"},
+    )
+    node_id = _approve(client, settings, pm, resp.json()["batch_id"]).json()["created"][0]["node_id"]
+    _wait_vector_ready(client, settings, pm, node_id)
+
+    # 删除向量后通过 API 触发节点级补向量
+    async def _drop_vectors():
+        async with session_factory() as session:
+            await session.execute(
+                delete(NodeEmbedding).where(NodeEmbedding.node_id == uuid.UUID(node_id))
+            )
+            await session.commit()
+
+    asyncio.run(_drop_vectors())
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert detail["vector_ready"] is False
+
+    reindex = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/reindex",
+        pm,
+        payload={"project_id": str(project_id), "node_ids": [node_id]},
+    )
+    assert reindex.status_code == 200, reindex.text
+    task_id = reindex.json()["task_id"]
+    deadline = time.time() + 8
+    status = None
+    while time.time() < deadline:
+        task = _call(client, settings, "GET", f"{BASE}/reindex/{task_id}", pm)
+        assert task.status_code == 200, task.text
+        status = task.json()["status"]
+        if status in {"done", "failed"}:
+            break
+        time.sleep(0.15)
+    assert status == "done"
+    assert _wait_vector_ready(client, settings, pm, node_id)["vector_ready"] is True
+
+    # DB 原子抢占 CAS + 孤儿任务对账
+    async def _claim_and_reconcile():
+        task_id_scope = await create_task_record(
+            project_id, "user-1", None, session_factory=session_factory
+        )
+        assert await _claim_task(task_id_scope, session_factory=session_factory) is True
+        assert await _claim_task(task_id_scope, session_factory=session_factory) is False
+        async with session_factory() as session:
+            task = await session.get(ReindexTask, task_id_scope)
+            assert task.status == "running"
+        reconciled = await reconcile_orphan_tasks(
+            session_factory=session_factory, embedding_client=fake_embedding
+        )
+        assert reconciled >= 1
+        async with session_factory() as session:
+            task = await session.get(ReindexTask, task_id_scope)
+            assert task.status == "failed"
+            assert "重启" in (task.error or "")
+            rows = (
+                await session.execute(
+                    select(ReindexTask).where(ReindexTask.project_id == project_id)
+                )
+            ).scalars().all()
+            assert len(rows) >= 1
+
+    asyncio.run(_claim_and_reconcile())
