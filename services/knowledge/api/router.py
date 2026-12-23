@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from datetime import datetime
 from typing import Any
@@ -49,6 +51,36 @@ from services.knowledge.schemas import (
 )
 
 router = APIRouter()
+
+# 总览页 embedding 健康探测短缓存：避免每次打开总览都等待不可达的 embedding（同时限制单次等待上限）
+_EMBED_HEALTH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_EMBED_HEALTH_TTL_SECONDS = 15.0
+_EMBED_HEALTH_TIMEOUT_SECONDS = 1.5
+
+
+async def _embedding_health(settings: Any) -> dict[str, Any]:
+    from reqradar.knowledge_svc.health import check_embedding
+
+    key = f"{settings.EMBEDDING_HOST}:{settings.EMBEDDING_PORT}:{settings.EMBEDDING_PROFILE}"
+    cached = _EMBED_HEALTH_CACHE.get(key)
+    if cached is not None and time.monotonic() - cached[0] < _EMBED_HEALTH_TTL_SECONDS:
+        return cached[1]
+    try:
+        check = await asyncio.wait_for(
+            check_embedding(settings), timeout=_EMBED_HEALTH_TIMEOUT_SECONDS
+        )
+    except Exception as exc:  # noqa: BLE001 - 健康探测失败降级为不可达
+        check = {"ok": False, "error": type(exc).__name__}
+    result = {
+        "ok": bool(check.get("ok")),
+        "model": check.get("model"),
+        "dimension": check.get("dimension"),
+        "has_rerank": check.get("has_rerank"),
+        "profile": check.get("profile"),
+        "error": check.get("error"),
+    }
+    _EMBED_HEALTH_CACHE[key] = (time.monotonic(), result)
+    return result
 
 
 @router.get("/whoami")
@@ -441,6 +473,82 @@ async def process_batches(
         vector_searcher=vector_searcher,
         policy=policy,
         session_factory=request.app.state.session_factory,
+    )
+
+
+@router.get("/overview")
+async def get_overview(
+    request: Request,
+    project_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    """项目知识可视化总览（节点/边分布、向量就绪、质量报告、待审与最近变更）。"""
+    settings = request.app.state.settings
+    embedding_health = await _embedding_health(settings)
+    return await stats_app.get_project_overview(
+        session,
+        principal,
+        project_id,
+        graph_store=graph_store,
+        embedding_health=embedding_health,
+        policy=policy,
+    )
+
+
+@router.get("/graph")
+async def graph_overview(
+    project_id: uuid.UUID,
+    node_types: list[str] | None = Query(default=None),
+    status: str = Query(default="approved"),
+    freshness: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=300, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_overview(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        node_types=tuple(node_types) if node_types else None,
+        status=status,
+        freshness=freshness,
+        q=q,
+        limit=limit,
+        offset=offset,
+        policy=policy,
+    )
+
+
+@router.get("/graph/tree")
+async def graph_tree(
+    project_id: uuid.UUID,
+    status: str = Query(default="approved"),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_tree(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        status=status,
+        q=q,
+        limit=limit,
+        offset=offset,
+        policy=policy,
     )
 
 

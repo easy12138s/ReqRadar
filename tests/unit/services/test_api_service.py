@@ -399,6 +399,110 @@ def mock_knowledge():
         "edges": [],
         "truncated": False,
     }
+    k.get_overview.return_value = {
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "nodes": {
+            "total": 3,
+            "approved": 3,
+            "archived": 0,
+            "by_type": {"Glossary": 3},
+            "by_freshness": {"active": 3},
+            "by_module": {"auth": 2},
+        },
+        "edges": {"total": 1, "by_type": {"relates_to": 1}},
+        "embeddings": {"ready": 3, "missing": 0, "total": 3, "ready_ratio": 1.0},
+        "quality": {
+            "total_nodes": 3,
+            "total_edges": 1,
+            "orphan_nodes": 1,
+            "orphan_node_ids": ["n-3"],
+            "duplicate_groups_count": 0,
+            "duplicate_node_count": 0,
+            "duplicate_groups": [],
+            "connected_components": 2,
+        },
+        "pending": {"batches": 0, "by_batch_type": {}},
+        "health": {"database": True, "embedding": {"ok": True}},
+        "recent_changes": [],
+    }
+    k.graph_overview.return_value = {
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "nodes": [
+            {
+                "node_id": "r-001",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "type": "Requirement",
+                "title": "登录需求",
+                "properties": {"module": "auth"},
+                "tags": ["requirement"],
+                "source": {},
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.85,
+                "version": 1,
+                "created_at": "2026-06-01T10:00:00+00:00",
+                "vector_ready": True,
+                "content_preview": "登录需求正文",
+            }
+        ],
+        "edges": [
+            {"source": "r-001", "target": "c-001", "edge_type": "implements", "properties": {}}
+        ],
+        "total": 1,
+        "limit": 300,
+        "offset": 0,
+        "has_more": False,
+    }
+    k.graph_tree.return_value = {
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "requirements": [
+            {
+                "node_id": "r-001",
+                "type": "Requirement",
+                "title": "登录需求",
+                "properties": {},
+                "tags": [],
+                "source": {},
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.85,
+                "version": 1,
+                "created_at": "2026-06-01T10:00:00+00:00",
+                "vector_ready": True,
+                "content_preview": "登录需求正文",
+            }
+        ],
+        "assets": [
+            {
+                "node_id": "c-001",
+                "type": "CodeSnippet",
+                "title": "LoginService",
+                "properties": {},
+                "tags": [],
+                "source": {},
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.85,
+                "version": 1,
+                "created_at": "2026-06-01T10:00:00+00:00",
+                "vector_ready": True,
+                "content_preview": "登录服务实现",
+            }
+        ],
+        "links": [
+            {"source": "r-001", "target": "c-001", "edge_type": "implements", "properties": {}}
+        ],
+        "total": 1,
+        "limit": 100,
+        "offset": 0,
+        "has_more": False,
+    }
+    k.list_reindex.return_value = {"items": [], "limit": 50, "offset": 0}
+    k.create_reindex.return_value = {
+        "task_id": "t-001",
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "reused": False,
+    }
     k.list_pending.return_value = {
         "batches": [
             {
@@ -913,6 +1017,57 @@ class TestKnowledgeRoutes:
         assert resp.status_code == 200
         assert resp.json()["profile"] is None
 
+    def test_knowledge_changelog_scope_all_forwards_filters(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/changelog"
+            "?scope=all&actor=u-001&change_type=archive&limit=20",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["items"][0]["target_type"] == "node"
+        params = mock_knowledge.query_audit.call_args.kwargs["params"]
+        assert "target_type" not in params
+        assert params["actor"] == "u-001"
+        assert params["action"] == "archive"
+        assert params["limit"] == 20
+
+    def test_knowledge_overview_and_reindex(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/overview",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["nodes"]["total"] == 3
+        assert resp.json()["embeddings"]["ready"] == 3
+
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/reindex",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        mock_knowledge.list_reindex.assert_called_once()
+
+        resp = client.post(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/reindex",
+            json={"node_ids": ["k-001"], "batch_size": 10},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 201
+        assert resp.json()["task_id"] == "t-001"
+        kwargs = mock_knowledge.create_reindex.call_args.kwargs
+        assert kwargs["node_ids"] == ["k-001"]
+        assert kwargs["batch_size"] == 10
+
+        resp = client.post(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/reindex",
+            json={"node_ids": "not-list"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 422
+
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # TestGraphRoutes
@@ -952,6 +1107,34 @@ class TestGraphRoutes:
         body = resp.json()
         assert body["total_nodes"] == 1
         mock_knowledge.graph_subgraph.assert_called_once()
+
+    def test_get_graph_overview_and_tree(self, mock_knowledge: AsyncMock, client: TestClient):
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph"
+            "?node_types=requirement&freshness=active&q=登录&limit=100&offset=0",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == 1
+        assert body["nodes"][0]["knowledge_type"] == "Requirement"
+        assert body["nodes"][0]["content_preview"] == "登录需求正文"
+        assert body["edges"][0]["edge_type"] == "implements"
+        kwargs = mock_knowledge.graph_overview.call_args.kwargs
+        assert kwargs["node_types"] == ["Requirement"]
+        assert kwargs["freshness"] == "active"
+        assert kwargs["q"] == "登录"
+
+        resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/tree?q=登录&limit=50",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        tree = resp.json()
+        assert tree["requirements"][0]["knowledge_type"] == "Requirement"
+        assert tree["assets"][0]["knowledge_type"] == "CodeSnippet"
+        assert tree["links"][0]["edge_type"] == "implements"
+        assert mock_knowledge.graph_tree.call_args.kwargs["q"] == "登录"
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

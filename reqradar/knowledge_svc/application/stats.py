@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import func, select
@@ -13,7 +14,12 @@ from reqradar.knowledge_svc.application.principal import (
     AuthorizationPolicy,
     PrincipalContext,
 )
+from reqradar.knowledge_svc.application.serializers import iso_utc
+from reqradar.knowledge_svc.approval.models import ApprovalBatch
+from reqradar.knowledge_svc.audit.models import AuditLog
+from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
+from reqradar.knowledge_svc.knowledge.repository import list_embedded_node_ids
 
 
 def _empty_stats() -> dict[str, Any]:
@@ -142,3 +148,188 @@ async def get_projects_stats(
             "by_freshness": by_project_freshness.get(pid, {}),
         }
     return {"stats": result_map}
+
+
+def _count_components(node_ids: list[str], edges: list[tuple[str, str]]) -> int:
+    """并查集统计连通分量数（无向遍历，孤立节点各自成一个分量）。"""
+    parent: dict[str, str] = {nid: nid for nid in node_ids}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for src, dst in edges:
+        if src not in parent or dst not in parent:
+            continue
+        ra, rb = find(src), find(dst)
+        if ra != rb:
+            parent[ra] = rb
+    return len({find(nid) for nid in node_ids})
+
+
+async def get_project_overview(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    *,
+    graph_store: GraphStore,
+    embedding_health: dict[str, Any] | None = None,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """项目知识可视化总览：节点/边分布、向量就绪、图谱质量、待审与最近变更。
+
+    所有统计严格限定在当前 project 域内（PG 真相源 + AGE 项目边），
+    持有只读事务且不修改业务数据。
+    """
+    stats = await get_project_stats(session, principal, project_id, policy=policy)
+
+    module_expr = KnowledgeNode.properties["module"].astext
+    module_rows = await session.execute(
+        select(module_expr, func.count())
+        .where(
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+            module_expr.isnot(None),
+            module_expr != "",
+        )
+        .group_by(module_expr)
+        .order_by(func.count().desc())
+        .limit(20)
+    )
+    by_module = {str(name): int(cnt) for name, cnt in module_rows.all() if name}
+
+    node_rows = (
+        await session.execute(
+            select(KnowledgeNode.id, KnowledgeNode.type, KnowledgeNode.title).where(
+                KnowledgeNode.project_id == project_id,
+                KnowledgeNode.status == "approved",
+                KnowledgeNode.is_deleted.is_(False),
+            )
+        )
+    ).all()
+    node_ids = [row[0] for row in node_rows]
+    node_id_set = {str(nid) for nid in node_ids}
+    ready_ids = await list_embedded_node_ids(session, node_ids=node_ids) if node_ids else set()
+    ready_count = len(ready_ids)
+    node_total = len(node_ids)
+
+    raw_edges = await graph_store.project_edges(session, project_id)
+    valid_edges = [
+        edge
+        for edge in raw_edges
+        if str(edge.get("source")) in node_id_set and str(edge.get("target")) in node_id_set
+    ]
+    edge_type_counter = Counter(str(edge.get("edge_type") or "unknown") for edge in valid_edges)
+
+    endpoint_ids = {str(e.get("source")) for e in valid_edges} | {
+        str(e.get("target")) for e in valid_edges
+    }
+    orphan_ids = [str(row[0]) for row in node_rows if str(row[0]) not in endpoint_ids]
+
+    title_groups: dict[tuple[str, str], list[str]] = {}
+    for nid, node_type, title in node_rows:
+        title_groups.setdefault((str(node_type), str(title)), []).append(str(nid))
+    duplicate_groups: list[dict[str, Any]] = [
+        {
+            "type": key[0],
+            "title": key[1],
+            "node_ids": ids,
+            "count": len(ids),
+        }
+        for key, ids in title_groups.items()
+        if len(ids) > 1
+    ]
+    duplicate_groups.sort(key=lambda g: (-int(g["count"]), g["type"], g["title"]))
+    duplicate_node_count = sum(int(g["count"]) for g in duplicate_groups)
+
+    components = _count_components(
+        sorted(node_id_set),
+        [
+            (str(e.get("source")), str(e.get("target")))
+            for e in valid_edges
+            if str(e.get("source")) in node_id_set and str(e.get("target")) in node_id_set
+        ],
+    )
+
+    pending_rows = (
+        await session.execute(
+            select(ApprovalBatch.batch_type, func.count())
+            .where(
+                ApprovalBatch.project_id == project_id,
+                ApprovalBatch.status == "pending_review",
+            )
+            .group_by(ApprovalBatch.batch_type)
+        )
+    ).all()
+    pending_by_type = {str(bt): int(cnt) for bt, cnt in pending_rows}
+    pending_total = sum(pending_by_type.values())
+
+    audit_rows = (
+        (
+            await session.execute(
+                select(AuditLog)
+                .where(AuditLog.project_id == project_id)
+                .order_by(AuditLog.created_at.desc(), AuditLog.id.asc())
+                .limit(8)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    recent_changes = [
+        {
+            "id": str(log.id),
+            "actor": log.actor,
+            "action": log.action,
+            "target_type": log.target_type,
+            "target_id": str(log.target_id) if log.target_id else None,
+            "operation_id": log.operation_id,
+            "detail": log.detail or {},
+            "created_at": iso_utc(log.created_at),
+        }
+        for log in audit_rows
+    ]
+
+    return {
+        "project_id": str(project_id),
+        "nodes": {
+            "total": stats["approved"],
+            "approved": stats["approved"],
+            "archived": stats["archived"],
+            "by_type": stats["by_type"],
+            "by_freshness": stats["by_freshness"],
+            "by_module": by_module,
+        },
+        "edges": {
+            "total": len(valid_edges),
+            "by_type": dict(sorted(edge_type_counter.items())),
+        },
+        "embeddings": {
+            "ready": ready_count,
+            "missing": max(0, node_total - ready_count),
+            "total": node_total,
+            "ready_ratio": round(ready_count / node_total, 4) if node_total else 1.0,
+        },
+        "quality": {
+            "total_nodes": node_total,
+            "total_edges": len(valid_edges),
+            "orphan_nodes": len(orphan_ids),
+            "orphan_node_ids": orphan_ids[:50],
+            "duplicate_groups_count": len(duplicate_groups),
+            "duplicate_node_count": duplicate_node_count,
+            "duplicate_groups": duplicate_groups[:20],
+            "connected_components": components,
+        },
+        "pending": {
+            "batches": pending_total,
+            "by_batch_type": pending_by_type,
+        },
+        "health": {
+            "database": True,
+            "embedding": embedding_health or {"ok": None},
+        },
+        "recent_changes": recent_changes,
+    }

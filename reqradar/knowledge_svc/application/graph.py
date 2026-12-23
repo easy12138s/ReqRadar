@@ -22,8 +22,17 @@ from reqradar.knowledge_svc.errors import NotFoundError, UserInputError
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.registry import CONTEXT_BARRIER_TYPES, NODE_TYPES
-from reqradar.knowledge_svc.knowledge.repository import NodeNotFoundError, get_node
+from reqradar.knowledge_svc.knowledge.repository import (
+    NodeNotFoundError,
+    get_node,
+    list_embedded_node_ids,
+    list_graph_nodes,
+)
 from reqradar.knowledge_svc.knowledge.schema import MAX_TRAVERSAL_DEPTH
+
+GRAPH_MAX_NODES = 1000
+GRAPH_DEFAULT_LIMIT = 300
+CONTENT_PREVIEW_CHARS = 120
 
 
 def _extract_node_id(agtype_node: Any) -> uuid.UUID | None:
@@ -73,6 +82,151 @@ async def _require_project_node(
 
 def _node_summary(node: KnowledgeNode) -> dict[str, Any]:
     return node_to_dict(node, include_content=False)
+
+
+def _graph_node(node: KnowledgeNode, *, vector_ready: bool) -> dict[str, Any]:
+    """图页节点载荷：摘要 + 正文预览 + 向量就绪标记（不返回全文以控制体积）。"""
+    payload = node_to_dict(node, vector_ready=vector_ready, include_content=False)
+    payload["content_preview"] = (node.content or "")[:CONTENT_PREVIEW_CHARS]
+    return payload
+
+
+async def graph_overview(
+    session: AsyncSession,
+    graph_store: GraphStore,
+    *,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    node_types: tuple[str, ...] | None = None,
+    status: str = "approved",
+    freshness: str | None = None,
+    q: str | None = None,
+    limit: int = GRAPH_DEFAULT_LIMIT,
+    offset: int = 0,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """项目级知识图谱节点页：节点 + 选中节点集合内部有向边 + 分页信息。
+
+    - 节点过滤（类型/状态/新鲜度/关键词）在 PG 真相源完成；
+    - 边从 AGE 图投影读取，仅返回两端均在当前节点页内的边（避免悬空边）；
+    - 返回 vector_ready 与正文预览，供图页渲染/抽屉展示。
+    """
+    policy.require_project_view(principal, project_id)
+    if node_types is not None:
+        invalid = set(node_types) - NODE_TYPES
+        if invalid:
+            raise UserInputError(f"非法节点类型: {sorted(invalid)}")
+    limit = max(1, min(int(limit), GRAPH_MAX_NODES))
+    offset = max(0, int(offset))
+    status_value = None if status in (None, "all") else status
+    rows, total = await list_graph_nodes(
+        session,
+        project_id=project_id,
+        node_types=node_types,
+        status=status_value,
+        freshness=freshness,
+        q=(q or "").strip() or None,
+        limit=limit,
+        offset=offset,
+    )
+    ids = [row.id for row in rows]
+    embedded = await list_embedded_node_ids(session, node_ids=ids) if ids else set()
+    edges = await graph_store.subgraph_edges(session, ids) if ids else []
+    return {
+        "project_id": str(project_id),
+        "nodes": [_graph_node(row, vector_ready=row.id in embedded) for row in rows],
+        "edges": edges,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
+    }
+
+
+async def graph_tree(
+    session: AsyncSession,
+    graph_store: GraphStore,
+    *,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    status: str = "approved",
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """需求中心关系树：以 Requirement 为锚点返回一跳关联资产与关系边。
+
+    - requirements 按需求分页（total 为命中需求总数）；
+    - links 为触及当前页需求的一跳边，资产端点随需求全量带回（不受需求分页截断）；
+    - 资产以 PG 为真相源（仅 approved 未删除），AGE 悬空边不呈现。
+    """
+    policy.require_project_view(principal, project_id)
+    req_limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    status_value = None if status in (None, "all") else status
+    reqs, total = await list_graph_nodes(
+        session,
+        project_id=project_id,
+        node_types=("Requirement",),
+        status=status_value,
+        q=(q or "").strip() or None,
+        limit=req_limit,
+        offset=offset,
+    )
+    req_ids = [r.id for r in reqs]
+    if not req_ids:
+        return {
+            "project_id": str(project_id),
+            "requirements": [],
+            "assets": [],
+            "links": [],
+            "total": total,
+            "limit": req_limit,
+            "offset": offset,
+            "has_more": False,
+        }
+    req_id_strs = {str(r.id) for r in reqs}
+    incident = await graph_store.incident_edges(session, req_ids)
+    candidate_links: list[dict[str, Any]] = []
+    asset_ids: list[uuid.UUID] = []
+    seen_assets: set[uuid.UUID] = set()
+    for edge in incident:
+        src, dst = str(edge.get("source")), str(edge.get("target"))
+        candidate_links.append(edge)
+        for endpoint in (src, dst):
+            if endpoint in req_id_strs:
+                continue
+            try:
+                uid = uuid.UUID(endpoint)
+            except ValueError:
+                continue
+            if uid not in seen_assets:
+                seen_assets.add(uid)
+                asset_ids.append(uid)
+    assets_map = await _hydrate_nodes(session, project_id, asset_ids)
+    asset_rows = [n for n in assets_map.values() if n.type != "Requirement"]
+    known_ids = req_id_strs | {str(n.id) for n in asset_rows}
+    links = [
+        link
+        for link in candidate_links
+        if str(link.get("source")) in known_ids and str(link.get("target")) in known_ids
+    ]
+    all_ids = [r.id for r in reqs] + [n.id for n in asset_rows]
+    embedded = await list_embedded_node_ids(session, node_ids=all_ids)
+    return {
+        "project_id": str(project_id),
+        "requirements": [_graph_node(r, vector_ready=r.id in embedded) for r in reqs],
+        "assets": [
+            _graph_node(n, vector_ready=n.id in embedded)
+            for n in sorted(asset_rows, key=lambda x: (x.type, x.title, str(x.id)))
+        ],
+        "links": links,
+        "total": total,
+        "limit": req_limit,
+        "offset": offset,
+        "has_more": offset + len(reqs) < total,
+    }
 
 
 async def graph_neighbors(

@@ -238,3 +238,69 @@ async def test_graph_wrappers_add_compat_fields(mock_k):
     mock_k.graph_subgraph.return_value = {"nodes": [{}], "edges": []}
     sub = await knowledge_proxy.graph_subgraph(USER, pid, node_id="a")
     assert sub["total_nodes"] == 1 and sub["total_edges"] == 0
+
+
+@pytest.mark.asyncio
+async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
+    pid = str(uuid.uuid4())
+    mock_k.get_overview.return_value = {"project_id": pid, "nodes": {"total": 1}}
+    ov = await knowledge_proxy.get_project_overview(USER, pid)
+    assert ov["nodes"]["total"] == 1
+    assert mock_k.get_overview.call_args.args[1] == pid
+
+    mock_k.graph_overview.return_value = {
+        "nodes": [
+            {
+                "node_id": "n1",
+                "type": "Requirement",
+                "title": "需求",
+                "content_preview": "预览",
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.8,
+                "vector_ready": True,
+            }
+        ],
+        "edges": [{"source": "n1", "target": "n2", "edge_type": "implements"}],
+        "total": 1,
+        "limit": 100,
+        "offset": 0,
+        "has_more": False,
+    }
+    graph = await knowledge_proxy.graph_overview(
+        USER, pid, node_types="requirement,constraint", q="需求", limit=100
+    )
+    assert graph["nodes"][0]["knowledge_type"] == "Requirement"
+    assert graph["nodes"][0]["content_preview"] == "预览"
+    assert graph["edge_count"] == 1
+    kwargs = mock_k.graph_overview.call_args.kwargs
+    assert kwargs["node_types"] == ["Requirement", "Constraint"]
+
+    mock_k.graph_tree.return_value = {
+        "requirements": [{"node_id": "r1", "type": "Requirement", "title": "需求"}],
+        "assets": [{"node_id": "a1", "type": "Risk", "title": "风险"}],
+        "links": [{"source": "r1", "target": "a1", "edge_type": "relates_to"}],
+        "total": 1,
+        "limit": 100,
+        "offset": 0,
+        "has_more": False,
+    }
+    tree = await knowledge_proxy.graph_tree(USER, pid, q="需求")
+    assert tree["requirements"][0]["knowledge_type"] == "Requirement"
+    assert tree["assets"][0]["knowledge_type"] == "Risk"
+    assert tree["links"][0]["edge_type"] == "relates_to"
+
+    mock_k.list_reindex.return_value = {"items": [], "limit": 50, "offset": 0}
+    tasks = await knowledge_proxy.list_reindex_tasks(USER, pid)
+    assert tasks["items"] == []
+    assert mock_k.list_reindex.call_args.kwargs["params"]["project_id"] == pid
+
+    mock_k.create_reindex.return_value = {"task_id": "t1", "project_id": pid}
+    created = await knowledge_proxy.create_reindex_task(
+        USER, pid, {"node_ids": ["n1"], "batch_size": 10}
+    )
+    assert created["task_id"] == "t1"
+    assert mock_k.create_reindex.call_args.kwargs["node_ids"] == ["n1"]
+    with pytest.raises(HTTPException) as exc:
+        await knowledge_proxy.create_reindex_task(USER, pid, {"node_ids": "bad"})
+    assert exc.value.status_code == 400

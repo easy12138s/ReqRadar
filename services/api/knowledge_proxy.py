@@ -375,18 +375,156 @@ def _parse_dt(value: str | None) -> datetime | None:
         return None
 
 
+def graph_node_to_entry(node: dict[str, Any], *, project_id: str) -> dict[str, Any]:
+    """图/树接口节点统一为前端 KnowledgeEntry（保留预览与图元字段）。"""
+    entry = node_to_entry(node, project_id=project_id)
+    entry["content"] = node.get("content") or entry["content"]
+    entry["content_preview"] = node.get("content_preview") or ""
+    entry["requirement_key"] = node.get("requirement_key")
+    entry["is_deleted"] = node.get("is_deleted")
+    return entry
+
+
+async def get_project_overview(user: dict[str, Any], project_id: str) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.get_overview(principal, project_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def graph_overview(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    node_types: str | list[str] | None = None,
+    status: str = "approved",
+    freshness: str | None = None,
+    q: str | None = None,
+    limit: int = 300,
+    offset: int = 0,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    types = canonical_types(node_types)
+    try:
+        data = await knowledge_client.graph_overview(
+            principal,
+            project_id=project_id,
+            node_types=types,
+            status=status,
+            freshness=freshness,
+            q=q,
+            limit=max(1, min(int(limit), 1000)),
+            offset=max(0, int(offset)),
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    nodes = [graph_node_to_entry(n, project_id=project_id) for n in data.get("nodes") or []]
+    edges = data.get("edges") or []
+    return {
+        "project_id": project_id,
+        "nodes": nodes,
+        "edges": edges,
+        "total": int(data.get("total") or len(nodes)),
+        "limit": int(data.get("limit") or limit),
+        "offset": int(data.get("offset") or offset),
+        "has_more": bool(data.get("has_more", False)),
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+    }
+
+
+async def graph_tree(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    status: str = "approved",
+    q: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.graph_tree(
+            principal,
+            project_id=project_id,
+            status=status,
+            q=q,
+            limit=max(1, min(int(limit), 200)),
+            offset=max(0, int(offset)),
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "requirements": [
+            graph_node_to_entry(n, project_id=project_id) for n in data.get("requirements") or []
+        ],
+        "assets": [graph_node_to_entry(n, project_id=project_id) for n in data.get("assets") or []],
+        "links": data.get("links") or [],
+        "total": int(data.get("total") or 0),
+        "limit": int(data.get("limit") or limit),
+        "offset": int(data.get("offset") or offset),
+        "has_more": bool(data.get("has_more", False)),
+    }
+
+
+async def list_reindex_tasks(
+    user: dict[str, Any], project_id: str, *, limit: int = 50, offset: int = 0
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.list_reindex(
+            principal,
+            params={
+                "project_id": project_id,
+                "limit": max(1, min(int(limit), 200)),
+                "offset": max(0, int(offset)),
+            },
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def create_reindex_task(
+    user: dict[str, Any], project_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    node_ids = body.get("node_ids")
+    if node_ids is not None and (
+        not isinstance(node_ids, list) or not all(isinstance(i, str) and i for i in node_ids)
+    ):
+        raise HTTPException(status_code=400, detail="node_ids 必须为字符串数组")
+    batch_size = body.get("batch_size")
+    try:
+        return await knowledge_client.create_reindex(
+            principal,
+            project_id=project_id,
+            node_ids=node_ids if isinstance(node_ids, list) and node_ids else None,
+            batch_size=int(batch_size) if isinstance(batch_size, int) else None,
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
 async def get_knowledge_changelog(
     user: dict[str, Any], project_id: str, params: dict[str, Any]
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     limit = max(1, min(int(params.get("limit") or 50), 200))
+    scope = str(params.get("scope") or "node")
     query_params: dict[str, Any] = {
         "project_id": project_id,
         "limit": limit,
-        "target_type": "node",
     }
+    if scope != "all":
+        query_params["target_type"] = "node"
     if params.get("knowledge_id"):
         query_params["target_id"] = params["knowledge_id"]
+    if params.get("actor"):
+        query_params["actor"] = params["actor"]
+    if params.get("change_type"):
+        query_params["action"] = params["change_type"]
     start_time = _parse_dt(params.get("since"))
     end_time = _parse_dt(params.get("until"))
     if start_time:
@@ -412,11 +550,14 @@ async def get_knowledge_changelog(
             {
                 "id": log.get("id"),
                 "knowledge_id": log.get("target_id"),
+                "target_type": log.get("target_type"),
+                "target_id": log.get("target_id"),
                 "knowledge_type": legacy,
                 "node_type": node_type,
                 "change_type": log.get("action"),
                 "action": log.get("action"),
                 "actor": log.get("actor"),
+                "operation_id": log.get("operation_id"),
                 "created_at": log.get("created_at"),
                 "timestamp": log.get("created_at"),
                 "reason": detail.get("reason") or detail.get("review_comment"),

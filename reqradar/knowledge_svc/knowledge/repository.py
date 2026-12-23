@@ -939,27 +939,28 @@ async def list_graph_nodes(
     project_id: uuid.UUID,
     node_types: tuple[str, ...] | None = None,
     status: str | None = "approved",
+    freshness: str | None = None,
     q: str | None = None,
     limit: int = 500,
     offset: int = 0,
 ) -> tuple[list[KnowledgeNode], int]:
-    """图可视化节点页查询（可视化控制台 /api/graph 数据源，只读）。
+    """图可视化节点页查询（知识图谱/列表视图数据源，只读）。
 
-    - 复用 FilterSpec 编译（node_types 白名单校验随其 __post_init__ 抛错）
-    - status 口径（archived 即软删除标记，两键等价）：approved（默认，不含
-      软删除）/ archived（exclude_deleted=False）/ None（全部状态含软删除）
+    - 复用 FilterSpec 编译（node_types/freshness 白名单校验随其 __post_init__ 抛错）
+    - status 口径：approved（默认，已生效且未软删除）/ archived（已归档软删除节点）/
+      all 或 None（全部状态含软删除）
     - q：title / requirement_key ILIKE 模糊匹配
     - created_at 倒序 + id 倒序（稳定序），limit/offset 分页遍历全量
-      （可视化页码导航用，突破单页上限）
     - 返回 (rows, total)：total 为命中总数（count 查询，前端算总页数）；不 commit
     """
-    if status is not None and status not in ("approved", "archived"):
-        raise UserInputError(f"非法 status: {status!r}，合法值: approved/archived/None")
+    if status not in (None, "approved", "archived", "all"):
+        raise UserInputError(f"非法 status: {status!r}，合法值: approved/archived/all/None")
     spec = FilterSpec(
         project_id=project_id,
         node_types=node_types,
-        status=status or "",
-        exclude_deleted=status != "archived" and status is not None,
+        status="" if status in (None, "all") else status,
+        freshness=freshness,
+        exclude_deleted=status == "approved",
     )
     clauses = compile_sqlalchemy(spec)
     if q:

@@ -453,6 +453,26 @@ class AGEGraphStore(GraphStore):
                 edges.append(parsed)
         return edges
 
+    async def project_edges(
+        self,
+        session: AsyncSession,
+        project_id: uuid.UUID,
+    ) -> list[dict[str, Any]]:
+        """项目域内全部有向边（源节点 project_id 过滤，图统计/质量报告用）。"""
+        cypher = (
+            "MATCH (n)-[r]->(m) "
+            "WHERE n.project_id = $project_id "
+            "RETURN {source: n.id, target: m.id, edge_type: type(r), "
+            "properties: properties(r)} AS e"
+        )
+        rows = await self._exec_cypher(session, cypher, {"project_id": str(project_id)})
+        edges: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = self._parse_agtype(row)
+            if isinstance(parsed, dict) and parsed.get("source") and parsed.get("target"):
+                edges.append(parsed)
+        return edges
+
     async def shortest_paths(
         self,
         session: AsyncSession,

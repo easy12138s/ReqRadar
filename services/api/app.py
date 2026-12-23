@@ -117,6 +117,13 @@ class KnowledgeVerifyRequest(BaseModel):
     note: str | None = Field(default=None, description="验证备注")
 
 
+class KnowledgeReindexRequest(BaseModel):
+    """知识向量重建请求。"""
+
+    node_ids: list[str] | None = Field(default=None, description="指定节点 ID 列表")
+    batch_size: int | None = Field(default=None, ge=1, le=500, description="批大小")
+
+
 class CreateProjectRequest(BaseModel):
     """创建项目请求。"""
 
@@ -788,6 +795,35 @@ async def rebuild_project_knowledge(
     )
 
 
+@app.get("/api/v2/projects/{project_id}/knowledge/overview")
+async def get_knowledge_overview(project_id: str, user: CurrentUser):
+    """项目知识可视化总览（节点/边分布、向量就绪、质量、待审与最近变更）。"""
+    return await knowledge_proxy.get_project_overview(user, project_id)
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/reindex")
+async def get_knowledge_reindex_tasks(
+    project_id: str,
+    user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """查询项目知识向量重建任务列表。"""
+    return await knowledge_proxy.list_reindex_tasks(user, project_id, limit=limit, offset=offset)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/reindex", status_code=201)
+async def create_knowledge_reindex(
+    project_id: str,
+    req: KnowledgeReindexRequest,
+    user: CurrentUser,
+):
+    """创建项目知识向量重建任务（全项目或指定节点）。"""
+    return await knowledge_proxy.create_reindex_task(
+        user, project_id, req.model_dump(exclude_none=True)
+    )
+
+
 @app.get("/api/v2/projects/{project_id}/knowledge/changelog")
 async def get_knowledge_changelog(
     project_id: str,
@@ -795,18 +831,22 @@ async def get_knowledge_changelog(
     knowledge_type: str | None = Query(default=None, description="按知识类型过滤"),
     knowledge_id: str | None = Query(default=None, description="按知识 ID 过滤"),
     change_type: str | None = Query(default=None, description="按变更类型过滤"),
+    actor: str | None = Query(default=None, description="按操作者过滤"),
+    scope: str = Query(default="node", description="范围: node=仅节点变更, all=含批次/项目"),
     since: str | None = Query(default=None, description="起始时间"),
     until: str | None = Query(default=None, description="截止时间"),
     limit: int = Query(default=50, description="返回条数上限"),
 ):
     """查询知识变更日志（代理 knowledge-service 审计查询）。"""
-    params: dict = {"limit": limit}
+    params: dict = {"limit": limit, "scope": scope}
     if knowledge_type is not None:
         params["knowledge_type"] = knowledge_type
     if knowledge_id is not None:
         params["knowledge_id"] = knowledge_id
     if change_type is not None:
         params["change_type"] = change_type
+    if actor is not None:
+        params["actor"] = actor
     if since is not None:
         params["since"] = since
     if until is not None:
@@ -1001,6 +1041,62 @@ def _require_admin_user(user: dict) -> None:
         )
 
 
+@app.get("/api/v2/knowledge/outbox")
+async def list_knowledge_outbox(
+    session: DBSession,
+    user: CurrentUser,
+    status: str | None = Query(default=None, description="按状态过滤"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """知识沉淀 outbox 列表（仅管理员；用于 dead_letter 人工重投定位）。"""
+    _require_admin_user(user)
+    from reqradar.kernel.models import KnowledgeOutbox
+
+    allowed = {"pending", "processing", "delivered", "dead_letter"}
+    if status and status not in allowed:
+        raise HTTPException(status_code=400, detail="非法 outbox 状态")
+    clauses = []
+    if status:
+        clauses.append(KnowledgeOutbox.status == status)
+    total = int(
+        (
+            await session.execute(select(func.count()).select_from(KnowledgeOutbox).where(*clauses))
+        ).scalar_one()
+    )
+    rows = (
+        (
+            await session.execute(
+                select(KnowledgeOutbox)
+                .where(*clauses)
+                .order_by(KnowledgeOutbox.created_at.desc(), KnowledgeOutbox.id.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items = [
+        {
+            "id": str(row.id),
+            "project_id": str(row.project_id),
+            "session_id": str(row.session_id) if row.session_id else None,
+            "operation_id": row.operation_id,
+            "status": row.status,
+            "retry_count": row.retry_count,
+            "max_retries": row.max_retries,
+            "last_error": row.last_error,
+            "next_retry_at": row.next_retry_at.isoformat() if row.next_retry_at else None,
+            "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        }
+        for row in rows
+    ]
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
 @app.get("/api/v2/knowledge/outbox/stats")
 async def get_knowledge_outbox_stats(
     session: DBSession,
@@ -1059,6 +1155,46 @@ async def cleanup_knowledge_outbox(
 # ---------------------------------------------------------------------------
 # Graph 路由（C-04 §4.6；长期知识图谱统一走 knowledge-service 通用图查询）
 # ---------------------------------------------------------------------------
+
+
+@app.get("/api/v2/projects/{project_id}/graph")
+async def get_graph_overview(
+    project_id: str,
+    user: CurrentUser,
+    node_types: str | None = Query(default=None, description="节点类型（逗号分隔）"),
+    types: str | None = Query(default=None, description="节点类型别名（逗号分隔）"),
+    status: str = Query(default="approved", description="状态: approved/archived/all"),
+    freshness: str | None = Query(default=None, description="新鲜度过滤"),
+    q: str | None = Query(default=None, description="标题/需求主键关键词"),
+    limit: int = Query(default=300, ge=1, le=1000, description="节点数上限"),
+    offset: int = Query(default=0, ge=0, description="偏移量"),
+):
+    """查询项目知识图谱节点页（节点 + 内部关系边 + 分页）。"""
+    return await knowledge_proxy.graph_overview(
+        user,
+        project_id,
+        node_types=node_types or types,
+        status=status,
+        freshness=freshness,
+        q=q,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/graph/tree")
+async def get_graph_tree(
+    project_id: str,
+    user: CurrentUser,
+    status: str = Query(default="approved", description="状态: approved/archived/all"),
+    q: str | None = Query(default=None, description="需求标题/主键关键词"),
+    limit: int = Query(default=100, ge=1, le=200, description="需求条数上限"),
+    offset: int = Query(default=0, ge=0, description="偏移量"),
+):
+    """查询需求中心关系树（Requirement + 一跳关联资产与关系边）。"""
+    return await knowledge_proxy.graph_tree(
+        user, project_id, status=status, q=q, limit=limit, offset=offset
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/graph/neighbors")

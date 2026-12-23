@@ -37,7 +37,7 @@ def _call(
     credential: str = "api-secret",
     service_id: str = "api-service",
 ):
-    query = urllib.parse.urlencode(params) if params else ""
+    query = urllib.parse.urlencode(params, doseq=True) if params else ""
     escaped = urllib.parse.quote(path, safe="/-._~")
     body = (
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -442,6 +442,90 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
     )
     assert traverse.status_code == 200
     assert any(item["node_id"] == code_node for item in traverse.json()["items"])
+
+    # 图可视化项目级接口：节点页 + 需求关系树 + 总览统计
+    graph_page = _call(
+        client, settings, "GET", f"{BASE}/graph", pm, params={"project_id": str(project_id)}
+    )
+    assert graph_page.status_code == 200, graph_page.text
+    graph_data = graph_page.json()
+    assert graph_data["total"] >= 2
+    assert graph_data["has_more"] is False
+    graph_ids = {n["node_id"] for n in graph_data["nodes"]}
+    assert {req_node, code_node} <= graph_ids
+    assert any(e["edge_type"] == "implements" for e in graph_data["edges"])
+    sample = next(n for n in graph_data["nodes"] if n["node_id"] == req_node)
+    assert "content_preview" in sample and "vector_ready" in sample
+
+    filtered = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph",
+        pm,
+        params={"project_id": str(project_id), "node_types": ["Requirement"]},
+    )
+    assert filtered.status_code == 200
+    assert {n["type"] for n in filtered.json()["nodes"]} == {"Requirement"}
+    assert filtered.json()["edges"] == []
+
+    q_graph = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph",
+        pm,
+        params={"project_id": str(project_id), "q": "用户登录"},
+    )
+    assert q_graph.status_code == 200
+    assert any(n["node_id"] == req_node for n in q_graph.json()["nodes"])
+
+    tree = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/tree",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert tree.status_code == 200, tree.text
+    tree_data = tree.json()
+    assert any(r["node_id"] == req_node for r in tree_data["requirements"])
+    assert any(a["node_id"] == code_node for a in tree_data["assets"])
+    assert any(link["edge_type"] == "implements" for link in tree_data["links"])
+
+    overview = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/overview",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert overview.status_code == 200, overview.text
+    ov = overview.json()
+    assert ov["nodes"]["by_type"].get("Requirement", 0) >= 1
+    assert ov["nodes"]["by_type"].get("CodeSnippet", 0) >= 1
+    assert ov["edges"]["total"] >= 1
+    assert ov["edges"]["by_type"].get("implements", 0) >= 1
+    assert ov["quality"]["total_nodes"] == ov["nodes"]["total"]
+    assert ov["quality"]["orphan_nodes"] >= 0
+    assert 0 <= ov["embeddings"]["ready"] <= ov["embeddings"]["total"]
+    assert isinstance(ov["health"]["embedding"]["ok"], bool)
+    assert isinstance(ov["recent_changes"], list)
+
+    other_pid = uuid.uuid4()
+    other_ov = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/overview",
+        _principal(other_pid),
+        params={"project_id": str(other_pid)},
+    )
+    assert other_ov.status_code == 200
+    assert other_ov.json()["nodes"]["total"] == 0
+    assert other_ov.json()["edges"]["total"] == 0
 
     # 非法边端点：implements 不允许 CodeSnippet -> Requirement
     bad_edge = _call(

@@ -109,6 +109,26 @@ class GraphStore(ABC):
         """
 
     @abstractmethod
+    async def incident_edges(
+        self,
+        session: AsyncSession,
+        node_ids: list[uuid.UUID],
+    ) -> list[dict[str, Any]]:
+        """返回触及集合任一端点的有向边（需求关系树一跳邻接查询）。"""
+
+    @abstractmethod
+    async def project_edges(
+        self,
+        session: AsyncSession,
+        project_id: uuid.UUID,
+    ) -> list[dict[str, Any]]:
+        """返回项目域内全部有向边（用于项目级图统计/质量报告）。
+
+        每项：{"source": str, "target": str, "edge_type": str, "properties": dict}。
+        以源节点 project_id 过滤，避免跨项目边混入统计。
+        """
+
+    @abstractmethod
     async def shortest_paths(
         self,
         session: AsyncSession,

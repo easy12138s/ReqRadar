@@ -410,6 +410,14 @@ class KnowledgeServiceClient:
             payload={"project_ids": project_ids},
         )
 
+    async def get_overview(self, principal: PrincipalContext, project_id: str) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/overview",
+            principal=principal,
+            params={"project_id": project_id},
+        )
+
     async def get_batch(self, principal: PrincipalContext, batch_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/batches/{batch_id}", principal=principal)
 
@@ -488,6 +496,56 @@ class KnowledgeServiceClient:
             f"{API_PREFIX}/batches/process",
             principal=principal,
             payload=payload,
+        )
+
+    async def graph_overview(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_types: list[str] | None = None,
+        status: str = "approved",
+        freshness: str | None = None,
+        q: str | None = None,
+        limit: int = 300,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/graph",
+            principal=principal,
+            params={
+                "project_id": project_id,
+                "node_types": node_types,
+                "status": status,
+                "freshness": freshness,
+                "q": q,
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+    async def graph_tree(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        status: str = "approved",
+        q: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/graph/tree",
+            principal=principal,
+            params={
+                "project_id": project_id,
+                "status": status,
+                "q": q,
+                "limit": limit,
+                "offset": offset,
+            },
         )
 
     async def graph_neighbors(
