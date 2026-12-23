@@ -480,6 +480,22 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
     assert q_graph.status_code == 200
     assert any(n["node_id"] == req_node for n in q_graph.json()["nodes"])
 
+    graph_explorer = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/graph/explorer",
+        pm,
+        params={"project_id": str(project_id), "status": "all"},
+    )
+    assert graph_explorer.status_code == 200, graph_explorer.text
+    explorer_data = graph_explorer.json()
+    assert explorer_data["total"] >= 2
+    assert explorer_data["returned"] == len(explorer_data["nodes"])
+    assert explorer_data["truncated"] is False
+    assert {n["node_id"] for n in explorer_data["nodes"]} >= {req_node, code_node}
+    assert any(e["edge_type"] == "implements" for e in explorer_data["edges"])
+
     tree = _call(
         client,
         settings,

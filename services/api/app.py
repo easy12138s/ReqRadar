@@ -1182,6 +1182,17 @@ async def get_graph_overview(
     )
 
 
+@app.get("/api/v2/projects/{project_id}/graph/explorer")
+async def get_graph_explorer(
+    project_id: str,
+    user: CurrentUser,
+    status: str = Query(default="all", description="状态: approved/archived/all"),
+    limit: int = Query(default=5000, ge=1, le=5000, description="节点保护上限"),
+):
+    """查询 Knowledge Graph Explorer 全量轻量图快照（节点 + 全部真实关系边）。"""
+    return await knowledge_proxy.graph_explorer(user, project_id, status=status, limit=limit)
+
+
 @app.get("/api/v2/projects/{project_id}/graph/tree")
 async def get_graph_tree(
     project_id: str,

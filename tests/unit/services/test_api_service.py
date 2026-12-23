@@ -453,6 +453,35 @@ def mock_knowledge():
         "offset": 0,
         "has_more": False,
     }
+    k.graph_explorer.return_value = {
+        "project_id": "11111111-1111-1111-1111-111111111111",
+        "nodes": [
+            {
+                "node_id": "r-001",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "type": "Requirement",
+                "title": "登录需求",
+                "properties": {"module": "auth"},
+                "tags": ["requirement"],
+                "source": {},
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.85,
+                "version": 1,
+                "created_at": "2026-06-01T10:00:00+00:00",
+                "vector_ready": True,
+                "content_preview": "登录需求正文",
+            }
+        ],
+        "edges": [
+            {"source": "r-001", "target": "c-001", "edge_type": "implements", "properties": {}}
+        ],
+        "total": 1,
+        "returned": 1,
+        "limit": 5000,
+        "max_nodes": 5000,
+        "truncated": False,
+    }
     k.graph_tree.return_value = {
         "project_id": "11111111-1111-1111-1111-111111111111",
         "requirements": [
@@ -1151,6 +1180,19 @@ class TestGraphRoutes:
         assert kwargs["node_types"] == ["Requirement"]
         assert kwargs["freshness"] == "active"
         assert kwargs["q"] == "登录"
+
+        explorer_resp = client.get(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/explorer?status=all",
+            headers=AUTH_HEADER,
+        )
+        assert explorer_resp.status_code == 200
+        explorer = explorer_resp.json()
+        assert explorer["total"] == 1
+        assert explorer["returned"] == 1
+        assert explorer["truncated"] is False
+        assert explorer["nodes"][0]["knowledge_type"] == "Requirement"
+        assert explorer["edges"][0]["edge_type"] == "implements"
+        assert mock_knowledge.graph_explorer.call_args.kwargs["status"] == "all"
 
         resp = client.get(
             "/api/v2/projects/11111111-1111-1111-1111-111111111111/graph/tree?q=登录&limit=50",

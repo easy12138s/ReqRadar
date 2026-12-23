@@ -462,6 +462,39 @@ async def graph_overview(
     }
 
 
+async def graph_explorer(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    status: str = "all",
+    limit: int = 5000,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        data = await knowledge_client.graph_explorer(
+            principal,
+            project_id=project_id,
+            status=status,
+            limit=max(1, min(int(limit), 5000)),
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    nodes = [graph_node_to_entry(n, project_id=project_id) for n in data.get("nodes") or []]
+    edges = data.get("edges") or []
+    return {
+        "project_id": project_id,
+        "nodes": nodes,
+        "edges": edges,
+        "total": int(data.get("total") or len(nodes)),
+        "returned": int(data.get("returned") or len(nodes)),
+        "limit": int(data.get("limit") or limit),
+        "max_nodes": int(data.get("max_nodes") or 5000),
+        "truncated": bool(data.get("truncated", False)),
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+    }
+
+
 async def graph_tree(
     user: dict[str, Any],
     project_id: str,

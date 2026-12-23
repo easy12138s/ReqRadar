@@ -31,6 +31,7 @@ from reqradar.knowledge_svc.knowledge.repository import (
 from reqradar.knowledge_svc.knowledge.schema import MAX_TRAVERSAL_DEPTH
 
 GRAPH_MAX_NODES = 1000
+GRAPH_EXPLORER_MAX_NODES = 5000
 GRAPH_DEFAULT_LIMIT = 300
 CONTENT_PREVIEW_CHARS = 120
 
@@ -140,6 +141,53 @@ async def graph_overview(
         "limit": limit,
         "offset": offset,
         "has_more": offset + len(rows) < total,
+    }
+
+
+async def graph_explorer(
+    session: AsyncSession,
+    graph_store: GraphStore,
+    *,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    status: str = "all",
+    limit: int = GRAPH_EXPLORER_MAX_NODES,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """Knowledge Graph Explorer 全量轻量图快照（只读）。
+
+    一次返回项目内节点（摘要 + 正文预览 + 向量就绪）与全部真实关系边，
+    供前端进行社区聚类、LOD 渲染与局部探索；不改变知识模型/真相源。
+    status=all 时包含 approved/archived，由前端筛选；limit 为保护上限。
+    """
+    policy.require_project_view(principal, project_id)
+    limit = max(1, min(int(limit), GRAPH_EXPLORER_MAX_NODES))
+    status_value = None if status in (None, "all") else status
+    rows, total = await list_graph_nodes(
+        session,
+        project_id=project_id,
+        status=status_value,
+        limit=limit,
+        offset=0,
+    )
+    ids = [row.id for row in rows]
+    embedded = await list_embedded_node_ids(session, node_ids=ids) if ids else set()
+    node_ids = {str(node_id) for node_id in ids}
+    all_edges = await graph_store.project_edges(session, project_id)
+    edges = [
+        edge
+        for edge in all_edges
+        if str(edge.get("source")) in node_ids and str(edge.get("target")) in node_ids
+    ]
+    return {
+        "project_id": str(project_id),
+        "nodes": [_graph_node(row, vector_ready=row.id in embedded) for row in rows],
+        "edges": edges,
+        "total": total,
+        "returned": len(rows),
+        "limit": limit,
+        "max_nodes": GRAPH_EXPLORER_MAX_NODES,
+        "truncated": total > len(rows),
     }
 
 

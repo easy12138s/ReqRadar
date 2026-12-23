@@ -276,6 +276,33 @@ async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
     kwargs = mock_k.graph_overview.call_args.kwargs
     assert kwargs["node_types"] == ["Requirement", "Constraint"]
 
+    mock_k.graph_explorer.return_value = {
+        "nodes": [
+            {
+                "node_id": "n1",
+                "type": "Requirement",
+                "title": "需求",
+                "content_preview": "预览",
+                "status": "approved",
+                "freshness": "active",
+                "confidence_score": 0.8,
+                "vector_ready": True,
+            }
+        ],
+        "edges": [{"source": "n1", "target": "n2", "edge_type": "relates_to"}],
+        "total": 120,
+        "returned": 1,
+        "limit": 5000,
+        "max_nodes": 5000,
+        "truncated": True,
+    }
+    explorer = await knowledge_proxy.graph_explorer(USER, pid, status="all", limit=99999)
+    assert explorer["nodes"][0]["knowledge_type"] == "Requirement"
+    assert explorer["truncated"] is True
+    assert explorer["node_count"] == 1 and explorer["edge_count"] == 1
+    assert mock_k.graph_explorer.call_args.kwargs["limit"] == 5000
+    assert mock_k.graph_explorer.call_args.kwargs["status"] == "all"
+
     mock_k.graph_tree.return_value = {
         "requirements": [{"node_id": "r1", "type": "Requirement", "title": "需求"}],
         "assets": [{"node_id": "a1", "type": "Risk", "title": "风险"}],

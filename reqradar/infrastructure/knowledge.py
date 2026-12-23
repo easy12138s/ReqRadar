@@ -525,6 +525,21 @@ class KnowledgeServiceClient:
             },
         )
 
+    async def graph_explorer(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        status: str = "all",
+        limit: int = 5000,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/graph/explorer",
+            principal=principal,
+            params={"project_id": project_id, "status": status, "limit": limit},
+        )
+
     async def graph_tree(
         self,
         principal: PrincipalContext,

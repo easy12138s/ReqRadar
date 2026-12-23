@@ -527,6 +527,27 @@ async def graph_overview(
     )
 
 
+@router.get("/graph/explorer")
+async def graph_explorer(
+    project_id: uuid.UUID,
+    status: str = Query(default="all"),
+    limit: int = Query(default=5000, ge=1, le=5000),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await graph_app.graph_explorer(
+        session,
+        graph_store,
+        principal=principal,
+        project_id=project_id,
+        status=status,
+        limit=limit,
+        policy=policy,
+    )
+
+
 @router.get("/graph/tree")
 async def graph_tree(
     project_id: uuid.UUID,
