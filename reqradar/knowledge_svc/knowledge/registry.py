@@ -47,6 +47,7 @@ PRIORITY_ENUM = frozenset({"P0", "P1", "P2", "P3"})
 SEVERITY_ENUM = frozenset({"P0", "P1", "P2", "P3"})
 BASIC_SEVERITY_ENUM = frozenset({"low", "medium", "high", "critical"})
 CODE_SNIPPET_TYPE_ENUM = frozenset({"class", "function", "module"})
+MODULE_KIND_ENUM = frozenset({"business", "code_directory"})
 
 NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
     # ── MemLake 保留类型 ──────────────────────────────────────────────
@@ -121,9 +122,29 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         name="ModuleProfile",
         required_fields=frozenset({"module_name", "responsibility"}),
         optional_fields=frozenset(
-            {"paths", "owner", "depends_on_modules", "tech_stack", "entry_points"}
+            {
+                "paths",
+                "owner",
+                "depends_on_modules",
+                "tech_stack",
+                "entry_points",
+                "module_kind",
+                "business_domain",
+                "boundary",
+                "inputs",
+                "outputs",
+                "related_requirements",
+            }
         ),
-        embed_fields=("module_name", "responsibility", "tech_stack", "paths"),
+        enums={"module_kind": MODULE_KIND_ENUM},
+        embed_fields=(
+            "module_name",
+            "responsibility",
+            "tech_stack",
+            "paths",
+            "business_domain",
+            "boundary",
+        ),
         fts_fields=(
             "module_name",
             "responsibility",
@@ -132,6 +153,8 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
             "tech_stack",
             "entry_points",
             "depends_on_modules",
+            "business_domain",
+            "boundary",
         ),
         identity_fields=("module_name",),
         legacy_aliases=("module_profile",),

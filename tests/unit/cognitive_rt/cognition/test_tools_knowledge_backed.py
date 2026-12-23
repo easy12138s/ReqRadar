@@ -69,10 +69,23 @@ class FakeKnowledgeClient:
                         "properties": {
                             "module_name": "auth",
                             "responsibility": "负责登录认证",
+                            "module_kind": "business",
                             "paths": ["auth.py"],
                             "depends_on_modules": ["session_store"],
                         },
-                    }
+                    },
+                    {
+                        "node_id": "n-dir",
+                        "type": "ModuleProfile",
+                        "title": "legacy_dir",
+                        "content": "目录扫描描述",
+                        "properties": {
+                            "module_name": "legacy_dir",
+                            "responsibility": "目录扫描描述",
+                            "module_kind": "code_directory",
+                            "paths": ["legacy_dir"],
+                        },
+                    },
                 ]
             }
         return {"items": []}
@@ -127,16 +140,30 @@ async def test_knowledge_backed_tools_use_knowledge_service():
         knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
     ).execute()
     assert modules.success and "auth" in modules.data and "负责登录认证" in modules.data
+    assert "legacy_dir" not in modules.data
+
+    modules_with_dirs = await ListModulesTool(
+        knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
+    ).execute(include_code_directories=True)
+    assert modules_with_dirs.success and "legacy_dir" in modules_with_dirs.data
 
     summary = await ReadModuleSummaryTool(
         knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
     ).execute(module_name="auth")
     assert summary.success and "路径: auth.py" in summary.data
+    code_dir_summary = await ReadModuleSummaryTool(
+        knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
+    ).execute(module_name="legacy_dir")
+    assert code_dir_summary.success and "未找到模块" in code_dir_summary.data
 
     deps = await GetDependenciesTool(
         knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
     ).execute(module="auth")
     assert deps.success and "session_store" in deps.data
+    code_dir_deps = await GetDependenciesTool(
+        knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"
+    ).execute(module="legacy_dir")
+    assert code_dir_deps.success and "未找到匹配的 ModuleProfile" in code_dir_deps.data
 
     reqs = await SearchRequirementsTool(
         knowledge_client=client, project_id=PROJECT_ID, session_id="s-1"

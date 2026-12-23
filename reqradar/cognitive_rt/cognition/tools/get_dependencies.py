@@ -66,6 +66,8 @@ class GetDependenciesTool(BaseTool):
             matched = False
             for node in nodes:
                 props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                if props.get("module_kind") == "code_directory":
+                    continue
                 name = str(props.get("module_name") or node.get("title") or "")
                 if not name:
                     continue

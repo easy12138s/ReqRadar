@@ -80,6 +80,31 @@ def test_validate_node_new_types_and_errors():
         schema.validate_node("NotAType", {})
 
 
+def test_module_profile_business_contract_fields():
+    schema.validate_node(
+        "ModuleProfile",
+        {
+            "module_name": "auth",
+            "responsibility": "认证与授权",
+            "module_kind": "business",
+            "business_domain": "身份安全",
+            "boundary": "负责登录/令牌签发，不负责用户资料维护",
+            "inputs": ["登录凭证", "刷新令牌"],
+            "outputs": ["访问令牌", "审计事件"],
+            "related_requirements": ["REQ-001", "REQ-002"],
+        },
+    )
+    schema.validate_node(
+        "ModuleProfile",
+        {"module_name": "api", "responsibility": "接口层", "module_kind": "code_directory"},
+    )
+    with pytest.raises(schema.SchemaValidationError):
+        schema.validate_node(
+            "ModuleProfile",
+            {"module_name": "api", "responsibility": "接口层", "module_kind": "invalid"},
+        )
+
+
 def test_validate_edge_endpoints():
     schema.validate_edge_endpoints("implements", "Requirement", "CodeSnippet")
     schema.validate_edge_endpoints("mitigates", "Solution", "Risk")

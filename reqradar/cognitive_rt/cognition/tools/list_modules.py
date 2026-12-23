@@ -13,7 +13,12 @@ class ListModulesTool(BaseTool):
         "description": "列出项目中的所有模块及其职责",
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "include_code_directories": {
+                    "type": "boolean",
+                    "description": "是否包含代码目录型 ModuleProfile（默认仅业务模块）",
+                },
+            },
         },
     }
 
@@ -34,6 +39,7 @@ class ListModulesTool(BaseTool):
 
     async def execute(self, **kwargs) -> ToolResult:
         lines: list[str] = []
+        include_code_directories = bool(kwargs.get("include_code_directories", False))
         if self.knowledge_client is not None and self.project_id:
             try:
                 nodes = await list_knowledge_nodes(
@@ -50,6 +56,8 @@ class ListModulesTool(BaseTool):
                 )
             for node in nodes:
                 props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                if not include_code_directories and props.get("module_kind") == "code_directory":
+                    continue
                 name = str(props.get("module_name") or node.get("title") or "unknown")
                 responsibility = str(
                     props.get("responsibility") or node.get("content") or "职责未定义"
