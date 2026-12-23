@@ -2196,3 +2196,38 @@ class TestProjectProfileRebuild:
         assert body["scan_meta"] == {"scanner": "repo_scan", "warnings": []}
         assert body["warnings"] == []
         assert "llm_analysis" not in body
+
+    def test_get_profile_degrades_when_knowledge_unavailable(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            name="HIS 消息服务",
+            profile_data={"schema_version": 2, "scan_meta": {"warnings": []}},
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+
+        async def _override_db():
+            yield fake_session
+
+        mock_knowledge.get_profile.side_effect = RuntimeError("knowledge down")
+        mock_knowledge.stats.side_effect = RuntimeError("knowledge down")
+        mock_knowledge.list_nodes.side_effect = RuntimeError("knowledge down")
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.get(f"/api/v2/projects/{PROJECT_ID}/profile", headers=AUTH_HEADER)
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["knowledge_profile"] is None
+        assert body["derived"]["health"] is None
+        assert body["derived"]["module_knowledge_counts"] == {}
+        assert body["warnings"]
