@@ -230,14 +230,21 @@ async def ingest_document(
     vectorizer: IngestionVectorizer = request.app.state.vectorizer
     l0_path: Path = request.app.state.l0_storage_path
 
-    # 1. 保存原始文件到 L0
+    # 1. 保存原始文件到 L0（仅保留 basename，拒绝路径穿越）
     content = await file.read()
     content_hash = hashlib.sha256(content).hexdigest()
-    filename = file.filename or "document"
+    raw_name = str(file.filename or "document").replace("\\", "/").replace("\x00", "")
+    filename = raw_name.rsplit("/", 1)[-1].strip()
+    if not filename or filename in {".", ".."}:
+        filename = "document"
 
     raw_dir = l0_path / project_id / datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     raw_dir.mkdir(parents=True, exist_ok=True)
-    raw_file = raw_dir / filename
+    raw_file = (raw_dir / filename).resolve()
+    try:
+        raw_file.relative_to(raw_dir.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法文件名") from exc
     raw_file.write_bytes(content)
 
     # 2. 注册 raw_context 元数据

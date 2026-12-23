@@ -133,6 +133,31 @@ class Project(Base):
     __table_args__ = (UniqueConstraint("name", "owner_id", name="uq_project_name_owner"),)
 
 
+class ProjectMember(Base):
+    """项目成员关系表 — 项目级 RBAC 授权基础（owner/admin/pm/dev/viewer）。"""
+
+    __tablename__ = "project_members"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), server_default="pm", default="pm", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", name="uq_project_members_project_user"),
+    )
+
+
 class RevokedToken(Base):
     """JWT 吊销表。"""
 

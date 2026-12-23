@@ -24,6 +24,7 @@ from reqradar.infrastructure.knowledge import (
     build_user_principal,
 )
 from reqradar.knowledge_svc.application.principal import PrincipalContext
+from services.api import authz
 
 logger = logging.getLogger("reqradar.api.knowledge_proxy")
 
@@ -93,24 +94,50 @@ def user_principal(
     project_scope: set[str] | list[str] | None = None,
 ) -> PrincipalContext:
     u = user or {}
-    is_admin = bool(u.get("is_superuser")) or str(u.get("role") or "").lower() == "admin"
-    role = "admin" if is_admin else "pm"
+    is_admin = authz.is_admin_user(u)
     actor_id = str(u.get("user_id") or u.get("username") or "unknown")
+    lax_mode = False
     if project_id is not None:
         try:
             uuid.UUID(str(project_id))
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
-        scope: set[str] | None = {project_id}
+        # BFF 必须依据真实项目成员关系映射角色，不能把请求 project_id 直接当作 scope 放行
+        role = "admin" if is_admin else authz.knowledge_role_for_project(u, project_id)
+        scope: set[str] | None = {str(project_id)}
     elif project_scope is not None:
-        scope = set(project_scope)
+        requested = {str(p) for p in project_scope}
+        if is_admin:
+            role = "admin"
+            scope = requested
+        else:
+            allowed = authz.allowed_project_ids(u) or set()
+            scope = requested & allowed
+            mapped = [authz.knowledge_role_for_project(u, p) for p in scope]
+            if "pm" in mapped:
+                role = "pm"
+            elif "dev" in mapped:
+                role = "dev"
+            elif mapped:
+                role = "viewer"
+            else:
+                role = "viewer"
     else:
-        scope = None if is_admin else set()
+        if is_admin:
+            role = "admin"
+            scope = None
+        else:
+            allowed = authz.allowed_project_ids(u) or set()
+            mapped = [authz.knowledge_role_for_project(u, p) for p in allowed]
+            role = "pm" if "pm" in mapped else ("dev" if "dev" in mapped else "viewer")
+            scope = allowed
+    lax_mode = role in {"admin", "pm"}
     return build_user_principal(
         actor_id=actor_id,
         role=role,
         project_id=project_id,
         project_scope=scope,
+        lax_mode=lax_mode,
         display_name=u.get("username"),
         key_id=u.get("key_id"),
     )
@@ -172,7 +199,7 @@ def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, 
         "content": content,
         "confidence": confidence,
         "confidence_score": confidence,
-        "freshness": "active",
+        "freshness": item.get("freshness") or "active",
         "score": item.get("score"),
         "vector_score": item.get("vector_score"),
         "rank_score": item.get("rank_score"),
@@ -182,8 +209,8 @@ def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, 
         "source": item.get("source"),
         "properties": item.get("properties") or {},
         "tags": item.get("tags") or [],
-        "created_at": "",
-        "updated_at": "",
+        "created_at": item.get("created_at") or "",
+        "updated_at": item.get("updated_at") or item.get("created_at") or "",
     }
 
 
@@ -194,12 +221,17 @@ async def list_project_knowledge(
     freshness: str = "all",
     min_confidence: float = 0.0,
     knowledge_types: str | list[str] | None = None,
+    limit: int = 200,
+    offset: int = 0,
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
+    page_limit = max(1, min(int(limit), 200))
+    page_offset = max(0, int(offset))
     params: dict[str, Any] = {
         "project_id": project_id,
         "status": "approved",
-        "limit": 200,
+        "limit": page_limit,
+        "offset": page_offset,
         "order_by": "created_at",
         "order": "desc",
     }
@@ -215,15 +247,30 @@ async def list_project_knowledge(
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
     items = [node_to_entry(n, project_id=project_id) for n in data.get("items") or []]
+    # 类型/新鲜度汇总取全项目统计（分页后不能只统计当前页）
     summaries: dict[str, int] = {}
-    for item in items:
-        key = item["knowledge_type"]
-        summaries[key] = summaries.get(key, 0) + 1
+    freshness_summary: dict[str, int] = {}
+    try:
+        stats = await knowledge_client.stats(principal, project_id)
+        by_type = stats.get("by_type") or {}
+        for canonical, count in by_type.items():
+            summaries[str(canonical)] = int(count)
+        by_freshness = stats.get("by_freshness") or {}
+        freshness_summary = {str(k): int(v) for k, v in by_freshness.items()}
+    except Exception:  # noqa: BLE001 - 统计失败降级为当前页统计
+        for item in items:
+            key = item["knowledge_type"]
+            summaries[key] = summaries.get(key, 0) + 1
+            fresh = str(item.get("freshness") or "active")
+            freshness_summary[fresh] = freshness_summary.get(fresh, 0) + 1
     return {
         "project_id": project_id,
         "items": items,
         "total": data.get("total", len(items)),
+        "limit": page_limit,
+        "offset": page_offset,
         "summaries": summaries,
+        "freshness_summary": freshness_summary,
         "has_more": data.get("has_more", False),
     }
 

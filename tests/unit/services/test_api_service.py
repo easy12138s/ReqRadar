@@ -10,12 +10,26 @@ import pytest
 from fastapi.testclient import TestClient
 
 VALID_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test"
+_TEST_PROJECT_IDS = [
+    "p-001",
+    "11111111-1111-1111-1111-111111111111",
+    "22222222-2222-2222-2222-222222222222",
+]
 VALID_USER = {
     "user_id": "u-001",
     "username": "tester",
     "email": "tester@example.com",
     "role": "user",
     "is_active": True,
+    "project_scope": list(_TEST_PROJECT_IDS),
+    "project_roles": {pid: "pm" for pid in _TEST_PROJECT_IDS},
+}
+ADMIN_USER = {
+    **VALID_USER,
+    "role": "admin",
+    "is_superuser": True,
+    "project_scope": None,
+    "project_roles": None,
 }
 AUTH_HEADER = {"Authorization": f"Bearer {VALID_TOKEN}"}
 
@@ -269,7 +283,17 @@ def mock_client():
         "scopes": ["read"],
     }
 
-    client.list_mcp_keys.return_value = {"keys": []}
+    client.list_mcp_keys.return_value = {
+        "keys": [
+            {
+                "key_id": "k1",
+                "name": "test",
+                "user_id": "u-001",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "role": "pm",
+            }
+        ]
+    }
 
     client.revoke_mcp_key.return_value = {"key_id": "k1", "revoked": True}
 
@@ -605,6 +629,24 @@ def client(mock_client, mock_knowledge):
     app_module.service_client = app_module.ServiceClient()
 
 
+@pytest.fixture()
+def admin_client(mock_client, mock_knowledge):
+    """管理员身份 client（系统设置 / MCP 管理等仅管理员接口测试用）。"""
+    import services.api.app as app_module
+    from services.api import knowledge_proxy
+    from services.api.app import app, get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: ADMIN_USER
+    app_module.service_client = mock_client
+    original_knowledge = knowledge_proxy.knowledge_client
+    knowledge_proxy.knowledge_client = mock_knowledge
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    knowledge_proxy.knowledge_client = original_knowledge
+    app.dependency_overrides.clear()
+    app_module.service_client = app_module.ServiceClient()
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # TestHealth
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -814,16 +856,19 @@ class TestSessionRoutes:
         assert args[0] == "s-001"
         assert args[1]["limit"] == 50
 
-    def test_websocket_stub(self, client: TestClient):
+    def test_websocket_denies_unauthorized_session(self, client: TestClient):
+        from starlette.websockets import WebSocketDisconnect
+
         with (
             patch(
                 "reqradar.infrastructure.auth.decode_jwt_token",
                 return_value={"sub": "u-001", "username": "tester"},
             ),
+            pytest.raises(WebSocketDisconnect) as exc_info,
             client.websocket_connect("/api/v2/sessions/s-001/ws?token=%s" % VALID_TOKEN) as ws,
         ):
-            data = ws.receive_json()
-            assert data["type"] == "error"
+            ws.receive_json()
+        assert exc_info.value.code == 4403
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1244,8 +1289,8 @@ class TestReportRoutes:
         args = mock_client.generate_report.call_args[0]
         assert args[0] == "s-001"
 
-    def test_report_content_proxy(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
+    def test_report_content_proxy(self, mock_client: AsyncMock, admin_client: TestClient):
+        resp = admin_client.get(
             "/api/v2/reports/t-001/content",
             headers=AUTH_HEADER,
         )
@@ -1257,8 +1302,8 @@ class TestReportRoutes:
         args = mock_client.get_report_content.call_args.args
         assert args[0] == "t-001"
 
-    def test_report_status(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
+    def test_report_status(self, mock_client: AsyncMock, admin_client: TestClient):
+        resp = admin_client.get(
             "/api/v2/reports/t-001/status",
             headers=AUTH_HEADER,
         )
@@ -1389,14 +1434,15 @@ class TestMCPProxyRoutes:
         assert resp.status_code == 400
         mock_client.create_mcp_key.assert_not_called()
 
-    def test_list_mcp_keys(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
+    def test_list_mcp_keys(self, mock_client: AsyncMock, admin_client: TestClient):
+        resp = admin_client.get(
             "/api/v2/mcp/keys",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
         body = resp.json()
-        assert body["keys"] == []
+        assert len(body["keys"]) == 1
+        assert body["keys"][0]["key_id"] == "k1"
         mock_client.list_mcp_keys.assert_called_once()
 
     def test_revoke_mcp_key(self, mock_client: AsyncMock, client: TestClient):
@@ -1410,8 +1456,8 @@ class TestMCPProxyRoutes:
         assert body["revoked"] is True
         mock_client.revoke_mcp_key.assert_called_once()
 
-    def test_get_mcp_audit(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
+    def test_get_mcp_audit(self, mock_client: AsyncMock, admin_client: TestClient):
+        resp = admin_client.get(
             "/api/v2/mcp/audit",
             headers=AUTH_HEADER,
         )
@@ -1421,8 +1467,8 @@ class TestMCPProxyRoutes:
         assert body["total"] == 0
         mock_client.get_mcp_audit.assert_called_once()
 
-    def test_get_mcp_config(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
+    def test_get_mcp_config(self, mock_client: AsyncMock, admin_client: TestClient):
+        resp = admin_client.get(
             "/api/v2/mcp/config",
             headers=AUTH_HEADER,
         )
@@ -1459,7 +1505,7 @@ def _make_mock_http_client(mock_response: MagicMock | None = None, side_effect=N
 class TestSettingsRoutes:
     """Settings 路由测试 — LLM 连接测试端点。"""
 
-    def test_llm_test_success(self, client: TestClient):
+    def test_llm_test_success(self, admin_client: TestClient):
         """成功连接：返回 ok=True、message 和 latency_ms。"""
         from unittest.mock import MagicMock, patch
 
@@ -1470,7 +1516,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(mock_response)
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "openai",
@@ -1491,7 +1537,7 @@ class TestSettingsRoutes:
         call_args = mock_http_client.post.call_args
         assert call_args[0][0] == "https://api.openai.com/v1/chat/completions"
 
-    def test_llm_test_auth_failure(self, client: TestClient):
+    def test_llm_test_auth_failure(self, admin_client: TestClient):
         """下游返回 401：返回 ok=False，message="API Key 无效"。"""
         from unittest.mock import MagicMock, patch
 
@@ -1502,7 +1548,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(mock_response)
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "openai",
@@ -1518,7 +1564,7 @@ class TestSettingsRoutes:
         assert body["ok"] is False
         assert body["message"] == "API Key 无效"
 
-    def test_llm_test_timeout(self, client: TestClient):
+    def test_llm_test_timeout(self, admin_client: TestClient):
         """连接超时：返回 ok=False，message="连接超时"。"""
         from unittest.mock import patch
 
@@ -1527,7 +1573,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(side_effect=httpx.TimeoutException("timeout"))
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "openai",
@@ -1543,7 +1589,7 @@ class TestSettingsRoutes:
         assert body["ok"] is False
         assert body["message"] == "连接超时"
 
-    def test_llm_test_connect_error(self, client: TestClient):
+    def test_llm_test_connect_error(self, admin_client: TestClient):
         """连接失败（ConnectError）：返回 ok=False，message="无法连接到目标服务"。"""
         from unittest.mock import patch
 
@@ -1552,7 +1598,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(side_effect=httpx.ConnectError("refused"))
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "custom",
@@ -1568,7 +1614,7 @@ class TestSettingsRoutes:
         assert body["ok"] is False
         assert body["message"] == "无法连接到目标服务"
 
-    def test_llm_test_downstream_4xx(self, client: TestClient):
+    def test_llm_test_downstream_4xx(self, admin_client: TestClient):
         """下游返回 400：返回 ok=False，message 包含状态码和错误信息。"""
         from unittest.mock import MagicMock, patch
 
@@ -1580,7 +1626,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(mock_response)
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "openai",
@@ -1619,7 +1665,7 @@ class TestSettingsRoutes:
 
         app.dependency_overrides[get_current_user] = lambda: VALID_USER
 
-    def test_llm_test_base_url_trailing_slash(self, client: TestClient):
+    def test_llm_test_base_url_trailing_slash(self, admin_client: TestClient):
         """base_url 末尾斜杠：拼接时去重，避免双斜杠。"""
         from unittest.mock import MagicMock, patch
 
@@ -1630,7 +1676,7 @@ class TestSettingsRoutes:
         mock_http_client = _make_mock_http_client(mock_response)
 
         with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
-            resp = client.post(
+            resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "openai",
@@ -1767,3 +1813,124 @@ class TestKnowledgeApprovalRoutes:
         mock_knowledge.archive_project_knowledge.assert_called_once()
         fake_session.commit.assert_awaited_once()
         assert app_module is not None
+
+
+class TestSecurityAuthorization:
+    """AUDIT-001/002/008/009/022 安全与授权回归。"""
+
+    def test_normal_user_cannot_access_unowned_project_knowledge(
+        self, client: TestClient, mock_knowledge: AsyncMock
+    ):
+        resp = client.get(
+            "/api/v2/projects/33333333-3333-3333-3333-333333333333/knowledge",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 403
+        mock_knowledge.list_nodes.assert_not_called()
+
+    def test_normal_user_cannot_use_admin_settings_or_llm_test(self, client: TestClient):
+        assert client.get("/api/v2/settings", headers=AUTH_HEADER).status_code == 403
+        assert client.put("/api/v2/settings", json={}, headers=AUTH_HEADER).status_code == 403
+        resp = client.post(
+            "/api/v2/settings/llm/test",
+            json={"base_url": "https://api.openai.com/v1", "api_key": "sk-x", "model": "gpt-4"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 403
+
+    def test_normal_user_cannot_manage_mcp(self, client: TestClient, mock_client: AsyncMock):
+        assert client.get("/api/v2/mcp/keys", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/api/v2/mcp/audit", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/api/v2/mcp/config", headers=AUTH_HEADER).status_code == 403
+        assert client.post("/api/v2/mcp/restart", headers=AUTH_HEADER).status_code == 403
+        mock_client.list_mcp_keys.assert_not_called()
+
+    def test_revoke_other_users_key_forbidden(self, client: TestClient, mock_client: AsyncMock):
+        mock_client.list_mcp_keys.return_value = {
+            "keys": [
+                {
+                    "key_id": "k-other",
+                    "user_id": "other-user",
+                    "project_id": "33333333-3333-3333-3333-333333333333",
+                }
+            ]
+        }
+        resp = client.post("/api/v2/mcp/keys/k-other/revoke", headers=AUTH_HEADER)
+        assert resp.status_code == 403
+        mock_client.revoke_mcp_key.assert_not_called()
+
+    def test_admin_llm_test_refuses_env_key_for_custom_url(
+        self, admin_client: TestClient, monkeypatch
+    ):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1")
+        monkeypatch.setenv("LLM_API_KEY", "sk-env-secret")
+        with patch("services.api.app.httpx.AsyncClient") as mock_http:
+            resp = admin_client.post(
+                "/api/v2/settings/llm/test",
+                json={
+                    "base_url": "https://attacker.example/v1",
+                    "api_key": "",
+                    "model": "gpt-4",
+                },
+                headers=AUTH_HEADER,
+            )
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is False
+        mock_http.assert_not_called()
+
+    def test_admin_llm_test_blocks_private_base_url(self, admin_client: TestClient):
+        resp = admin_client.post(
+            "/api/v2/settings/llm/test",
+            json={
+                "base_url": "http://127.0.0.1:9999/v1",
+                "api_key": "sk-test",
+                "model": "gpt-4",
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 400
+
+    def test_delete_project_archive_failure_keeps_active(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(id=uuid.UUID(PROJECT_ID), is_active=True, status="ready")
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session.commit = AsyncMock()
+
+        async def _override_db():
+            yield fake_session
+
+        mock_knowledge.archive_project_knowledge.side_effect = HTTPException(
+            status_code=503, detail="knowledge down"
+        )
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.delete(f"/api/v2/projects/{PROJECT_ID}", headers=AUTH_HEADER)
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+        assert resp.status_code == 503
+        assert project.is_active is True
+        assert project.status == "deactivating"
+        fake_session.commit.assert_awaited_once()
+
+    def test_create_local_project_requires_admin(self, client: TestClient):
+        resp = client.post(
+            "/api/v2/projects",
+            json={
+                "name": "evil",
+                "source_type": "local",
+                "source_config": {"local_path": "/etc"},
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 403

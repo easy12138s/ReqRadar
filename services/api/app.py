@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
+import socket
 import subprocess
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, WebSocket
@@ -19,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
-from services.api import knowledge_proxy
+from services.api import authz, knowledge_proxy
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -200,7 +204,21 @@ async def get_current_user(request: Request) -> dict:
                 }
             },
         )
-    return result.get("user", {})
+    user = dict(result.get("user", {}) or {})
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is not None:
+        try:
+            async with factory() as db_session:
+                await authz.attach_project_scope(db_session, user)
+        except Exception as exc:  # noqa: BLE001 - 授权加载失败必须 fail-closed
+            logger.error("加载用户项目权限失败，拒绝普通用户访问: %s", exc)
+            if not authz.is_admin_user(user):
+                user["project_scope"] = []
+                user["project_roles"] = {}
+    elif not authz.is_admin_user(user) and "project_scope" not in user:
+        user["project_scope"] = []
+        user["project_roles"] = {}
+    return user
 
 
 def _extract_jwt(request: Request) -> str | None:
@@ -225,6 +243,73 @@ async def _proxy_error(exc: httpx.HTTPStatusError) -> HTTPException:
     if isinstance(body, dict) and "detail" in body and isinstance(body["detail"], (dict, str)):
         body = body["detail"]
     return HTTPException(status_code=resp.status_code, detail=body)
+
+
+async def _authorize_session(
+    user: dict,
+    session_id: str,
+    jwt: str | None,
+    *,
+    write: bool = False,
+) -> None:
+    """按 Session 所属项目执行项目级授权（admin 直接放行，非 admin 回查 Session 归属）。"""
+    if authz.is_admin_user(user):
+        return
+    try:
+        data = await service_client.get_session(session_id, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+    project_id = str((data or {}).get("project_id") or "")
+    if not project_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "PROJECT_FORBIDDEN", "message": "无法确认会话所属项目"}},
+        )
+    authz.require_project_access(user, project_id, write=write, action="访问会话")
+
+
+async def _authorize_report_task(
+    session: AsyncSession, user: dict, task_id: str, *, action: str = "访问报告"
+) -> None:
+    """按报告任务关联 Session 所属项目执行项目级授权。"""
+    if authz.is_admin_user(user):
+        return
+    from uuid import UUID
+
+    from reqradar.kernel.models import CognitiveSession, OutputTask
+
+    task = await session.get(OutputTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="报告任务不存在")
+    try:
+        session_uuid = UUID(str(task.session_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="报告任务不存在") from exc
+    session_row = await session.get(CognitiveSession, session_uuid)
+    project_id = str(session_row.project_id) if session_row and session_row.project_id else ""
+    if not project_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "PROJECT_FORBIDDEN", "message": "无法确认报告所属项目"}},
+        )
+    authz.require_project_access(user, project_id, action=action)
+
+
+async def _accessible_active_project_ids(session: AsyncSession, user: dict) -> list[str]:
+    from reqradar.kernel.models import Project
+
+    project_ids = [
+        str(pid)
+        for pid in (
+            await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
+        )
+        .scalars()
+        .all()
+    ]
+    allowed = authz.allowed_project_ids(user)
+    if allowed is None:
+        return project_ids
+    return [pid for pid in project_ids if pid in allowed]
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +424,7 @@ async def create_session(
 ):
     """创建认知会话。"""
     jwt = _extract_jwt(request)
+    authz.require_project_access(user, req.project_id, write=True, action="创建分析会话")
     user_id = str(user.get("user_id") or "system")
     try:
         return await service_client.create_session(
@@ -356,11 +442,24 @@ async def list_sessions(
     limit: int = Query(default=50, ge=1, le=200, description="返回条数上限"),
     project_id: str | None = Query(default=None, description="按项目过滤"),
 ):
-    """列出认知会话。"""
+    """列出认知会话（普通用户仅能看到有权项目内的会话）。"""
     jwt = _extract_jwt(request)
+    project_ids_filter: list[str] | None = None
+    if project_id:
+        authz.require_project_access(user, project_id, action="查看会话")
+    else:
+        allowed = authz.allowed_project_ids(user)
+        if allowed is not None:
+            if not allowed:
+                return {"sessions": []}
+            project_ids_filter = sorted(allowed)
     try:
         return await service_client.list_sessions(
-            status=status, limit=limit, project_id=project_id, jwt=jwt
+            status=status,
+            limit=limit,
+            project_id=project_id,
+            jwt=jwt,
+            project_ids=project_ids_filter,
         )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
@@ -375,6 +474,7 @@ async def start_session(
 ):
     """启动或恢复会话。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt, write=True)
     try:
         return await service_client.start_session(
             session_id,
@@ -396,9 +496,13 @@ async def get_session(
     """查询会话状态。"""
     jwt = _extract_jwt(request)
     try:
-        return await service_client.get_session(session_id, jwt)
+        data = await service_client.get_session(session_id, jwt)
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
+    if not authz.is_admin_user(user):
+        project_id = str((data or {}).get("project_id") or "")
+        authz.require_project_access(user, project_id, action="查看会话")
+    return data
 
 
 @app.post("/api/v2/sessions/{session_id}/cancel", status_code=202)
@@ -409,6 +513,7 @@ async def cancel_session(
 ):
     """取消会话。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt, write=True)
     try:
         return await service_client.cancel_session(session_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -423,6 +528,7 @@ async def trigger_checkpoint(
 ):
     """手动触发检查点。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt, write=True)
     try:
         return await service_client.create_checkpoint(session_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -441,6 +547,7 @@ async def get_events(
 ):
     """查询会话事件流。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     params: dict = {}
     if type is not None:
         params["type"] = type
@@ -470,6 +577,55 @@ def _validate_last_event_id(raw: str) -> str:
     return "0"
 
 
+async def _ws_user_can_access_session(websocket: WebSocket, session_id: str, user_info) -> bool:
+    """WebSocket 连接授权：校验用户有效且为 Session 所属项目 owner/成员或全局 admin。"""
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    from reqradar.kernel.models import CognitiveSession, Project, ProjectMember, User
+
+    payload = user_info.get("user") if isinstance(user_info, dict) else {}
+    if not isinstance(payload, dict) or not payload:
+        payload = user_info if isinstance(user_info, dict) else {}
+    raw_user_id = str(payload.get("user_id") or payload.get("sub") or "")
+    factory = getattr(websocket.app.state, "db_session_factory", None)
+    if factory is None:
+        return False
+    try:
+        uid = UUID(raw_user_id)
+        sid = UUID(session_id)
+    except (ValueError, TypeError):
+        return False
+    try:
+        async with factory() as db:
+            db_user = await db.get(User, uid)
+            if db_user is None or not db_user.is_active:
+                return False
+            if db_user.is_superuser:
+                return True
+            session_row = await db.get(CognitiveSession, sid)
+            if session_row is None or session_row.project_id is None:
+                return False
+            project = await db.get(Project, session_row.project_id)
+            if project is None or not project.is_active:
+                return False
+            if project.owner_id is not None and str(project.owner_id) == str(uid):
+                return True
+            member = (
+                await db.execute(
+                    select(ProjectMember.id).where(
+                        ProjectMember.project_id == session_row.project_id,
+                        ProjectMember.user_id == uid,
+                    )
+                )
+            ).first()
+            return member is not None
+    except Exception as exc:  # noqa: BLE001 - 授权查询失败 fail-closed
+        logger.warning("WebSocket 会话授权检查失败: %s", exc)
+        return False
+
+
 @app.websocket("/api/v2/sessions/{session_id}/ws")
 async def session_ws(websocket: WebSocket, session_id: str):
     """WebSocket 实时事件推送 — 订阅 Redis Stream。"""
@@ -490,6 +646,11 @@ async def session_ws(websocket: WebSocket, session_id: str):
             return
     except Exception as e:
         await websocket.close(code=4003, reason="认证失败: %s" % str(e))
+        return
+
+    # 资源授权：校验 Session 所属项目是否属于当前用户（admin 放行）
+    if not await _ws_user_can_access_session(websocket, session_id, user_info):
+        await websocket.close(code=4403, reason="无权访问该会话")
         return
 
     await websocket.accept()
@@ -565,6 +726,7 @@ async def get_evidence(
 ):
     """查询会话证据列表。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     params: dict = {"limit": limit, "offset": offset}
     if type is not None:
         params["type"] = type
@@ -591,6 +753,7 @@ async def get_evidence_detail(
 ):
     """查询单条证据详情。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     try:
         return await service_client.get_evidence_detail(session_id, evidence_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -607,6 +770,7 @@ async def verify_evidence(
 ):
     """验证证据。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt, write=True)
     try:
         return await service_client.verify_evidence(session_id, evidence_id, req.verified_by, jwt)
     except httpx.HTTPStatusError as exc:
@@ -626,6 +790,7 @@ async def get_dimensions(
 ):
     """查询维度评估状态。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     try:
         return await service_client.get_dimensions(session_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -648,6 +813,7 @@ async def get_checkpoints(
 ):
     """查询检查点版本链。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     params: dict = {"limit": limit, "offset": offset}
     if type is not None:
         params["type"] = type
@@ -666,6 +832,7 @@ async def get_checkpoint_version(
 ):
     """查询特定版本检查点。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     try:
         return await service_client.get_checkpoint_version(session_id, version, jwt)
     except httpx.HTTPStatusError as exc:
@@ -681,6 +848,7 @@ async def restore_checkpoint(
 ):
     """从检查点恢复。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt, write=True)
     try:
         return await service_client.restore_checkpoint(session_id, version, jwt)
     except httpx.HTTPStatusError as exc:
@@ -695,6 +863,7 @@ async def get_session_wiki(
 ):
     """只读查询 Session Runtime Wiki（当前任务工作记忆，不写长期知识）。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     try:
         return await service_client.get_session_wiki(session_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -709,6 +878,7 @@ async def get_session_wiki_revisions(
 ):
     """只读查询 Session Runtime Wiki revision 快照列表。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     try:
         return await service_client.get_session_wiki_revisions(session_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -727,14 +897,18 @@ async def get_knowledge(
     freshness: str = Query(default="all", description="新鲜度过滤，all 表示全部"),
     min_confidence: float = Query(default=0.0, description="最低置信度"),
     knowledge_types: str | None = Query(default=None, description="知识类型过滤（逗号分隔）"),
+    limit: int = Query(default=200, ge=1, le=200, description="分页大小"),
+    offset: int = Query(default=0, ge=0, description="分页偏移"),
 ):
-    """按项目查询知识条目（代理 knowledge-service）。"""
+    """按项目查询知识条目（代理 knowledge-service，支持分页）。"""
     return await knowledge_proxy.list_project_knowledge(
         user,
         project_id,
         freshness=freshness,
         min_confidence=min_confidence,
         knowledge_types=knowledge_types,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -761,6 +935,7 @@ async def rebuild_project_knowledge(
 
     from reqradar.kernel.models import Project
 
+    authz.require_project_access(user, project_id, manage=True, action="重建项目知识")
     try:
         pid = UUID(project_id)
     except ValueError as exc:
@@ -995,16 +1170,7 @@ async def get_recent_knowledge(
     limit: int = Query(default=4, ge=1, le=50, description="返回条数上限"),
 ):
     """查询最近更新的知识（Dashboard 用，代理 knowledge-service）。"""
-    from reqradar.kernel.models import Project
-
-    project_ids = [
-        str(pid)
-        for pid in (
-            await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
-        )
-        .scalars()
-        .all()
-    ]
+    project_ids = await _accessible_active_project_ids(session, user)
     return await knowledge_proxy.recent_knowledge(user, limit=limit, project_scope=project_ids)
 
 
@@ -1015,16 +1181,7 @@ async def get_knowledge_topics(
     limit: int = Query(default=10, ge=1, le=50, description="返回条数上限"),
 ):
     """查询热门知识领域（Dashboard 用，代理 knowledge-service）。"""
-    from reqradar.kernel.models import Project
-
-    project_ids = [
-        str(pid)
-        for pid in (
-            await session.execute(select(Project.id).where(Project.is_active == True))  # noqa: E712
-        )
-        .scalars()
-        .all()
-    ]
+    project_ids = await _accessible_active_project_ids(session, user)
     return await knowledge_proxy.knowledge_topics(user, limit=limit, project_scope=project_ids)
 
 
@@ -1344,6 +1501,7 @@ async def get_trace(
 ):
     """查询推理链 Trace。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
     params: dict = {
         "include_cognitive": include_cognitive,
         "include_context": include_context,
@@ -1371,6 +1529,7 @@ async def generate_report(
 ):
     """请求生成报告。"""
     jwt = _extract_jwt(request)
+    await _authorize_session(user, req.session_id, jwt, write=True)
     try:
         return await service_client.generate_report(
             req.session_id, req.template_id, req.output_format, jwt
@@ -1383,10 +1542,12 @@ async def generate_report(
 async def get_report_status(
     task_id: str,
     request: Request,
+    session: DBSession,
     user: CurrentUser,
 ):
     """查询报告生成状态。"""
     jwt = _extract_jwt(request)
+    await _authorize_report_task(session, user, task_id)
     try:
         return await service_client.get_report_status(task_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -1397,10 +1558,12 @@ async def get_report_status(
 async def get_report_content(
     task_id: str,
     request: Request,
+    session: DBSession,
     user: CurrentUser,
 ):
     """获取报告正文。"""
     jwt = _extract_jwt(request)
+    await _authorize_report_task(session, user, task_id)
     try:
         return await service_client.get_report_content(task_id, jwt)
     except httpx.HTTPStatusError as exc:
@@ -1432,6 +1595,11 @@ async def create_project(
     from reqradar.kernel.models import Project
 
     project_id = uuid4()
+    if req.source_type in {"git", "local"} and not authz.is_admin_user(user):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可创建外部来源项目"}},
+        )
     # 从环境变量派生绝对路径，避免依赖 cwd；与 ingestion-service 共享 project-data 卷
     data_dir = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(project_id)
     source_path: str | None = None
@@ -1460,6 +1628,7 @@ async def create_project(
         status="creating",  # 初始状态，场景完成后更新为 ready
     )
     session.add(project)
+    await _add_project_owner_member(session, project_id, user)
     await session.commit()
 
     # 场景完成后更新状态
@@ -1467,6 +1636,25 @@ async def create_project(
     await session.commit()
     await session.refresh(project)
     return _project_to_response(project)
+
+
+async def _add_project_owner_member(session: AsyncSession, project_id, user: dict) -> None:
+    """创建项目时把创建者写入 project_members（role=owner）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import ProjectMember
+
+    try:
+        uid = UUID(str(user.get("user_id") or ""))
+    except (ValueError, TypeError):
+        return
+    session.add(
+        ProjectMember(
+            project_id=project_id,
+            user_id=uid,
+            role="owner",
+        )
+    )
 
 
 @app.post("/api/v2/projects/upload", status_code=201)
@@ -1483,25 +1671,33 @@ async def create_project_upload(
 
     from reqradar.kernel.models import Project
 
+    if not authz.is_admin_user(user):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可上传压缩包创建项目"}},
+        )
     if file is None:
         raise HTTPException(status_code=400, detail="请上传压缩包文件")
 
+    safe_name = _sanitize_upload_filename(file.filename or "archive.zip")
     project_id = uuid4()
     data_dir = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(project_id)
 
     source_path = await _create_from_upload(data_dir, file)
+    file.filename = safe_name
 
     project = Project(
         id=project_id,
         name=name,
         description=description,
         source_type="upload",
-        source_config={"original_filename": file.filename},
+        source_config={"original_filename": safe_name},
         repo_path=source_path,
         owner_id=user.get("user_id") if user else None,
         status="creating",
     )
     session.add(project)
+    await _add_project_owner_member(session, project_id, user)
     await session.commit()
 
     # 解压完成后更新状态
@@ -1513,138 +1709,328 @@ async def create_project_upload(
 
 # ── 创建场景辅助函数 ──
 
+_ARCHIVE_MAX_BYTES = 50 * 1024 * 1024
+_ARCHIVE_MAX_EXTRACTED_BYTES = 500 * 1024 * 1024
+_ARCHIVE_MAX_FILES = 10000
+
+
+def _sanitize_upload_filename(filename: str | None) -> str:
+    """只保留 basename，拒绝路径分隔符/空字节/相对目录片段，防止路径穿越。"""
+    raw = str(filename or "").replace("\\", "/").replace("\x00", "")
+    name = raw.rsplit("/", 1)[-1].strip()
+    if not name or name in {".", ".."}:
+        return "document"
+    if len(name) > 200:
+        stem, dot, suffix = name.rpartition(".")
+        if dot and len(suffix) <= 16:
+            name = stem[: 200 - len(suffix) - 1] + "." + suffix
+        else:
+            name = name[:200]
+    return name
+
+
+def _local_source_roots() -> list[Path]:
+    raw = (
+        os.environ.get("LOCAL_SOURCE_ROOTS") or os.environ.get("PROJECT_LOCAL_SOURCE_ROOT") or ""
+    ).strip()
+    if raw:
+        return [Path(item.strip()).resolve() for item in raw.split(",") if item.strip()]
+    data_dir = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data"))
+    return [(data_dir / "imports").resolve()]
+
+
+def _blocked_host(host: str) -> bool:
+    lowered = host.strip().lower().rstrip(".")
+    if lowered in {"localhost", "metadata.google.internal", "metadata"}:
+        return True
+    return lowered.endswith((".localhost", ".local", ".internal", ".localdomain"))
+
+
+async def _validate_remote_url(url: str, *, label: str = "URL") -> str:
+    """校验外呼 URL：仅允许 http/https 公网目标，阻断内网/回环/链路本地/凭据注入。"""
+    raw = str(url or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail=f"{label} 不能为空")
+    parts = urlsplit(raw)
+    if parts.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail=f"{label} 仅支持 http/https 协议")
+    if not parts.hostname:
+        raise HTTPException(status_code=400, detail=f"{label} 缺少合法主机名")
+    if parts.username or parts.password:
+        raise HTTPException(status_code=400, detail=f"{label} 不允许包含用户名/密码")
+    host = parts.hostname
+    if _blocked_host(host):
+        raise HTTPException(status_code=400, detail=f"{label} 不允许指向本机或内网主机")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{label} 端口无效") from exc
+
+    def _ensure_public_ip(address: str) -> None:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return
+        if not ip.is_global:
+            raise HTTPException(status_code=400, detail=f"{label} 不允许指向内网/保留地址")
+
+    _ensure_public_ip(host)
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        _ensure_public_ip(str(info[4][0]))
+    return raw.rstrip("/") if parts.path in ("", "/") else raw
+
+
+def _validate_git_url(git_url: str) -> str:
+    raw = str(git_url or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="source_config.git_url 为必填项")
+    if raw.startswith("-") or raw.startswith("file://") or "::" in raw:
+        raise HTTPException(status_code=400, detail="不支持该 git_url 格式")
+    parts = urlsplit(raw)
+    if parts.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="git_url 仅支持 http/https 协议")
+    allowed_env = os.environ.get("GIT_ALLOWED_HOSTS", "").strip()
+    if allowed_env:
+        allowed_hosts = {h.strip().lower() for h in allowed_env.split(",") if h.strip()}
+        if (parts.hostname or "").lower() not in allowed_hosts:
+            raise HTTPException(status_code=400, detail="git_url 主机不在允许列表中")
+    return raw
+
 
 async def _create_from_git(data_dir: Path, source_config: dict) -> str:
-    """git clone 场景 — 克隆仓库到本地。"""
-    import asyncio
+    """git clone 场景 — 校验 URL 后限时克隆仓库到本地并限制体积。"""
+    import shutil
 
-    git_url = source_config.get("git_url", "")
-    branch = source_config.get("branch", "")
+    git_url = _validate_git_url(str(source_config.get("git_url") or ""))
+    branch = str(source_config.get("branch") or "").strip()
+    await _validate_remote_url(git_url, label="git_url")
+    if branch:
+        import re
 
-    if not git_url:
-        raise HTTPException(status_code=400, detail="source_config.git_url 为必填项")
-
-    # 安全防护：拒绝 file:// 协议，避免读取宿主机任意路径
-    if git_url.startswith("file://") or git_url.startswith("/"):
-        raise HTTPException(
-            status_code=400,
-            detail="不支持 file:// 或本地绝对路径的 git_url",
-        )
+        if branch.startswith("-") or ".." in branch:
+            raise HTTPException(status_code=400, detail="非法 branch 名称")
+        if not re.match(r"^[A-Za-z0-9._/-]+$", branch):
+            raise HTTPException(status_code=400, detail="非法 branch 名称")
 
     data_dir.mkdir(parents=True, exist_ok=True)
+    dest = data_dir / "source"
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
 
     cmd = ["git", "clone"]
     if branch:
         cmd.extend(["-b", branch])
-    cmd.extend([git_url, str(data_dir / "source")])
-
-    process = await asyncio.to_thread(
-        lambda: subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
+    cmd.extend(["--", git_url, str(dest)])
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    timeout = max(5.0, float(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "120")))
+    try:
+        process = await asyncio.to_thread(
+            lambda: subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+                check=False,
+            )
         )
-    )
+    except subprocess.TimeoutExpired as exc:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=f"git clone 超时（>{timeout:.0f}s）") from exc
     if process.returncode != 0:
+        shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(
             status_code=400,
-            detail=f"git clone 失败: {process.stderr}",
+            detail=f"git clone 失败: {(process.stderr or process.stdout or '')[:1000]}",
         )
-
-    return str(data_dir / "source")
+    max_bytes = int(os.environ.get("GIT_CLONE_MAX_BYTES", str(500 * 1024 * 1024)))
+    total = 0
+    for item in dest.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            total += item.stat().st_size
+            if total > max_bytes:
+                shutil.rmtree(dest, ignore_errors=True)
+                raise HTTPException(status_code=400, detail="仓库体积超过限制")
+    return str(dest)
 
 
 def _create_from_local(data_dir: Path, source_config: dict) -> str:
-    """本地目录场景 — 复制内容到共享卷 data_dir/source，确保 ingestion-service 可访问。"""
+    """本地目录场景 — 仅允许复制白名单根目录内的普通目录到共享卷。"""
+    import os as _os
     import shutil
 
-    local_path = source_config.get("local_path", "")
-
+    local_path = str(source_config.get("local_path") or "").strip()
     if not local_path:
         raise HTTPException(status_code=400, detail="source_config.local_path 为必填项")
-
-    path = Path(local_path)
+    path = Path(local_path).resolve()
+    roots = _local_source_roots()
+    if not any(path != root and path.is_relative_to(root) for root in roots):
+        raise HTTPException(
+            status_code=400,
+            detail="local_path 不在允许的本地来源根目录内",
+        )
     if not path.exists():
         raise HTTPException(status_code=400, detail=f"目录不存在: {local_path}")
     if not path.is_dir():
         raise HTTPException(status_code=400, detail=f"路径不是目录: {local_path}")
 
-    # 检查可读性
+    # 校验可读性 + 拒绝符号链接（避免解引用复制根目录外的敏感文件）+ 大小/数量上限
     try:
         next(path.iterdir(), None)
     except PermissionError:
         raise HTTPException(status_code=400, detail=f"目录不可读: {local_path}") from None
+    max_bytes = int(os.environ.get("LOCAL_SOURCE_MAX_BYTES", str(500 * 1024 * 1024)))
+    file_count = 0
+    total_bytes = 0
+    for current_root, dirnames, filenames in _os.walk(path, followlinks=False):
+        current = Path(current_root)
+        for name in list(dirnames) + list(filenames):
+            entry = current / name
+            if entry.is_symlink():
+                raise HTTPException(status_code=400, detail="本地来源目录不允许包含符号链接")
+        for filename in filenames:
+            entry = current / filename
+            file_count += 1
+            total_bytes += entry.stat().st_size
+            if file_count > _ARCHIVE_MAX_FILES or total_bytes > max_bytes:
+                raise HTTPException(status_code=400, detail="本地来源目录文件数或体积超过限制")
 
     data_dir.mkdir(parents=True, exist_ok=True)
     dest = data_dir / "source"
-
-    # 复制到共享卷；symlinks=False 解引用软链，避免指向源树外的敏感文件
     shutil.copytree(path, dest, symlinks=False, dirs_exist_ok=True)
     return str(dest)
 
 
-async def _create_from_upload(data_dir: Path, file: UploadFile) -> str:
-    """压缩包上传场景 — 解压 zip/tar.gz。"""
-    import asyncio
+def _safe_archive_target(base: Path, raw_name: str) -> Path:
+    """校验归档成员路径位于 base 内，返回目标绝对路径（拒绝绝对路径/../穿越）。"""
+    from pathlib import PurePosixPath
 
-    # 校验限制
-    max_size = 50 * 1024 * 1024
-    max_extracted = 500 * 1024 * 1024
-    max_files = 10000
+    name = str(raw_name or "").replace("\\", "/").replace("\x00", "")
+    if not name or name.startswith("/"):
+        raise HTTPException(status_code=400, detail="压缩包包含非法路径")
+    parts = [p for p in PurePosixPath(name).parts if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise HTTPException(status_code=400, detail="压缩包包含路径穿越成员")
+    base_resolved = base.resolve()
+    target = (base_resolved.joinpath(*parts)).resolve()
+    try:
+        target.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="压缩包包含越界路径") from exc
+    return target
+
+
+async def _create_from_upload(data_dir: Path, file: UploadFile) -> str:
+    """压缩包上传场景 — 解压 zip/tar.gz（安全成员校验 + 流式大小/数量限制）。"""
+    import shutil
 
     content = await file.read()
-    if len(content) > max_size:
+    if len(content) > _ARCHIVE_MAX_BYTES:
         raise HTTPException(
             status_code=400,
-            detail=f"文件过大: {len(content)} bytes (最大 {max_size} bytes)",
+            detail=f"文件过大: {len(content)} bytes (最大 {_ARCHIVE_MAX_BYTES} bytes)",
         )
 
-    filename = file.filename or "archive.zip"
+    filename = _sanitize_upload_filename(file.filename or "archive.zip")
     data_dir.mkdir(parents=True, exist_ok=True)
     extract_dir = data_dir / "source"
     extract_dir.mkdir(exist_ok=True)
-
-    # 解压
-    await asyncio.to_thread(_extract_archive, content, filename, extract_dir)
-
-    # 校验解压结果
-    file_count = sum(1 for _ in extract_dir.rglob("*") if _.is_file())
-    if file_count > max_files:
-        raise HTTPException(
-            status_code=400,
-            detail=f"文件数过多: {file_count} (最大 {max_files})",
-        )
-
-    total_size = sum(f.stat().st_size for f in extract_dir.rglob("*") if f.is_file())
-    if total_size > max_extracted:
-        raise HTTPException(
-            status_code=400,
-            detail=f"解压后过大: {total_size} bytes (最大 {max_extracted} bytes)",
-        )
-
+    try:
+        await asyncio.to_thread(_extract_archive, content, filename, extract_dir)
+    except Exception:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        raise
     return str(extract_dir)
 
 
 def _extract_archive(content: bytes, filename: str, extract_dir: Path) -> None:
-    """解压 zip/tar.gz 归档文件。"""
+    """安全解压 zip/tar 归档：拒绝穿越/链接/设备文件，并在写入过程中限制数量与总量。"""
     import io
+    import stat
     import tarfile
     import zipfile
 
     lower_name = filename.lower()
+    max_files = _ARCHIVE_MAX_FILES
+    max_bytes = _ARCHIVE_MAX_EXTRACTED_BYTES
+    file_count = 0
+    total_bytes = 0
+
+    def _write_stream(target: Path, source) -> None:
+        nonlocal file_count, total_bytes
+        file_count += 1
+        if file_count > max_files:
+            raise HTTPException(status_code=400, detail=f"文件数过多（最大 {max_files}）")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as out:
+            while True:
+                chunk = source.read(64 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"解压后过大（最大 {max_bytes} bytes）",
+                    )
+                out.write(chunk)
 
     if lower_name.endswith(".zip"):
-        with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            zf.extractall(extract_dir)
-    elif lower_name.endswith((".tar.gz", ".tgz", ".tar")):
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(content))
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=400, detail="无效的 zip 压缩包") from exc
+        with zf:
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o170000
+                if stat.S_ISLNK(mode):
+                    raise HTTPException(status_code=400, detail="压缩包不允许包含符号链接")
+                target = _safe_archive_target(extract_dir, info.filename)
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if info.file_size and total_bytes + info.file_size > max_bytes:
+                    raise HTTPException(status_code=400, detail="解压后过大")
+                if file_count + 1 > max_files:
+                    raise HTTPException(status_code=400, detail=f"文件数过多（最大 {max_files}）")
+                with zf.open(info) as source:
+                    _write_stream(target, source)
+        return
+
+    if lower_name.endswith((".tar.gz", ".tgz", ".tar")):
         mode = "r:gz" if lower_name.endswith((".tar.gz", ".tgz")) else "r:"
-        with tarfile.open(fileobj=io.BytesIO(content), mode=mode) as tf:
-            tf.extractall(extract_dir)
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail=f"不支持的压缩格式: {filename}（支持 .zip / .tar.gz / .tgz / .tar）",
-        )
+        try:
+            tf = tarfile.open(fileobj=io.BytesIO(content), mode=mode)  # noqa: SIM115
+        except tarfile.TarError as exc:
+            raise HTTPException(status_code=400, detail="无效的 tar 压缩包") from exc
+        with tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise HTTPException(status_code=400, detail="压缩包不允许包含链接成员")
+                if not (member.isfile() or member.isdir()):
+                    raise HTTPException(status_code=400, detail="压缩包包含不支持的成员类型")
+                target = _safe_archive_target(extract_dir, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if member.size and total_bytes + member.size > max_bytes:
+                    raise HTTPException(status_code=400, detail="解压后过大")
+                source = tf.extractfile(member)
+                if source is None:
+                    raise HTTPException(status_code=400, detail="压缩包成员无法读取")
+                with source:
+                    _write_stream(target, source)
+        return
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"不支持的压缩格式: {filename}（支持 .zip / .tar.gz / .tgz / .tar）",
+    )
 
 
 @app.get("/api/v2/projects")
@@ -1664,6 +2050,21 @@ async def list_projects(
     stmt = select(Project).where(Project.is_active == True)  # noqa: E712
     if status:
         stmt = stmt.where(Project.status == status)
+    allowed = authz.allowed_project_ids(user)
+    if allowed is not None:
+        if not allowed:
+            return ProjectListResponse(items=[], total=0, stats={})
+        from uuid import UUID as _UUID
+
+        allowed_uuids = []
+        for pid in allowed:
+            try:
+                allowed_uuids.append(_UUID(pid))
+            except ValueError:
+                continue
+        if not allowed_uuids:
+            return ProjectListResponse(items=[], total=0, stats={})
+        stmt = stmt.where(Project.id.in_(allowed_uuids))
 
     # 总数
     count_stmt = select(func.count()).select_from(stmt.subquery())
@@ -1724,7 +2125,12 @@ async def get_project(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, action="查看项目")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -1747,6 +2153,7 @@ async def get_project_stats(
 
     from reqradar.kernel.models import CognitiveSession, RequirementRelease
 
+    authz.require_project_access(user, project_id, action="查看项目统计")
     # 校验 project_id 格式，非法 UUID 直接 400
     try:
         project_uuid = UUID(project_id)
@@ -1792,7 +2199,12 @@ async def update_project(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, manage=True, action="更新项目")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -1818,29 +2230,43 @@ async def delete_project(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, manage=True, action="删除项目")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
-    # 先归档 knowledge-service 中该项目知识（保留审计/历史，避免孤儿知识）
+    # 先归档 knowledge-service 中该项目知识（保留审计/历史，避免孤儿知识）。
+    # 归档失败时不完成停用：置为 deactivating 并返回 503，客户端可重试 DELETE 补偿。
     try:
         await knowledge_proxy.archive_project_knowledge(user, project_id, reason="project_deleted")
-    except HTTPException as exc:
-        logger.warning(
-            "项目删除前归档知识失败，继续停用项目并留待孤儿检查: project=%s error=%s",
+    except Exception as exc:  # noqa: BLE001 - 归档失败必须阻断停用
+        detail = getattr(exc, "detail", None) or str(exc)
+        logger.error(
+            "项目删除前归档知识失败，项目标记 deactivating 等待重试: project=%s error=%s",
             project_id,
-            exc.detail,
+            detail,
         )
-    except Exception as exc:  # noqa: BLE001 - 降级不阻塞项目停用
-        logger.warning(
-            "项目删除前归档知识异常，继续停用项目: project=%s error=%s",
-            project_id,
-            exc,
-        )
+        project.status = "deactivating"
+        await session.commit()
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": "PROJECT_ARCHIVE_FAILED",
+                    "message": "项目知识归档失败，项目未停用，请稍后重试删除操作",
+                    "details": {"project_id": project_id},
+                }
+            },
+        ) from exc
 
     project.is_active = False
+    project.status = "archived"
     await session.commit()
 
 
@@ -1905,6 +2331,7 @@ async def list_releases(
 
     from reqradar.kernel.models import RequirementRelease
 
+    authz.require_project_access(user, project_id, action="查看发布记录")
     try:
         pid = UUID(project_id)
     except ValueError as exc:
@@ -1935,6 +2362,7 @@ async def create_release(
     if not user_id_raw:
         raise HTTPException(status_code=401, detail="无法识别当前用户")
 
+    authz.require_project_access(user, req.project_id, write=True, action="创建发布记录")
     try:
         pid = UUID(req.project_id)
         uid = UUID(str(user_id_raw))
@@ -1981,6 +2409,8 @@ async def get_release_diff(
 
     if not from_release or not to_release:
         raise HTTPException(status_code=404, detail="release 不存在")
+    authz.require_project_access(user, str(from_release.project_id), action="对比发布版本")
+    authz.require_project_access(user, str(to_release.project_id), action="对比发布版本")
 
     import difflib
 
@@ -2016,6 +2446,7 @@ async def publish_release(
     release = result.scalar_one_or_none()
     if not release:
         raise HTTPException(status_code=404, detail="release 不存在")
+    authz.require_project_access(user, str(release.project_id), write=True, action="发布版本")
 
     if release.status == ReleaseStatus.PUBLISHED:
         raise HTTPException(status_code=409, detail="该版本已发布")
@@ -2073,6 +2504,7 @@ async def get_release_changelog(
     release = result.scalar_one_or_none()
     if not release:
         raise HTTPException(status_code=404, detail="release 不存在")
+    authz.require_project_access(user, str(release.project_id), action="查看发布变更日志")
 
     result = await session.execute(
         select(RequirementRelease)
@@ -2107,7 +2539,12 @@ async def index_project(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, write=True, action="索引项目")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -2176,7 +2613,12 @@ async def ingest_document_to_project(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, write=True, action="摄取文档")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -2186,6 +2628,7 @@ async def ingest_document_to_project(
 
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    safe_filename = _sanitize_upload_filename(file.filename or "document")
 
     # 转发文件到 ingestion-service
     try:
@@ -2195,7 +2638,7 @@ async def ingest_document_to_project(
                 data={"project_id": project_id},
                 files={
                     "file": (
-                        file.filename,
+                        safe_filename,
                         await file.read(),
                         file.content_type or "application/octet-stream",
                     )
@@ -2223,7 +2666,12 @@ async def get_project_profile(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, action="查看项目画像")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -2572,7 +3020,12 @@ async def rebuild_project_profile(
 
     from reqradar.kernel.models import Project
 
-    stmt = select(Project).where(Project.id == UUID(project_id))
+    authz.require_project_access(user, project_id, manage=True, action="重建项目画像")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
     if project is None:
@@ -2696,7 +3149,8 @@ async def api_create_mcp_key(
             status_code=400,
             detail={"error": {"code": "PROJECT_ID_REQUIRED", "message": "project_id 必填"}},
         )
-    is_admin = bool(user.get("is_superuser")) or str(user.get("role") or "").lower() == "admin"
+    project_role = authz.require_project_access(user, project_id, write=True, action="创建 MCP Key")
+    is_admin = authz.is_admin_user(user)
     role = str(body.get("role") or "pm").strip().lower()
     if role not in {"admin", "pm", "dev"}:
         raise HTTPException(
@@ -2707,6 +3161,16 @@ async def api_create_mcp_key(
         raise HTTPException(
             status_code=403,
             detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可创建 admin 角色 MCP Key"}},
+        )
+    if not is_admin and role == "pm" and project_role not in authz.MANAGE_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": "FORBIDDEN",
+                    "message": "仅项目管理员/PM 可创建 pm 角色 MCP Key",
+                }
+            },
         )
     scopes_raw = body.get("scopes")
     scopes = (
@@ -2754,7 +3218,8 @@ async def api_list_mcp_keys(
     request: Request,
     user: CurrentUser,
 ):
-    """列出所有 MCP 密钥。"""
+    """列出所有 MCP 密钥（仅管理员）。"""
+    _require_admin_user(user)
     jwt = _extract_jwt(request)
     try:
         return await service_client.list_mcp_keys(jwt=jwt)
@@ -2768,8 +3233,32 @@ async def api_revoke_mcp_key(
     request: Request,
     user: CurrentUser,
 ):
-    """撤销 MCP 密钥。"""
+    """撤销 MCP 密钥（管理员或 Key 所属用户/项目管理员）。"""
     jwt = _extract_jwt(request)
+    if not authz.is_admin_user(user):
+        try:
+            keys_data = await service_client.list_mcp_keys(jwt=jwt)
+        except httpx.HTTPStatusError as exc:
+            raise await _proxy_error(exc) from exc
+        key_row = next(
+            (k for k in (keys_data.get("keys") or []) if str(k.get("key_id")) == key_id),
+            None,
+        )
+        if key_row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "KEY_NOT_FOUND", "message": "密钥不存在"}},
+            )
+        owner_id = str(key_row.get("user_id") or "")
+        is_owner = owner_id and owner_id == str(user.get("user_id") or "")
+        if not is_owner:
+            key_project = str(key_row.get("project_id") or "")
+            if not key_project:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": "FORBIDDEN", "message": "无权撤销该密钥"}},
+                )
+            authz.require_project_access(user, key_project, manage=True, action="撤销该密钥")
     try:
         return await service_client.revoke_mcp_key(key_id, jwt=jwt)
     except httpx.HTTPStatusError as exc:
@@ -2784,7 +3273,8 @@ async def api_get_mcp_audit(
     key_id: str | None = Query(default=None, description="按密钥 ID 过滤"),
     limit: int = Query(default=100, description="返回条数上限"),
 ):
-    """查询 MCP 审计日志。"""
+    """查询 MCP 审计日志（仅管理员）。"""
+    _require_admin_user(user)
     jwt = _extract_jwt(request)
     try:
         return await service_client.get_mcp_audit(
@@ -2799,7 +3289,8 @@ async def api_get_mcp_config(
     request: Request,
     user: CurrentUser,
 ):
-    """查询 MCP 运行时配置。"""
+    """查询 MCP 运行时配置（仅管理员）。"""
+    _require_admin_user(user)
     jwt = _extract_jwt(request)
     try:
         return await service_client.get_mcp_config(jwt=jwt)
@@ -2812,7 +3303,8 @@ async def api_restart_mcp_server(
     request: Request,
     user: CurrentUser,
 ):
-    """重启 MCP Server。"""
+    """重启 MCP Server（仅管理员）。"""
+    _require_admin_user(user)
     jwt = _extract_jwt(request)
     try:
         return await service_client.restart_mcp_server(jwt=jwt)
@@ -2980,7 +3472,8 @@ async def get_settings(
     session: DBSession,
     user: CurrentUser,
 ):
-    """读取系统设置（DB 持久化值 + 环境变量真实默认值 + MCP 实时状态）。"""
+    """读取系统设置（仅管理员）。"""
+    _require_admin_user(user)
     return await _build_settings_response(session, _extract_jwt(request))
 
 
@@ -2991,9 +3484,10 @@ async def update_settings(
     session: DBSession,
     user: CurrentUser,
 ):
-    """保存系统设置到 system_configs 表（重启后仍生效）。"""
+    """保存系统设置到 system_configs 表（仅管理员；重启后仍生效）。"""
     from reqradar.kernel.models import SystemConfig
 
+    _require_admin_user(user)
     updates: dict[str, object] = {}
     if req.basic is not None:
         for key, value in req.basic.model_dump().items():
@@ -3002,6 +3496,9 @@ async def update_settings(
         payload = req.llm.model_dump()
         # API Key 仅用于测试连接，不落库；其他字段持久化
         payload.pop("api_key", None)
+        base_url_value = str(payload.get("base_url") or "").strip()
+        if base_url_value:
+            payload["base_url"] = await _validate_remote_url(base_url_value, label="LLM Base URL")
         for key, value in payload.items():
             updates[f"llm.{key}"] = value
     if req.audit is not None:
@@ -3061,17 +3558,27 @@ async def test_llm_connection(
 
     使用 OpenAI 兼容协议（POST {base_url}/chat/completions），
     覆盖 openai/azure/custom 等兼容场景；Anthropic 等非兼容协议需用户自行配置代理。
-    仅 JWT 认证，不需要 X-Internal-API-Key。
+    仅管理员可调用；环境变量 LLM_API_KEY 只能发送到当前配置的 LLM_BASE_URL。
     """
-    # 未填写时回退到环境变量中的真实配置
-    base_url = (req.base_url or os.environ.get("LLM_BASE_URL", "")).strip()
-    api_key = (req.api_key or os.environ.get("LLM_API_KEY", "")).strip()
+    _require_admin_user(user)
+    configured_base = os.environ.get("LLM_BASE_URL", "").strip()
+    configured_key = os.environ.get("LLM_API_KEY", "").strip()
+    requested_base = (req.base_url or configured_base).strip()
     model = (req.model or os.environ.get("LLM_MODEL", "")).strip()
-    if not base_url or not model:
+    if not requested_base or not model:
         return {"ok": False, "message": "请先填写 Base URL 和模型名"}
+    api_key = (req.api_key or "").strip()
     if not api_key:
-        return {"ok": False, "message": "未配置 API Key，请填写或配置环境变量 LLM_API_KEY"}
+        if not configured_key:
+            return {"ok": False, "message": "未配置 API Key，请填写或配置环境变量 LLM_API_KEY"}
+        if not configured_base or requested_base.rstrip("/") != configured_base.rstrip("/"):
+            return {
+                "ok": False,
+                "message": "使用环境变量 API Key 时仅允许测试当前配置的 Base URL，请显式填写 API Key",
+            }
+        api_key = configured_key
 
+    base_url = await _validate_remote_url(requested_base, label="LLM Base URL")
     # 拼接 chat completions 端点（避免重复斜杠）
     base = base_url.rstrip("/")
     url = f"{base}/chat/completions"

@@ -118,7 +118,7 @@ class TestModelMapping:
         )
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 36
+        assert len(Base.metadata.tables) == 37
 
 
 class TestUserModel:

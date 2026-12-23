@@ -28,6 +28,14 @@ USER = {
 }
 
 
+def _scoped_user(pid: str) -> dict:
+    return {
+        **USER,
+        "project_scope": [pid],
+        "project_roles": {pid: "pm"},
+    }
+
+
 @pytest.fixture()
 def mock_k(monkeypatch):
     k = AsyncMock()
@@ -41,7 +49,7 @@ def test_type_mapping_and_principals():
     assert canonical_type("module_profile") == "ModuleProfile"
     assert canonical_type("architecture_constraint") == "Constraint"
     pid = str(uuid.uuid4())
-    p = user_principal(USER, project_id=pid)
+    p = user_principal(_scoped_user(pid), project_id=pid)
     assert p.role == "pm"
     assert p.project_scope == frozenset({uuid.UUID(pid)})
     admin = user_principal({"user_id": "a", "role": "admin"}, project_scope=[pid])
@@ -124,7 +132,11 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
         "total": 1,
     }
     out = await knowledge_proxy.list_project_knowledge(
-        USER, pid, freshness="active", min_confidence=0.5, knowledge_types="glossary,risk"
+        _scoped_user(pid),
+        pid,
+        freshness="active",
+        min_confidence=0.5,
+        knowledge_types="glossary,risk",
     )
     assert out["summaries"] == {"Glossary": 1}
     params = mock_k.list_nodes.call_args.kwargs["params"]
@@ -151,7 +163,7 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
         "candidates_total": 1,
     }
     out2 = await knowledge_proxy.search_project_knowledge(
-        USER, pid, {"query": "令牌", "knowledge_types": ["glossary"], "top_k": 5}
+        _scoped_user(pid), pid, {"query": "令牌", "knowledge_types": ["glossary"], "top_k": 5}
     )
     assert out2["total"] == 1 and out2["items"][0]["rank_score_kind"] == "rrf"
     assert mock_k.search.call_args.kwargs["node_types"] == ["Glossary"]
@@ -173,7 +185,9 @@ async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
         "modules": [{"name": "auth", "description": "鉴权", "code_path": "src/auth"}],
         "constraints": [{"text": "必须走统一鉴权"}],
     }
-    res = await submit_profile_rebuild(USER, pid, project_name="ReqRadar", profile=profile)
+    res = await submit_profile_rebuild(
+        _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
+    )
     assert res["status"] == "pending_review"
     assert res["pending"] == 3
     args = mock_k.submit.call_args
@@ -229,14 +243,14 @@ async def test_graph_wrappers_add_compat_fields(mock_k):
             }
         ],
     }
-    out = await knowledge_proxy.graph_neighbors(USER, pid, node_id="n1")
+    out = await knowledge_proxy.graph_neighbors(_scoped_user(pid), pid, node_id="n1")
     assert out["total"] == 1
     assert out["neighbors"][0]["type"] == "risk"
     mock_k.graph_path.return_value = {"paths": [{"length": 1}], "total": 1}
-    path = await knowledge_proxy.graph_path(USER, pid, from_id="a", to_id="b")
+    path = await knowledge_proxy.graph_path(_scoped_user(pid), pid, from_id="a", to_id="b")
     assert path["found"] is True
     mock_k.graph_subgraph.return_value = {"nodes": [{}], "edges": []}
-    sub = await knowledge_proxy.graph_subgraph(USER, pid, node_id="a")
+    sub = await knowledge_proxy.graph_subgraph(_scoped_user(pid), pid, node_id="a")
     assert sub["total_nodes"] == 1 and sub["total_edges"] == 0
 
 
@@ -244,7 +258,7 @@ async def test_graph_wrappers_add_compat_fields(mock_k):
 async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
     pid = str(uuid.uuid4())
     mock_k.get_overview.return_value = {"project_id": pid, "nodes": {"total": 1}}
-    ov = await knowledge_proxy.get_project_overview(USER, pid)
+    ov = await knowledge_proxy.get_project_overview(_scoped_user(pid), pid)
     assert ov["nodes"]["total"] == 1
     assert mock_k.get_overview.call_args.args[1] == pid
 
@@ -268,7 +282,7 @@ async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
         "has_more": False,
     }
     graph = await knowledge_proxy.graph_overview(
-        USER, pid, node_types="requirement,constraint", q="需求", limit=100
+        _scoped_user(pid), pid, node_types="requirement,constraint", q="需求", limit=100
     )
     assert graph["nodes"][0]["knowledge_type"] == "Requirement"
     assert graph["nodes"][0]["content_preview"] == "预览"
@@ -296,7 +310,9 @@ async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
         "max_nodes": 5000,
         "truncated": True,
     }
-    explorer = await knowledge_proxy.graph_explorer(USER, pid, status="all", limit=99999)
+    explorer = await knowledge_proxy.graph_explorer(
+        _scoped_user(pid), pid, status="all", limit=99999
+    )
     assert explorer["nodes"][0]["knowledge_type"] == "Requirement"
     assert explorer["truncated"] is True
     assert explorer["node_count"] == 1 and explorer["edge_count"] == 1
@@ -312,22 +328,120 @@ async def test_graph_overview_tree_overview_and_reindex_wrappers(mock_k):
         "offset": 0,
         "has_more": False,
     }
-    tree = await knowledge_proxy.graph_tree(USER, pid, q="需求")
+    tree = await knowledge_proxy.graph_tree(_scoped_user(pid), pid, q="需求")
     assert tree["requirements"][0]["knowledge_type"] == "Requirement"
     assert tree["assets"][0]["knowledge_type"] == "Risk"
     assert tree["links"][0]["edge_type"] == "relates_to"
 
     mock_k.list_reindex.return_value = {"items": [], "limit": 50, "offset": 0}
-    tasks = await knowledge_proxy.list_reindex_tasks(USER, pid)
+    tasks = await knowledge_proxy.list_reindex_tasks(_scoped_user(pid), pid)
     assert tasks["items"] == []
     assert mock_k.list_reindex.call_args.kwargs["params"]["project_id"] == pid
 
     mock_k.create_reindex.return_value = {"task_id": "t1", "project_id": pid}
     created = await knowledge_proxy.create_reindex_task(
-        USER, pid, {"node_ids": ["n1"], "batch_size": 10}
+        _scoped_user(pid), pid, {"node_ids": ["n1"], "batch_size": 10}
     )
     assert created["task_id"] == "t1"
     assert mock_k.create_reindex.call_args.kwargs["node_ids"] == ["n1"]
     with pytest.raises(HTTPException) as exc:
-        await knowledge_proxy.create_reindex_task(USER, pid, {"node_ids": "bad"})
+        await knowledge_proxy.create_reindex_task(_scoped_user(pid), pid, {"node_ids": "bad"})
     assert exc.value.status_code == 400
+
+
+def test_requirement_sync_payload_matches_schema():
+    from services.knowledge.schemas import RequirementSyncRequest
+
+    release = SimpleNamespace(
+        id=99,
+        project_id=uuid.uuid4(),
+        release_code="REL-009",
+        version=2,
+        title="需求发布",
+        content="需求正文",
+    )
+    payload = build_release_sync_payload(release, USER)
+    request_body = {
+        **payload["requirement_sync"],
+        "project_id": str(release.project_id),
+        "operation_id": "req-sync:release:99:v2",
+    }
+    parsed = RequirementSyncRequest.model_validate(request_body)
+    assert parsed.source_ref == "reqradar://releases/99"
+    assert parsed.requirement_key == "REL-009:v2"
+
+
+def test_principal_lax_mode_and_unowned_denied():
+    pid = str(uuid.uuid4())
+    pm = user_principal(_scoped_user(pid), project_id=pid)
+    assert pm.role == "pm"
+    assert pm.lax_mode is True
+    dev_user = {
+        **USER,
+        "project_scope": [pid],
+        "project_roles": {pid: "dev"},
+    }
+    dev = user_principal(dev_user, project_id=pid)
+    assert dev.role == "dev"
+    assert dev.lax_mode is False
+    with pytest.raises(HTTPException) as exc:
+        user_principal(USER, project_id=pid)
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_list_pagination_and_search_freshness_fields(mock_k):
+    pid = str(uuid.uuid4())
+    mock_k.list_nodes.return_value = {
+        "items": [
+            {
+                "node_id": "n1",
+                "project_id": pid,
+                "type": "Glossary",
+                "title": "分页术语",
+                "content": "内容",
+                "properties": {},
+                "tags": [],
+                "source": {},
+                "status": "approved",
+                "freshness": "stale",
+                "confidence_score": 0.8,
+                "version": 1,
+                "created_at": "2026-12-01T00:00:00+00:00",
+            }
+        ],
+        "total": 120,
+        "has_more": True,
+    }
+    mock_k.stats.return_value = {
+        "project_id": pid,
+        "total": 120,
+        "approved": 120,
+        "by_type": {"Glossary": 120},
+        "by_freshness": {"active": 100, "stale": 20},
+    }
+    out = await knowledge_proxy.list_project_knowledge(_scoped_user(pid), pid, limit=10, offset=20)
+    params = mock_k.list_nodes.call_args.kwargs["params"]
+    assert params["limit"] == 10
+    assert params["offset"] == 20
+    assert out["limit"] == 10 and out["offset"] == 20
+    assert out["total"] == 120
+    assert out["has_more"] is True
+    assert out["summaries"] == {"Glossary": 120}
+    assert out["freshness_summary"] == {"active": 100, "stale": 20}
+
+    entry = search_item_to_entry(
+        {
+            "node_id": "n2",
+            "node_type": "Glossary",
+            "title": "过期术语",
+            "content": "内容",
+            "freshness": "stale",
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-02T00:00:00+00:00",
+        },
+        project_id=pid,
+    )
+    assert entry["freshness"] == "stale"
+    assert entry["created_at"] == "2026-12-01T00:00:00+00:00"
+    assert entry["updated_at"] == "2026-12-02T00:00:00+00:00"
