@@ -1934,3 +1934,117 @@ class TestSecurityAuthorization:
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 403
+
+
+class TestProjectProfileRebuild:
+    """无本地仓库的导入/知识型项目也应能重建画像与知识。"""
+
+    @staticmethod
+    def _knowledge_profile() -> dict:
+        return {
+            "profile": {
+                "node_id": "kp-001",
+                "type": "ProjectProfile",
+                "title": "HIS 消息服务",
+                "content": "# HIS 消息服务",
+                "properties": {
+                    "description": "医院消息推送服务",
+                    "architecture": "Django REST Framework 分层架构",
+                    "tech_stack": ["Python", "Django 3.1", "Celery", "MySQL 5.7"],
+                    "conventions": "接口变更需同步知识库",
+                },
+            }
+        }
+
+    def test_rebuild_profile_without_repo_uses_knowledge_profile(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            name="HIS 消息服务",
+            description="项目描述",
+            repo_path=None,
+            profile_data=None,
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session.commit = AsyncMock()
+
+        async def _override_db():
+            yield fake_session
+
+        mock_knowledge.get_profile.return_value = self._knowledge_profile()
+        mock_knowledge.stats.return_value = {
+            "project_id": PROJECT_ID,
+            "total": 5,
+            "approved": 5,
+            "by_freshness": {"active": 4, "stale": 1},
+        }
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.post(
+                f"/api/v2/projects/{PROJECT_ID}/profile/rebuild", headers=AUTH_HEADER
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        profile = body["profile_data"]
+        assert profile["description"] == "医院消息推送服务"
+        assert profile["architecture_style"] == "Django REST Framework 分层架构"
+        assert "Python" in profile["tech_stack"]["languages"]
+        assert "Django 3.1" in profile["tech_stack"]["backend"]
+        assert "MySQL 5.7" in profile["tech_stack"]["database"]
+        assert profile["constraints"] == [
+            {"text": "接口变更需同步知识库", "source": "knowledge_profile"}
+        ]
+        assert profile["health"]["total"] == 5
+        assert profile["health"]["active"] == 4
+        assert profile["health"]["stale"] == 1
+        assert profile["llm_status"] == "skipped"
+        assert any("仓库路径不可用" in warning for warning in body["warnings"])
+        assert project.profile_data is not None
+        fake_session.commit.assert_awaited_once()
+
+    def test_rebuild_knowledge_without_repo_uses_knowledge_profile(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            name="HIS 消息服务",
+            description="项目描述",
+            repo_path=None,
+            profile_data=None,
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session.commit = AsyncMock()
+
+        async def _override_db():
+            yield fake_session
+
+        mock_knowledge.get_profile.return_value = self._knowledge_profile()
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.post(
+                f"/api/v2/projects/{PROJECT_ID}/knowledge/rebuild", headers=AUTH_HEADER
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200
+        assert resp.json()["batch_id"] == "b-001"
+        mock_knowledge.submit.assert_awaited_once()
+        assert project.profile_data is not None
+        fake_session.commit.assert_awaited_once()

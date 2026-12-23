@@ -947,8 +947,10 @@ async def rebuild_project_knowledge(
 
     profile = dict(project.profile_data or {})
     if not profile.get("modules") or not profile.get("constraints"):
-        if project.repo_path and Path(project.repo_path).exists():
-            scanned = _scan_project_profile_data(Path(project.repo_path), project.name)
+        repo_path = project.repo_path
+        path = Path(repo_path) if repo_path and Path(repo_path).is_dir() else None
+        if path is not None:
+            scanned = _scan_project_profile_data(path, project.name)
             for k, v in scanned.items():
                 profile.setdefault(k, v)
             if not profile.get("modules"):
@@ -957,10 +959,27 @@ async def rebuild_project_knowledge(
                 profile["constraints"] = scanned.get("constraints", [])
             project.profile_data = profile
             await session.commit()
-        elif not profile.get("modules") and not profile.get("constraints"):
-            raise HTTPException(
-                status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识"
-            )
+        else:
+            knowledge_profile: dict | None = None
+            try:
+                knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
+            except Exception as e:
+                logger.debug("读取知识画像失败: project=%s error=%s", project_id, e)
+            fallback = _knowledge_profile_to_project_profile(project, knowledge_profile)
+            for key, value in fallback.items():
+                if not profile.get(key):
+                    profile[key] = value
+            if not (
+                profile.get("modules")
+                or profile.get("constraints")
+                or profile.get("description")
+                or profile.get("tech_stack")
+            ):
+                raise HTTPException(
+                    status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识"
+                )
+            project.profile_data = profile
+            await session.commit()
 
     return await knowledge_proxy.submit_profile_rebuild(
         user,
@@ -3009,6 +3028,63 @@ def _scan_project_profile_data(path: Path, project_name: str) -> dict:
     return profile
 
 
+def _knowledge_profile_to_project_profile(project, knowledge_profile: dict | None) -> dict:
+    """无可用仓库时，基于已有画像与 knowledge ProjectProfile 节点构造画像基础数据。"""
+    profile = dict(project.profile_data or {})
+    profile.setdefault("name", project.name)
+    profile.setdefault("file_count", 0)
+    profile.setdefault("python_file_count", 0)
+    profile.setdefault("directory_count", 0)
+    profile.setdefault("dependencies", [])
+    profile.setdefault("dependency_files", [])
+    profile.setdefault("tech_stack", {})
+    profile.setdefault("modules", [])
+    profile.setdefault("constraints", [])
+    if not profile.get("description"):
+        profile["description"] = project.description or ""
+
+    props = (knowledge_profile or {}).get("properties") or {}
+    if isinstance(props, dict):
+        description = str(props.get("description") or "").strip()
+        if description:
+            profile["description"] = description
+        architecture = str(props.get("architecture") or "").strip()
+        if architecture:
+            profile["architecture_style"] = architecture
+        raw_stack = props.get("tech_stack")
+        stack_items: list[str] = []
+        if isinstance(raw_stack, list):
+            stack_items = [str(item).strip() for item in raw_stack if str(item).strip()]
+        elif isinstance(raw_stack, str) and raw_stack.strip():
+            stack_items = [part.strip() for part in raw_stack.split(",") if part.strip()]
+        if stack_items and not profile.get("tech_stack"):
+            groups: dict[str, list[str]] = {}
+            language_names = (
+                "python",
+                "typescript",
+                "javascript",
+                "go",
+                "rust",
+                "java",
+                "vue",
+                "shell",
+                "sql",
+            )
+            for item in stack_items:
+                lower = item.lower()
+                if any(lower == lang or lower.startswith(f"{lang} ") for lang in language_names):
+                    groups.setdefault("languages", []).append(item)
+                else:
+                    groups.setdefault(_profile_classify_dep(item), []).append(item)
+            profile["tech_stack"] = groups
+        conventions = str(props.get("conventions") or "").strip()
+        if conventions and not profile.get("constraints"):
+            profile["constraints"] = [{"text": conventions, "source": "knowledge_profile"}]
+    if not profile.get("architecture_style"):
+        profile["architecture_style"] = "未识别到代码模块"
+    return profile
+
+
 @app.post("/api/v2/projects/{project_id}/profile/rebuild")
 async def rebuild_project_profile(
     project_id: str,
@@ -3036,14 +3112,19 @@ async def rebuild_project_profile(
     warnings: list[str] = []
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
 
-    if not repo_path or not Path(repo_path).exists():
-        raise HTTPException(
-            status_code=400,
-            detail=f"项目仓库路径不存在或未就绪，无法重建画像: {repo_path}",
-        )
+    path = Path(repo_path) if repo_path and Path(repo_path).is_dir() else None
+    knowledge_profile: dict | None = None
+    try:
+        knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
+    except Exception as e:
+        logger.debug("读取知识画像失败: project=%s error=%s", project_id, e)
 
-    path = Path(repo_path)
-    profile = _scan_project_profile_data(path, project.name)
+    if path is not None:
+        profile = _scan_project_profile_data(path, project.name)
+    else:
+        # 导入/知识型项目可能没有本地仓库，仍应允许基于已有知识画像重建
+        warnings.append(f"项目仓库路径不可用（{repo_path or '未配置'}），已基于已有知识画像重建")
+        profile = _knowledge_profile_to_project_profile(project, knowledge_profile)
 
     # 知识健康度：来自 knowledge-service 统计（不直接查询旧 L3 表）
     try:
@@ -3072,7 +3153,7 @@ async def rebuild_project_profile(
         mod["knowledge_count"] = module_counts.get(mod["name"], 0)
 
     # LLM 增强：失败/超时不阻塞，规则扫描结果仍可用
-    py_files = sorted(path.rglob("*.py"))[:3]
+    py_files = sorted(path.rglob("*.py"))[:3] if path is not None else []
     code_samples: list[str] = []
     for py_file in py_files:
         with contextlib.suppress(Exception):
