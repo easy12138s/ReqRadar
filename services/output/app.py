@@ -35,17 +35,25 @@ class _OutputLLMClient:
         self._api_key = os.environ.get("LLM_API_KEY", "")
         self._model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
         self._base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        self._reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip()
+        try:
+            self._default_max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "8192"))
+        except ValueError:
+            self._default_max_tokens = 8192
 
     async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> str | None:
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": kwargs.get("temperature", 0.7),
+            "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
+        }
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 f"{self._base_url}/chat/completions",
-                json={
-                    "model": self._model,
-                    "messages": messages,
-                    "temperature": kwargs.get("temperature", 0.7),
-                    "max_tokens": kwargs.get("max_tokens", 4096),
-                },
+                json=payload,
                 headers={
                     "Authorization": f"Bearer {self._api_key}",
                     "Content-Type": "application/json",

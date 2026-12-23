@@ -40,9 +40,22 @@ class LiteLLMClient:
         self._max_retries = max_retries
         self._client: httpx.AsyncClient | None = None
         self._supports_tools: bool | None = None
+        # MiniMax-M3.1-Flash 等新模型默认思考强度为 max；可通过环境变量指定
+        # low/medium/high/xhigh/max（如 medium 表示中度思考）。
+        self._reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip()
+        try:
+            self._default_max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "8192"))
+        except ValueError:
+            self._default_max_tokens = 8192
 
         if not self._api_key:
             logger.warning("LLM_API_KEY 未配置，LLM 调用将失败")
+
+    def _apply_reasoning_options(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """按环境变量注入思考深度参数（OpenAI 兼容 reasoning_effort）。"""
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
+        return payload
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -119,12 +132,14 @@ class LiteLLMClient:
 
     async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> str | None:
         """纯文本补全。"""
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "messages": messages,
-            "temperature": kwargs.get("temperature", 0.7),
-            "max_tokens": kwargs.get("max_tokens", 4096),
-        }
+        payload: dict[str, Any] = self._apply_reasoning_options(
+            {
+                "model": self._model,
+                "messages": messages,
+                "temperature": kwargs.get("temperature", 0.7),
+                "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
+            }
+        )
         data = await self._call_api(payload)
         choices = data.get("choices", [])
         if not choices:
@@ -171,14 +186,16 @@ class LiteLLMClient:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Function calling — 传入 tools 参数到 API，并归一化为 Runner 结构。"""
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": kwargs.get("tool_choice", "auto"),
-            "temperature": kwargs.get("temperature", 0.1),
-            "max_tokens": kwargs.get("max_tokens", 4096),
-        }
+        payload: dict[str, Any] = self._apply_reasoning_options(
+            {
+                "model": self._model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": kwargs.get("tool_choice", "auto"),
+                "temperature": kwargs.get("temperature", 0.1),
+                "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
+            }
+        )
         data = await self._call_api(payload)
 
         choices = data.get("choices") or []
@@ -209,6 +226,10 @@ class LiteLLMClient:
             "role": "assistant",
             "content": content,
         }
+        # MiniMax-M3.1-Flash 等模型要求多轮工具调用时完整回传 assistant message，
+        # 包含独立思考字段 reasoning_content，保持推理链连续。
+        if message.get("reasoning_content") is not None:
+            assistant_message["reasoning_content"] = message["reasoning_content"]
         if raw_tool_calls:
             assistant_message["tool_calls"] = raw_tool_calls
 
@@ -225,21 +246,23 @@ class LiteLLMClient:
             return self._supports_tools
 
         try:
-            payload: dict[str, Any] = {
-                "model": self._model,
-                "messages": [{"role": "user", "content": "test"}],
-                "tools": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "test_fn",
-                            "description": "test",
-                            "parameters": {"type": "object", "properties": {}},
-                        },
-                    }
-                ],
-                "max_tokens": 10,
-            }
+            payload: dict[str, Any] = self._apply_reasoning_options(
+                {
+                    "model": self._model,
+                    "messages": [{"role": "user", "content": "test"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "test_fn",
+                                "description": "test",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "max_tokens": 128,
+                }
+            )
             await self._call_api(payload)
             self._supports_tools = True
         except LLMError:

@@ -268,6 +268,7 @@ class TestOpenAINormalization:
                             "message": {
                                 "role": "assistant",
                                 "content": None,
+                                "reasoning_content": "先读取 auth.py 再继续分析",
                                 "tool_calls": [
                                     {
                                         "id": "call_read_auth_file",
@@ -319,8 +320,41 @@ class TestOpenAINormalization:
         assert tool_call["name"] == "read_file"
         assert "auth.py" in tool_call["arguments"]
         assert result["assistant_message"]["tool_calls"][0]["function"]["name"] == "read_file"
+        assert result["assistant_message"]["reasoning_content"] == "先读取 auth.py 再继续分析"
         assert result["tokens"] == 16
         assert AUTH_FILE_SENTINEL
+
+    @pytest.mark.anyio
+    async def test_reasoning_effort_injected_from_env(self, monkeypatch):
+        from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
+
+        monkeypatch.setenv("LLM_REASONING_EFFORT", "medium")
+        monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
+        captured: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.update(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "pong"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+
+        client = LiteLLMClient(api_key="test", base_url="http://mock/v1", max_retries=1)
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="http://mock/v1",
+        )
+        try:
+            content = await client.complete([{"role": "user", "content": "ping"}])
+        finally:
+            await client.close()
+
+        assert content == "pong"
+        assert captured["reasoning_effort"] == "medium"
+        assert captured["max_tokens"] == 8192
 
 
 class TestCompletedSessionReads:

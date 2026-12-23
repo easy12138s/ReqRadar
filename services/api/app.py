@@ -2878,11 +2878,14 @@ async def test_llm_connection(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    payload = {
+    payload: dict[str, object] = {
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 5,
+        "max_tokens": 32,
     }
+    reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip()
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
 
     start = time.perf_counter()
     try:
