@@ -24,6 +24,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.ingestion.chunking.chunker import MarkdownChunker
@@ -208,6 +209,111 @@ async def metrics():
 
 # ── 摄取端点 ────────────────────────────────────────────────────────────
 
+_GENERIC_CODE_TOKENS = frozenset(
+    {"main", "init", "app", "base", "util", "utils", "config", "settings", "index", "test"}
+)
+
+
+async def _link_requirement_code(
+    session: AsyncSession,
+    project_id: UUID,
+    *,
+    module_ids: set[UUID] | None = None,
+    chunk_ids: set[UUID] | None = None,
+    max_links: int = 200,
+) -> int:
+    """确定性建立需求文档 chunk → 代码模块的关联证据（rule_match/filename_match）。
+
+    - 仅在同一项目内匹配；不跨项目；
+    - 跳过已存在的 (chunk_id, code_module_id) 关联与 is_stale 记录；
+    - 跳过过短/通用标识符，限制单次写入数量，避免噪声和无界增长；
+    - 证据字符串保留命中的标识符，便于影响面分析追溯。
+    """
+    from reqradar.kernel.models import Chunk, CodeModule, RequirementCodeLink
+
+    module_stmt = select(CodeModule).where(
+        CodeModule.project_id == project_id,
+        CodeModule.is_stale.is_(False),
+    )
+    if module_ids is not None:
+        if not module_ids:
+            return 0
+        module_stmt = module_stmt.where(CodeModule.id.in_(list(module_ids)))
+    modules = list((await session.execute(module_stmt.limit(500))).scalars().all())
+    if not modules:
+        return 0
+
+    chunk_stmt = select(Chunk).where(
+        Chunk.project_id == project_id,
+        Chunk.is_stale.is_(False),
+    )
+    if chunk_ids is not None:
+        if not chunk_ids:
+            return 0
+        chunk_stmt = chunk_stmt.where(Chunk.id.in_(list(chunk_ids)))
+    chunks = list((await session.execute(chunk_stmt.limit(1000))).scalars().all())
+    if not chunks:
+        return 0
+
+    existing_rows = (
+        await session.execute(
+            select(RequirementCodeLink.chunk_id, RequirementCodeLink.code_module_id).where(
+                RequirementCodeLink.project_id == project_id,
+                RequirementCodeLink.is_stale.is_(False),
+            )
+        )
+    ).all()
+    existing = {(row[0], row[1]) for row in existing_rows if row[0] and row[1]}
+
+    module_tokens: list[tuple[CodeModule, str, str, str, float]] = []
+    for module in modules:
+        qualified_raw = (module.qualified_name or "").strip()
+        short_raw = (module.short_name or "").strip()
+        stem_raw = Path(module.file_path or "").stem.strip()
+        qualified = qualified_raw.lower()
+        short = short_raw.lower()
+        stem = stem_raw.lower()
+        if len(qualified) >= 4 and qualified not in _GENERIC_CODE_TOKENS:
+            module_tokens.append((module, qualified, qualified_raw, "annotation", 0.8))
+        for raw_token, token, link_type, confidence in (
+            (short_raw, short, "filename_match", 0.65),
+            (stem_raw, stem, "filename_match", 0.6),
+        ):
+            if len(token) >= 4 and token not in _GENERIC_CODE_TOKENS:
+                module_tokens.append((module, token, raw_token, link_type, confidence))
+
+    created = 0
+    for chunk in chunks:
+        content = (chunk.content or "").lower()
+        if not content:
+            continue
+        matched_tokens: set[tuple[UUID, str]] = set()
+        for module, token, display_token, link_type, confidence in module_tokens:
+            if created >= max_links:
+                break
+            if (chunk.id, module.id) in existing or (module.id, token) in matched_tokens:
+                continue
+            if token not in content:
+                continue
+            matched_tokens.add((module.id, token))
+            existing.add((chunk.id, module.id))
+            session.add(
+                RequirementCodeLink(
+                    project_id=project_id,
+                    chunk_id=chunk.id,
+                    code_module_id=module.id,
+                    link_type=link_type,
+                    confidence=confidence,
+                    evidence=f"需求片段命中代码标识符: {display_token}",
+                )
+            )
+            created += 1
+        if created >= max_links:
+            break
+    if created:
+        await session.flush()
+    return created
+
 
 @app.post("/internal/v2/ingest/document")
 async def ingest_document(
@@ -294,11 +400,14 @@ async def ingest_document(
     vec_map = {vr.id: vr.vector for vr in vector_results}
     model_name = vectorizer.model if vector_results else None
     signature = vectorizer.signature if vector_results else None
+    created_chunk_ids: set[UUID] = set()
     for i, cd in enumerate(chunk_datas):
         cid = chunk_ids[i] if i < len(chunk_ids) else str(uuid4())
         vec = vec_map.get(cid)
+        chunk_uuid = UUID(cid)
+        created_chunk_ids.add(chunk_uuid)
         chunk = Chunk(
-            id=UUID(cid),
+            id=chunk_uuid,
             project_id=project_uuid,
             raw_context_id=raw_id,
             chunk_type=cd.chunk_type,
@@ -316,6 +425,14 @@ async def ingest_document(
 
     await session.flush()
     await _apply_pg_vectors(session, request, "chunks", vec_map)
+    try:
+        await _link_requirement_code(
+            session,
+            project_uuid,
+            chunk_ids=created_chunk_ids,
+        )
+    except Exception as exc:  # noqa: BLE001 - 关联失败不阻断文档摄取
+        logger.warning("需求-代码关联生成失败: %s", exc)
     await session.commit()
 
     return IngestResponse(
@@ -386,11 +503,14 @@ async def ingest_code(
     vec_map = {vr.id: vr.vector for vr in vector_results}
     model_name = vectorizer.model if vector_results else None
     signature = vectorizer.signature if vector_results else None
+    created_module_ids: set[UUID] = set()
     for i, m in enumerate(modules):
         mid = module_ids[i] if i < len(module_ids) else str(uuid4())
         vec = vec_map.get(mid)
+        module_uuid = UUID(mid)
+        created_module_ids.add(module_uuid)
         code_mod = CodeModule(
-            id=UUID(mid),
+            id=module_uuid,
             project_id=project_uuid,
             module_type=m.module_type,
             qualified_name=m.qualified_name,
@@ -408,6 +528,14 @@ async def ingest_code(
 
     await session.flush()
     await _apply_pg_vectors(session, request, "code_modules", vec_map)
+    try:
+        await _link_requirement_code(
+            session,
+            project_uuid,
+            module_ids=created_module_ids,
+        )
+    except Exception as exc:  # noqa: BLE001 - 关联失败不阻断代码摄取
+        logger.warning("需求-代码关联生成失败: %s", exc)
     await session.commit()
 
     return IngestResponse(
