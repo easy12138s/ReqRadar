@@ -16,6 +16,7 @@ from services.api.knowledge_proxy import (
     legacy_type,
     node_to_entry,
     search_item_to_entry,
+    submit_node_update,
     submit_profile_rebuild,
     user_principal,
 )
@@ -281,6 +282,107 @@ async def test_submit_profile_rebuild_noop_when_content_unchanged(mock_k):
     )
     assert res["status"] == "noop"
     assert res["total"] == 0
+    mock_k.submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_submit_node_update_builds_update_item_and_preserves_source(mock_k):
+    pid = str(uuid.uuid4())
+    mock_k.get_node.return_value = {
+        "node_id": "mod-1",
+        "project_id": pid,
+        "type": "ModuleProfile",
+        "version": 2,
+        "title": "auth",
+        "content": "认证",
+        "properties": {"module_name": "auth", "responsibility": "认证", "module_kind": "business"},
+        "tags": ["module"],
+        "source": {
+            "origin": "user",
+            "code_refs": [
+                {"source_id": f"repo:{pid}", "file_path": "src/auth", "symbol_kind": "directory"}
+            ],
+        },
+    }
+    mock_k.list_nodes.return_value = {"items": []}
+    mock_k.submit.return_value = {
+        "batch_id": "b-upd",
+        "status": "pending_review",
+        "decision": None,
+        "items": [],
+    }
+    patch = {
+        "base_version": 2,
+        "properties": {
+            "module_name": "auth",
+            "responsibility": "认证与授权",
+            "module_kind": "business",
+            "related_requirements": ["REQ-001"],
+        },
+        "tags": ["module", "business"],
+    }
+    res = await submit_node_update(_scoped_user(pid), pid, "mod-1", patch, "op-upd-1")
+    assert res["batch_id"] == "b-upd"
+    args = mock_k.submit.call_args
+    assert args.kwargs["batch_type"] == "update_node"
+    assert args.kwargs["operation_id"] == "op-upd-1"
+    item = args.kwargs["items"][0]
+    assert item["action"] == "update"
+    assert item["entity_type"] == "ModuleProfile"
+    payload = item["payload"]
+    assert payload["node_id"] == "mod-1"
+    assert payload["base_version"] == 2
+    assert payload["properties"]["related_requirements"] == ["REQ-001"]
+    # 未传 source 时保留节点原有 source（含 code_refs）
+    assert payload["source"]["code_refs"][0]["file_path"] == "src/auth"
+
+
+@pytest.mark.asyncio
+async def test_submit_node_update_rejects_stale_base_version_and_kind_conflict(mock_k):
+    pid = str(uuid.uuid4())
+    mock_k.get_node.return_value = {
+        "node_id": "mod-1",
+        "project_id": pid,
+        "type": "ModuleProfile",
+        "version": 3,
+        "properties": {"module_name": "auth", "responsibility": "认证", "module_kind": "business"},
+        "source": {},
+    }
+    with pytest.raises(HTTPException) as exc:
+        await submit_node_update(_scoped_user(pid), pid, "mod-1", {"base_version": 2})
+    assert exc.value.status_code == 409
+    assert exc.value.detail["error"]["code"] == "VERSION_CONFLICT"
+    mock_k.submit.assert_not_awaited()
+
+    mock_k.list_nodes.return_value = {
+        "items": [
+            {
+                "node_id": "dir-1",
+                "type": "ModuleProfile",
+                "properties": {
+                    "module_name": "auth",
+                    "responsibility": "目录",
+                    "module_kind": "code_directory",
+                },
+            }
+        ]
+    }
+    with pytest.raises(HTTPException) as exc2:
+        await submit_node_update(
+            _scoped_user(pid),
+            pid,
+            "mod-1",
+            {
+                "base_version": 3,
+                "properties": {
+                    "module_name": "auth",
+                    "responsibility": "认证",
+                    "module_kind": "business",
+                },
+            },
+        )
+    assert exc2.value.status_code == 409
+    assert exc2.value.detail["error"]["code"] == "MODULE_KIND_CONFLICT"
     mock_k.submit.assert_not_awaited()
 
 

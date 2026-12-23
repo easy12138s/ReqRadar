@@ -397,6 +397,128 @@ async def restore_node_revision(
         raise _http_error(exc) from exc
 
 
+async def submit_node_update(
+    user: dict[str, Any],
+    project_id: str,
+    node_id: str,
+    patch: dict[str, Any],
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """提交节点更新候选（node+update，带 base_version 乐观并发保护）。"""
+    principal, node = await _get_owned_node(user, project_id, node_id)
+    node_type = str(node.get("type") or "")
+    current_version = int(node.get("version") or 0)
+    try:
+        base_version = int(patch.get("base_version"))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_INPUT", "message": "base_version 必须为正整数"}},
+        ) from exc
+    if base_version != current_version:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "VERSION_CONFLICT",
+                    "message": "节点版本已变化，请重新读取后重试",
+                    "details": {
+                        "expected_version": base_version,
+                        "current_version": current_version,
+                    },
+                }
+            },
+        )
+
+    existing_props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    patch_props = patch.get("properties") if isinstance(patch.get("properties"), dict) else None
+    target_props = patch_props if patch_props is not None else existing_props
+    if node_type == "ModuleProfile" and target_props.get("module_kind") == "business":
+        module_name = str(target_props.get("module_name") or "").strip()
+        if module_name:
+            try:
+                data = await knowledge_client.list_nodes(
+                    principal,
+                    params={
+                        "project_id": project_id,
+                        "node_type": "ModuleProfile",
+                        "status": "approved",
+                        "limit": 200,
+                    },
+                )
+            except KnowledgeServiceError as exc:
+                raise _http_error(exc) from exc
+            items = data.get("items") if isinstance(data, dict) else []
+            for candidate in items or []:
+                if not isinstance(candidate, dict):
+                    continue
+                if str(candidate.get("node_id") or "") == str(node_id):
+                    continue
+                props = (
+                    candidate.get("properties")
+                    if isinstance(candidate.get("properties"), dict)
+                    else {}
+                )
+                if props.get("module_kind") != "code_directory":
+                    continue
+                if str(props.get("module_name") or "").strip() == module_name:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": {
+                                "code": "MODULE_KIND_CONFLICT",
+                                "message": (
+                                    f"模块名 {module_name} 已被代码目录型模块占用，请修改业务模块名称"
+                                ),
+                                "details": {
+                                    "module_name": module_name,
+                                    "conflicting_node_id": str(candidate.get("node_id")),
+                                },
+                            }
+                        },
+                    )
+
+    payload: dict[str, Any] = {
+        "node_id": node_id,
+        "base_version": base_version,
+    }
+    for key in ("title", "content", "properties", "tags"):
+        if key in patch and patch[key] is not None:
+            payload[key] = patch[key]
+    if isinstance(patch.get("source"), dict):
+        payload["source"] = patch["source"]
+    elif isinstance(node.get("source"), dict) and node.get("source"):
+        payload["source"] = node["source"]
+
+    items = [
+        {
+            "item_type": "node",
+            "action": "update",
+            "entity_type": node_type,
+            "payload": payload,
+        }
+    ]
+    effective_operation_id = operation_id or f"api-update-node:{node_id}:{uuid.uuid4().hex}"
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=project_id,
+            operation_id=effective_operation_id,
+            items=items,
+            batch_type="update_node",
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "node_id": node_id,
+        "batch_id": result.get("batch_id"),
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+        "items": result.get("items") or [],
+    }
+
+
 async def update_knowledge(
     user: dict[str, Any], project_id: str, knowledge_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:

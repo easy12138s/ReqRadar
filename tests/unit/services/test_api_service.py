@@ -2261,6 +2261,108 @@ class TestProjectProfileRebuild:
         assert body["warnings"]
 
 
+class TestKnowledgeNodeUpdateRoute:
+    """T1.4 ModuleProfile 更新候选 API（权限/版本/冲突）。"""
+
+    @staticmethod
+    def _module_node(project_id: str = "11111111-1111-1111-1111-111111111111") -> dict:
+        return {
+            "node_id": "mod-1",
+            "project_id": project_id,
+            "type": "ModuleProfile",
+            "title": "auth",
+            "content": "认证模块",
+            "properties": {
+                "module_name": "auth",
+                "responsibility": "认证模块",
+                "module_kind": "business",
+            },
+            "tags": ["module"],
+            "source": {"origin": "user"},
+            "status": "approved",
+            "freshness": "active",
+            "confidence_score": 0.8,
+            "version": 2,
+            "created_at": "2026-06-01T10:00:00+00:00",
+        }
+
+    def test_pm_updates_module_profile_success(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        mock_knowledge.get_node.return_value = self._module_node()
+        mock_knowledge.list_nodes.return_value = {"items": []}
+        body = {
+            "base_version": 2,
+            "operation_id": "op-mod-1",
+            "properties": {
+                "module_name": "auth",
+                "responsibility": "认证与授权",
+                "module_kind": "business",
+                "related_requirements": ["REQ-001"],
+            },
+        }
+        resp = client.put(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/mod-1",
+            json=body,
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["batch_id"] == "b-001"
+        args = mock_knowledge.submit.call_args
+        assert args.kwargs["batch_type"] == "update_node"
+        assert args.kwargs["items"][0]["action"] == "update"
+
+    def test_dev_can_submit_candidate_and_viewer_forbidden(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        from services.api.app import app, get_current_user
+
+        mock_knowledge.get_node.return_value = self._module_node()
+        mock_knowledge.list_nodes.return_value = {"items": []}
+        dev_user = {
+            **VALID_USER,
+            "project_roles": {pid: "dev" for pid in _TEST_PROJECT_IDS},
+        }
+        app.dependency_overrides[get_current_user] = lambda: dev_user
+        try:
+            dev_resp = client.put(
+                f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/mod-1",
+                json={"base_version": 2, "title": "auth"},
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides[get_current_user] = lambda: VALID_USER
+        assert dev_resp.status_code == 200, dev_resp.text
+        assert mock_knowledge.submit.await_count == 1
+
+        viewer = {
+            **VALID_USER,
+            "project_roles": {pid: "viewer" for pid in _TEST_PROJECT_IDS},
+        }
+        app.dependency_overrides[get_current_user] = lambda: viewer
+        try:
+            viewer_resp = client.put(
+                f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/mod-1",
+                json={"base_version": 2, "title": "nope"},
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides[get_current_user] = lambda: VALID_USER
+        assert viewer_resp.status_code == 403
+
+    def test_stale_base_version_returns_409(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        mock_knowledge.get_node.return_value = self._module_node()
+        resp = client.put(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/mod-1",
+            json={"base_version": 1, "title": "stale"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["error"]["code"] == "VERSION_CONFLICT"
+
+
 class TestKnowledgeRevisionRoutes:
     """T0.4 知识版本历史 BFF 代理路由。"""
 

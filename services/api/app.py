@@ -128,6 +128,18 @@ class KnowledgeRestoreRequest(BaseModel):
     operation_id: str | None = Field(default=None, description="幂等操作标识")
 
 
+class KnowledgeNodeUpdateRequest(BaseModel):
+    """节点更新候选请求（body 白名单）。"""
+
+    base_version: int = Field(ge=1, description="基线版本号")
+    operation_id: str | None = Field(default=None, description="幂等操作标识")
+    title: str | None = Field(default=None, description="标题")
+    content: str | None = Field(default=None, description="正文")
+    properties: dict | None = Field(default=None, description="类型属性整体替换")
+    tags: list[str] | None = Field(default=None, description="标签")
+    source: dict | None = Field(default=None, description="来源信息")
+
+
 class KnowledgeReindexRequest(BaseModel):
     """知识向量重建请求。"""
 
@@ -1219,6 +1231,22 @@ async def restore_knowledge_node(
     authz.require_project_access(user, project_id, manage=True, action="恢复知识版本")
     return await knowledge_proxy.restore_node_revision(
         user, project_id, node_id, version=req.version, operation_id=req.operation_id
+    )
+
+
+@app.put("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}")
+async def update_knowledge_node(
+    project_id: str,
+    node_id: str,
+    req: KnowledgeNodeUpdateRequest,
+    user: CurrentUser,
+):
+    """提交知识节点更新候选（ModuleProfile 等，dev 可提交，需审批/版本保护）。"""
+    authz.require_project_access(user, project_id, write=True, action="更新知识节点")
+    patch = req.model_dump(exclude_none=True)
+    operation_id = patch.pop("operation_id", None)
+    return await knowledge_proxy.submit_node_update(
+        user, project_id, node_id, patch, operation_id=operation_id
     )
 
 
