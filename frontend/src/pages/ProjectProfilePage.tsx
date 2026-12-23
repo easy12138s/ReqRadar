@@ -6,7 +6,7 @@ import {
   Sparkles, Server, Layout, Database, Cloud, ShieldCheck,
   AlertTriangle, BookOpen, BookMarked, Activity, CheckCircle2, AlertCircle,
 } from 'lucide-react';
-import { getProject, getProjectProfile, rebuildProjectProfile } from '@/api/projects';
+import { getProject, getProjectProfile, scanProjectProfile } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import { formatNumber } from '@/utils/format';
@@ -140,10 +140,9 @@ function parseConstraints(profile: Record<string, unknown> | null): ConstraintIn
   }).filter((c) => c.text);
 }
 
-/** 解析知识健康度统计 */
-function parseHealth(profile: Record<string, unknown> | null): HealthInfo {
-  const raw = getField(profile, 'health');
-  const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+/** 解析知识健康度统计（来自 GET /profile 的 derived.health） */
+function parseHealth(rawHealth: unknown): HealthInfo {
+  const rec = (rawHealth && typeof rawHealth === 'object' ? rawHealth : {}) as Record<string, unknown>;
   return {
     total: getNumberField(rec, 'total'),
     active: getNumberField(rec, 'active'),
@@ -154,17 +153,35 @@ function parseHealth(profile: Record<string, unknown> | null): HealthInfo {
   };
 }
 
-/** 计算 AI 画像完整度：根据已填充的关键字段占比估算（0-100） */
-function computeCompleteness(profile: Record<string, unknown> | null): number {
-  if (!profile) return 0;
-  const keys = ['tech_stack', 'modules', 'constraints', 'health'];
+/** 计算画像完整度估算（0-100）：扫描产物为主，仅有知识画像时按知识画像字段估算 */
+function computeCompleteness(
+  profile: Record<string, unknown> | null,
+  knowledgeProfile?: Record<string, unknown> | null,
+): number {
+  if (!profile) {
+    if (!knowledgeProfile) return 0;
+    const props = (knowledgeProfile.properties && typeof knowledgeProfile.properties === 'object'
+      ? (knowledgeProfile.properties as Record<string, unknown>)
+      : {});
+    const keys = ['name', 'description', 'tech_stack', 'architecture'];
+    const filled = keys.filter((k) => {
+      const v = getField(props, k);
+      if (Array.isArray(v)) return v.length > 0;
+      if (v && typeof v === 'object') return Object.keys(v).length > 0;
+      return v !== undefined && v !== null && v !== '';
+    }).length;
+    return Math.round((filled / keys.length) * 100);
+  }
+  const keys = ['tech_stack', 'modules', 'constraints'];
   const filled = keys.filter((k) => {
     const v = getField(profile, k);
     if (Array.isArray(v)) return v.length > 0;
     if (v && typeof v === 'object') return Object.keys(v).length > 0;
     return v !== undefined && v !== null;
   }).length;
-  return Math.round((filled / keys.length) * 100);
+  const total = keys.length + (knowledgeProfile ? 1 : 0);
+  const score = filled + (knowledgeProfile ? 1 : 0);
+  return Math.round((score / total) * 100);
 }
 
 /* ===================== 子组件 ===================== */
@@ -552,20 +569,20 @@ export default function ProjectProfilePage() {
     enabled: !!projectId,
   });
 
-  // AI 重建画像
-  const rebuildMutation = useMutation({
-    mutationFn: () => rebuildProjectProfile(projectId!),
+  // 重新扫描项目仓库（profile_data 唯一写入路径）
+  const scanMutation = useMutation({
+    mutationFn: () => scanProjectProfile(projectId!),
     onSuccess: (res) => {
       if (res.warnings && res.warnings.length > 0) {
-        message.warning(`画像已重建（${res.warnings[0]}）`);
+        message.warning(`项目画像扫描完成（${res.warnings[0]}）`);
       } else {
-        message.success('AI 画像重建完成');
+        message.success('项目画像扫描完成');
       }
-      queryClient.setQueryData(['project-profile', projectId], res);
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project', projectId] });
     },
     onError: (err: unknown) => {
-      message.error(err instanceof Error ? err.message : 'AI 画像重建失败，请稍后重试');
+      message.error(err instanceof Error ? err.message : '项目画像扫描失败，请稍后重试');
     },
   });
 
@@ -577,15 +594,19 @@ export default function ProjectProfilePage() {
     );
   }
 
-  const profile = profileData?.profile_data ?? null;
+  const profile = profileData?.scan ?? profileData?.profile_data ?? null;
   const knowledgeProfile = profileData?.knowledge_profile ?? null;
-  const completeness = computeCompleteness(profile);
+  const completeness = computeCompleteness(profile, knowledgeProfile);
   const completenessColor = completeness >= 80 ? 'var(--state-success)' : completeness >= 50 ? 'var(--state-warning)' : 'var(--state-error)';
 
   const techStack = parseTechStack(profile);
-  const modules = parseModules(profile);
+  const moduleCounts = profileData?.derived?.module_knowledge_counts ?? {};
+  const modules = parseModules(profile).map((m) => ({
+    ...m,
+    knowledge_count: m.knowledge_count || moduleCounts[m.name] || 0,
+  }));
   const constraints = parseConstraints(profile);
-  const health = parseHealth(profile);
+  const health = parseHealth(profileData?.derived?.health ?? null);
 
   return (
     <div>
@@ -619,10 +640,10 @@ export default function ProjectProfilePage() {
               variant="accent"
               size="small"
               icon={<Sparkles size={14} />}
-              disabled={rebuildMutation.isPending}
-              onClick={() => rebuildMutation.mutate()}
+              disabled={scanMutation.isPending}
+              onClick={() => scanMutation.mutate()}
             >
-              {rebuildMutation.isPending ? '重建中...' : 'AI 重建画像'}
+              {scanMutation.isPending ? '扫描中...' : '重新扫描'}
             </Button>
           </>
         }
@@ -632,23 +653,27 @@ export default function ProjectProfilePage() {
         <div style={emptyBoxStyle}>
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="加载画像数据失败，请稍后重试" />
         </div>
-      ) : !profile ? (
+      ) : !profile && !knowledgeProfile ? (
         <div style={emptyBoxStyle}>
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={
               <span style={{ color: 'var(--color-text-tertiary)' }}>
-                暂无画像数据，点击右上角"AI 重建画像"生成
+                暂无画像数据，点击右上角"重新扫描"生成
               </span>
             }
           />
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          <TechStackCard groups={techStack} />
-          <ModuleStructureCard modules={modules} />
-          <ConstraintsCard constraints={constraints} />
-          <HealthCard health={health} />
+          {profile && (
+            <>
+              <TechStackCard groups={techStack} />
+              <ModuleStructureCard modules={modules} />
+              <ConstraintsCard constraints={constraints} />
+              <HealthCard health={health} />
+            </>
+          )}
           <KnowledgeProfileCard profile={knowledgeProfile} />
         </div>
       )}

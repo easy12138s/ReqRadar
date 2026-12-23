@@ -398,6 +398,21 @@ def register_tools(
                 "by_type": stats.get("by_type") or {},
                 "by_freshness": stats.get("by_freshness") or {},
             }
+            scan_meta = (
+                profile.get("scan_meta")
+                if isinstance(profile, dict) and isinstance(profile.get("scan_meta"), dict)
+                else {}
+            )
+            profile_version = (
+                profile.get("version") if isinstance(profile, dict) else None
+            )
+            if profile_version is None and isinstance(profile, dict):
+                profile_version = profile.get("schema_version")
+            profile_updated_at = None
+            if isinstance(profile, dict):
+                profile_updated_at = profile.get("updated_at") or scan_meta.get("scanned_at")
+            if not profile_updated_at:
+                profile_updated_at = snapshot.get("updated_at")
             payload: dict[str, Any] = {
                 "project_id": snapshot["project_id"],
                 "name": snapshot["name"],
@@ -405,12 +420,8 @@ def register_tools(
                 "tech_stack": tech_stack or {},
                 "architecture": architecture,
                 "modules": modules,
-                "profile_version": profile.get("version") if isinstance(profile, dict) else None,
-                "profile_updated_at": (
-                    profile.get("updated_at")
-                    if isinstance(profile, dict) and profile.get("updated_at")
-                    else snapshot.get("updated_at")
-                ),
+                "profile_version": profile_version,
+                "profile_updated_at": profile_updated_at,
                 "index_status": snapshot["index_status"],
                 "repository_revision": snapshot["repository_revision"],
                 "repository_revision_at": snapshot["repository_revision_at"],

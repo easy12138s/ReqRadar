@@ -124,13 +124,29 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
         else:
             index_status = "ready"
 
+        raw_profile = project.profile_data if isinstance(project.profile_data, dict) else {}
+        profile_data = dict(raw_profile)
+        for legacy_key in ("health", "llm_analysis", "llm_status"):
+            profile_data.pop(legacy_key, None)
+        if isinstance(profile_data.get("modules"), list):
+            cleaned_modules = []
+            for mod in profile_data["modules"]:
+                if isinstance(mod, dict):
+                    item = dict(mod)
+                    item.pop("knowledge_count", None)
+                    cleaned_modules.append(item)
+                else:
+                    cleaned_modules.append(mod)
+            profile_data["modules"] = cleaned_modules
+        profile_data.setdefault("schema_version", 1)
+
         return {
             "project_id": str(project.id),
             "name": project.name,
             "description": project.description or "",
             "source_type": project.source_type,
             "status": status,
-            "profile_data": project.profile_data if isinstance(project.profile_data, dict) else {},
+            "profile_data": profile_data,
             "index_status": index_status,
             "indexed_at": project.indexed_at.isoformat() if project.indexed_at else None,
             "last_sync_at": project.last_sync_at.isoformat() if project.last_sync_at else None,

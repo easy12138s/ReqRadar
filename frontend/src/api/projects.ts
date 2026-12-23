@@ -68,16 +68,55 @@ export async function indexProject(projectId: string): Promise<{ project_id: str
   return data;
 }
 
-export async function getProjectProfile(projectId: string): Promise<{
+export interface ProjectProfileHealth {
+  total: number;
+  active: number;
+  historical: number;
+  stale: number;
+  conflicted: number;
+  score: number;
+}
+
+export interface ProjectProfileResponse {
   project_id: string;
-  profile_data: Record<string, unknown>;
+  scan: Record<string, unknown> | null;
+  /** deprecated: 与 scan 相同，保留兼容旧调用 */
+  profile_data: Record<string, unknown> | null;
   knowledge_profile?: Record<string, unknown> | null;
-}> {
+  derived?: {
+    health?: ProjectProfileHealth | null;
+    module_knowledge_counts?: Record<string, number>;
+  };
+  scan_meta?: Record<string, unknown> | null;
+  warnings?: string[];
+}
+
+export interface ScanProjectProfileResponse {
+  project_id: string;
+  scan: Record<string, unknown>;
+  scan_meta?: Record<string, unknown> | null;
+  warnings?: string[];
+}
+
+export async function getProjectProfile(projectId: string): Promise<ProjectProfileResponse> {
   const { data } = await client.get(`/projects/${projectId}/profile`);
   return data;
 }
 
-export async function rebuildProjectProfile(projectId: string): Promise<{ project_id: string; profile_data: Record<string, unknown>; warnings?: string[] }> {
+/** 扫描项目仓库生成画像基础数据（profile_data v2 契约） */
+export async function scanProjectProfile(projectId: string): Promise<ScanProjectProfileResponse> {
+  const { data } = await client.post(`/projects/${projectId}/profile/scan`);
+  return data;
+}
+
+/** @deprecated 使用 scanProjectProfile；后端保留为兼容别名 */
+export async function rebuildProjectProfile(projectId: string): Promise<{
+  project_id: string;
+  scan?: Record<string, unknown>;
+  profile_data: Record<string, unknown>;
+  scan_meta?: Record<string, unknown> | null;
+  warnings?: string[];
+}> {
   const { data } = await client.post(`/projects/${projectId}/profile/rebuild`);
   return data;
 }

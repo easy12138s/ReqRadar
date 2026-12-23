@@ -420,10 +420,18 @@ class TestDevTools:
                     indexed_revision="abc123",
                     last_sync_at=now,
                     profile_data={
+                        "schema_version": 2,
+                        "scan_meta": {
+                            "scanner": "repo_scan",
+                            "scanned_at": "2026-12-23T08:00:00+00:00",
+                        },
                         "description": "画像描述",
                         "tech_stack": {"backend": ["FastAPI"]},
                         "architecture_style": "分层架构",
                         "modules": [{"name": "auth", "description": "认证"}],
+                        "health": {"score": 99},
+                        "llm_analysis": "legacy",
+                        "llm_status": "ok",
                     },
                     index_metadata={"status": "ready", "errors": [], "revision": "abc123"},
                 )
@@ -442,8 +450,20 @@ class TestDevTools:
             assert result["index_status"] == "ready"
             assert result["indexed_revision"] == "abc123"
             assert result["modules"][0]["name"] == "auth"
+            assert result["profile_version"] == 2
+            assert result["profile_updated_at"] == "2026-12-23T08:00:00+00:00"
             assert result["knowledge_summary"]["total"] == 2
             assert result.get("warnings", []) == []
+
+            # 快照读取归一化剥离 legacy 派生键，不破坏旧字段
+            from services.integration import mcp_project_data
+
+            snapshot = mcp_project_data.read_project_snapshot(sync_factory, project_id)
+            assert snapshot is not None
+            assert snapshot["profile_data"]["schema_version"] == 2
+            assert "health" not in snapshot["profile_data"]
+            assert "llm_analysis" not in snapshot["profile_data"]
+            assert "llm_status" not in snapshot["profile_data"]
         finally:
             reset_mcp_context(tokens)
 
