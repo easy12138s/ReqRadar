@@ -596,12 +596,24 @@ async def review_submission(
                 results.append(approval_result_to_dict(batch, conflict_hint=None))
         except Exception as exc:  # noqa: BLE001 - 单批失败不阻断其余批次
             await session.rollback()
+            error_message = getattr(exc, "message", None)
+            if not error_message and isinstance(
+                exc,
+                (
+                    BatchStatusError,
+                    PayloadValidationError,
+                    NodeNotFoundError,
+                    VersionConflictError,
+                    SchemaValidationError,
+                ),
+            ):
+                error_message = str(exc)
             results.append(
                 {
                     "batch_id": str(batch_id),
                     "project_id": str(project_id),
                     "status": "error",
-                    "error": getattr(exc, "message", None) or "处理失败",
+                    "error": error_message or "处理失败",
                 }
             )
 

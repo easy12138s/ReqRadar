@@ -394,7 +394,11 @@ async def get_batch_detail(
         .where(ApprovalBatch.id == batch_id)
     )
     if for_update:
-        stmt = stmt.with_for_update()
+        # 状态机写入口：加行锁并强制刷新 identity map 中已加载的旧对象。
+        # review_submission 等流程会先把 pending 批次加载进 session；若并发请求
+        # 在等锁期间已提交 approved，populate_existing 确保这里读到最新状态，
+        # 避免用过期状态再次执行 create_node 造成重复节点/重复审计。
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     result = await session.execute(stmt)
     batch = result.scalar_one_or_none()
     if batch is None:

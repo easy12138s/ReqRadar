@@ -21,6 +21,7 @@ from reqradar.knowledge_svc.approval.models import (
     collect_created_node_ids,
     iter_created_node_items,
 )
+from reqradar.knowledge_svc.approval.repository import BatchStatusError
 from reqradar.knowledge_svc.approval.snapshot import (
     batch_payload_hash,
     build_conflict_snapshot,
@@ -33,6 +34,44 @@ from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.repository import get_nodes_by_ids
 from reqradar.knowledge_svc.observability.metrics import APPROVAL_BATCHES
 from reqradar.knowledge_svc.search.vector import VectorSearcher
+
+# 宽松自动通过仅允许的高可信来源；analysis 等推断性来源必须人工审批。
+LAX_TRUSTED_ORIGINS: frozenset[str] = frozenset({"user", "import", "approved-pipeline", "mcp"})
+
+
+def item_allows_auto_approval(item_type: str, action: str, payload: dict[str, Any] | None) -> bool:
+    """单条提交项是否允许自动通过（非 node+create 不限制来源）。"""
+    if item_type != "node" or action != "create":
+        return True
+    source = (payload or {}).get("source") or {}
+    origin = str(source.get("origin") or "") if isinstance(source, dict) else ""
+    return origin in LAX_TRUSTED_ORIGINS
+
+
+def items_allow_auto_approval(items: list[dict[str, Any]]) -> bool:
+    """提交 items 是否全部满足自动通过来源策略。"""
+    for raw in items:
+        if not isinstance(raw, dict):
+            return False
+        if not item_allows_auto_approval(
+            str(raw.get("item_type") or ""),
+            str(raw.get("action") or ""),
+            raw.get("payload") if isinstance(raw.get("payload"), dict) else {},
+        ):
+            return False
+    return True
+
+
+def batch_allows_auto_approval(batch: ApprovalBatch) -> bool:
+    """已落库批次是否全部满足自动通过来源策略。"""
+    return all(
+        item_allows_auto_approval(
+            item.item_type,
+            item.action,
+            item.payload if isinstance(item.payload, dict) else {},
+        )
+        for item in batch.items
+    )
 
 
 def _is_content_update(item: Any) -> bool:
@@ -105,6 +144,10 @@ async def auto_process_batch(
     )
 
     batch = await _svc.get_pending_batch(session, batch_id, verb="自动处理")
+    if not batch_allows_auto_approval(batch):
+        raise BatchStatusError(
+            "批次包含分析来源（analysis）或非高可信来源候选，按知识审批策略必须人工审批，不能自动通过"
+        )
 
     # 0. 复用已落库的 v2 冲突快照（单 item 且 payload_hash 一致时免重算）
     cached_snapshot = reusable_conflict_snapshot(batch)
@@ -301,15 +344,7 @@ async def submit_batch_with_mode(
 
     # ReqRadar 5.4：lax 自动通过只允许高可信来源（user/import/approved-pipeline/mcp）；
     # analysis 推断性候选即使 lax 开启也强制进入人工审批。
-    _LAX_TRUSTED_ORIGINS = {"user", "import", "approved-pipeline", "mcp"}
-    lax_eligible = True
-    for _it in items:
-        if _it.get("item_type") == "node" and _it.get("action") == "create":
-            _source = (_it.get("payload") or {}).get("source") or {}
-            _origin = str(_source.get("origin") or "") if isinstance(_source, dict) else ""
-            if _origin not in _LAX_TRUSTED_ORIGINS:
-                lax_eligible = False
-                break
+    lax_eligible = items_allow_auto_approval(items)
     lax = lax_mode and _svc.get_settings().LAX_MODE_ENABLED and lax_eligible
     settings = _svc.get_settings()
     allowlist = {str(p).strip() for p in (settings.LAX_PROJECT_ALLOWLIST or []) if str(p).strip()}

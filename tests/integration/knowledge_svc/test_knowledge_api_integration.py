@@ -1434,6 +1434,40 @@ def test_pending_conflict_snapshot_auto_process_and_batch_review(client, setting
     assert existing["freshness"] == "active"
 
 
+def test_auto_process_rejects_analysis_origin_candidate(client, settings, project_id):
+    """分析来源候选即使人工触发自动判定也必须保持待审（严格审批策略）。"""
+    pm = _principal(project_id)
+    submitted = _submit_with_source(
+        client,
+        settings,
+        pm,
+        project_id,
+        source={"origin": "analysis", "evidence_id": "ev-analysis-guard"},
+        title="分析来源不可自动通过",
+    )
+    assert submitted.status_code == 200, submitted.text
+    batch_id = submitted.json()["batch_id"]
+
+    auto = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/batches/{batch_id}/auto-process",
+        pm,
+    )
+    assert auto.status_code == 409, auto.text
+    assert auto.json()["error"]["code"] == "CONFLICT"
+
+    detail = _call(client, settings, "GET", f"{BASE}/batches/{batch_id}", pm)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["status"] == "pending_review"
+
+    # 人工审批仍可正常通过
+    approved = _approve(client, settings, pm, batch_id, comment="manual review ok")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "approved"
+
+
 def test_project_archive_soft_deletes_knowledge_and_audits(client, settings, project_id):
     pm = _principal(project_id)
     submitted = _submit_with_source(client, settings, pm, project_id, source={}, title="待归档术语")
