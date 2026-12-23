@@ -124,6 +124,7 @@ async def lifespan(app: FastAPI):
         await _mcp_manager.start(host=MCP_HOST, port=int(MCP_PORT))
     yield
     await _mcp_manager.stop()
+    _audit_log.close()
     await _service_client.close()
     logger.info("Integration Service 关闭")
 
@@ -172,6 +173,8 @@ async def health():
     return {
         "status": "ok",
         "service": "integration",
+        "mcp_running": _mcp_manager.is_running,
+        "auth_enabled": _mcp_manager.auth_enabled,
         "uptime_seconds": int(time.time() - _start_time),
     }
 
@@ -307,6 +310,7 @@ async def get_mcp_config():
     """查询 MCP 运行时配置（真实状态来自 MCPServerManager）。"""
     return {
         "mcp_running": _mcp_manager.is_running,
+        "auth_enabled": _mcp_manager.auth_enabled,
         "mcp_host": MCP_HOST,
         "mcp_port": MCP_PORT,
         "mcp_path": MCP_PATH,

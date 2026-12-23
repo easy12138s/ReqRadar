@@ -5,6 +5,47 @@
 存量向量由旧模型生成、需重嵌或回退。详见 knowledge/models.EmbeddingState。
 """
 
+from __future__ import annotations
+
+from typing import Any
+
+# 当前进程实际使用的 embedding 签名（由 lifespan 在健康检查后注入）。
+# 向量写入与检索统一按 (profile_id, model_signature) 过滤，旧向量不会被静默混用。
+_ACTIVE_EMBEDDING_SIGNATURE: str | None = None
+
+
+def set_active_embedding_signature(signature: str | None) -> None:
+    global _ACTIVE_EMBEDDING_SIGNATURE
+    _ACTIVE_EMBEDDING_SIGNATURE = signature or None
+
+
+def build_configured_signature(settings: Any) -> str:
+    """无 embedding /health 时的确定性兜底签名（测试/离线环境用，读写两侧一致）。"""
+    profile = str(getattr(settings, "EMBEDDING_PROFILE", "knowledge_default") or "")
+    dimension = getattr(settings, "EMBEDDING_DIMENSION", 1024)
+    version = str(getattr(settings, "EMBEDDING_PROFILE_VERSION", "") or "")
+    signature = f"{profile}:local::{dimension}"
+    if version:
+        signature += f"@{version}"
+    return signature
+
+
+def get_active_embedding_signature(settings: Any | None = None) -> str:
+    if _ACTIVE_EMBEDDING_SIGNATURE:
+        return _ACTIVE_EMBEDDING_SIGNATURE
+    if settings is None:
+        from reqradar.knowledge_svc.config import get_settings
+
+        settings = get_settings()
+    return build_configured_signature(settings)
+
+
+def resolve_profile_signature(settings: Any, health: dict[str, Any]) -> str:
+    """统一启动健康检查与同步记录使用的签名口径。"""
+    profile = str(getattr(settings, "EMBEDDING_PROFILE", "") or "")
+    version = str(getattr(settings, "EMBEDDING_PROFILE_VERSION", "") or health.get("version") or "")
+    return compute_profile_signature(profile, health, version)
+
 
 def compute_signature(health: dict) -> str:
     """从 embedding 服务 /health 响应构造签名。
@@ -58,9 +99,9 @@ async def sync_embedding_state(
     """
     import logging
 
-    from sqlalchemy import select
+    from sqlalchemy import select, update
 
-    from reqradar.knowledge_svc.knowledge.models import EmbeddingState
+    from reqradar.knowledge_svc.knowledge.models import EmbeddingState, NodeEmbedding
 
     logger = logging.getLogger("reqradar.knowledge_svc.embedding.consistency")
     if health_data is None:
@@ -73,7 +114,7 @@ async def sync_embedding_state(
             "signature": None,
             "reason": "profile_mismatch",
         }
-    version = health_data.get("version") or settings.EMBEDDING_PROFILE_VERSION or None
+    version = str(settings.EMBEDDING_PROFILE_VERSION or health_data.get("version") or "") or None
     current_signature = compute_profile_signature(expected_profile, health_data, version or "")
     async with session_factory() as session:
         latest = (
@@ -98,10 +139,21 @@ async def sync_embedding_state(
                     version=version,
                 )
             )
-            await session.commit()
+        # 仅在未发生模型切换时，把历史遗留 NULL 签名（升级前存量）回填为当前签名；
+        # 发生切换时保留 NULL/旧签名使其被向量检索自动排除，等待显式 reindex。
+        if action in {"baseline", "unchanged"}:
+            await session.execute(
+                update(NodeEmbedding)
+                .where(
+                    NodeEmbedding.model_signature.is_(None),
+                    NodeEmbedding.profile_id == expected_profile,
+                )
+                .values(model_signature=current_signature)
+            )
+        await session.commit()
         if changed:
             logger.warning(
-                "embedding signature changed: %s -> %s（存量向量可能需要重嵌）",
+                "embedding signature changed: %s -> %s（旧向量已按签名隔离，需执行 reindex）",
                 latest.signature if latest is not None else None,
                 current_signature,
             )

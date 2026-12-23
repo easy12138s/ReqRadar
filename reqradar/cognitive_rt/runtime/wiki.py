@@ -114,7 +114,10 @@ def _entry_snapshot(entry: RuntimeWikiEntry) -> dict[str, Any]:
     return data
 
 
-def _build_content(entries: list[RuntimeWikiEntry]) -> dict[str, Any]:
+def _build_content(
+    entries: list[RuntimeWikiEntry], previous_content: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """由条目重建 sections，同时保留整文档模式写入的非 sections 顶层字段。"""
     sections: dict[str, dict[str, Any]] = {}
     for entry in entries:
         if entry.status == "archived":
@@ -125,7 +128,11 @@ def _build_content(entries: list[RuntimeWikiEntry]) -> dict[str, Any]:
             "source_refs": list(entry.source_refs or []),
             "confidence": float(entry.confidence or 0.0),
         }
-    return {"sections": sections}
+    content: dict[str, Any] = {}
+    if isinstance(previous_content, dict):
+        content.update({k: v for k, v in previous_content.items() if k != "sections"})
+    content["sections"] = sections
+    return content
 
 
 def wiki_to_dict(
@@ -331,7 +338,9 @@ class RuntimeWikiService:
         session_uuid = _to_uuid(session_id, label="session_id")
         project_uuid = _to_uuid(project_id, label="project_id")
         async with self._session() as session:
-            wiki = await self._ensure_wiki_in_session(session, session_uuid, project_uuid)
+            wiki = await self._ensure_wiki_in_session(
+                session, session_uuid, project_uuid, for_update=True
+            )
             if wiki.frozen_at is not None:
                 raise WikiFrozenError("Runtime Wiki 已冻结，拒绝写入")
             if expected_revision is not None and int(wiki.revision) != int(expected_revision):
@@ -387,13 +396,15 @@ class RuntimeWikiService:
         content: dict[str, Any],
         expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        """整文档写入 content 快照，revision += 1。"""
+        """整文档写入 content 快照，revision += 1；sections 结构同步到条目表保持双模式一致。"""
         if not isinstance(content, dict):
             raise WikiValidationError("content 必须为对象")
         session_uuid = _to_uuid(session_id, label="session_id")
         project_uuid = _to_uuid(project_id, label="project_id")
         async with self._session() as session:
-            wiki = await self._ensure_wiki_in_session(session, session_uuid, project_uuid)
+            wiki = await self._ensure_wiki_in_session(
+                session, session_uuid, project_uuid, for_update=True
+            )
             if wiki.frozen_at is not None:
                 raise WikiFrozenError("Runtime Wiki 已冻结，拒绝写入")
             if expected_revision is not None and int(wiki.revision) != int(expected_revision):
@@ -401,8 +412,12 @@ class RuntimeWikiService:
                     f"Wiki revision 冲突: 期望 {expected_revision}，当前 {wiki.revision}"
                 )
             now = datetime.now(UTC)
+            content_copy = dict(content)
+            if isinstance(content_copy.get("sections"), dict):
+                await self._sync_entries_from_content(session, wiki, content_copy, now=now)
+                await session.flush()
             result_wiki, entries = await self._bump_revision(
-                session, wiki, now=now, content_override=dict(content)
+                session, wiki, now=now, content_override=content_copy
             )
             await session.commit()
             return wiki_to_dict(result_wiki, entries)
@@ -417,7 +432,7 @@ class RuntimeWikiService:
         entry_uuid = _to_uuid(entry_id, label="entry_id")
         session_uuid = _to_uuid(session_id, label="session_id")
         async with self._session() as session:
-            wiki = await self._get_wiki_orm(session, session_uuid)
+            wiki = await self._get_wiki_orm(session, session_uuid, for_update=True)
             if wiki is None:
                 raise WikiNotFoundError("Runtime Wiki 不存在")
             self._check_project(wiki, project_id)
@@ -450,7 +465,7 @@ class RuntimeWikiService:
         """冻结 Wiki（通常由 Session 完成触发）；已冻结则幂等返回。"""
         session_uuid = _to_uuid(session_id, label="session_id")
         async with self._session() as session:
-            wiki = await self._get_wiki_orm(session, session_uuid)
+            wiki = await self._get_wiki_orm(session, session_uuid, for_update=True)
             if wiki is None:
                 raise WikiNotFoundError("Runtime Wiki 不存在")
             if wiki.frozen_at is None:
@@ -464,7 +479,7 @@ class RuntimeWikiService:
         """显式解冻 Wiki（管理员/恢复路径）。"""
         session_uuid = _to_uuid(session_id, label="session_id")
         async with self._session() as session:
-            wiki = await self._get_wiki_orm(session, session_uuid)
+            wiki = await self._get_wiki_orm(session, session_uuid, for_update=True)
             if wiki is None:
                 raise WikiNotFoundError("Runtime Wiki 不存在")
             if wiki.frozen_at is not None:
@@ -492,7 +507,7 @@ class RuntimeWikiService:
             raise WikiRevisionMismatchError(f"非法 wiki revision: {target}")
         session_uuid = _to_uuid(session_id, label="session_id")
         async with self._session() as session:
-            wiki = await self._get_wiki_orm(session, session_uuid)
+            wiki = await self._get_wiki_orm(session, session_uuid, for_update=True)
             if wiki is None:
                 raise WikiNotFoundError("Runtime Wiki 不存在")
             self._check_project(wiki, project_id)
@@ -633,10 +648,17 @@ class RuntimeWikiService:
         if wiki.project_id != project_uuid:
             raise WikiAccessError("Wiki 不属于当前项目")
 
-    async def _get_wiki_orm(self, session: AsyncSession, session_uuid: UUID) -> RuntimeWiki | None:
-        return (
-            await session.execute(select(RuntimeWiki).where(RuntimeWiki.session_id == session_uuid))
-        ).scalar_one_or_none()
+    async def _get_wiki_orm(
+        self,
+        session: AsyncSession,
+        session_uuid: UUID,
+        *,
+        for_update: bool = False,
+    ) -> RuntimeWiki | None:
+        stmt = select(RuntimeWiki).where(RuntimeWiki.session_id == session_uuid)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
     async def _check_session_project(
@@ -661,8 +683,10 @@ class RuntimeWikiService:
         session: AsyncSession,
         session_uuid: UUID,
         project_uuid: UUID,
+        *,
+        for_update: bool = False,
     ) -> RuntimeWiki:
-        wiki = await self._get_wiki_orm(session, session_uuid)
+        wiki = await self._get_wiki_orm(session, session_uuid, for_update=for_update)
         if wiki is not None:
             if wiki.project_id != project_uuid:
                 raise WikiAccessError("Wiki 不属于当前项目")
@@ -719,6 +743,77 @@ class RuntimeWikiService:
             )
         ).scalar_one_or_none()
 
+    async def _sync_entries_from_content(
+        self,
+        session: AsyncSession,
+        wiki: RuntimeWiki,
+        content: dict[str, Any],
+        *,
+        now: datetime,
+    ) -> None:
+        """整文档写入时把 sections 结构同步为条目行，避免 content/entries 分叉。"""
+        sections = content.get("sections")
+        if not isinstance(sections, dict):
+            return
+        existing_entries = await self._load_entries(session, wiki.id)
+        existing_map = {(e.section, e.key): e for e in existing_entries}
+        keep: set[tuple[str, str]] = set()
+        for raw_section, raw_keys in sections.items():
+            if not isinstance(raw_keys, dict):
+                continue
+            section_name = str(raw_section)
+            for raw_key, raw_value in raw_keys.items():
+                key_name = str(raw_key)
+                if not section_name or not key_name:
+                    continue
+                keep.add((section_name, key_name))
+                if isinstance(raw_value, dict):
+                    text = str(raw_value.get("content") or "")
+                    tags_value = raw_value.get("tags")
+                    refs_value = raw_value.get("source_refs")
+                    confidence_raw = raw_value.get("confidence", 0.5)
+                else:
+                    text = str(raw_value if raw_value is not None else "")
+                    tags_value = None
+                    refs_value = None
+                    confidence_raw = 0.5
+                try:
+                    confidence_value = float(confidence_raw)
+                except (TypeError, ValueError):
+                    confidence_value = 0.5
+                confidence_value = max(0.0, min(1.0, confidence_value))
+                entry = existing_map.get((section_name, key_name))
+                if entry is None:
+                    entry = RuntimeWikiEntry(
+                        id=uuid4(),
+                        wiki_id=wiki.id,
+                        section=section_name,
+                        key=key_name,
+                        content=text,
+                        tags=list(tags_value or []),
+                        source_refs=list(refs_value or []),
+                        confidence=confidence_value,
+                        status="active",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(entry)
+                else:
+                    entry.content = text
+                    entry.tags = list(
+                        tags_value if isinstance(tags_value, list) else (entry.tags or [])
+                    )
+                    entry.source_refs = list(
+                        refs_value if isinstance(refs_value, list) else (entry.source_refs or [])
+                    )
+                    entry.confidence = confidence_value
+                    entry.status = "active"
+                    entry.updated_at = now
+        for entry in existing_entries:
+            if (entry.section, entry.key) not in keep and entry.status != "archived":
+                entry.status = "archived"
+                entry.updated_at = now
+
     async def _bump_revision(
         self,
         session: AsyncSession,
@@ -730,7 +825,9 @@ class RuntimeWikiService:
         entries = await self._load_entries(session, wiki.id)
         new_revision = int(wiki.revision or 0) + 1
         content = (
-            dict(content_override) if content_override is not None else _build_content(entries)
+            dict(content_override)
+            if content_override is not None
+            else _build_content(entries, previous_content=dict(wiki.content or {}))
         )
         wiki.revision = new_revision
         wiki.content = content

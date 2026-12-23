@@ -51,6 +51,7 @@ from reqradar.knowledge_svc.errors import (
 )
 from reqradar.knowledge_svc.indexing.background_tasks import start_embed_nodes_task
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
 from reqradar.knowledge_svc.knowledge.repository import (
     NodeNotFoundError,
     VersionConflictError,
@@ -69,7 +70,11 @@ _DEFAULT_ORIGIN_BY_CALLER = {
 }
 
 
-def _default_origin(principal: PrincipalContext) -> str:
+def _default_origin(principal: PrincipalContext, batch_type: str = "submit_knowledge") -> str:
+    """服务端按调用方强制映射来源，禁止调用方通过 payload.source.origin 伪造来源。"""
+    if batch_type == "sync_requirement":
+        # Release/Requirement 投影同步来自可信内部服务，统一按导入来源治理。
+        return "import"
     mapped = _DEFAULT_ORIGIN_BY_CALLER.get(principal.caller_service)
     if mapped:
         return mapped
@@ -79,9 +84,14 @@ def _default_origin(principal: PrincipalContext) -> str:
 
 
 def _prepare_items(
-    principal: PrincipalContext, project_id: uuid.UUID, items: list[dict[str, Any]]
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    items: list[dict[str, Any]],
+    *,
+    batch_type: str = "submit_knowledge",
 ) -> list[dict[str, Any]]:
     prepared: list[dict[str, Any]] = []
+    forced_origin = _default_origin(principal, batch_type)
     for idx, raw in enumerate(items):
         if not isinstance(raw, dict):
             raise UserInputError(f"items[{idx}] 必须为对象")
@@ -91,12 +101,14 @@ def _prepare_items(
             raise UserInputError(f"items[{idx}].payload 必须为对象")
         item_type = item.get("item_type")
         action = item.get("action")
+        if item_type == "node" and item.get("entity_type"):
+            # 旧类型别名在校验/落库前统一规范化为 canonical 类型
+            item["entity_type"] = canonical_node_type(str(item["entity_type"]))
         if item_type == "node" and action == "create":
             payload["project_id"] = str(project_id)
             payload["created_by"] = principal.actor_id
             source = dict(payload.get("source") or {})
-            if not source.get("origin"):
-                source["origin"] = _default_origin(principal)
+            source["origin"] = forced_origin
             source["project_id"] = str(project_id)
             source["created_by"] = principal.actor_id
             if principal.key_id:
@@ -122,11 +134,11 @@ def _prepare_items(
         elif item_type == "node" and action == "update":
             if "project_id" in payload:
                 raise UserInputError(f"items[{idx}] 不允许通过 update 变更节点归属项目")
-            if isinstance(payload.get("source"), dict):
-                source = dict(payload["source"])
-                source.setdefault("project_id", str(project_id))
-                source.setdefault("created_by", principal.actor_id)
-                payload["source"] = source
+            source = dict(payload.get("source") or {})
+            source["origin"] = forced_origin
+            source.setdefault("project_id", str(project_id))
+            source.setdefault("created_by", principal.actor_id)
+            payload["source"] = source
         elif item_type == "edge" and action == "create":
             props = dict(payload.get("properties") or {})
             props.setdefault("project_id", str(project_id))
@@ -205,7 +217,15 @@ async def _safe_enqueue_embed(
             embedding_client=embedding_client,
         )
     except Exception as exc:  # noqa: BLE001 - 入队失败不阻断已提交的审批/提交结果
-        logger.warning("enqueue embed task failed (project=%s): %s", project_id, exc)
+        # 不在事务内抛错；记录 error 级别告警，缺失向量由启动/周期 reconcile 自动补建
+        # （reindex_task 记录创建失败/进程中断场景），仍可通过 /reindex 手动重建。
+        logger.error(
+            "enqueue embed task failed (project=%s, nodes=%d): %s",
+            project_id,
+            len(node_ids),
+            exc,
+            exc_info=True,
+        )
 
 
 async def submit_knowledge(
@@ -230,13 +250,13 @@ async def submit_knowledge(
         raise UserInputError("items 不能为空")
 
     create_types = [
-        str(it.get("entity_type"))
+        canonical_node_type(str(it.get("entity_type")))
         for it in items
         if isinstance(it, dict) and it.get("item_type") == "node" and it.get("action") == "create"
     ]
     policy.require_submit(principal, project_id, batch_type, create_types)
 
-    prepared = _prepare_items(principal, project_id, items)
+    prepared = _prepare_items(principal, project_id, items, batch_type=batch_type)
     update_types = await _validate_project_refs(session, project_id, prepared)
     if update_types:
         policy.require_submit(principal, project_id, batch_type, update_types)

@@ -137,13 +137,17 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
         from reqradar.kernel.models import Chunk
 
         db_rows = (
-            (await session.execute(select(Chunk).where(Chunk.project_id == project_a)))
+            (
+                await session.execute(
+                    select(Chunk).where(Chunk.project_id.in_([project_a, project_b]))
+                )
+            )
             .scalars()
             .all()
         )
         row_map = {str(r.id): r for r in db_rows}
         # 逐行赋值（rows[2] stale 故意不写向量）
-        for idx in (0, 1):
+        for idx in (0, 1, 3):
             row = row_map[str(rows[idx].id)]
             row.embedding = {"v": vectors[str(row.id)], "signature": "p:1024"}
             row.embedding_model = "test_profile"
@@ -176,7 +180,12 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
         ).scalar_one()
         assert sig == "test_profile:1024"
 
-    store = PgVectorStore(pg_factory, collection_name="requirements", embedding_fn=embed)
+    store = PgVectorStore(
+        pg_factory,
+        collection_name="requirements",
+        embedding_fn=embed,
+        embedding_signature="test_profile:1024",
+    )
     results = await store.search("alpha", top_k=5, project_id=str(project_a))
     assert results
     assert results[0].id == str(rows[0].id)
@@ -194,6 +203,19 @@ async def test_ingestion_embedding_vector_and_pgvector_search(pg_factory):
 
     other = await store.search("alpha", top_k=5, project_id=str(project_b))
     assert [r.id for r in other] == [str(rows[3].id)]
+
+    # 模型签名不一致的旧向量不得参与检索
+    async with pg_factory() as session:
+        from sqlalchemy import update
+
+        from reqradar.kernel.models import Chunk
+
+        await session.execute(
+            update(Chunk).where(Chunk.id == rows[1].id).values(embedding_signature="old_model:1024")
+        )
+        await session.commit()
+    stale_sig = await store.search("beta", top_k=5, project_id=str(project_a))
+    assert all(r.id != str(rows[1].id) for r in stale_sig)
 
     # 清理
     async with pg_factory() as session:

@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import os
 import time
 from functools import lru_cache
 from typing import Any, cast
@@ -75,6 +76,18 @@ class EmbeddingClient:
         self._base_url = base_url
         self._dimension = dimension
         self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout)
+        # rerank 能力探测缓存：避免每次 /search 都额外请求 embedding /health
+        self._rerank_cached: tuple[float, bool] | None = None
+        self._rerank_cache_ttl = max(
+            1.0, float(os.environ.get("RERANK_HEALTH_CACHE_TTL_SECONDS", "60"))
+        )
+        self._rerank_timeout = max(1.0, float(os.environ.get("RERANK_TIMEOUT_SECONDS", "30")))
+        self._health_timeout = max(
+            1.0, float(os.environ.get("EMBEDDING_HEALTH_TIMEOUT_SECONDS", "5"))
+        )
+        self._concurrency = asyncio.Semaphore(
+            max(1, int(os.environ.get("EMBEDDING_MAX_CONCURRENCY", "4")))
+        )
 
     async def embed(
         self,
@@ -157,7 +170,8 @@ class EmbeddingClient:
 
         for attempt in range(MAX_RETRIES + 1):
             try:
-                resp = await self._client.post("/embed", json=body)
+                async with self._concurrency:
+                    resp = await self._client.post("/embed", json=body)
             except httpx.ConnectError as exc:
                 # 请求未到达服务端（DNS/连接失败）：退避后重试，最后抛 EmbeddingError
                 if attempt < MAX_RETRIES:
@@ -218,8 +232,11 @@ class EmbeddingClient:
         校验 status == "ok"，返回完整响应 dict。
         """
         try:
-            resp = await self._client.get("/health")
-        except httpx.HTTPError as exc:
+            resp = await asyncio.wait_for(
+                self._client.get("/health"),
+                timeout=self._health_timeout,
+            )
+        except (TimeoutError, httpx.HTTPError) as exc:
             raise EmbeddingError(
                 f"Embedding 健康检查失败: {type(exc).__name__}: {exc!r}",
                 retryable=isinstance(exc, httpx.ConnectError),
@@ -237,15 +254,22 @@ class EmbeddingClient:
         return data
 
     async def has_rerank(self) -> bool:
-        """查询服务端是否已加载 rerank 模型。
+        """查询服务端是否已加载 rerank 模型（带 TTL 缓存，健康检查失败返回 False）。
 
-        精排为可降级依赖：健康检查失败返回 False（不抛异常），调用方回退 RRF 原序。
+        精排为可降级依赖；缓存避免每次 /search 都额外请求 embedding /health。
         """
+        now = time.monotonic()
+        if self._rerank_cached is not None:
+            cached_at, value = self._rerank_cached
+            if now - cached_at < self._rerank_cache_ttl:
+                return value
         try:
             data = await self.health()
-            return bool(data.get("has_rerank", False))
+            value = bool(data.get("has_rerank", False))
         except EmbeddingError:
-            return False
+            value = False
+        self._rerank_cached = (now, value)
+        return value
 
     async def rerank(self, query: str, texts: list[str]) -> list[float]:
         """对候选文本做 cross-encoder 精排，返回与 texts 同序的分数。
@@ -259,7 +283,15 @@ class EmbeddingClient:
         EMBEDDING_CALLS.labels(op="rerank").inc()
         t = time.perf_counter()
         try:
-            resp = await self._client.post("/rerank", json=body)
+            async with self._concurrency:
+                resp = await asyncio.wait_for(
+                    self._client.post("/rerank", json=body),
+                    timeout=self._rerank_timeout,
+                )
+        except TimeoutError as exc:
+            raise EmbeddingError(
+                f"Rerank 服务请求超时（>{self._rerank_timeout:.0f}s）", retryable=False
+            ) from exc
         except httpx.HTTPError as exc:
             raise EmbeddingError(f"Rerank 服务请求失败: {exc}") from exc
 
@@ -294,6 +326,7 @@ class EmbeddingClient:
     async def close(self) -> None:
         """关闭底层 httpx 连接池。"""
         await self._client.aclose()
+        self._rerank_cached = None
 
 
 @lru_cache

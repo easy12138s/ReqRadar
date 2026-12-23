@@ -18,6 +18,7 @@ import os
 import time
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from reqradar.infrastructure.knowledge import (
@@ -97,6 +98,76 @@ class _KnowledgeSearchSource:
     def is_available(self, project_id: str = "") -> bool:
         return bool(project_id)
 
+    def _entries_to_items(
+        self,
+        entries: list[Any],
+        *,
+        max_items: int = 50,
+        context_kind: str = "",
+    ) -> list[ContextItem]:
+        items: list[ContextItem] = []
+        allowed_types = set(self._node_types)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            node_type = str(entry.get("node_type") or "")
+            if allowed_types and node_type and node_type not in allowed_types:
+                continue
+            title = str(entry.get("title") or "").strip()
+            content = str(entry.get("content") or "").strip()
+            text = (
+                f"【{node_type}】{title}\n{content}".strip()
+                if node_type
+                else f"{title}\n{content}".strip()
+            )
+            if not text:
+                continue
+            score = entry.get("score")
+            rank_score = entry.get("rank_score")
+            retrieval_score = score if isinstance(score, (int, float)) else rank_score
+            retrieval_score = (
+                max(0.0, min(1.0, float(retrieval_score)))
+                if isinstance(retrieval_score, (int, float))
+                else 0.0
+            )
+            confidence = entry.get("confidence_score")
+            l3_confidence = (
+                max(0.0, min(1.0, float(confidence)))
+                if isinstance(confidence, (int, float))
+                else 0.7
+            )
+            metadata = {
+                "type": node_type,
+                "topic": title,
+                "node_id": entry.get("node_id"),
+                "node_type": node_type,
+                "score": score,
+                "vector_score": entry.get("vector_score"),
+                "rank_score": rank_score,
+                "rank_score_kind": entry.get("rank_score_kind"),
+                "score_kind": entry.get("score_kind"),
+                "vector_ready": entry.get("vector_ready"),
+                "requirement_key": entry.get("requirement_key"),
+                "source_doc": entry.get("source_doc"),
+                "retrieval_score": retrieval_score,
+                "confidence": l3_confidence,
+                "source": "knowledge-service",
+                "knowledge_source": self.source_name,
+            }
+            items.append(
+                ContextItem(
+                    content=text,
+                    context_kind=self.context_kind,
+                    source_name=self.source_name,
+                    metadata=metadata,
+                    token_count=max(1, len(text) // 4),
+                    l3_confidence=l3_confidence,
+                )
+            )
+        if context_kind:
+            items = [i for i in items if i.context_kind.value == context_kind]
+        return items[:max_items]
+
     async def collect(
         self,
         session_id: str,
@@ -154,72 +225,17 @@ class _KnowledgeSearchSource:
             if owned:
                 await client.close()
 
-        items: list[ContextItem] = []
-        for entry in data.get("fused") or []:
-            if not isinstance(entry, dict):
-                continue
-            title = str(entry.get("title") or "").strip()
-            content = str(entry.get("content") or "").strip()
-            node_type = str(entry.get("node_type") or "")
-            text = (
-                f"【{node_type}】{title}\n{content}".strip()
-                if node_type
-                else f"{title}\n{content}".strip()
-            )
-            if not text:
-                continue
-            score = entry.get("score")
-            rank_score = entry.get("rank_score")
-            retrieval_score = score if isinstance(score, (int, float)) else rank_score
-            retrieval_score = (
-                max(0.0, min(1.0, float(retrieval_score)))
-                if isinstance(retrieval_score, (int, float))
-                else 0.0
-            )
-            confidence = entry.get("confidence_score")
-            l3_confidence = (
-                max(0.0, min(1.0, float(confidence)))
-                if isinstance(confidence, (int, float))
-                else 0.7
-            )
-            metadata = {
-                "type": node_type,
-                "topic": title,
-                "node_id": entry.get("node_id"),
-                "node_type": node_type,
-                "score": score,
-                "vector_score": entry.get("vector_score"),
-                "rank_score": rank_score,
-                "rank_score_kind": entry.get("rank_score_kind"),
-                "score_kind": entry.get("score_kind"),
-                "vector_ready": entry.get("vector_ready"),
-                "requirement_key": entry.get("requirement_key"),
-                "source_doc": entry.get("source_doc"),
-                "retrieval_score": retrieval_score,
-                "confidence": l3_confidence,
-                "source": "knowledge-service",
-                "knowledge_source": self.source_name,
-            }
-            items.append(
-                ContextItem(
-                    content=text,
-                    context_kind=self.context_kind,
-                    source_name=self.source_name,
-                    metadata=metadata,
-                    token_count=max(1, len(text) // 4),
-                    l3_confidence=l3_confidence,
-                )
-            )
-        if context_kind:
-            items = [i for i in items if i.context_kind.value == context_kind]
+        items = self._entries_to_items(
+            list(data.get("fused") or []), max_items=max_items, context_kind=context_kind
+        )
         duration_ms = int((time.monotonic() - start) * 1000)
         logger.info(
             "%s: collected %d items, duration_ms=%d",
             self.source_name,
-            len(items[:max_items]),
+            len(items),
             duration_ms,
         )
-        return items[:max_items]
+        return items
 
 
 class ProjectMemorySource(_KnowledgeSearchSource):
@@ -282,3 +298,93 @@ class GitHistorySource(_KnowledgeSearchSource):
     source_name = "GitHistorySource"
     context_kind = ContextKind.GIT_HISTORY
     default_node_types = ("Incident", "Pitfall", "Decision")
+
+
+async def collect_knowledge_group(
+    sources: list[_KnowledgeSearchSource],
+    *,
+    session_id: str,
+    project_id: str,
+    query: str,
+    max_items: list[int] | None = None,
+) -> list[list[ContextItem]]:
+    """把多个 knowledge 上下文源合并为一次按 union node_types 的检索。
+
+    5 个来源并发触发 5 次 /search 会竞争 CPU embedding/rerank；合并后每次上下文刷新
+    只发一次混合检索，再按各来源的 node_types 映射为各自 ContextKind（Pipeline 层按
+    content hash 去重）。任何检索失败都降级为空结果，不阻塞分析。
+    """
+    if not sources:
+        return []
+    effective_query = (query or "").strip() or "项目背景 架构 模块 约束 术语 历史决策"
+    limits = list(max_items or [50] * len(sources))
+    if len(limits) < len(sources):
+        limits.extend([50] * (len(sources) - len(limits)))
+    try:
+        uuid.UUID(str(project_id))
+    except (ValueError, TypeError):
+        logger.warning("collect_knowledge_group: 非法 project_id=%r", project_id)
+        return [[] for _ in sources]
+
+    first = sources[0]
+    union_types: list[str] = []
+    for source in sources:
+        for node_type in source._node_types:
+            if node_type not in union_types:
+                union_types.append(node_type)
+    min_confidence = min(source._min_confidence for source in sources)
+    timeout = min(source._timeout for source in sources)
+
+    owned = False
+    client = first._client
+    if client is None:
+        client = KnowledgeServiceClient(
+            service_id="cognitive-rt",
+            base_url=first._service_url,
+            timeout=timeout,
+        )
+        owned = True
+    try:
+        principal = build_service_principal(
+            actor_id=f"system:context:{session_id or 'agent'}",
+            project_id=project_id,
+            role="service",
+            caller_service="cognitive-rt",
+            request_id=session_id or None,
+        )
+        data = await client.search(
+            principal,
+            str(project_id),
+            effective_query,
+            node_types=union_types,
+            freshness="active",
+            confidence_min=min_confidence,
+            top_k=50,
+        )
+        entries = list(data.get("fused") or [])
+    except KnowledgeServiceError as exc:
+        logger.warning(
+            "collect_knowledge_group: knowledge-service 检索失败，降级空结果: %s %s",
+            exc.code,
+            exc.message,
+        )
+        return [[] for _ in sources]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("collect_knowledge_group 收集失败，降级空结果: %s", exc)
+        return [[] for _ in sources]
+    finally:
+        if owned:
+            await client.close()
+
+    results: list[list[ContextItem]] = []
+    for source, limit in zip(sources, limits, strict=False):
+        results.append(
+            source._entries_to_items(entries, max_items=max(int(limit), 1), context_kind="")
+        )
+    logger.info(
+        "collect_knowledge_group: sources=%d node_types=%d entries=%d",
+        len(sources),
+        len(union_types),
+        len(entries),
+    )
+    return results

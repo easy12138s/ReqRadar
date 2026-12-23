@@ -34,9 +34,17 @@ def _call(
     *,
     payload=None,
     params: dict | None = None,
-    credential: str = "api-secret",
-    service_id: str = "api-service",
+    credential: str | None = None,
+    service_id: str | None = None,
 ):
+    if service_id is None:
+        service_id = principal.caller_service or "api-service"
+    if credential is None:
+        credential = {
+            "api-service": "api-secret",
+            "cognitive-rt": "cognitive-secret",
+            "integration-service": "integration-secret",
+        }.get(service_id, "api-secret")
     query = urllib.parse.urlencode(params, doseq=True) if params else ""
     escaped = urllib.parse.quote(path, safe="/-._~")
     body = (
@@ -1085,10 +1093,16 @@ def test_governance_confidence_verify_freshness_and_supersedes(
     assert user_node["quality"]["verification_count"] == 0
     assert user_node["quality"]["last_verified_at"]
 
+    analysis_principal = PrincipalContext(
+        actor_id="system:analysis-test",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
     analysis_no_ev = _submit_with_source(
         client,
         settings,
-        pm,
+        analysis_principal,
         project_id,
         source={"origin": "analysis", "session_id": str(uuid.uuid4())},
         title="推断术语",
@@ -1362,13 +1376,13 @@ def test_lax_mode_project_policy_and_analysis_guard(client, settings, project_id
             caller_service=caller,
         )
 
-    def _submit(scope_project, *, source=None, title="自动入库术语"):
+    def _submit(scope_project, *, source=None, title="自动入库术语", caller="api-service"):
         return _call(
             client,
             settings,
             "POST",
             f"{BASE}/submit",
-            _lax_principal(scope_project),
+            _lax_principal(scope_project, caller=caller),
             payload={
                 "project_id": str(scope_project),
                 "batch_type": "submit_knowledge",
@@ -1417,6 +1431,7 @@ def test_lax_mode_project_policy_and_analysis_guard(client, settings, project_id
                 "evidence_id": "ev-1",
             },
             title="分析来源术语",
+            caller="cognitive-rt",
         )
         assert analysis.status_code == 200, analysis.text
         assert analysis.json()["status"] == "pending_review"
@@ -1537,10 +1552,16 @@ def test_pending_conflict_snapshot_auto_process_and_batch_review(client, setting
 def test_auto_process_rejects_analysis_origin_candidate(client, settings, project_id):
     """分析来源候选即使人工触发自动判定也必须保持待审（严格审批策略）。"""
     pm = _principal(project_id)
+    analysis_agent = PrincipalContext(
+        actor_id="system:analysis-guard",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
     submitted = _submit_with_source(
         client,
         settings,
-        pm,
+        analysis_agent,
         project_id,
         source={"origin": "analysis", "evidence_id": "ev-analysis-guard"},
         title="分析来源不可自动通过",
@@ -1624,3 +1645,173 @@ def test_project_archive_soft_deletes_knowledge_and_audits(client, settings, pro
     )
     assert audit.status_code == 200
     assert any(item["target_type"] == "project" for item in audit.json()["items"])
+
+
+def test_cross_project_same_operation_id_isolated(client, settings, project_id):
+    """AUDIT-004：幂等键包含 project_id，不同项目相同 operation_id 互不影响。"""
+    other_project = uuid.uuid4()
+    pm_a = _principal(project_id)
+    pm_b = _principal(other_project)
+    op_id = f"same-op-{uuid.uuid4()}"
+    resp_a = _submit_node(
+        client,
+        settings,
+        pm_a,
+        project_id,
+        entity_type="Glossary",
+        title=f"项目A术语-{uuid.uuid4().hex[:6]}",
+        content="项目 A 内容",
+        properties={"term": "A", "definition": "项目 A 内容"},
+        operation_id=op_id,
+    )
+    assert resp_a.status_code == 200, resp_a.text
+    resp_b = _submit_node(
+        client,
+        settings,
+        pm_b,
+        other_project,
+        entity_type="Glossary",
+        title=f"项目B术语-{uuid.uuid4().hex[:6]}",
+        content="项目 B 内容",
+        properties={"term": "B", "definition": "项目 B 内容"},
+        operation_id=op_id,
+    )
+    assert resp_b.status_code == 200, resp_b.text
+    a, b = resp_a.json(), resp_b.json()
+    assert a["batch_id"] != b["batch_id"]
+    assert a["project_id"] == str(project_id)
+    assert b["project_id"] == str(other_project)
+    assert a["items"][0]["payload"]["title"].startswith("项目A")
+    assert b["items"][0]["payload"]["title"].startswith("项目B")
+
+
+def test_reindex_rejects_cross_project_node_ids(client, settings, project_id):
+    """AUDIT-016：项目 A 管理 Principal 不能重嵌项目 B 节点。"""
+    other_project = uuid.uuid4()
+    pm_a = _principal(project_id)
+    pm_b = _principal(other_project)
+    resp = _submit_node(
+        client,
+        settings,
+        pm_b,
+        other_project,
+        entity_type="Glossary",
+        title=f"跨项目重嵌-{uuid.uuid4().hex[:6]}",
+        content="跨项目内容",
+        properties={"term": "跨项目", "definition": "跨项目内容"},
+    )
+    assert resp.status_code == 200, resp.text
+    approved = _approve(client, settings, pm_b, resp.json()["batch_id"])
+    other_node = approved.json()["created"][0]["node_id"]
+    denied = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/reindex",
+        pm_a,
+        payload={"project_id": str(project_id), "node_ids": [other_node]},
+    )
+    assert denied.status_code == 404, denied.text
+
+
+def test_legacy_node_type_alias_is_canonicalized(client, settings, project_id):
+    """AUDIT-011：旧别名 glossary 提交后按 canonical 类型 Glossary 落库/返回。"""
+    pm = _principal(project_id)
+    resp = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="glossary",
+        title=f"别名术语-{uuid.uuid4().hex[:6]}",
+        content="别名术语定义",
+        properties={"term": "别名", "definition": "别名术语定义"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["items"][0]["entity_type"] == "Glossary"
+    approved = _approve(client, settings, pm, resp.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+    node = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert node["type"] == "Glossary"
+
+
+def test_reconcile_missing_embeddings_recovers_vector(
+    client, settings, project_id, session_factory, fake_embedding
+):
+    """AUDIT-005：审批后缺失向量的节点可由启动/周期对账自动补向量。"""
+    import asyncio
+
+    from sqlalchemy import delete
+
+    from reqradar.knowledge_svc.indexing.background_tasks import (
+        ACTIVE_TASKS,
+        reconcile_missing_embeddings,
+    )
+    from reqradar.knowledge_svc.knowledge.models import NodeEmbedding
+
+    pm = _principal(project_id)
+    resp = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title=f"补向量恢复-{uuid.uuid4().hex[:6]}",
+        content="补向量恢复内容",
+        properties={"term": "恢复", "definition": "补向量恢复内容"},
+    )
+    assert resp.status_code == 200, resp.text
+    node_id = _approve(client, settings, pm, resp.json()["batch_id"]).json()["created"][0][
+        "node_id"
+    ]
+    assert _wait_vector_ready(client, settings, pm, node_id)["vector_ready"] is True
+
+    async def _drop_and_reconcile():
+        async with session_factory() as session:
+            await session.execute(
+                delete(NodeEmbedding).where(NodeEmbedding.node_id == uuid.UUID(node_id))
+            )
+            await session.commit()
+        queued = await reconcile_missing_embeddings(
+            session_factory=session_factory, embedding_client=fake_embedding
+        )
+        assert queued >= 1
+        tasks = list(ACTIVE_TASKS)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(_drop_and_reconcile())
+    assert _wait_vector_ready(client, settings, pm, node_id)["vector_ready"] is True
+
+
+def test_project_archive_cancels_pending_batches(client, settings, project_id):
+    """AUDIT-022：项目归档时同步取消该项目 pending 审批批次。"""
+    pm = _principal(project_id)
+    pending = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title=f"待审批取消-{uuid.uuid4().hex[:6]}",
+        content="待审批取消内容",
+        properties={"term": "取消", "definition": "待审批取消内容"},
+    )
+    assert pending.status_code == 200, pending.text
+    batch_id = pending.json()["batch_id"]
+    archived = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/archive",
+        pm,
+        params={"reason": "project_deleted"},
+    )
+    assert archived.status_code == 200, archived.text
+    data = archived.json()
+    assert data["cancelled_batches"] >= 1
+    assert batch_id in data["cancelled_batch_ids"]
+    detail = _call(client, settings, "GET", f"{BASE}/batches/{batch_id}", pm)
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "rejected"

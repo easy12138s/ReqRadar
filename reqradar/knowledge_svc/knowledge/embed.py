@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from reqradar.knowledge_svc.knowledge.registry import EMBED_PROPERTY_FIELDS
+from reqradar.knowledge_svc.knowledge.registry import (
+    EMBED_PROPERTY_FIELDS,
+    canonical_node_type,
+)
 
 _EMBED_VALUE_MAX_LEN = 4096
 
@@ -29,6 +32,7 @@ def build_embed_text(
     content: str,
     properties: dict[str, Any] | None,
 ) -> str:
+    node_type = canonical_node_type(node_type)
     parts: list[str] = []
     if title:
         parts.append(title.strip())
@@ -51,6 +55,7 @@ def build_embed_facets(
     content: str,
     properties: dict[str, Any] | None,
 ) -> dict[str, str]:
+    node_type = canonical_node_type(node_type)
     facets: dict[str, str] = {}
     content_parts: list[str] = []
     if title:

@@ -98,7 +98,8 @@ EMBED_DURATION = Histogram(
 )
 
 model_path = os.environ.get("MODEL_PATH", "/models/Qwen3-Embedding-0.6B")
-device = os.environ.get("DEVICE", "cpu")
+# 统一读取 compose/.env.example 的 EMBEDDING_DEVICE（兼容旧 DEVICE 变量）
+device = (os.environ.get("EMBEDDING_DEVICE") or os.environ.get("DEVICE") or "cpu").strip() or "cpu"
 
 # remote 模式：不加载本地模型，/embed 转发第三方 API（同步 httpx 客户端延迟初始化）。
 # local 模式：加载 SentenceTransformer 本地推理（现状）。
@@ -198,6 +199,7 @@ def health():
         "profile": EMBEDDING_PROFILE,
         "version": EMBEDDING_PROFILE_VERSION or None,
         "model": _remote_model if PROVIDER == "remote" else model_path,
+        "device": device,
         "dimension": _model_dimension(),
         "has_rerank": _reranker is not None,
     }
@@ -242,6 +244,14 @@ if PROVIDER != "remote":
     _serialize_tokenizer_calls(model.tokenizer, _embed_tokenizer_lock, "embed")
 if _reranker is not None:
     _serialize_tokenizer_calls(_reranker.tokenizer, _rerank_tokenizer_lock, "rerank")
+logger.info(
+    "embedding service ready: provider=%s device=%s profile=%s version=%s model=%s",
+    PROVIDER,
+    device,
+    EMBEDDING_PROFILE,
+    EMBEDDING_PROFILE_VERSION or "-",
+    _remote_model if PROVIDER == "remote" else model_path,
+)
 
 MAX_EMBED_TEXTS = 128  # 单次 embed 文本数上限（防超大请求 OOM）
 MAX_TEXT_CHARS = 32000  # 单条文本字符硬上限（兜底，防极端超长输入拖垮推理）

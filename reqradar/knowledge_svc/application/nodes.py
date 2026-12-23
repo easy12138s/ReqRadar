@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -187,8 +187,47 @@ async def archive_project_nodes(
     reason: str = "project_deleted",
     policy: AuthorizationPolicy = DEFAULT_POLICY,
 ) -> dict[str, Any]:
-    """项目删除编排：软归档该项目全部 approved 知识节点（保留审计/关系，不物理删除）。"""
+    """项目删除编排：软归档该项目全部 approved 知识节点并取消 pending 审批批次。"""
+    from reqradar.knowledge_svc.approval.models import ApprovalBatch
+    from reqradar.knowledge_svc.approval.repository import (
+        STATUS_PENDING_REVIEW,
+        STATUS_REJECTED,
+    )
+
     policy.require_manage(principal, project_id)
+    now = datetime.now(UTC)
+    pending_batches = list(
+        (
+            await session.execute(
+                select(ApprovalBatch)
+                .where(
+                    ApprovalBatch.project_id == project_id,
+                    ApprovalBatch.status == STATUS_PENDING_REVIEW,
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    cancelled_batch_ids: list[str] = []
+    for batch in pending_batches:
+        batch.status = STATUS_REJECTED
+        batch.reviewed_by = principal.actor_id
+        batch.reviewed_at = now
+        batch.review_comment = f"项目已删除，自动取消待审批批次（{reason}）"
+        cancelled_batch_ids.append(str(batch.id))
+        await write_audit_log(
+            session,
+            actor=principal.actor_id,
+            action="cancel",
+            target_type="batch",
+            target_id=batch.id,
+            project_id=project_id,
+            detail={"reason": reason, "previous_status": STATUS_PENDING_REVIEW},
+        )
+    await session.flush()
+
     nodes = list(
         (
             await session.execute(
@@ -208,7 +247,7 @@ async def archive_project_nodes(
         node.is_deleted = True
         node.version += 1
     await session.flush()
-    if nodes:
+    if nodes or cancelled_batch_ids:
         await write_audit_log(
             session,
             actor=principal.actor_id,
@@ -220,6 +259,8 @@ async def archive_project_nodes(
                 "reason": reason,
                 "node_count": len(nodes),
                 "node_ids": node_ids[:200],
+                "cancelled_batch_count": len(cancelled_batch_ids),
+                "cancelled_batch_ids": cancelled_batch_ids[:200],
                 "soft_delete": True,
             },
         )
@@ -228,6 +269,8 @@ async def archive_project_nodes(
         "project_id": str(project_id),
         "archived": len(nodes),
         "node_ids": node_ids,
+        "cancelled_batches": len(cancelled_batch_ids),
+        "cancelled_batch_ids": cancelled_batch_ids,
         "reason": reason,
     }
 

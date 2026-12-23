@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.config import get_settings
 from reqradar.knowledge_svc.knowledge.graph_store import EdgeTargetNotFoundError, GraphStore
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
 from reqradar.knowledge_svc.knowledge.schema import (
     MAX_TRAVERSAL_DEPTH,
     validate_edge_type,
@@ -204,6 +205,7 @@ class AGEGraphStore(GraphStore):
         携带 id/project_id/title 用于图查询过滤与展示。label 校验用
         validate_node_type（仅校验类型，不校验必填字段，因图节点不存完整属性）。
         """
+        label = canonical_node_type(label)
         validate_node_type(label)
         cypher = (
             f"CREATE (n:{label} {{id: $node_id, project_id: $project_id, title: $title}}) RETURN n"

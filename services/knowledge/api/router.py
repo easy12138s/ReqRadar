@@ -826,6 +826,7 @@ async def sync_requirement(
             "module",
             "acceptance_criteria",
             "source_doc",
+            "source_ref",
             "version",
             "tags",
             "release_id",

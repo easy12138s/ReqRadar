@@ -17,9 +17,10 @@ from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, or_, select, update
+from sqlalchemy import CursorResult, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from reqradar.knowledge_svc.config import get_settings
 from reqradar.knowledge_svc.db.session import AsyncSessionLocal
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient, get_embedding_client
 from reqradar.knowledge_svc.indexing.models import (
@@ -263,7 +264,12 @@ async def _embed_specific_nodes(
     for i in range(0, total, batch_size):
         batch_ids = node_ids[i : i + batch_size]
         async with session_factory() as session:
-            nodes = await get_nodes_by_ids(session, node_ids=batch_ids, status="approved")
+            nodes = await get_nodes_by_ids(
+                session,
+                node_ids=batch_ids,
+                status="approved",
+                project_id=task.project_id,
+            )
             if nodes:
                 await batch_regenerate_vectors(
                     session,
@@ -428,3 +434,79 @@ async def reconcile_orphan_tasks(
         reconciled += 1
     logger.info("reconciled %d orphan reindex tasks", reconciled)
     return reconciled
+
+
+async def reconcile_missing_embeddings(
+    *,
+    session_factory: SessionFactory | None = None,
+    embedding_client: EmbeddingClient | None = None,
+    limit: int = 2000,
+) -> int:
+    """扫描 approved 但缺少当前签名向量的节点并自动提交补向量任务。
+
+    覆盖两类故障：审批后入队失败（_safe_enqueue_embed 吞异常/进程崩溃）以及
+    embedding 模型切换后旧签名向量被隔离；启动时与周期任务都会调用。
+    """
+    from reqradar.knowledge_svc.embedding.consistency import get_active_embedding_signature
+    from reqradar.knowledge_svc.knowledge.models import KnowledgeNode, NodeEmbedding
+
+    factory = session_factory or _default_session_factory
+    settings = get_settings()
+    profile = settings.EMBEDDING_PROFILE
+    signature = get_active_embedding_signature(settings)
+    has_current = exists(
+        select(NodeEmbedding.id).where(
+            NodeEmbedding.node_id == KnowledgeNode.id,
+            NodeEmbedding.profile_id == profile,
+            NodeEmbedding.model_signature == signature,
+            NodeEmbedding.content_vector.isnot(None),
+        )
+    )
+    async with factory() as session:
+        rows = (
+            await session.execute(
+                select(KnowledgeNode.id, KnowledgeNode.project_id)
+                .where(
+                    KnowledgeNode.status == "approved",
+                    KnowledgeNode.is_deleted.is_(False),
+                    ~has_current,
+                )
+                .order_by(KnowledgeNode.created_at.asc())
+                .limit(max(1, int(limit)))
+            )
+        ).all()
+        queued_rows = (
+            await session.execute(
+                select(ReindexTask.target_node_ids).where(
+                    ReindexTask.status.in_([TASK_STATUS_PENDING, TASK_STATUS_RUNNING]),
+                    ReindexTask.target_node_ids.isnot(None),
+                )
+            )
+        ).all()
+    queued: set[uuid.UUID] = set()
+    for (node_ids,) in queued_rows:
+        queued.update(node_ids or [])
+    grouped: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for node_id, project_id in rows:
+        if node_id in queued:
+            continue
+        grouped.setdefault(project_id, []).append(node_id)
+    if not grouped:
+        return 0
+    client = _resolve_embedding(embedding_client)
+    queued_count = 0
+    for project_id, node_ids in grouped.items():
+        try:
+            await start_embed_nodes_task(
+                project_id,
+                node_ids,
+                actor="system:embed-reconcile",
+                session_factory=factory,
+                embedding_client=client,
+            )
+            queued_count += len(node_ids)
+        except Exception as exc:  # noqa: BLE001 - 单项目失败不影响其它项目
+            logger.warning("reconcile_missing_embeddings project=%s failed: %s", project_id, exc)
+    if queued_count:
+        logger.info("reconcile_missing_embeddings queued %d nodes", queued_count)
+    return queued_count

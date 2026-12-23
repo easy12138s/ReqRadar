@@ -152,10 +152,16 @@ class PgVectorStore(VectorStore):
         db_session_factory,
         collection_name: str = "requirements",
         embedding_fn=None,
+        embedding_signature: str | None = None,
     ) -> None:
         self._db_session_factory = db_session_factory
         self._collection_name = collection_name
         self._embedding_fn = embedding_fn
+        if embedding_signature is None:
+            from reqradar.kernel.embedding import current_embedding_signature
+
+            embedding_signature = current_embedding_signature()
+        self._embedding_signature = embedding_signature
 
         table_info = _COLLECTION_TABLE_MAP.get(collection_name)
         if table_info is None:
@@ -220,6 +226,7 @@ class PgVectorStore(VectorStore):
                 payload: dict[str, Any] = {
                     "embed": embed_json,
                     "id": bind_id,
+                    "signature": self._embedding_signature,
                 }
                 if is_pg:
                     from sqlalchemy import text
@@ -227,7 +234,8 @@ class PgVectorStore(VectorStore):
                     await session.execute(
                         text(
                             f"UPDATE {table} SET {embed_col} = CAST(:embed AS json), "
-                            f"embedding_vector = CAST(:vec AS vector) WHERE {id_col} = :id"
+                            f"embedding_vector = CAST(:vec AS vector), "
+                            f"embedding_signature = :signature WHERE {id_col} = :id"
                         ),
                         {**payload, "vec": _vector_literal(normalized)},
                     )
@@ -235,7 +243,10 @@ class PgVectorStore(VectorStore):
                     from sqlalchemy import text
 
                     await session.execute(
-                        text(f"UPDATE {table} SET {embed_col} = :embed WHERE {id_col} = :id"),
+                        text(
+                            f"UPDATE {table} SET {embed_col} = :embed, "
+                            f"embedding_signature = :signature WHERE {id_col} = :id"
+                        ),
                         payload,
                     )
             await session.commit()
@@ -322,6 +333,9 @@ class PgVectorStore(VectorStore):
             "query_vec": _vector_literal(query_vec),
             "top_k": max(1, int(top_k)),
         }
+        if self._embedding_signature:
+            clauses.append("embedding_signature = :signature")
+            params["signature"] = self._embedding_signature
         if not include_stale:
             clauses.append("is_stale = false")
         if project_id is not None:
@@ -377,6 +391,9 @@ class PgVectorStore(VectorStore):
 
         clauses = [f"{embed_col} IS NOT NULL"]
         params: dict[str, Any] = {}
+        if self._embedding_signature:
+            clauses.append("embedding_signature = :signature")
+            params["signature"] = self._embedding_signature
         if not include_stale:
             clauses.append("is_stale = false")
         if project_id is not None:

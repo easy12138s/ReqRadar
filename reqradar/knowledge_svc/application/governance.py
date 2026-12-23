@@ -96,7 +96,8 @@ async def verify_node(
         node = await get_node(session, node_id, include_deleted=False, for_update=True)
     except NodeNotFoundError as exc:
         raise NotFoundError("知识节点不存在", code="NODE_NOT_FOUND") from exc
-    policy.require_write(principal, node.project_id)
+    # 人工验证属于知识治理操作，仅项目管理员/PM（admin/pm）可执行。
+    policy.require_manage(principal, node.project_id)
 
     now = datetime.now(UTC)
     quality = dict(node.quality or {})

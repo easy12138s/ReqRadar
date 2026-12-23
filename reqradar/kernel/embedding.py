@@ -67,6 +67,17 @@ def resolve_embedding_base_url() -> str:
     return f"http://{host}:{port}".rstrip("/")
 
 
+def current_embedding_signature() -> str:
+    """当前进程配置对应的向量空间签名（chunks/code_modules 写入与检索共用）。"""
+    profile = _getenv("EMBEDDING_PROFILE", default="knowledge_default")
+    version = _getenv("EMBEDDING_PROFILE_VERSION", default="")
+    dimension = int(_getenv("EMBEDDING_DIMENSION", default=str(DEFAULT_DIMENSION)))
+    signature = f"{profile}:{dimension}"
+    if version:
+        signature += f"@{version}"
+    return signature
+
+
 class ReqRadarEmbeddingFunction:
     """调用共享 embedding 服务 `/embed` 的可调用封装（同步接口，供 ingestion/vector store 使用）。"""
 

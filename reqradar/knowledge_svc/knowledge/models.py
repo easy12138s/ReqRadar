@@ -185,6 +185,11 @@ class NodeEmbedding(Base):
         server_default=text("'knowledge_default'"),
         comment="生成该向量的 embedding profile",
     )
+    model_signature: Mapped[str | None] = mapped_column(
+        String(256),
+        nullable=True,
+        comment="生成该向量的 embedding 模型/Profile 签名（旧向量按签名隔离）",
+    )
     content_vector: Mapped[list[float] | None] = mapped_column(
         Vector(DEFAULT_EMBEDDING_DIMENSION),
         nullable=True,
@@ -194,6 +199,7 @@ class NodeEmbedding(Base):
     __table_args__ = (
         Index("idx_node_embedding_node", "node_id"),
         Index("idx_node_embedding_node_facet", "node_id", "facet", unique=True),
+        Index("idx_node_embedding_profile_signature", "profile_id", "model_signature"),
         Index(
             "idx_node_embedding_vector",
             "content_vector",

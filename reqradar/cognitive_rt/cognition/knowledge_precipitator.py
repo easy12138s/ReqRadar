@@ -23,6 +23,7 @@ from reqradar.infrastructure.knowledge import (
 )
 from reqradar.infrastructure.knowledge_outbox import (
     DEFAULT_MAX_RETRIES,
+    claim_outbox_item,
     deliver_item,
     enqueue_outbox,
 )
@@ -72,6 +73,73 @@ def _short_title(text: str, limit: int = 80) -> str:
     if not cleaned:
         return "分析候选知识"
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def build_candidate_outbox_entries(
+    candidates: list[dict[str, Any]], *, session_id: str
+) -> list[tuple[str, dict[str, Any]]]:
+    """把候选知识确定性映射为 (operation_id, outbox payload)。"""
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for candidate in candidates:
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "type": candidate["entity_type"],
+                    "title": candidate["title"],
+                    "content": candidate["content"],
+                    "properties": candidate["properties"],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        operation_id = f"analysis:{session_id}:{fingerprint}"
+        payload = {
+            "batch_type": "submit_knowledge",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": candidate["entity_type"],
+                    "payload": {
+                        "title": candidate["title"],
+                        "content": candidate["content"],
+                        "properties": candidate["properties"],
+                        "tags": candidate["tags"],
+                        "source": candidate["source"],
+                    },
+                }
+            ],
+        }
+        entries.append((operation_id, payload))
+    return entries
+
+
+async def enqueue_candidate_outbox(
+    session: Any,
+    candidates: list[dict[str, Any]],
+    *,
+    project_id: uuid.UUID | str,
+    session_id: str | uuid.UUID | None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+) -> list[Any]:
+    """在调用方事务内写入候选 outbox（不 commit；与 Session 完成共享事务）。"""
+    if not candidates:
+        return []
+    pid = project_id if isinstance(project_id, uuid.UUID) else uuid.UUID(str(project_id))
+    sid = str(session_id) if session_id is not None else ""
+    items: list[Any] = []
+    for operation_id, payload in build_candidate_outbox_entries(candidates, session_id=sid):
+        item = await enqueue_outbox(
+            session,
+            project_id=pid,
+            session_id=session_id,
+            operation_id=operation_id,
+            payload=payload,
+            max_retries=max_retries,
+        )
+        items.append(item)
+    return items
 
 
 class KnowledgePrecipitator:
@@ -132,47 +200,14 @@ class KnowledgePrecipitator:
             logger.warning("KnowledgePrecipitator: 非法 project_id=%r，跳过沉淀", project_id)
             return False
 
-        enqueued = []
         async with self._session_factory() as session:
-            for candidate in candidates:
-                fingerprint = hashlib.sha256(
-                    json.dumps(
-                        {
-                            "type": candidate["entity_type"],
-                            "title": candidate["title"],
-                            "content": candidate["content"],
-                            "properties": candidate["properties"],
-                        },
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ).hexdigest()[:16]
-                operation_id = f"analysis:{session_id}:{fingerprint}"
-                item = await enqueue_outbox(
-                    session,
-                    project_id=pid,
-                    session_id=session_id,
-                    operation_id=operation_id,
-                    payload={
-                        "batch_type": "submit_knowledge",
-                        "items": [
-                            {
-                                "item_type": "node",
-                                "action": "create",
-                                "entity_type": candidate["entity_type"],
-                                "payload": {
-                                    "title": candidate["title"],
-                                    "content": candidate["content"],
-                                    "properties": candidate["properties"],
-                                    "tags": candidate["tags"],
-                                    "source": candidate["source"],
-                                },
-                            }
-                        ],
-                    },
-                    max_retries=self._max_retries,
-                )
-                enqueued.append(item)
+            enqueued = await enqueue_candidate_outbox(
+                session,
+                candidates,
+                project_id=pid,
+                session_id=session_id,
+                max_retries=self._max_retries,
+            )
             await session.commit()
 
         delivered = 0
@@ -182,8 +217,12 @@ class KnowledgePrecipitator:
             for item in enqueued:
                 if item.status != "pending":
                     continue
+                # 复用原子认领 CAS，避免与后台 OutboxWorker 重复投递同一行
+                claimed = await claim_outbox_item(self._session_factory, item.id)
+                if claimed is None:
+                    continue
                 try:
-                    result = await deliver_item(self._session_factory, item, self._client)
+                    result = await deliver_item(self._session_factory, claimed, self._client)
                 except Exception as exc:  # noqa: BLE001 - 投递失败留待 worker
                     logger.warning("outbox 立即投递异常，留待 worker 重试: %s", exc)
                     retried += 1

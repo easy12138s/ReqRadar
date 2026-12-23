@@ -144,6 +144,38 @@ class TestRuntimeWikiService:
         assert archived["wiki"]["revision"] == 3
         assert "q1" not in archived["wiki"]["content"]["sections"].get("open_questions", {})
 
+    async def test_write_document_syncs_entries_and_preserves_doc_fields(self, wiki_env):
+        service = wiki_env["service"]
+        session_id = wiki_env["session_id"]
+        project_id = wiki_env["project_id"]
+        doc = await service.write_document(
+            session_id,
+            project_id,
+            content={
+                "markdown": "# 任务笔记",
+                "sections": {
+                    "findings": {
+                        "a": {
+                            "content": "文档条目内容",
+                            "tags": ["doc"],
+                            "source_refs": [],
+                            "confidence": 0.8,
+                        }
+                    }
+                },
+            },
+        )
+        assert doc["entries"][0]["key"] == "a"
+        assert doc["content"]["sections"]["findings"]["a"]["content"] == "文档条目内容"
+
+        updated = await service.upsert_entry(
+            session_id, project_id, section="findings", key="b", content="新条目"
+        )
+        assert updated["content"]["markdown"] == "# 任务笔记"
+        assert updated["content"]["sections"]["findings"]["a"]["content"] == "文档条目内容"
+        assert updated["content"]["sections"]["findings"]["b"]["content"] == "新条目"
+        assert {e["key"] for e in updated["entries"]} == {"a", "b"}
+
     async def test_expected_revision_conflict(self, wiki_env):
         service = wiki_env["service"]
         session_id = wiki_env["session_id"]

@@ -54,6 +54,7 @@ TOOL_REQUIRED_SCOPES: dict[str, str] = {
 
 # 工具 → 允许角色（None 表示所有绑定角色可用）
 TOOL_REQUIRED_ROLES: dict[str, frozenset[str]] = {
+    "verify_knowledge_node": frozenset({"admin", "pm"}),
     "review_knowledge_batch": frozenset({"admin"}),
 }
 
@@ -156,10 +157,12 @@ def build_principal_for_key(
     from reqradar.infrastructure.knowledge import build_user_principal
 
     effective_project = project_id or key.project_id
+    normalized_role = normalize_mcp_role(key.role)
     return build_user_principal(
         actor_id=str(key.user_id or key.key_id),
         project_id=effective_project,
-        role=normalize_mcp_role(key.role),
+        role=normalized_role,
+        lax_mode=normalized_role in {"admin", "pm"},
         display_name=key.name,
         key_id=key.key_id,
         request_id=request_id if request_id is not None else get_current_request_id() or None,

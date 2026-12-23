@@ -23,7 +23,7 @@ class ApprovalBatch(Base):
 
     对齐 PDD 4.5 approval_batch 表。状态机：pending_review → approved/rejected。
     状态转换不可逆（approved/rejected 为终态）。
-    幂等键：(submitted_by, batch_type, operation_id) 联合唯一，operation_id=NULL 时不参与。
+    幂等键：(project_id, submitted_by, batch_type, operation_id) 联合唯一，operation_id=NULL 时不参与。
     """
 
     __tablename__ = "approval_batch"
@@ -97,9 +97,11 @@ class ApprovalBatch(Base):
         Index("idx_approval_batch_status", "project_id", "status", "submitted_at"),
         # 批量提交分组索引：显式命名与 0005 迁移一致（避免 ORM/迁移索引名漂移）
         Index("idx_approval_batch_submission", "submission_id"),
-        # 幂等键联合唯一约束：(submitted_by, batch_type, operation_id)
+        # 幂等键联合唯一约束：(project_id, submitted_by, batch_type, operation_id)
+        # 必须包含 project_id：不同项目各自独立，禁止跨项目复用批次/泄漏 items。
         # PostgreSQL NULL 语义：operation_id=NULL 不参与唯一性比较
         UniqueConstraint(
+            "project_id",
             "submitted_by",
             "batch_type",
             "operation_id",

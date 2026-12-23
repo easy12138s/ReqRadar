@@ -324,3 +324,17 @@ class TestMCPConfig:
         body = resp.json()
         assert "mcp_port" in body
         assert isinstance(body["mcp_port"], int)
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_with_auth_fails_closed_without_asgi_app():
+    from services.integration.mcp_server import MCPServerManager
+
+    class FakeMCP:
+        pass
+
+    manager = MCPServerManager()
+    manager._mcp = FakeMCP()
+    manager._key_manager = object()
+    with pytest.raises(RuntimeError, match="拒绝以无鉴权模式启动"):
+        await manager._run_with_auth("127.0.0.1", 0)

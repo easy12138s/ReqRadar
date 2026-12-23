@@ -95,6 +95,10 @@ class TestToolAccess:
         assert tool_allowed_for_key(write_key, "review_knowledge_batch") is False
         admin_key = _key(scopes=["read", "write", "admin"], role="admin")
         assert tool_allowed_for_key(admin_key, "review_knowledge_batch") is True
+        # 治理验证工具仅允许 pm/admin，dev 即使有 write scope 也拒绝
+        assert tool_allowed_for_key(write_key, "verify_knowledge_node") is False
+        pm_write_key = _key(scopes=["read", "write"], role="pm")
+        assert tool_allowed_for_key(pm_write_key, "verify_knowledge_node") is True
 
         tokens = set_mcp_context(read_key, "req-2")
         try:

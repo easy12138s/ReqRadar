@@ -14,11 +14,13 @@ from reqradar.knowledge_svc.application.principal import (
 )
 from reqradar.knowledge_svc.application.serializers import (
     SEARCH_FIELDS,
+    iso_utc,
     search_result_to_dict,
 )
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient
 from reqradar.knowledge_svc.errors import UserInputError
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
+from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.registry import NODE_TYPE_DEFS
 from reqradar.knowledge_svc.knowledge.repository import get_node_ids_with_vectors
 from reqradar.knowledge_svc.search.filters import FilterSpec
@@ -130,11 +132,23 @@ async def search_knowledge(
 
     fused_raw = result.get("fused", [])
     vector_ready_ids: set[uuid.UUID] = set()
+    node_meta: dict[uuid.UUID, tuple[str, Any]] = {}
     if fused_raw:
+        from sqlalchemy import select
+
         async with session_factory() as session:
-            vector_ready_ids = await get_node_ids_with_vectors(
-                session, [r.node_id for r in fused_raw]
-            )
+            ids = [r.node_id for r in fused_raw]
+            vector_ready_ids = await get_node_ids_with_vectors(session, ids)
+            rows = (
+                await session.execute(
+                    select(
+                        KnowledgeNode.id,
+                        KnowledgeNode.freshness,
+                        KnowledgeNode.created_at,
+                    ).where(KnowledgeNode.id.in_(ids))
+                )
+            ).all()
+            node_meta = {row[0]: (row[1], row[2]) for row in rows}
 
     fused_pool = result.get("fused_pool") or fused_raw
     degraded_map = result.get("degraded") or {}
@@ -143,13 +157,26 @@ async def search_knowledge(
         if isinstance(degraded_map, dict) and degraded_map
         else None
     )
+    fused_payloads: list[dict[str, Any]] = []
+    for r in fused_raw:
+        payload = search_result_to_dict(
+            r, vector_ready=r.node_id in vector_ready_ids, fields=fields
+        )
+        meta = node_meta.get(r.node_id)
+        if meta is not None:
+            payload["freshness"] = meta[0] or "active"
+            created = iso_utc(meta[1]) or ""
+            payload["created_at"] = created
+            payload["updated_at"] = created
+        else:
+            payload.setdefault("freshness", "active")
+            payload.setdefault("created_at", "")
+            payload.setdefault("updated_at", "")
+        fused_payloads.append(payload)
     return {
         "query": query,
         "project_id": str(project_id),
-        "fused": [
-            search_result_to_dict(r, vector_ready=r.node_id in vector_ready_ids, fields=fields)
-            for r in fused_raw
-        ],
+        "fused": fused_payloads,
         "query_terms": parse_tsquery_lexemes(result.get("fulltext_tsquery", "")),
         "candidates_total": len(fused_pool),
         "truncated": len(fused_pool) > len(fused_raw),

@@ -756,6 +756,7 @@ async def run_react_analysis(
     db_session_factory: object | None = None,
     knowledge_client: object | None = None,
     knowledge_precipitator: object | None = None,
+    defer_knowledge_outbox: bool = False,
     # ── Runtime Wiki ──
     wiki_service: object | None = None,
 ) -> dict:
@@ -1100,7 +1101,10 @@ async def run_react_analysis(
 
         agent.final_report_data = report_data
 
-        # 知识候选沉淀：写入 knowledge_outbox（不直接写旧 L3 / 不阻塞分析结果）
+        # 知识候选沉淀：
+        # - 默认（runner 独立调用）：写 knowledge_outbox 并 best-effort 立即投递；
+        # - defer_knowledge_outbox=True（SessionService 调用）：仅提取候选挂到 agent，
+        #   由 _commit_completion 与 Session 完成状态写入同一数据库事务，保证原子性。
         precip_owned = False
         precipitator = None
         try:
@@ -1115,12 +1119,20 @@ async def run_react_analysis(
                 precip_owned = True
             agent_snapshot = agent.get_context_snapshot()
             agent_snapshot["final_report_data"] = agent.final_report_data or {}
-            await precipitator.precipitate(
-                project_id=str(agent.project_id),
-                session_id=effective_session_id,
-                agent_data=agent_snapshot,
-                user_id=getattr(agent, "user_id", None),
-            )
+            if defer_knowledge_outbox:
+                agent._pending_knowledge_candidates = precipitator.extract_candidates(
+                    agent_snapshot,
+                    project_id=str(agent.project_id),
+                    session_id=effective_session_id,
+                    user_id=getattr(agent, "user_id", None),
+                )
+            else:
+                await precipitator.precipitate(
+                    project_id=str(agent.project_id),
+                    session_id=effective_session_id,
+                    agent_data=agent_snapshot,
+                    user_id=getattr(agent, "user_id", None),
+                )
         except Exception as e:
             logger.warning("知识候选沉淀失败（不阻断分析）: %s", e)
         finally:

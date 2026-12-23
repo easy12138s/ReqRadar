@@ -102,7 +102,11 @@ async def submit_batch(
     # 2. 幂等校验（先查询，命中直接返回已有批次）
     if operation_id is not None:
         existing = await _find_by_idempotency_key(
-            session, submitted_by=submitted_by, batch_type=batch_type, operation_id=operation_id
+            session,
+            project_id=project_id,
+            submitted_by=submitted_by,
+            batch_type=batch_type,
+            operation_id=operation_id,
         )
         if existing is not None:
             # 幂等重放：返回已有批次（含 items）
@@ -130,7 +134,11 @@ async def submit_batch(
         if operation_id is None:
             raise
         existing = await _find_by_idempotency_key(
-            session, submitted_by=submitted_by, batch_type=batch_type, operation_id=operation_id
+            session,
+            project_id=project_id,
+            submitted_by=submitted_by,
+            batch_type=batch_type,
+            operation_id=operation_id,
         )
         if existing is not None:
             return await get_batch_detail(session, existing.id)
@@ -424,13 +432,15 @@ async def get_pending_batch(
 async def _find_by_idempotency_key(
     session: AsyncSession,
     *,
+    project_id: uuid.UUID,
     submitted_by: str,
     batch_type: str,
     operation_id: str,
 ) -> ApprovalBatch | None:
-    """按幂等键查询已存在的批次。"""
+    """按项目内幂等键查询已存在的批次（project_id 必填，防止跨项目命中）。"""
     stmt = (
         select(ApprovalBatch)
+        .where(ApprovalBatch.project_id == project_id)
         .where(ApprovalBatch.submitted_by == submitted_by)
         .where(ApprovalBatch.batch_type == batch_type)
         .where(ApprovalBatch.operation_id == operation_id)

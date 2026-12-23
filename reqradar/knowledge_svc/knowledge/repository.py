@@ -76,10 +76,30 @@ async def _node_write_audit_detail(session: AsyncSession, node: KnowledgeNode) -
     }
 
 
+async def _embedding_scope_clauses() -> list[ColumnElement[bool]]:
+    """当前 embedding 空间的过滤谓词：旧 profile/旧模型签名向量不得参与检索/就绪判定。"""
+    from reqradar.knowledge_svc.config import get_settings
+    from reqradar.knowledge_svc.embedding.consistency import get_active_embedding_signature
+
+    settings = get_settings()
+    signature = get_active_embedding_signature(settings)
+    return [
+        NodeEmbedding.profile_id == settings.EMBEDDING_PROFILE,
+        NodeEmbedding.model_signature == signature,
+    ]
+
+
 async def node_has_embedding(session: AsyncSession, node_id: uuid.UUID) -> bool:
-    """判断节点是否已有 facet 向量记录（以记录存在性判定；审计详情与可视化详情页共用）。"""
+    """判断节点是否已有当前向量空间的 facet 向量记录。"""
+    clauses = await _embedding_scope_clauses()
     result = await session.execute(
-        select(NodeEmbedding.id).where(NodeEmbedding.node_id == node_id).limit(1)
+        select(NodeEmbedding.id)
+        .where(
+            NodeEmbedding.node_id == node_id,
+            NodeEmbedding.content_vector.isnot(None),
+            *clauses,
+        )
+        .limit(1)
     )
     return result.first() is not None
 
@@ -116,6 +136,9 @@ async def create_node(
 
     不 commit，由调用方控制事务。
     """
+    from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
+
+    node_type = canonical_node_type(node_type)
     validate_node(node_type, properties)
     validate_attribution(node_type, project_id=project_id)
 
@@ -204,13 +227,20 @@ async def _write_facets_batch(
         return 0
 
     vectors = await embedding_client.embed(all_texts)
-    # 幂等：先按节点批量删旧行，再插入新行
+    # 幂等：先按节点批量删旧行，再插入新行（写入当前 profile + 模型签名）
+    from reqradar.knowledge_svc.config import get_settings
+    from reqradar.knowledge_svc.embedding.consistency import get_active_embedding_signature
+
+    settings = get_settings()
+    signature = get_active_embedding_signature(settings)
     await session.execute(delete(NodeEmbedding).where(NodeEmbedding.node_id.in_(all_node_ids)))
     for (node_id, fname), vec in zip(meta, vectors):
         session.add(
             NodeEmbedding(
                 node_id=node_id,
                 facet=fname,
+                profile_id=settings.EMBEDDING_PROFILE,
+                model_signature=signature,
                 content_vector=vec,
             )
         )
@@ -287,7 +317,16 @@ async def get_node_ids_with_vectors(
     """
     if not node_ids:
         return set()
-    stmt = select(NodeEmbedding.node_id).where(NodeEmbedding.node_id.in_(node_ids)).distinct()
+    clauses = await _embedding_scope_clauses()
+    stmt = (
+        select(NodeEmbedding.node_id)
+        .where(
+            NodeEmbedding.node_id.in_(node_ids),
+            NodeEmbedding.content_vector.isnot(None),
+            *clauses,
+        )
+        .distinct()
+    )
     result = await session.execute(stmt)
     return set(result.scalars().all())
 
@@ -340,14 +379,18 @@ async def get_nodes_by_ids(
     node_ids: list[uuid.UUID],
     status: str | None = "approved",
     include_deleted: bool = False,
+    project_id: uuid.UUID | None = None,
 ) -> list[KnowledgeNode]:
-    """按 id 列表批量查询节点（供审批异步嵌入 worker 加载指定节点）。
+    """按 id 列表批量查询节点（供审批异步嵌入/重嵌 worker 加载指定节点）。
 
+    project_id 非空时强制按项目过滤（跨项目节点视为不存在）。
     不 commit。空列表直接返回空。
     """
     if not node_ids:
         return []
     stmt = select(KnowledgeNode).where(KnowledgeNode.id.in_(node_ids))
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeNode.project_id == project_id)
     if status is not None:
         stmt = stmt.where(KnowledgeNode.status == status)
     if not include_deleted:
@@ -927,8 +970,15 @@ async def list_embedded_node_ids(
     """批量返回已有 facet 向量记录的节点 id（可视化图页 vector_ready 标记用）。"""
     if not node_ids:
         return set()
+    clauses = await _embedding_scope_clauses()
     result = await session.execute(
-        select(NodeEmbedding.node_id).where(NodeEmbedding.node_id.in_(node_ids))
+        select(NodeEmbedding.node_id)
+        .where(
+            NodeEmbedding.node_id.in_(node_ids),
+            NodeEmbedding.content_vector.isnot(None),
+            *clauses,
+        )
+        .distinct()
     )
     return {row[0] for row in result.all()}
 
@@ -955,10 +1005,11 @@ async def list_graph_nodes(
     """
     if status not in (None, "approved", "archived", "all"):
         raise UserInputError(f"非法 status: {status!r}，合法值: approved/archived/all/None")
+    spec_status = "" if status is None or status == "all" else status
     spec = FilterSpec(
         project_id=project_id,
         node_types=node_types,
-        status="" if status in (None, "all") else status,
+        status=spec_status,
         freshness=freshness,
         exclude_deleted=status == "approved",
     )

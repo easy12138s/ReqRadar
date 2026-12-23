@@ -105,6 +105,7 @@ class RequirementSyncRequest(BaseModel):
     module: str | None = None
     acceptance_criteria: Any | None = None
     source_doc: str | None = None
+    source_ref: str | None = None
     version: str | None = None
     tags: list[str] = Field(default_factory=list)
     release_id: str | None = None

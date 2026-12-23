@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import queue
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -84,9 +86,79 @@ class AuditLog:
         self._max_entries = max_entries
         self._retention_hours = retention_hours
         self._db_session_factory: Any = None
+        self._write_queue: queue.Queue[AuditEntry | None] = queue.Queue()
+        self._writer_thread: threading.Thread | None = None
 
     def set_session_factory(self, factory):
         self._db_session_factory = factory
+        if factory is not None and (
+            self._writer_thread is None or not self._writer_thread.is_alive()
+        ):
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                name="mcp-audit-writer",
+                daemon=True,
+            )
+            self._writer_thread.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            entry = self._write_queue.get()
+            try:
+                if entry is None:
+                    return
+                self._persist_entry(entry)
+            finally:
+                self._write_queue.task_done()
+
+    def flush(self, timeout: float = 5.0) -> None:
+        """等待队列中审计写库完成（查询/清理前保持一致性）。"""
+        if not self._db_session_factory:
+            return
+        deadline = datetime.now(UTC).timestamp() + max(0.0, timeout)
+        while self._write_queue.unfinished_tasks > 0:
+            if datetime.now(UTC).timestamp() >= deadline:
+                break
+            threading.Event().wait(0.01)
+
+    def close(self) -> None:
+        thread = self._writer_thread
+        if thread is not None and thread.is_alive():
+            self._write_queue.put(None)
+            thread.join(timeout=2.0)
+        self._writer_thread = None
+
+    def _persist_entry(self, entry: AuditEntry) -> None:
+        if not self._db_session_factory:
+            return
+        session = None
+        try:
+            from reqradar.kernel.models import MCPAccessKey, MCPToolCall
+
+            session = self._db_session_factory()
+            access_key_db_id = None
+            if entry.key_id:
+                ak_db = session.query(MCPAccessKey).filter_by(key_id=entry.key_id).first()
+                if ak_db is not None:
+                    access_key_db_id = ak_db.id
+            session.add(
+                MCPToolCall(
+                    access_key_id=access_key_db_id,
+                    tool_name=entry.tool_name,
+                    request_id=entry.request_id or None,
+                    arguments_json=entry.sanitized_arguments,
+                    result_summary=entry.result_summary[:500],
+                    duration_ms=entry.duration_ms,
+                    success=entry.success,
+                    error_message=entry.error[:500] if entry.error else None,
+                )
+            )
+            session.commit()
+        except Exception as e:
+            logger.warning("MCP audit PG 持久化失败: %s", e)
+        finally:
+            if session:
+                session.close()
 
     def clear(self) -> None:
         self._entries.clear()
@@ -133,36 +205,9 @@ class AuditLog:
                 MCP_TOOL_DURATION.labels(tool=tool_name).observe(max(0.0, duration_ms / 1000.0))
             except Exception:  # noqa: BLE001
                 pass
-        # PG 持久化
+        # PG 持久化：异步入队由后台线程批量/顺序写库，避免阻塞 MCP 异步事件循环
         if self._db_session_factory:
-            session = None
-            try:
-                from reqradar.kernel.models import MCPAccessKey, MCPToolCall
-
-                session = self._db_session_factory()
-                access_key_db_id = None
-                if key_id:
-                    ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
-                    if ak_db is not None:
-                        access_key_db_id = ak_db.id
-                session.add(
-                    MCPToolCall(
-                        access_key_id=access_key_db_id,
-                        tool_name=entry.tool_name,
-                        request_id=entry.request_id or None,
-                        arguments_json=entry.sanitized_arguments,
-                        result_summary=entry.result_summary[:500],
-                        duration_ms=entry.duration_ms,
-                        success=success,
-                        error_message=error[:500] if error else None,
-                    )
-                )
-                session.commit()
-            except Exception as e:
-                logger.warning("MCP audit PG 持久化失败: %s", e)
-            finally:
-                if session:
-                    session.close()
+            self._write_queue.put(entry)
         logger.info("审计记录: tool=%s, duration=%dms", tool_name, duration_ms)
         return entry
 
@@ -178,6 +223,7 @@ class AuditLog:
         PG 不可用时回退到内存模式。
         """
         if self._db_session_factory:
+            self.flush()
             return self._query_from_pg(tool_name, key_id, limit)
         return self._query_from_memory(tool_name, key_id, limit)
 
@@ -293,6 +339,7 @@ class AuditLog:
 
         # 清理 PG
         if self._db_session_factory:
+            self.flush()
             session = None
             try:
                 from sqlalchemy import delete

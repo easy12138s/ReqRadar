@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from reqradar.infrastructure.knowledge import KnowledgeServiceError
 from reqradar.infrastructure.knowledge_outbox import (
+    claim_outbox_item,
     claim_pending_item,
     cleanup_expired_outbox,
     deliver_item,
@@ -288,3 +289,18 @@ async def test_process_batch_and_stale_processing_reclaim(runtime_pg, seed_proje
     result = await process_outbox_batch(factory, FakeSubmitClient(), limit=10)
     assert result["processed"] == 3
     assert result["counts"]["delivered"] == 3
+
+
+@pytest.mark.asyncio
+async def test_claim_outbox_item_cas_prevents_duplicate_delivery(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    async with factory() as session:
+        item = await enqueue_outbox(
+            session, project_id=pid, operation_id="op-claim-cas", payload=_item_payload()
+        )
+        await session.commit()
+    claimed = await claim_outbox_item(factory, item.id)
+    assert claimed is not None and claimed.status == "processing"
+    assert await claim_outbox_item(factory, item.id) is None
+    assert await claim_pending_item(factory) is None

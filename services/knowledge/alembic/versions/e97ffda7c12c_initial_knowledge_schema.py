@@ -14,7 +14,7 @@ import pgvector.sqlalchemy
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-from alembic import op
+from alembic import op  # type: ignore[attr-defined]
 
 revision: str = "e97ffda7c12c"
 down_revision: Union[str, None] = None

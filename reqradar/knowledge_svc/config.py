@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -43,6 +43,9 @@ class Settings(BaseSettings):
 
     # 后台向量补全 / 审批宽松模式
     EMBED_ON_WRITE_ENABLED: bool = True
+    # 缺失/旧签名向量节点对账任务（启动时 + 周期扫描，保证审批后补向量不丢失）
+    EMBED_RECONCILE_ENABLED: bool = True
+    EMBED_RECONCILE_INTERVAL_SECONDS: int = 300
     LAX_MODE_ENABLED: bool = False  # ReqRadar 默认严格审批
     # 项目级策略：非空时仅允许 allowlist 内项目启用 lax 自动通过（project_id 列表）
     LAX_PROJECT_ALLOWLIST: list[str] = Field(default_factory=list)
@@ -79,6 +82,13 @@ class Settings(BaseSettings):
     STALE_SWEEP_ENABLED: bool = True
     STALE_SWEEP_INTERVAL_SECONDS: int = 21600
     HEALTH_REQUIRE_EMBEDDING: bool = True
+
+    @field_validator("KNOWLEDGE_SERVICE_CREDENTIALS", mode="before")
+    @classmethod
+    def _empty_credentials_dict(cls, value: object) -> object:
+        if value is None or value == "":
+            return {}
+        return value
 
     def validate_runtime(self) -> None:
         if self.MAX_ITEMS_PER_BATCH < 1:

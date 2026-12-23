@@ -53,7 +53,21 @@ _ROW_SCAN_STEP = 4
 _EF_SEARCH_MAX = 1000
 
 
-def build_hits_statement(query_vector: list[float], row_limit: int) -> Select:
+def _current_embedding_scope() -> tuple[str, str]:
+    from reqradar.knowledge_svc.config import get_settings
+    from reqradar.knowledge_svc.embedding.consistency import get_active_embedding_signature
+
+    settings = get_settings()
+    return settings.EMBEDDING_PROFILE, get_active_embedding_signature(settings)
+
+
+def build_hits_statement(
+    query_vector: list[float],
+    row_limit: int,
+    *,
+    profile_id: str | None = None,
+    model_signature: str | None = None,
+) -> Select:
     """构造 HNSW 行扫语句：node_embedding 按内积距离升序取前 row_limit 行。
 
     返回 (node_id, dist, facet) 的 Select——**不做聚合、不过滤、不 join**
@@ -61,12 +75,14 @@ def build_hits_statement(query_vector: list[float], row_limit: int) -> Select:
     与 FilterSpec 过滤。调用方须先按窗口设置 hnsw.ef_search（_ensure_ef_search）。
     """
     distance = NodeEmbedding.content_vector.max_inner_product(query_vector)
-    return (
-        select(NodeEmbedding.node_id, distance.label("dist"), NodeEmbedding.facet)
-        .where(NodeEmbedding.content_vector.isnot(None))
-        .order_by(distance)
-        .limit(row_limit)
+    stmt = select(NodeEmbedding.node_id, distance.label("dist"), NodeEmbedding.facet).where(
+        NodeEmbedding.content_vector.isnot(None)
     )
+    if profile_id is not None:
+        stmt = stmt.where(NodeEmbedding.profile_id == profile_id)
+    if model_signature is not None:
+        stmt = stmt.where(NodeEmbedding.model_signature == model_signature)
+    return stmt.order_by(distance).limit(row_limit)
 
 
 async def _ensure_ef_search(session: AsyncSession, ef_search: int) -> None:
@@ -184,9 +200,16 @@ class VectorSearcher:
             raise ValueError(f"top_k 必须 >= 0: {top_k}")
         if top_k == 0:
             return []
+        profile_id, model_signature = _current_embedding_scope()
         # 空表短路：不做全表 count（count(*) 无法用 HNSW，是每次检索的 O(N) 成本）。
         has_any = await session.scalar(
-            select(NodeEmbedding.id).where(NodeEmbedding.content_vector.isnot(None)).limit(1)
+            select(NodeEmbedding.id)
+            .where(
+                NodeEmbedding.content_vector.isnot(None),
+                NodeEmbedding.profile_id == profile_id,
+                NodeEmbedding.model_signature == model_signature,
+            )
+            .limit(1)
         )
         if has_any is None:
             return []
@@ -194,7 +217,13 @@ class VectorSearcher:
         row_limit = min(top_k * _ROW_SCAN_FACTOR, _ROW_SCAN_CAP)
         for probe in (0, 1):
             rows, best, nodes, matched_facets = await self._probe(
-                session, query_vector, row_limit, filters, top_k
+                session,
+                query_vector,
+                row_limit,
+                filters,
+                top_k,
+                profile_id=profile_id,
+                model_signature=model_signature,
             )
             if len(nodes) >= top_k:
                 VECTOR_PROBE_PATH.labels(path="window").inc()
@@ -212,7 +241,14 @@ class VectorSearcher:
                     break
                 row_limit = min(row_limit * _ROW_SCAN_STEP, _ROW_SCAN_CAP * 4)
 
-        return await self._exact_results(session, query_vector, top_k, filters)
+        return await self._exact_results(
+            session,
+            query_vector,
+            top_k,
+            filters,
+            profile_id=profile_id,
+            model_signature=model_signature,
+        )
 
     async def _probe(
         self,
@@ -221,6 +257,9 @@ class VectorSearcher:
         row_limit: int,
         filters: FilterSpec | None,
         top_k: int,
+        *,
+        profile_id: str,
+        model_signature: str,
     ) -> tuple[list[Any], dict[UUID, float], list[KnowledgeNode], dict[UUID, str]]:
         """单档行扫探针：ef_search 前置 → HNSW 行扫 → max-pooling → 后置过滤。
 
@@ -229,7 +268,16 @@ class VectorSearcher:
         """
         # HNSW 索引扫前置：ef_search ≥ 窗口规模（见 _ensure_ef_search）
         await _ensure_ef_search(session, row_limit)
-        rows = (await session.execute(build_hits_statement(query_vector, row_limit))).all()
+        rows = (
+            await session.execute(
+                build_hits_statement(
+                    query_vector,
+                    row_limit,
+                    profile_id=profile_id,
+                    model_signature=model_signature,
+                )
+            )
+        ).all()
         # max-pooling：同一节点多 facet 取最大相似度
         best: dict[UUID, float] = {}
         facet_evidence: list[tuple[UUID, str, float]] = []
@@ -268,6 +316,9 @@ class VectorSearcher:
         query_vector: list[float],
         top_k: int,
         filters: FilterSpec | None,
+        *,
+        profile_id: str,
+        model_signature: str,
     ) -> list[SearchResult]:
         """聚合前置的精确兜底查询（原单语句形态，行扫探针未收敛时使用）。
 
@@ -288,7 +339,11 @@ class VectorSearcher:
         sub = (
             select(NodeEmbedding.node_id, func.max(sim).label("sim"))
             .join(KnowledgeNode, KnowledgeNode.id == NodeEmbedding.node_id)
-            .where(NodeEmbedding.content_vector.isnot(None))
+            .where(
+                NodeEmbedding.content_vector.isnot(None),
+                NodeEmbedding.profile_id == profile_id,
+                NodeEmbedding.model_signature == model_signature,
+            )
         )
         where_clauses = compile_sqlalchemy(filters)
         if where_clauses:
@@ -320,6 +375,8 @@ class VectorSearcher:
                 .where(
                     NodeEmbedding.node_id.in_(sims.keys()),
                     NodeEmbedding.content_vector.isnot(None),
+                    NodeEmbedding.profile_id == profile_id,
+                    NodeEmbedding.model_signature == model_signature,
                 )
             )
             if where_clauses:

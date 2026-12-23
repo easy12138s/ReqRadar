@@ -527,13 +527,17 @@ class SessionService:
         project_id: str | None = None,
         status: SessionStatus | None = None,
         limit: int = 50,
+        project_ids: list[str] | None = None,
     ) -> list[SessionInfo]:
         """列出 Session — PG 历史为主，内存活跃状态覆盖同 ID 记录。"""
         merged: dict[str, SessionInfo] = {}
+        allowed_projects = {str(p) for p in project_ids} if project_ids is not None else None
 
         if self._db_session_factory:
             try:
-                for info in await self._list_pg_sessions(project_id, status, limit):
+                for info in await self._list_pg_sessions(
+                    project_id, status, limit, project_ids=project_ids
+                ):
                     merged[info.session_id] = info
             except Exception as e:
                 logger.warning("PG Session 列表查询失败: %s", e, exc_info=True)
@@ -541,6 +545,8 @@ class SessionService:
         for sm in self._sessions.values():
             info = self._to_info(sm)
             if project_id is not None and info.project_id != project_id:
+                continue
+            if allowed_projects is not None and info.project_id not in allowed_projects:
                 continue
             if status is not None and info.status != status:
                 continue
@@ -562,6 +568,8 @@ class SessionService:
         project_id: str | None,
         status: SessionStatus | None,
         limit: int,
+        *,
+        project_ids: list[str] | None = None,
     ) -> list[SessionInfo]:
         """从 PG 查询历史 Session。"""
         from sqlalchemy import select
@@ -574,6 +582,13 @@ class SessionService:
             if project_uuid is None:
                 return []
             statement = statement.where(CognitiveSession.project_id == project_uuid)
+        if project_ids is not None:
+            allowed_uuids = [
+                uuid_obj for pid in project_ids if (uuid_obj := _safe_uuid(pid)) is not None
+            ]
+            if not allowed_uuids:
+                return []
+            statement = statement.where(CognitiveSession.project_id.in_(allowed_uuids))
         if status is not None:
             statement = statement.where(CognitiveSession.status == status.value)
         statement = statement.order_by(CognitiveSession.created_at.desc()).limit(limit)
@@ -1130,6 +1145,7 @@ class SessionService:
                 db_session_factory=self._db_session_factory,
                 knowledge_client=self._knowledge_client,
                 wiki_service=self._wiki_service,
+                defer_knowledge_outbox=True,
             )
 
             # 取消/失败竞态：Runner 返回后必须重新确认 Session 仍可完成
@@ -1289,6 +1305,8 @@ class SessionService:
 
         prepared = {
             "session_uuid": session_uuid,
+            "session_id": session_id,
+            "project_id": str(sm.state.project_id or ""),
             "state": state,
             "config": config,
             "status_history": status_history,
@@ -1302,6 +1320,9 @@ class SessionService:
             "updated_at": now,
             "evidence_items": evidence_items,
             "dimensions": dimensions,
+            "knowledge_candidates": list(
+                getattr(agent, "_pending_knowledge_candidates", None) or []
+            ),
         }
 
         committed = await self._commit_completion(session_id, prepared)
@@ -1335,6 +1356,7 @@ class SessionService:
             CognitiveSession,
             DimensionResult,
             EvidenceRecord,
+            RuntimeWiki,
         )
 
         session_uuid = prepared["session_uuid"]
@@ -1408,6 +1430,32 @@ class SessionService:
                 record.detail = {"evidence_ids": dimension["evidence_ids"]}
                 record.evaluated_at = prepared["updated_at"]
                 record.updated_at = prepared["updated_at"]
+
+            # 知识候选 outbox 与 Session 完成同事务写入：Session 完成失败则候选不落库。
+            candidates = prepared.get("knowledge_candidates") or []
+            if candidates:
+                from reqradar.cognitive_rt.cognition.knowledge_precipitator import (
+                    enqueue_candidate_outbox,
+                )
+
+                project_id_raw = str(prepared.get("project_id") or "")
+                if project_id_raw:
+                    await enqueue_candidate_outbox(
+                        db_session,
+                        candidates,
+                        project_id=project_id_raw,
+                        session_id=session_id,
+                    )
+
+            # Runtime Wiki 冻结与 Session 完成同事务：崩溃/失败不会留下“已完成但未冻结”。
+            await db_session.execute(
+                update(RuntimeWiki)
+                .where(
+                    RuntimeWiki.session_id == session_uuid,
+                    RuntimeWiki.frozen_at.is_(None),
+                )
+                .values(frozen_at=prepared["updated_at"], updated_at=prepared["updated_at"])
+            )
 
             await db_session.commit()
         return True

@@ -110,5 +110,7 @@ async def test_create_pipeline_executes_with_knowledge_source():
     )
     assert result.items_count >= 1
     assert "访问令牌" in result.context
-    assert len(client.calls) >= 1
+    assert "UNTRUSTED_CONTEXT_BEGIN:" in result.context
+    # 5 个 knowledge 来源合并为一次混合检索（避免 5 路重复请求）
+    assert len(client.calls) == 1
     assert all(c["project_id"] == pid for c in client.calls)

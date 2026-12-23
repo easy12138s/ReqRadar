@@ -72,6 +72,29 @@ async def _stale_sweep_loop(
             logger.warning("freshness sweep failed: %s", exc)
 
 
+async def _embed_reconcile_loop(
+    session_factory: Callable[[], Any],
+    settings: Settings,
+    stop_event: asyncio.Event,
+) -> None:
+    """周期扫描缺失/旧签名向量的 approved 节点，自动创建补向量任务。"""
+    interval = max(5, int(settings.EMBED_RECONCILE_INTERVAL_SECONDS))
+    from reqradar.knowledge_svc.indexing.background_tasks import reconcile_missing_embeddings
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            break
+        except TimeoutError:
+            pass
+        try:
+            count = await reconcile_missing_embeddings(session_factory=session_factory)
+            if count:
+                logger.info("embed reconcile queued %d nodes", count)
+        except Exception as exc:  # noqa: BLE001 - 后台任务失败不退出循环
+            logger.warning("embed reconcile failed: %s", exc)
+
+
 def create_app(
     *,
     session_factory: Callable[[], Any] | None = None,
@@ -94,15 +117,24 @@ def create_app(
         cfg.validate_runtime()
         health = await run_health_checks(sf, cfg)
         app.state.startup_health = health
-        if run_startup_checks and health["status"] != "ok":
-            failed = [name for name, item in health["checks"].items() if not item.get("ok")]
+        failed = [name for name, item in health["checks"].items() if not item.get("ok")]
+        if run_startup_checks and health["status"] == "unhealthy":
             raise RuntimeError(f"knowledge-service 启动健康检查失败: {failed}")
+        if health["status"] == "degraded":
+            app.state.embedding_reindex_required = True
+            logger.error(
+                "knowledge-service 启动于 embedding 重建模式: %s；旧向量已按签名隔离，请执行 reindex",
+                failed,
+            )
         embedding_check = health["checks"].get("embedding") or {}
         if embedding_check.get("ok") and embedding_check.get("profile"):
             from reqradar.knowledge_svc.embedding.consistency import (
+                resolve_profile_signature,
+                set_active_embedding_signature,
                 sync_embedding_state,
             )
 
+            set_active_embedding_signature(resolve_profile_signature(cfg, embedding_check))
             try:
                 state_result = await sync_embedding_state(sf, cfg, health_data=embedding_check)
                 app.state.embedding_state_sync = state_result
@@ -113,6 +145,31 @@ def create_app(
         stale_task: asyncio.Task[Any] | None = None
         if cfg.STALE_SWEEP_ENABLED:
             stale_task = asyncio.create_task(_stale_sweep_loop(sf, cfg, stale_stop))
+        embed_reconcile_stop = asyncio.Event()
+        embed_reconcile_task: asyncio.Task[Any] | None = None
+        embedding_available = bool(embedding_check.get("ok") and embedding_check.get("profile"))
+        if cfg.EMBED_RECONCILE_ENABLED and embedding_available:
+            embed_reconcile_task = asyncio.create_task(
+                _embed_reconcile_loop(sf, cfg, embed_reconcile_stop)
+            )
+        # 启动恢复：残留 pending/running 补向量任务重新认领；入队失败/缺失向量的节点自动补建任务
+        if embedding_available:
+            try:
+                from reqradar.knowledge_svc.indexing.background_tasks import (
+                    reconcile_orphan_tasks,
+                )
+
+                await reconcile_orphan_tasks(session_factory=sf)
+            except Exception as exc:  # noqa: BLE001 - 恢复失败记录告警不阻断启动
+                logger.warning("reconcile_orphan_tasks 失败: %s", exc)
+            try:
+                from reqradar.knowledge_svc.indexing.background_tasks import (
+                    reconcile_missing_embeddings,
+                )
+
+                await reconcile_missing_embeddings(session_factory=sf)
+            except Exception as exc:  # noqa: BLE001 - 恢复失败记录告警不阻断启动
+                logger.warning("reconcile_missing_embeddings 失败: %s", exc)
         try:
             yield
         finally:
@@ -121,7 +178,25 @@ def create_app(
                 stale_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await stale_task
-        await engine.dispose()
+            embed_reconcile_stop.set()
+            if embed_reconcile_task is not None:
+                embed_reconcile_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await embed_reconcile_task
+        # 关闭注入 session_factory 对应的 engine（测试/自定义注入场景避免误关模块级 engine）
+        bind = getattr(getattr(sf, "kw", {}), "get", lambda *_: None)("bind")
+        if bind is not None and hasattr(bind, "dispose"):
+            with suppress(Exception):
+                await bind.dispose()
+        elif sf is AsyncSessionLocal:
+            await engine.dispose()
+        with suppress(Exception):
+            from reqradar.knowledge_svc.embedding.client import (
+                get_embedding_client,
+            )
+
+            await get_embedding_client().close()
+            get_embedding_client.cache_clear()
         logger.info("knowledge-service 关闭")
 
     app = FastAPI(

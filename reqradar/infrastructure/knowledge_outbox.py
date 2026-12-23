@@ -183,6 +183,33 @@ async def claim_pending_item(
         return item
 
 
+async def claim_outbox_item(
+    session_factory: Any,
+    outbox_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> KnowledgeOutbox | None:
+    """按 outbox_id 原子认领一条 pending 任务（pending -> processing CAS）。
+
+    立即投递路径必须经本函数认领，避免与后台 OutboxWorker 重复投递同一行。
+    """
+    current = now or _utcnow()
+    async with session_factory() as session:
+        result = await session.execute(
+            update(KnowledgeOutbox)
+            .where(
+                KnowledgeOutbox.id == outbox_id,
+                KnowledgeOutbox.status == "pending",
+            )
+            .values(status="processing", updated_at=current)
+        )
+        await session.commit()
+        rowcount = int(getattr(result, "rowcount", 0) or 0)
+        if rowcount <= 0:
+            return None
+        return await session.get(KnowledgeOutbox, outbox_id)
+
+
 async def deliver_item(
     session_factory: Any,
     item: KnowledgeOutbox,
@@ -231,7 +258,7 @@ async def deliver_item(
         dead = permanent or retry_count >= int(item.max_retries or DEFAULT_MAX_RETRIES)
         async with session_factory() as session:
             row = await session.get(KnowledgeOutbox, item.id)
-            if row is not None:
+            if row is not None and row.status == "processing":
                 row.retry_count = retry_count
                 row.last_error = error_message
                 row.updated_at = current
@@ -242,6 +269,14 @@ async def deliver_item(
                     row.status = "pending"
                     row.next_retry_at = current + timedelta(seconds=_backoff_seconds(retry_count))
                 await session.commit()
+            elif row is not None:
+                return {
+                    "outbox_id": str(item.id),
+                    "operation_id": item.operation_id,
+                    "status": row.status,
+                    "retry_count": int(row.retry_count or 0),
+                    "error": row.last_error or error_message,
+                }
         if dead:
             logger.error(
                 "OUTBOX_DEAD_LETTER_ALERT: id=%s operation_id=%s retry=%d error=%s",
@@ -272,7 +307,7 @@ async def deliver_item(
         dead = retry_count >= int(item.max_retries or DEFAULT_MAX_RETRIES)
         async with session_factory() as session:
             row = await session.get(KnowledgeOutbox, item.id)
-            if row is not None:
+            if row is not None and row.status == "processing":
                 row.retry_count = retry_count
                 row.last_error = error_message
                 row.updated_at = current
@@ -281,6 +316,14 @@ async def deliver_item(
                     None if dead else current + timedelta(seconds=_backoff_seconds(retry_count))
                 )
                 await session.commit()
+            elif row is not None:
+                return {
+                    "outbox_id": str(item.id),
+                    "operation_id": item.operation_id,
+                    "status": row.status,
+                    "retry_count": int(row.retry_count or 0),
+                    "error": row.last_error or error_message,
+                }
         _inc(OUTBOX_DELIVERIES, "dead_letter" if dead else "pending")
         if dead:
             logger.error(
@@ -301,13 +344,20 @@ async def deliver_item(
 
     async with session_factory() as session:
         row = await session.get(KnowledgeOutbox, item.id)
-        if row is not None:
+        if row is not None and row.status == "processing":
             row.status = "delivered"
             row.retry_count = int(row.retry_count or 0)
             row.last_error = None
             row.next_retry_at = None
             row.updated_at = current
             await session.commit()
+        elif row is not None:
+            return {
+                "outbox_id": str(item.id),
+                "operation_id": item.operation_id,
+                "status": row.status,
+                "result": result,
+            }
     _inc(OUTBOX_DELIVERIES, "delivered")
     return {
         "outbox_id": str(item.id),
@@ -373,6 +423,7 @@ async def _deliver_requirement_sync(
             "module": props.get("module"),
             "acceptance_criteria": props.get("acceptance_criteria"),
             "source_doc": props.get("source_doc"),
+            "source_ref": source.get("source_ref"),
             "version": props.get("version"),
             "tags": raw_payload.get("tags") or [],
             "release_id": source.get("release_id"),

@@ -6,7 +6,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine as create_sync_engine
@@ -363,13 +363,21 @@ async def create_session(body: CreateSessionRequest):
 
 
 @app.get("/internal/v2/sessions")
-async def list_sessions(project_id: str | None = None, status: str | None = None, limit: int = 50):
-    """列出 Session，可选按项目、状态过滤；历史记录来自 PG。"""
+async def list_sessions(
+    project_id: str | None = None,
+    project_ids: list[str] | None = Query(default=None),
+    status: str | None = None,
+    limit: int = 50,
+):
+    """列出 Session，可选按项目/项目集合/状态过滤；历史记录来自 PG。"""
     from reqradar.kernel.enums import SessionStatus
 
     status_filter = SessionStatus(status) if status else None
     sessions = await _service.list_sessions(
-        project_id=project_id, status=status_filter, limit=limit
+        project_id=project_id,
+        project_ids=project_ids,
+        status=status_filter,
+        limit=limit,
     )
     return {"sessions": [_info_to_dict(s) for s in sessions]}
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Union
 
-from alembic import op
+from alembic import op  # type: ignore[attr-defined]
 
 revision: str = "f1a2b3c4d5e6"
 down_revision: Union[str, None] = "e97ffda7c12c"

@@ -22,6 +22,7 @@ from reqradar.knowledge_svc.indexing.background_tasks import (
     start_reindex_task,
 )
 from reqradar.knowledge_svc.indexing.models import ReindexTask
+from reqradar.knowledge_svc.knowledge.repository import get_nodes_by_ids
 
 
 def task_to_dict(task: ReindexTask) -> dict[str, Any]:
@@ -56,6 +57,22 @@ async def create_reindex_task(
         if project_id is None:
             raise ForbiddenError("按节点补向量必须指定 project_id", code="PROJECT_REQUIRED")
         policy.require_manage(principal, project_id)
+        # 校验所有指定节点均存在且归属当前项目，禁止跨项目重嵌/写审计
+        unique_ids = list(dict.fromkeys(node_ids))
+        async with session_factory() as check_session:
+            owned_nodes = await get_nodes_by_ids(
+                check_session,
+                node_ids=unique_ids,
+                status=None,
+                include_deleted=False,
+                project_id=project_id,
+            )
+        if {n.id for n in owned_nodes} != set(unique_ids):
+            raise NotFoundError(
+                "部分节点不存在或不属于当前项目",
+                code="NODE_NOT_FOUND",
+                details={"project_id": str(project_id)},
+            )
         task_id = await start_embed_nodes_task(
             project_id,
             node_ids,

@@ -272,12 +272,13 @@ class MCPServerManager:
                 continue
 
         if mcp_app is None:
-            logger.warning(
-                "无法获取 FastMCP ASGI app，回退到无鉴权模式。"
-                "请检查 FastMCP 版本是否支持 http_app/streamable_http_app。"
+            # fail-closed：无法获取可包裹鉴权中间件的 ASGI app 时拒绝启动，禁止回退无鉴权模式
+            message = (
+                "无法获取 FastMCP ASGI app（streamable_http_app/http_app/sse_app），"
+                "拒绝以无鉴权模式启动。请检查 FastMCP 版本兼容性。"
             )
-            await self._mcp.run_http_async(host=host, port=port, path=_MCP_PATH, show_banner=False)
-            return
+            logger.error(message)
+            raise RuntimeError(message)
 
         # 用鉴权中间件包裹
         wrapped_app = MCPAuthMiddleware(mcp_app, self._key_manager)
@@ -311,3 +312,8 @@ class MCPServerManager:
     @property
     def is_running(self) -> bool:
         return self._started and self._task is not None and not self._task.done()
+
+    @property
+    def auth_enabled(self) -> bool:
+        """MCP Server 是否运行且强制启用 Key 鉴权中间件（fail-closed）。"""
+        return self._key_manager is not None and self.is_running
