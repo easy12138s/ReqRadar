@@ -70,6 +70,27 @@ def test_dsn() -> str:
     return TEST_KNOWLEDGE_DSN
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _require_pg_test_database() -> None:
+    """目录级前置探测：测试库不可用/未迁移时跳过全部集成测试（CI 无 PG 也能通过）。"""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    async def _probe() -> None:
+        engine = create_async_engine(TEST_KNOWLEDGE_DSN)
+        try:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+                await conn.execute(text("SELECT 1 FROM knowledge.alembic_version LIMIT 1"))
+        finally:
+            await engine.dispose()
+
+    try:
+        asyncio.run(_probe())
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"PostgreSQL 测试库不可用/未迁移: {exc}")
+
+
 @pytest.fixture()
 def engine(test_dsn):
     from sqlalchemy.ext.asyncio import create_async_engine
