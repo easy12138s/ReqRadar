@@ -1,9 +1,9 @@
 import { useEffect } from 'react';
 import type { ReactNode } from 'react';
-import { useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { Spin, Empty } from 'antd';
-import { RefreshCw, FileText, AlertCircle } from 'lucide-react';
+import { Spin, Empty, message } from 'antd';
+import { RefreshCw, FileText, AlertCircle, Download } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
@@ -192,6 +192,7 @@ function ReportMarkdown({ content }: { content: string }) {
 
 export default function ReportPage() {
   const { sessionId } = useParams<{ sessionId: string }>();
+  const navigate = useNavigate();
 
   // 触发报告生成（使用 api/reports.ts 中的 generateReport，不直接调用 client）
   const generateMutation = useMutation({
@@ -406,9 +407,50 @@ export default function ReportPage() {
     );
   }
 
+  const handleDownload = () => {
+    if (!content) {
+      message.warning('报告尚未生成完成');
+      return;
+    }
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `reqradar-report-${sessionId ? sessionId.slice(0, 8) : 'session'}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div>
-      <PageHeader title="分析报告" back backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'} />
+      <PageHeader
+        title="分析报告"
+        back
+        backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'}
+        actions={
+          sessionId ? (
+            <>
+              <Button
+                variant="ghost"
+                size="small"
+                icon={<FileText size={14} />}
+                onClick={() => navigate(`/sessions/${sessionId}/report/release`)}
+              >
+                版本发布
+              </Button>
+              <Button
+                variant="ghost"
+                size="small"
+                icon={<Download size={14} />}
+                disabled={!content}
+                onClick={handleDownload}
+              >
+                下载 Markdown
+              </Button>
+            </>
+          ) : undefined
+        }
+      />
 
       {/* 双列布局：左列报告内容 + 右列元数据卡；窄视口下由 .report-layout 媒体查询切为单列 */}
       <div className="report-layout">

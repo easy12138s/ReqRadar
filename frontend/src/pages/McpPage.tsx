@@ -250,6 +250,42 @@ function KeysTab() {
       ),
     },
     {
+      title: '绑定项目',
+      dataIndex: 'project_id',
+      key: 'project_id',
+      ellipsis: true,
+      render: (pid: string | null | undefined) => {
+        const project = projects.find((p) => p.id === pid);
+        return (
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+            {project?.name ?? pid ?? '-'}
+          </span>
+        );
+      },
+    },
+    {
+      title: '角色',
+      dataIndex: 'role',
+      key: 'role',
+      width: 80,
+      render: (role: string | undefined) => (
+        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+          {role ?? '-'}
+        </span>
+      ),
+    },
+    {
+      title: '权限范围',
+      dataIndex: 'scopes',
+      key: 'scopes',
+      width: 120,
+      render: (scopes: string[] | undefined) => (
+        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+          {(scopes ?? []).join(', ') || '-'}
+        </span>
+      ),
+    },
+    {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
@@ -376,7 +412,13 @@ function KeysTab() {
               </label>
               <select
                 value={newKeyRole}
-                onChange={(e) => setNewKeyRole(e.target.value as 'admin' | 'pm' | 'dev')}
+                onChange={(e) => {
+                  const role = e.target.value as 'admin' | 'pm' | 'dev';
+                  setNewKeyRole(role);
+                  if (role !== 'admin' && newKeyScopes.includes('admin')) {
+                    setNewKeyScopes(['read', 'write']);
+                  }
+                }}
                 style={{ ...filterInputStyle, width: '100%' }}
               >
                 <option value="pm">pm（可检索/提交候选）</option>
@@ -389,12 +431,29 @@ function KeysTab() {
                 权限范围
               </label>
               <select
-                value={newKeyScopes.includes('write') ? 'write' : 'read'}
-                onChange={(e) => setNewKeyScopes(e.target.value === 'write' ? ['read', 'write'] : ['read'])}
+                value={
+                  newKeyScopes.includes('admin')
+                    ? 'admin'
+                    : newKeyScopes.includes('write')
+                      ? 'write'
+                      : 'read'
+                }
+                onChange={(e) => {
+                  const scope = e.target.value;
+                  if (scope === 'admin') {
+                    setNewKeyRole('admin');
+                    setNewKeyScopes(['read', 'write', 'admin']);
+                  } else if (scope === 'write') {
+                    setNewKeyScopes(['read', 'write']);
+                  } else {
+                    setNewKeyScopes(['read']);
+                  }
+                }}
                 style={{ ...filterInputStyle, width: '100%' }}
               >
                 <option value="read">只读（read）</option>
                 <option value="write">读写（read + write）</option>
+                <option value="admin">管理（read + write + admin）</option>
               </select>
             </div>
           </div>
@@ -508,12 +567,12 @@ function AuditTab() {
       dataIndex: 'success',
       key: 'status',
       width: 100,
-      // 后端仅返回 success 布尔，映射为直观的状态码展示
+      // 后端仅返回 success 布尔，权限拒绝与执行失败统一标为失败（详情见 error_message）
       render: (success: boolean) => (
         <StatusTag
           color={success ? 'var(--state-success)' : 'var(--state-error)'}
           bg={success ? 'var(--state-success-bg)' : 'var(--state-error-bg)'}
-          label={success ? '200 OK' : '500 ERR'}
+          label={success ? '成功' : '失败'}
           size="small"
         />
       ),

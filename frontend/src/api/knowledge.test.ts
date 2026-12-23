@@ -42,6 +42,7 @@ describe('knowledge API approval/verify clients', () => {
     expect(postMock).toHaveBeenCalledWith(
       '/projects/p-1/knowledge/batches/b-1/approve',
       { review_comment: 'ok' },
+      { timeout: 120_000 },
     );
 
     postMock.mockResolvedValue({ data: { batch_id: 'b-1', status: 'rejected' } });
@@ -49,6 +50,7 @@ describe('knowledge API approval/verify clients', () => {
     expect(postMock).toHaveBeenCalledWith(
       '/projects/p-1/knowledge/batches/b-1/reject',
       { review_comment: '证据不足' },
+      { timeout: 120_000 },
     );
   });
 
@@ -58,10 +60,14 @@ describe('knowledge API approval/verify clients', () => {
       action: 'approve',
       batch_ids: ['b-1', 'b-2'],
     });
-    expect(postMock).toHaveBeenCalledWith('/projects/p-1/knowledge/batches/process', {
-      action: 'approve',
-      batch_ids: ['b-1', 'b-2'],
-    });
+    expect(postMock).toHaveBeenCalledWith(
+      '/projects/p-1/knowledge/batches/process',
+      {
+        action: 'approve',
+        batch_ids: ['b-1', 'b-2'],
+      },
+      { timeout: 300_000 },
+    );
 
     postMock.mockResolvedValue({ data: { knowledge_id: 'k-1', confidence: 0.9 } });
     await verifyKnowledge('p-1', 'k-1', '人工复核');

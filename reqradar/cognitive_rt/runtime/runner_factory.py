@@ -109,20 +109,25 @@ def _register_builtin_tools(
     )
 
     safe_repo = repo_path or ""
+    knowledge_kwargs = {
+        "knowledge_client": knowledge_client,
+        "project_id": project_id,
+        "session_id": session_id,
+        "user_id": user_id,
+    }
     tools = [
         # 需要文件系统访问的工具：注入 repo_path
         SearchCodeTool(repo_path=safe_repo),
         ReadFileTool(repo_path=safe_repo),
-        # 以下工具依赖暂未接入（需 index-service 提供图/记忆/向量数据），保留 None
-        # 工具 execute 会返回明确错误，而非静默失败
-        ReadModuleSummaryTool(),
-        ListModulesTool(),
-        SearchRequirementsTool(),
-        GetDependenciesTool(),
-        GetContributorsTool(),
-        GetProjectProfileTool(),
-        GetTerminologyTool(),
-        SearchGitHistoryTool(),
+        # 长期知识读取统一走 knowledge-service（项目画像/模块/术语/需求/历史治理知识）
+        ReadModuleSummaryTool(**knowledge_kwargs),
+        ListModulesTool(**knowledge_kwargs),
+        SearchRequirementsTool(**knowledge_kwargs),
+        GetDependenciesTool(**knowledge_kwargs),
+        GetContributorsTool(repo_path=safe_repo),
+        GetProjectProfileTool(**knowledge_kwargs),
+        GetTerminologyTool(**knowledge_kwargs),
+        SearchGitHistoryTool(**knowledge_kwargs),
     ]
     from reqradar.cognitive_rt.cognition.tools.runtime_wiki import (
         PromoteWikiEntryTool,

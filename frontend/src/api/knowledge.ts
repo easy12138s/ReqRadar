@@ -147,9 +147,11 @@ export async function approveKnowledgeBatch(
   batchId: string,
   reviewComment?: string,
 ): Promise<Record<string, unknown>> {
-  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/${batchId}/approve`, {
-    review_comment: reviewComment ?? null,
-  });
+  const { data } = await client.post(
+    `/projects/${projectId}/knowledge/batches/${batchId}/approve`,
+    { review_comment: reviewComment ?? null },
+    { timeout: 120_000 },
+  );
   return data;
 }
 
@@ -158,9 +160,11 @@ export async function rejectKnowledgeBatch(
   batchId: string,
   reviewComment: string,
 ): Promise<Record<string, unknown>> {
-  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/${batchId}/reject`, {
-    review_comment: reviewComment,
-  });
+  const { data } = await client.post(
+    `/projects/${projectId}/knowledge/batches/${batchId}/reject`,
+    { review_comment: reviewComment },
+    { timeout: 120_000 },
+  );
   return data;
 }
 
@@ -174,7 +178,11 @@ export async function processKnowledgeBatches(
     limit?: number;
   },
 ): Promise<Record<string, unknown>> {
-  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/process`, body);
+  // 批量审批会逐批执行冲突检测/embedding，可能超过全局 30s 超时；
+  // 放宽该请求超时避免客户端中断后用户重复点击（服务端仍按批次幂等提交）。
+  const { data } = await client.post(`/projects/${projectId}/knowledge/batches/process`, body, {
+    timeout: 300_000,
+  });
   return data;
 }
 

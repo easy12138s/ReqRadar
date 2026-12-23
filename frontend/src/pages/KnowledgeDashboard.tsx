@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Spin, Empty, message, Modal, Input } from 'antd';
 import { Search, Sparkles, CheckCircle2, XCircle, ShieldCheck } from 'lucide-react';
@@ -353,6 +353,7 @@ export default function KnowledgeDashboard() {
   const { projectId: projectIdParam } = useParams<{ projectId: string }>();
   // 路由 /knowledge/:projectId；当参数缺失时兜底使用 "default"
   const projectId = projectIdParam ?? 'default';
+  const navigate = useNavigate();
 
   const queryClient = useQueryClient();
   const [view, setView] = useState<'browse' | 'pending'>('browse');
@@ -377,11 +378,11 @@ export default function KnowledgeDashboard() {
           : `知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`,
       );
       void queryClient.invalidateQueries({ queryKey: ['knowledge', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['knowledge-pending', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['projects'] });
     },
     onError: (err: unknown) => {
-      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-      message.error(typeof detail === 'string' ? detail : '知识库重建失败，请稍后重试');
+      message.error(extractErrorMessage(err, '知识库重建失败，请稍后重试'));
     },
   });
 
@@ -428,6 +429,11 @@ export default function KnowledgeDashboard() {
       processKnowledgeBatches(projectId, { action: 'auto', batch_ids: [batch.batch_id] }),
     onSuccess: (res) => {
       const first = (res.items as Array<Record<string, unknown>> | undefined)?.[0] ?? {};
+      if (first.status === 'error') {
+        message.error(String(first.error ?? '自动判定被拒绝，请人工审批'));
+        invalidateKnowledge();
+        return;
+      }
       const decision = String(first.decision ?? '');
       message.success(
         decision === 'needs_human_review'
@@ -450,8 +456,16 @@ export default function KnowledgeDashboard() {
         batch_ids: pendingBatches.map((b) => b.batch_id),
         review_comment: action === 'reject' ? '批量拒绝' : undefined,
       }),
-    onSuccess: (_res, action) => {
-      message.success(action === 'approve' ? '已批量通过当前队列' : '已批量拒绝当前队列');
+    onSuccess: (res, action) => {
+      const items = (res.items as Array<Record<string, unknown>> | undefined) ?? [];
+      const errors = items.filter((item) => item.status === 'error');
+      if (errors.length > 0) {
+        message.warning(
+          `${action === 'approve' ? '批量通过' : '批量拒绝'}完成，${errors.length} 个批次失败：${String(errors[0].error ?? '')}`,
+        );
+      } else {
+        message.success(action === 'approve' ? '已批量通过当前队列' : '已批量拒绝当前队列');
+      }
       invalidateKnowledge();
     },
     onError: (err: unknown) => {
@@ -520,15 +534,24 @@ export default function KnowledgeDashboard() {
         title="知识库"
         subtitle={`项目 ${projectId}`}
         actions={
-          <Button
-            variant="accent"
-            size="small"
-            icon={<Sparkles size={14} />}
-            disabled={rebuildMutation.isPending}
-            onClick={() => rebuildMutation.mutate()}
-          >
-            {rebuildMutation.isPending ? '重建中...' : 'AI 重建'}
-          </Button>
+          <>
+            <Button
+              variant="ghost"
+              size="small"
+              onClick={() => navigate(`/knowledge/${projectId}/manage`)}
+            >
+              知识管理
+            </Button>
+            <Button
+              variant="accent"
+              size="small"
+              icon={<Sparkles size={14} />}
+              disabled={rebuildMutation.isPending}
+              onClick={() => rebuildMutation.mutate()}
+            >
+              {rebuildMutation.isPending ? '重建中...' : 'AI 重建'}
+            </Button>
+          </>
         }
       />
 

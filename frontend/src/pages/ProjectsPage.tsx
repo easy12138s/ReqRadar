@@ -8,7 +8,7 @@ import {
   Settings, UserCircle, Database, AlertCircle,
   FolderOpen, GitBranch, Upload as UploadIcon,
 } from 'lucide-react';
-import { listProjects, createProject, createProjectUpload, updateProject } from '@/api/projects';
+import { listProjects, createProject, createProjectUpload, updateProject, deleteProject } from '@/api/projects';
 import type { ProjectResponse, ProjectStats } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
@@ -379,6 +379,33 @@ export default function ProjectsPage() {
     },
   });
 
+  const deleteMutation = useMutation({
+    mutationFn: (projectId: string) => deleteProject(projectId),
+    onSuccess: () => {
+      message.success('项目已删除，相关知识已归档');
+      setSettingsProject(null);
+      void queryClient.invalidateQueries({ queryKey: ['projects'] });
+      void queryClient.invalidateQueries({ queryKey: ['knowledge'] });
+    },
+    onError: (err: unknown) => {
+      const data = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      message.error(typeof data === 'string' ? data : '删除项目失败，请稍后重试');
+    },
+  });
+
+  const handleDeleteProject = () => {
+    if (!settingsProject) return;
+    const target = settingsProject;
+    Modal.confirm({
+      title: '删除项目',
+      content: `确定删除项目「${target.name}」吗？项目将被停用，其长期知识会被归档并保留审计记录。`,
+      okText: '删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => deleteMutation.mutateAsync(target.id),
+    });
+  };
+
   const openSettings = (project: ProjectResponse) => {
     setSettingsProject(project);
     setSettingsName(project.name);
@@ -654,10 +681,27 @@ export default function ProjectsPage() {
         title={`项目设置 - ${settingsProject?.name ?? ''}`}
         open={settingsProject !== null}
         onCancel={() => setSettingsProject(null)}
-        onOk={handleSaveSettings}
-        confirmLoading={updateMutation.isPending}
-        okText="保存"
-        cancelText="取消"
+        footer={[
+          <Button
+            key="delete"
+            variant="danger"
+            disabled={deleteMutation.isPending || updateMutation.isPending}
+            onClick={handleDeleteProject}
+          >
+            删除项目
+          </Button>,
+          <Button key="cancel" variant="ghost" onClick={() => setSettingsProject(null)}>
+            取消
+          </Button>,
+          <Button
+            key="save"
+            variant="primary"
+            disabled={updateMutation.isPending || deleteMutation.isPending}
+            onClick={handleSaveSettings}
+          >
+            {updateMutation.isPending ? '保存中...' : '保存'}
+          </Button>,
+        ]}
         width={480}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingTop: '8px' }}>
