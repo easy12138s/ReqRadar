@@ -11,7 +11,7 @@
 #
 # 说明：
 #   - 使用独立的 Docker volume（reqradar-local-*），不读取旧 reqradar_pgdata 数据；
-#     首次启动后需执行一次主库 + knowledge 迁移（scripts/migrate.py）。
+#     首次启动由一次性 migrate 服务自动执行主库 + knowledge 迁移（scripts/migrate.py）。
 #   - 默认关闭 traefik（profiles: edge），由 frontend nginx 统一代理 /api/v2 与 WebSocket；
 #     如需 Traefik 边缘网关可加 --profile edge。
 #   - embedding 复用已构建的本地 CPU 模型镜像 reqradar-embedding:latest

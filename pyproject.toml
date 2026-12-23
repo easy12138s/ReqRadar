@@ -42,8 +42,9 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
-    "ruff>=0.5",
-    "mypy>=1.10",
+    # 锁定 lint/typecheck 工具版本，避免工具升级导致 CI 配置解析/规则漂移
+    "ruff==0.17.8",
+    "mypy==2.5.0",
 ]
 
 # 本地开发：pip install -e reqradar/kernel
@@ -117,6 +118,11 @@ files = [
     "services/knowledge",
     "infra/embedding/embedding_server.py",
 ]
+
+[[tool.mypy.overrides]]
+module = ["alembic", "alembic.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

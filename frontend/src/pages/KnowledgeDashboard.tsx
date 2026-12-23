@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Empty, Spin } from 'antd';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, RotateCcw, Search, Sparkles } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, RotateCcw, Search, Sparkles } from 'lucide-react';
 import { getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
 import type { KnowledgeEntry, FreshnessStatus, KnowledgeType } from '@/types/knowledge';
 import { freshnessConfig, knowledgeTypeConfig } from '@/constants/statusMappings';
@@ -17,6 +17,8 @@ function summarizeContent(content: string, max = 160): string {
   const clean = content.replace(/\s+/g, ' ').trim();
   return clean.length > max ? `${clean.slice(0, max)}...` : clean;
 }
+
+const KNOWLEDGE_PAGE_SIZE = 24;
 
 function KnowledgeCard({
   entry,
@@ -198,6 +200,7 @@ export default function KnowledgeDashboard() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<KnowledgeType | ''>('');
   const [freshFilter, setFreshFilter] = useState<FreshnessStatus | ''>('');
+  const [page, setPage] = useState(1);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => searchParams.get('node'));
 
   useEffect(() => {
@@ -210,12 +213,23 @@ export default function KnowledgeDashboard() {
     if (nodeFromQuery) setSelectedNodeId(nodeFromQuery);
   }, [searchParams]);
 
+  useEffect(() => {
+    setPage(1);
+  }, [typeFilter, freshFilter, debouncedQuery]);
+
   const searchActive = debouncedQuery.length > 0;
 
   const listQuery = useQuery({
-    queryKey: ['knowledge', projectId],
-    queryFn: () => getProjectKnowledge(projectId),
+    queryKey: ['knowledge', projectId, typeFilter, freshFilter, page],
+    queryFn: () =>
+      getProjectKnowledge(projectId, {
+        types: typeFilter || undefined,
+        freshness: freshFilter || undefined,
+        limit: KNOWLEDGE_PAGE_SIZE,
+        offset: (page - 1) * KNOWLEDGE_PAGE_SIZE,
+      }),
     enabled: !!projectId,
+    placeholderData: keepPreviousData,
   });
 
   const searchQuery = useQuery({
@@ -236,24 +250,26 @@ export default function KnowledgeDashboard() {
 
   const filteredItems = useMemo(() => {
     if (searchActive) return searchQuery.data?.items ?? [];
-    return allItems.filter((entry) => {
-      if (typeFilter && entry.knowledge_type !== typeFilter) return false;
-      if (freshFilter && entry.freshness !== freshFilter) return false;
-      return true;
-    });
-  }, [allItems, freshFilter, searchActive, searchQuery.data, typeFilter]);
+    return allItems;
+  }, [allItems, searchActive, searchQuery.data]);
+
+  const totalCount = listQuery.data?.total ?? allItems.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / KNOWLEDGE_PAGE_SIZE));
 
   const stats = useMemo(() => {
-    const countBy = (f: FreshnessStatus) => allItems.filter((e) => e.freshness === f).length;
+    const summary = listQuery.data?.freshness_summary ?? {};
+    const fallbackCount = (f: FreshnessStatus) => allItems.filter((e) => e.freshness === f).length;
+    const countBy = (f: FreshnessStatus) =>
+      typeof summary[f] === 'number' ? summary[f] : fallbackCount(f);
     return {
-      total: listQuery.data?.total ?? allItems.length,
+      total: totalCount,
       active: countBy('active'),
       superseded: countBy('superseded'),
       deprecated: countBy('deprecated'),
       stale: countBy('stale'),
       conflicted: countBy('conflicted'),
     };
-  }, [allItems, listQuery.data?.total]);
+  }, [allItems, listQuery.data?.freshness_summary, totalCount]);
 
   const hasClientFilter = Boolean(typeFilter || freshFilter || search);
   const clearFilters = () => {
@@ -364,7 +380,11 @@ export default function KnowledgeDashboard() {
             </Button>
           )}
           <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-            {searchActive ? `找到 ${filteredItems.length} 条相关结果` : `显示 ${filteredItems.length} 条`}
+            {searchActive
+              ? `找到 ${filteredItems.length} 条相关结果`
+              : totalCount > 0
+                ? `第 ${(page - 1) * KNOWLEDGE_PAGE_SIZE + 1}-${Math.min(page * KNOWLEDGE_PAGE_SIZE, totalCount)} 条 / 共 ${totalCount} 条`
+                : '共 0 条'}
           </span>
         </div>
         {searchActive && (
@@ -404,6 +424,34 @@ export default function KnowledgeDashboard() {
               onOpen={(item) => setSelectedNodeId(item.knowledge_id)}
             />
           ))}
+        </div>
+      )}
+
+      {!searchActive && totalPages > 1 && (
+        <div className="knowledge-pagination">
+          <button
+            type="button"
+            className="knowledge-page-btn"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            aria-label="上一页"
+          >
+            <ChevronLeft size={14} />
+            上一页
+          </button>
+          <span className="knowledge-page-info">
+            第 {page} / {totalPages} 页
+          </span>
+          <button
+            type="button"
+            className="knowledge-page-btn"
+            disabled={page >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            aria-label="下一页"
+          >
+            下一页
+            <ChevronRight size={14} />
+          </button>
         </div>
       )}
 

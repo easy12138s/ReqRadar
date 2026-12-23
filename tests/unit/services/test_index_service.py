@@ -57,3 +57,13 @@ class TestMemoryQuery:
             method = client.post if path.endswith(("/append", "/create")) else client.get
             resp = await method(path, params={"project_id": "p1"})
             assert resp.status_code == 404, path
+
+
+class TestCodeGraphRoutes:
+    @pytest.mark.anyio
+    async def test_legacy_graph_routes_removed(self, client):
+        resp = await client.get(
+            "/internal/v2/graph/neighbors",
+            params={"project_id": "p1", "node_id": "n1"},
+        )
+        assert resp.status_code == 404

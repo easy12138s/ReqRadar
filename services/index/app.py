@@ -317,7 +317,7 @@ async def lifespan(app: FastAPI):
     db_session_factory = create_session_factory(engine)
     app.state.db_session_factory = db_session_factory
 
-    # 初始化同步 DB 会话工厂（entity_links 等同步操作使用）
+    # 初始化同步 DB 会话工厂（代码依赖图/旧同步操作使用）
     sync_db_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
     app.state.sync_db_session_factory = sessionmaker(sync_create_engine(sync_db_url))
 
@@ -776,7 +776,7 @@ async def search_vector(req: VectorSearchRequest, request: Request):
 # ── Graph 端点 ──────────────────────────────────────────────
 
 
-@app.get("/internal/v2/graph/neighbors")
+@app.get("/internal/v2/code-graph/neighbors")
 async def graph_neighbors(
     project_id: str = Query(...),
     node_id: str = Query(...),
@@ -788,8 +788,10 @@ async def graph_neighbors(
 
     from reqradar.kernel.models import CodeDependency, CodeModule
 
-    # 获取节点本身
-    node = await db.execute(select(CodeModule).where(CodeModule.id == node_id))
+    # 获取节点本身（必须归属请求项目，避免跨项目代码图枚举）
+    node = await db.execute(
+        select(CodeModule).where(CodeModule.id == node_id, CodeModule.project_id == project_id)
+    )
     node = node.scalars().first()
     if not node:
         raise HTTPException(status_code=404, detail="节点不存在")
@@ -836,7 +838,11 @@ async def graph_neighbors(
         # 一次批量查下一层所有 CodeModule
         module_map: dict = {}
         if next_ids:
-            modules = await db.execute(select(CodeModule).where(CodeModule.id.in_(next_ids)))
+            modules = await db.execute(
+                select(CodeModule).where(
+                    CodeModule.id.in_(next_ids), CodeModule.project_id == project_id
+                )
+            )
             module_map = {str(m.id): m for m in modules.scalars()}
 
         # 第二遍：按发现顺序构造邻居数据，并收集下一层节点
@@ -866,7 +872,7 @@ async def graph_neighbors(
     }
 
 
-@app.get("/internal/v2/graph/path")
+@app.get("/internal/v2/code-graph/path")
 async def graph_path(
     project_id: str = Query(...),
     source_id: str = Query(...),
@@ -878,10 +884,14 @@ async def graph_path(
 
     from reqradar.kernel.models import CodeDependency, CodeModule
 
-    # 验证起始节点和目标节点存在
-    source_node = await db.execute(select(CodeModule).where(CodeModule.id == source_id))
+    # 验证起始节点和目标节点存在且属于请求项目
+    source_node = await db.execute(
+        select(CodeModule).where(CodeModule.id == source_id, CodeModule.project_id == project_id)
+    )
     source_node = source_node.scalars().first()
-    target_node = await db.execute(select(CodeModule).where(CodeModule.id == target_id))
+    target_node = await db.execute(
+        select(CodeModule).where(CodeModule.id == target_id, CodeModule.project_id == project_id)
+    )
     target_node = target_node.scalars().first()
 
     if not source_node or not target_node:
@@ -948,7 +958,11 @@ async def graph_path(
     # 一次批量查路径上所有 CodeModule
     node_map: dict = {}
     if path_ids:
-        nodes_result = await db.execute(select(CodeModule).where(CodeModule.id.in_(path_ids)))
+        nodes_result = await db.execute(
+            select(CodeModule).where(
+                CodeModule.id.in_(path_ids), CodeModule.project_id == project_id
+            )
+        )
         node_map = {str(n.id): n for n in nodes_result.scalars()}
 
     path = []
@@ -973,7 +987,7 @@ async def graph_path(
     }
 
 
-@app.get("/internal/v2/graph/subgraph")
+@app.get("/internal/v2/code-graph/subgraph")
 async def graph_subgraph(
     project_id: str = Query(...),
     center_id: str = Query(...),
@@ -985,8 +999,10 @@ async def graph_subgraph(
 
     from reqradar.kernel.models import CodeDependency, CodeModule
 
-    # 获取中心节点
-    center_node = await db.execute(select(CodeModule).where(CodeModule.id == center_id))
+    # 获取中心节点（必须归属请求项目）
+    center_node = await db.execute(
+        select(CodeModule).where(CodeModule.id == center_id, CodeModule.project_id == project_id)
+    )
     center_node = center_node.scalars().first()
     if not center_node:
         raise HTTPException(status_code=404, detail="中心节点不存在")
@@ -1048,7 +1064,11 @@ async def graph_subgraph(
         # 一次批量查下一层所有 CodeModule
         module_map: dict = {}
         if next_ids:
-            modules = await db.execute(select(CodeModule).where(CodeModule.id.in_(next_ids)))
+            modules = await db.execute(
+                select(CodeModule).where(
+                    CodeModule.id.in_(next_ids), CodeModule.project_id == project_id
+                )
+            )
             module_map = {str(m.id): m for m in modules.scalars()}
 
         # 第二遍：为本层所有依赖添加边（按 dep.id 去重，避免跨层重复）

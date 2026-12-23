@@ -60,6 +60,22 @@ services:
       timeout: 3s
       retries: 10
 
+  # ── 一次性迁移任务（main -> knowledge，执行成功后才启动依赖服务） ──
+  migrate:
+    build:
+      context: .
+      dockerfile: services/migrate/Dockerfile
+    container_name: reqradar-migrate
+    environment:
+      DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
+      KNOWLEDGE_DATABASE_URL: postgresql+psycopg_async://reqradar:reqradar_dev@postgres:5432/reqradar
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - reqradar-net
+    restart: "no"
+
   postgres-test:
     profiles: ["test"]
     build:
@@ -153,6 +169,7 @@ services:
       context: .
       dockerfile: services/knowledge/Dockerfile
     container_name: reqradar-knowledge
+    restart: unless-stopped
     environment:
       KNOWLEDGE_DATABASE_URL: postgresql+psycopg_async://${KNOWLEDGE_DB_USER:-knowledge_runtime}:${KNOWLEDGE_DB_PASSWORD:-knowledge_runtime_dev}@postgres:5432/reqradar
       EMBEDDING_HOST: embedding
@@ -162,6 +179,7 @@ services:
       EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-1024}
       AGE_GRAPH_NAME: reqradar_knowledge
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
       HEALTH_REQUIRE_EMBEDDING: "true"
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -172,8 +190,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       embedding:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8006/health')",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   # ── Auth Service ──────────────────────────────────────────
   auth-service:
@@ -181,11 +213,13 @@ services:
       context: .
       dockerfile: services/auth/Dockerfile
     container_name: reqradar-auth
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
     expose:
@@ -195,6 +229,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -204,6 +240,7 @@ services:
       context: .
       dockerfile: services/api/Dockerfile
     container_name: reqradar-api
+    restart: unless-stopped
     environment:
       AUTH_SERVICE_URL: http://auth-service:8001
       COGNITIVE_RT_URL: http://cognitive-rt:8002
@@ -216,6 +253,7 @@ services:
       INTEGRATION_SERVICE_URL: http://integration-service:8005
       KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-MiniMax-M3.1-Flash}
@@ -235,9 +273,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       auth-service:
+        condition: service_started
+      knowledge-service:
         condition: service_started
 
   # ── Cognitive Runtime ─────────────────────────────────────
@@ -246,6 +288,7 @@ services:
       context: .
       dockerfile: services/cognitive-rt/Dockerfile
     container_name: reqradar-cognitive-rt
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       REDIS_URL: redis://redis:6379/1
@@ -253,6 +296,7 @@ services:
       OUTPUT_SERVICE_URL: http://output-service:8004
       KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-MiniMax-M3.1-Flash}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.cn/v1}
@@ -269,8 +313,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
+      knowledge-service:
+        condition: service_started
 
   # ── Index Service ─────────────────────────────────────────
   index-service:
@@ -278,10 +326,12 @@ services:
       context: .
       dockerfile: services/index/Dockerfile
     container_name: reqradar-index
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       REDIS_URL: redis://redis:6379/2
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       EMBEDDING_SERVICE_URL: http://embedding:8001
       EMBEDDING_HOST: embedding
       EMBEDDING_PORT: "8001"
@@ -297,6 +347,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       embedding:
@@ -308,11 +360,13 @@ services:
       context: .
       dockerfile: services/output/Dockerfile
     container_name: reqradar-output
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       REDIS_URL: redis://redis:6379/3
       COGNITIVE_RT_URL: http://cognitive-rt:8002
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-MiniMax-M3.1-Flash}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.cn/v1}
@@ -327,6 +381,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # ── Integration Service (MCP) ────────────────────────────
   integration-service:
@@ -334,6 +390,7 @@ services:
       context: .
       dockerfile: services/integration/Dockerfile
     container_name: reqradar-integration
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       COGNITIVE_RT_URL: http://cognitive-rt:8002
@@ -341,6 +398,7 @@ services:
       OUTPUT_SERVICE_URL: http://output-service:8004
       KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
+      KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "9000"
       MCP_PATH: "/mcp"
@@ -352,6 +410,8 @@ services:
     networks:
       - reqradar-net
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -360,6 +420,7 @@ services:
       context: .
       dockerfile: services/ingestion/Dockerfile
     container_name: reqradar-ingestion
+    restart: unless-stopped
     environment:
       - DATABASE_URL=postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       - L0_STORAGE_PATH=/app/data/l0
@@ -381,6 +442,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       embedding:
         condition: service_healthy
     networks:
@@ -392,6 +455,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: reqradar-frontend
+    restart: unless-stopped
     ports:
       - "3000:80"
     networks:

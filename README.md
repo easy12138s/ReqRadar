@@ -118,37 +118,38 @@ Status: published ✅
 此时，开发者打开 Trae 开始实现，MCP 工具自动提供完整上下文：
 
 ```text
-// 开发者通过 MCP 调用获取需求上下文：
-search_published_requirements(query="登录")
+// 开发者通过 MCP 调用检索项目知识/需求：
+search_requirements(query="登录")
 → 找到 REQ-LOGIN-001 v1.0
 
-get_requirement_context(release_code="REQ-LOGIN-001", version="v1.0")
-→ 返回完整的：
-// 1. 原始需求文档文本
-// 2. 分析报告 Markdown（含风险评估、影响范围）
-// 3. 项目术语表（JWT = JSON Web Token, bcrypt = 密码哈希算法）
-// 4. 已有代码位置（auth/login.py 第45行）
-// 5. 需要修改的文件清单和安全 checklist
+search_project_knowledge(query="用户登录")
+→ 返回相关知识条目（术语表、架构约束、历史决策、风险与代码位置）
 
-get_project_memory(project_id=1, topics=["terminology"])
-→ 返回项目积累的领域知识库
+get_project_knowledge(project_id="<项目 ID>", node_type="Glossary")
+→ 返回项目术语表（JWT = JSON Web Token, bcrypt = 密码哈希算法）
+
+get_knowledge_context(node_id="<知识节点 ID>")
+→ 返回单条知识的完整上下文、来源与关联关系
 ```
 
 开发者直接开始写代码，AI 助手已经"理解"了这个需求的全部上下文。
 
-#### 第四步：持续查询项目记忆
+#### 第四步：持续沉淀项目记忆
 
-开发过程中遇到问题？
+开发过程中发现新的术语、约束或风险时，可以通过 MCP 提交候选知识：
 
 ```text
-get_project_memory(project_id=1, topics=["history"])
-→ 回答: "当前认证机制使用 JWT (HS256)，
-  token 存储在 localStorage，
-  有效期24小时。
-  2024年1月有过 v1.0 实现（见 analysis-042），
-  后因安全审计发现 XSS 漏洞在3月重写。
-  建议：参考 decision-015，避免重复踩坑。"
+propose_knowledge(
+  operation_id="login-flow-001",
+  entity_type="Decision",
+  title="登录令牌有效期",
+  content="Access Token 有效期 24 小时，Refresh Token 绑定设备指纹",
+  properties={...}
+)
+→ 进入待审队列，审批通过后成为项目长期知识
 ```
+
+后续分析任务会自动检索这些知识，避免重复踩坑、保持团队口径一致。
 
 ---
 

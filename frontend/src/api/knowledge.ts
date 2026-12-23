@@ -27,9 +27,30 @@ export async function queryKnowledge(params: KnowledgeQueryParams): Promise<{
   return data;
 }
 
-export async function getProjectKnowledge(projectId: string, types?: string): Promise<{ items: KnowledgeEntry[]; total?: number }> {
+export async function getProjectKnowledge(
+  projectId: string,
+  params?: {
+    types?: string;
+    limit?: number;
+    offset?: number;
+    freshness?: string;
+  },
+): Promise<{
+  items: KnowledgeEntry[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  summaries?: Record<string, number>;
+  freshness_summary?: Record<string, number>;
+  has_more?: boolean;
+}> {
+  const query: Record<string, string | number> = {};
+  if (params?.types) query.knowledge_types = params.types;
+  if (params?.limit != null) query.limit = params.limit;
+  if (params?.offset != null) query.offset = params.offset;
+  if (params?.freshness) query.freshness = params.freshness;
   const { data } = await client.get(`/projects/${projectId}/knowledge`, {
-    params: types ? { knowledge_types: types } : undefined,
+    params: Object.keys(query).length > 0 ? query : undefined,
   });
   return data;
 }
