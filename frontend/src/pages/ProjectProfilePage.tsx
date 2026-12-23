@@ -1,575 +1,178 @@
-import type { ReactNode } from 'react';
-import { useParams } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Spin, Empty, message } from 'antd';
-import {
-  Sparkles, Server, Layout, Database, Cloud, ShieldCheck,
-  AlertTriangle, BookOpen, BookMarked, Activity, CheckCircle2, AlertCircle,
-} from 'lucide-react';
+import { Spin, Empty, Tag, Modal, Input, message } from 'antd';
 import { getProject, getProjectProfile, scanProjectProfile } from '@/api/projects';
+import {
+  getProjectKnowledge,
+  putKnowledgeProfile,
+  rebuildProjectKnowledge,
+  verifyKnowledge,
+} from '@/api/knowledge';
+import type { KnowledgeEntry } from '@/types/knowledge';
+import { getCognition } from '@/api/cognition';
+import { updateKnowledgeNode } from '@/api/cognition';
+import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
-import { formatNumber } from '@/utils/format';
 
-/* ===================== profile_data 防御性解析 ===================== */
-
-/**
- * profile_data 后端结构未严格定义，统一以 Record<string, unknown> 接收。
- * 以下 helper 在渲染前做类型守卫与缺省值兜底，避免后端字段缺失时页面崩溃。
- */
-
-interface TechStackGroup {
-  category: string;
-  items: string[];
+interface DimensionSection {
+  key: string;
+  label: string;
+  types: string[];
+  tagFilter?: string[];
 }
 
-interface ModuleInfo {
-  name: string;
-  status: string;
-  code_path: string;
-  description: string;
-  knowledge_count: number;
-}
+const SECTIONS: DimensionSection[] = [
+  {
+    key: 'identity',
+    label: 'Overview / Identity',
+    types: ['ProjectProfile', 'Glossary', 'Requirement'],
+  },
+  {
+    key: 'domain',
+    label: 'Business Domain',
+    types: ['Glossary', 'ModuleProfile', 'Constraint', 'Requirement'],
+  },
+  { key: 'architecture', label: 'Architecture', types: ['ModuleProfile', 'Decision'] },
+  { key: 'technology', label: 'Technology & Code', types: [] },
+  {
+    key: 'data_integration',
+    label: 'Data & Integration',
+    types: ['Glossary', 'Decision'],
+    tagFilter: ['data', 'api', 'integration'],
+  },
+  { key: 'governance', label: 'Engineering Governance', types: ['Constraint', 'Decision', 'Risk'] },
+  { key: 'runtime_evolution', label: 'Runtime & Evolution', types: [] },
+];
 
-interface ConstraintInfo {
-  text: string;
-  source: string;
-}
-
-interface HealthInfo {
-  total: number;
-  active: number;
-  historical: number;
-  stale: number;
-  conflicted: number;
-  score: number;
-}
-
-/** 将未知值转为字符串数组，过滤非字符串项 */
-function toStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((v): v is string => typeof v === 'string');
-}
-
-/** 安全取对象字段 */
-function getField(obj: Record<string, unknown> | null | undefined, key: string): unknown {
-  if (!obj || typeof obj !== 'object') return undefined;
-  return (obj as Record<string, unknown>)[key];
-}
-
-/** 安全取字符串字段 */
-function getStringField(obj: Record<string, unknown> | null | undefined, key: string): string {
-  const v = getField(obj, key);
-  return typeof v === 'string' ? v : '';
-}
-
-/** 安全取数字字段 */
-function getNumberField(obj: Record<string, unknown> | null | undefined, key: string): number {
-  const v = getField(obj, key);
-  return typeof v === 'number' && !Number.isNaN(v) ? v : 0;
-}
-
-/** 解析技术栈：兼容对象形式 {backend:[],frontend:[],...} 与数组形式 [{category,name}] */
-function parseTechStack(profile: Record<string, unknown> | null): TechStackGroup[] {
-  const raw = getField(profile, 'tech_stack');
-  const categoryLabels: Record<string, string> = {
-    backend: 'Backend',
-    frontend: 'Frontend',
-    database: 'Database',
-    infra: 'Infra',
-  };
-
-  // 形式 1：对象 { backend: [...], frontend: [...] }
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    return Object.entries(obj).map(([key, val]) => ({
-      category: categoryLabels[key] ?? key.charAt(0).toUpperCase() + key.slice(1),
-      items: toStringArray(val),
-    })).filter((g) => g.items.length > 0);
+function extractErrorMessage(err: unknown, fallback: string): string {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (detail && typeof detail === 'object' && 'error' in detail) {
+    const inner = (detail as { error?: { message?: string } }).error;
+    if (inner?.message) return inner.message;
   }
+  return fallback;
+}
 
-  // 形式 2：数组 [{ category, name }]
-  if (Array.isArray(raw)) {
-    const groups = new Map<string, string[]>();
-    raw.forEach((item) => {
-      if (!item || typeof item !== 'object') return;
-      const rec = item as Record<string, unknown>;
-      const cat = String(rec.category ?? rec.type ?? 'Other');
-      const name = String(rec.name ?? rec.tech ?? '').trim();
-      if (!name) return;
-      const key = cat.toLowerCase();
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key)?.push(name);
-    });
-    return Array.from(groups.entries()).map(([key, items]) => ({
-      category: categoryLabels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1)),
-      items,
-    }));
+function entryType(entry: KnowledgeEntry): string {
+  return String(entry.node_type ?? entry.knowledge_type ?? '');
+}
+
+function evidenceEntries(entry: KnowledgeEntry): Record<string, unknown>[] {
+  const source = (entry.source ?? {}) as Record<string, unknown>;
+  const evidence = source.evidence;
+  if (Array.isArray(evidence)) {
+    return evidence.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
   }
-
   return [];
 }
 
-/** 解析模块结构列表 */
-function parseModules(profile: Record<string, unknown> | null): ModuleInfo[] {
-  const raw = getField(profile, 'modules');
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    return {
-      name: getStringField(rec, 'name'),
-      status: getStringField(rec, 'status') || 'unknown',
-      code_path: getStringField(rec, 'code_path') || getStringField(rec, 'path'),
-      description: getStringField(rec, 'description'),
-      knowledge_count: getNumberField(rec, 'knowledge_count'),
-    };
-  }).filter((m) => m.name);
-}
-
-/** 解析架构约束列表 */
-function parseConstraints(profile: Record<string, unknown> | null): ConstraintInfo[] {
-  const raw = getField(profile, 'constraints');
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => {
-    const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    // 兼容 text/description 与 source/origin 两种字段命名
-    return {
-      text: getStringField(rec, 'text') || getStringField(rec, 'description'),
-      source: getStringField(rec, 'source') || getStringField(rec, 'origin'),
-    };
-  }).filter((c) => c.text);
-}
-
-/** 解析知识健康度统计（来自 GET /profile 的 derived.health） */
-function parseHealth(rawHealth: unknown): HealthInfo {
-  const rec = (rawHealth && typeof rawHealth === 'object' ? rawHealth : {}) as Record<string, unknown>;
-  return {
-    total: getNumberField(rec, 'total'),
-    active: getNumberField(rec, 'active'),
-    historical: getNumberField(rec, 'historical'),
-    stale: getNumberField(rec, 'stale'),
-    conflicted: getNumberField(rec, 'conflicted'),
-    score: getNumberField(rec, 'score'),
-  };
-}
-
-/** 计算画像完整度估算（0-100）：扫描产物为主，仅有知识画像时按知识画像字段估算 */
-function computeCompleteness(
-  profile: Record<string, unknown> | null,
-  knowledgeProfile?: Record<string, unknown> | null,
-): number {
-  if (!profile) {
-    if (!knowledgeProfile) return 0;
-    const props = (knowledgeProfile.properties && typeof knowledgeProfile.properties === 'object'
-      ? (knowledgeProfile.properties as Record<string, unknown>)
-      : {});
-    const keys = ['name', 'description', 'tech_stack', 'architecture'];
-    const filled = keys.filter((k) => {
-      const v = getField(props, k);
-      if (Array.isArray(v)) return v.length > 0;
-      if (v && typeof v === 'object') return Object.keys(v).length > 0;
-      return v !== undefined && v !== null && v !== '';
-    }).length;
-    return Math.round((filled / keys.length) * 100);
-  }
-  const keys = ['tech_stack', 'modules', 'constraints'];
-  const filled = keys.filter((k) => {
-    const v = getField(profile, k);
-    if (Array.isArray(v)) return v.length > 0;
-    if (v && typeof v === 'object') return Object.keys(v).length > 0;
-    return v !== undefined && v !== null;
-  }).length;
-  const total = keys.length + (knowledgeProfile ? 1 : 0);
-  const score = filled + (knowledgeProfile ? 1 : 0);
-  return Math.round((score / total) * 100);
-}
-
-/* ===================== 子组件 ===================== */
-
-interface SectionCardProps {
-  title: string;
-  icon: ReactNode;
-  extra?: ReactNode;
-  children: ReactNode;
-}
-
-/** 通用区块卡片：标题 + 图标 + 内容 */
-function SectionCard({ title, icon, extra, children }: SectionCardProps) {
+function EntryCard({
+  entry,
+  onOpen,
+  onVerify,
+  onCorrect,
+  verifying,
+  canReview,
+}: {
+  entry: KnowledgeEntry;
+  onOpen: () => void;
+  onVerify: () => void;
+  onCorrect: () => void;
+  verifying: boolean;
+  canReview: boolean;
+}) {
+  const evidence = evidenceEntries(entry);
+  const quality = (entry as KnowledgeEntry & { quality?: Record<string, unknown> }).quality ?? {};
+  const nodeId = entry.knowledge_id ?? entry.id ?? '';
   return (
-    <section
-      style={{
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '20px',
-      }}
-    >
-      <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ color: 'var(--color-text-secondary)', display: 'inline-flex' }}>{icon}</span>
-          <h2 style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)', margin: 0 }}>
-            {title}
-          </h2>
+    <article style={entryCardStyle} data-testid="knowledge-entry">
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+        <strong>{entry.title || entry.topic || nodeId}</strong>
+        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+          <Tag>{entryType(entry)}</Tag>
+          <Tag color={entry.freshness === 'active' ? 'green' : entry.freshness === 'stale' ? 'orange' : 'default'}>
+            {entry.freshness}
+          </Tag>
+          {quality.human_verified === true && <Tag color="blue">已人工确认</Tag>}
         </div>
-        {extra}
-      </header>
-      {children}
-    </section>
-  );
-}
-
-/** 空状态提示：用于卡片内字段缺失 */
-function EmptyHint({ text }: { text: string }) {
-  return (
-    <div style={{ padding: '24px 0', textAlign: 'center' }}>
-      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text} />
-    </div>
-  );
-}
-
-/** 技术栈分类的图标映射 */
-function getCategoryIcon(category: string): ReactNode {
-  const key = category.toLowerCase();
-  if (key.includes('back')) return <Server size={14} />;
-  if (key.includes('front')) return <Layout size={14} />;
-  if (key.includes('data')) return <Database size={14} />;
-  if (key.includes('infra')) return <Cloud size={14} />;
-  return <Server size={14} />;
-}
-
-/** 技术栈卡片：按分类显示 tech-pill 标签 */
-function TechStackCard({ groups }: { groups: TechStackGroup[] }) {
-  return (
-    <SectionCard title="技术栈" icon={<Server size={16} />}>
-      {groups.length === 0 ? (
-        <EmptyHint text="暂无技术栈信息" />
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {groups.map((g) => (
-            <div key={g.category}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
-                <span style={{ color: 'var(--color-text-tertiary)', display: 'inline-flex' }}>
-                  {getCategoryIcon(g.category)}
-                </span>
-                <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--color-text-secondary)', textTransform: 'uppercase', letterSpacing: 'var(--tracking-wide)' }}>
-                  {g.category}
-                </span>
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-                {g.items.map((tech) => (
-                  <span
-                    key={tech}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      padding: '3px 10px',
-                      fontSize: 'var(--text-xs)',
-                      fontFamily: 'var(--font-mono)',
-                      color: 'var(--color-text-primary)',
-                      background: 'var(--color-bg-secondary)',
-                      border: '1px solid var(--color-border-light)',
-                      borderRadius: 'var(--radius-sm)',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {tech}
-                  </span>
-                ))}
-              </div>
+      </div>
+      <p style={{ margin: '6px 0', fontSize: '13px', whiteSpace: 'pre-wrap' }}>{entry.content}</p>
+      <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+        置信度：{Math.round(Number(entry.confidence_score ?? entry.confidence ?? 0) * 100)}%
+        {entry.updated_at || entry.created_at ? ` · ${entry.updated_at ?? entry.created_at}` : ''}
+      </div>
+      {evidence.length > 0 && (
+        <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+          证据：
+          {evidence.slice(0, 2).map((ev, idx) => (
+            <div key={`${String(ev.evidence_id ?? idx)}-${idx}`}>
+              [{String(ev.kind ?? 'evidence')}] {String(ev.source_uri ?? '')} — {String(ev.excerpt ?? '').slice(0, 120)}
             </div>
           ))}
         </div>
       )}
-    </SectionCard>
-  );
-}
-
-/** 模块状态点颜色映射 */
-function getModuleStatusColor(status: string): string {
-  const s = status.toLowerCase();
-  if (s.includes('active') || s.includes('stable') || s.includes('healthy')) return 'var(--state-success)';
-  if (s.includes('deprecat') || s.includes('stale')) return 'var(--state-warning)';
-  if (s.includes('error') || s.includes('broken')) return 'var(--state-error)';
-  return 'var(--color-text-quaternary)';
-}
-
-/** 模块结构卡片：3 列网格 */
-function ModuleStructureCard({ modules }: { modules: ModuleInfo[] }) {
-  return (
-    <SectionCard title="模块结构" icon={<Layout size={16} />}>
-      {modules.length === 0 ? (
-        <EmptyHint text="暂无模块结构信息" />
-      ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
-          {modules.map((m) => (
-            <div
-              key={m.name}
-              style={{
-                background: 'var(--color-bg)',
-                border: '1px solid var(--color-border-light)',
-                borderRadius: 'var(--radius-md)',
-                padding: '14px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-                minWidth: 0,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                <span
-                  title={m.status}
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: '50%',
-                    background: getModuleStatusColor(m.status),
-                    flexShrink: 0,
-                  }}
-                />
-                <span
-                  style={{
-                    fontSize: 'var(--text-sm)',
-                    fontWeight: 600,
-                    color: 'var(--color-text-primary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                  }}
-                  title={m.name}
-                >
-                  {m.name}
-                </span>
-              </div>
-              {m.code_path && (
-                <code
-                  title={m.code_path}
-                  style={{
-                    fontSize: 'var(--text-xs)',
-                    fontFamily: 'var(--font-mono)',
-                    color: 'var(--color-text-tertiary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {m.code_path}
-                </code>
-              )}
-              {m.description && (
-                <p
-                  style={{
-                    fontSize: 'var(--text-xs)',
-                    color: 'var(--color-text-tertiary)',
-                    margin: 0,
-                    lineHeight: 'var(--leading-relaxed)',
-                    display: '-webkit-box',
-                    WebkitLineClamp: 2,
-                    WebkitBoxOrient: 'vertical',
-                    overflow: 'hidden',
-                    minHeight: '28px',
-                  }}
-                >
-                  {m.description}
-                </p>
-              )}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginTop: 'auto' }}>
-                <BookOpen size={12} style={{ color: 'var(--color-text-quaternary)' }} />
-                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>
-                  {formatNumber(m.knowledge_count)} 条知识
-                </span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </SectionCard>
-  );
-}
-
-/** 架构约束卡片：图标 + 文本 + 来源 */
-function ConstraintsCard({ constraints }: { constraints: ConstraintInfo[] }) {
-  return (
-    <SectionCard title="架构约束" icon={<ShieldCheck size={16} />}>
-      {constraints.length === 0 ? (
-        <EmptyHint text="暂无架构约束信息" />
-      ) : (
-        <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          {constraints.map((c, idx) => (
-            <li
-              key={`${c.text.slice(0, 16)}-${idx}`}
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: '10px',
-                paddingBottom: '12px',
-                borderBottom: idx === constraints.length - 1 ? 'none' : '1px solid var(--color-divider)',
-              }}
-            >
-              <AlertCircle size={14} style={{ color: 'var(--rr-accent)', flexShrink: 0, marginTop: '2px' }} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <p style={{ margin: 0, fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', lineHeight: 'var(--leading-relaxed)' }}>
-                  {c.text}
-                </p>
-                {c.source && (
-                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>
-                    来源：{c.source}
-                  </span>
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-    </SectionCard>
-  );
-}
-
-/** 健康度统计单项 */
-function HealthStat({ icon, label, value, color }: { icon: ReactNode; label: string; value: number; color: string }) {
-  return (
-    <div
-      style={{
-        background: 'var(--color-bg)',
-        border: '1px solid var(--color-border-light)',
-        borderRadius: 'var(--radius-md)',
-        padding: '12px 14px',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '6px' }}>
-        <span style={{ color, display: 'inline-flex' }}>{icon}</span>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>{label}</span>
-      </div>
-      <div style={{ fontSize: 'var(--text-xl)', fontWeight: 600, color: 'var(--color-text-primary)', fontFamily: 'var(--font-mono)' }}>
-        {formatNumber(value)}
-      </div>
-    </div>
-  );
-}
-
-/** 知识健康度卡片：5 项统计 + 进度条 */
-function HealthCard({ health }: { health: HealthInfo }) {
-  const score = Math.max(0, Math.min(100, health.score));
-  const scoreColor = score >= 80 ? 'var(--state-success)' : score >= 50 ? 'var(--state-warning)' : 'var(--state-error)';
-
-  return (
-    <SectionCard title="知识健康度" icon={<Activity size={16} />}>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px', marginBottom: '16px' }}>
-        <HealthStat icon={<BookOpen size={12} />} label="总条目" value={health.total} color="var(--color-text-secondary)" />
-        <HealthStat icon={<CheckCircle2 size={12} />} label="活跃" value={health.active} color="var(--state-success)" />
-        <HealthStat icon={<Database size={12} />} label="历史" value={health.historical} color="var(--state-info)" />
-        <HealthStat icon={<AlertCircle size={12} />} label="过期" value={health.stale} color="var(--state-error)" />
-        <HealthStat icon={<AlertTriangle size={12} />} label="冲突" value={health.conflicted} color="var(--state-warning)" />
-      </div>
-      <div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>健康度评分</span>
-          <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: scoreColor, fontFamily: 'var(--font-mono)' }}>
-            {score}%
-          </span>
-        </div>
-        <div
-          style={{
-            height: '8px',
-            background: 'var(--color-bg-tertiary)',
-            borderRadius: '9999px',
-            overflow: 'hidden',
-          }}
+      <div style={{ marginTop: '8px', display: 'flex', gap: '10px', fontSize: '12px' }}>
+        <button type="button" onClick={onOpen} style={linkButtonStyle}>查看详情</button>
+        <button
+          type="button"
+          onClick={onVerify}
+          disabled={verifying || !canReview}
+          style={{ ...linkButtonStyle, opacity: verifying || !canReview ? 0.5 : 1 }}
         >
-          <div
-            style={{
-              height: '100%',
-              width: `${score}%`,
-              background: scoreColor,
-              borderRadius: '9999px',
-              transition: 'width var(--transition-normal)',
-            }}
-          />
-        </div>
+          人工验证
+        </button>
+        <button type="button" onClick={onCorrect} style={linkButtonStyle}>提交修正</button>
       </div>
-    </SectionCard>
+    </article>
   );
 }
 
-/** 知识画像卡片：来自 knowledge-service ProjectProfile（长期知识域，走审批） */
-function KnowledgeProfileCard({ profile }: { profile: Record<string, unknown> | null | undefined }) {
-  if (!profile) {
-    return (
-      <SectionCard title="知识画像（knowledge-service）" icon={<BookMarked size={16} />}>
-        <EmptyHint text="暂无已审批的项目知识画像（可通过知识库“AI 重建”提交候选并审批）" />
-      </SectionCard>
-    );
-  }
-  const props = (profile.properties && typeof profile.properties === 'object'
-    ? (profile.properties as Record<string, unknown>)
-    : {});
-  const title = getStringField(profile, 'topic') || getStringField(profile, 'title') || getStringField(props, 'name') || '项目知识画像';
-  const description = getStringField(props, 'description') || getStringField(profile, 'content');
-  const architecture = getStringField(props, 'architecture');
-  const techGroups = parseTechStack(props);
-  return (
-    <SectionCard title="知识画像（knowledge-service）" icon={<BookMarked size={16} />}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)' }}>{title}</span>
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-            状态 {getStringField(profile, 'status') || 'approved'} · 置信度 {Math.round(getNumberField(profile, 'confidence') * 100)}%
-          </span>
-        </div>
-        {description && (
-          <p style={{ margin: 0, fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
-            {description}
-          </p>
-        )}
-        {architecture && (
-          <p style={{ margin: 0, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-            架构：{architecture}
-          </p>
-        )}
-        {techGroups.length > 0 && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
-            {techGroups.flatMap((g) => g.items).map((tech) => (
-              <span key={tech} style={{ padding: '2px 8px', fontSize: 'var(--text-xs)', fontFamily: 'var(--font-mono)', background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-sm)' }}>
-                {tech}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-    </SectionCard>
-  );
-}
-
-/* ===================== 主组件 ===================== */
-
-/**
- * 项目画像页
- * 路由：/projects/:projectId/profile
- * 展示项目的 AI 画像（技术栈、模块结构、架构约束、知识健康度），支持触发 AI 重建
- */
 export default function ProjectProfilePage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const [drawerNodeId, setDrawerNodeId] = useState<string | null>(null);
+  const [editingEntry, setEditingEntry] = useState<KnowledgeEntry | null>(null);
+  const [editContent, setEditContent] = useState('');
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [profileForm, setProfileForm] = useState({
+    name: '',
+    description: '',
+    architecture: '',
+    tech_stack: '',
+  });
 
-  // 获取项目基础信息（用于标题中的项目名）
   const { data: project, isLoading: projectLoading } = useQuery({
     queryKey: ['project', projectId],
     queryFn: () => getProject(projectId!),
     enabled: !!projectId,
   });
-
-  // 获取项目画像
-  const {
-    data: profileData,
-    isLoading: profileLoading,
-    isError: profileError,
-  } = useQuery({
+  const { data: profileData, isLoading: profileLoading, isError: profileError } = useQuery({
     queryKey: ['project-profile', projectId],
     queryFn: () => getProjectProfile(projectId!),
     enabled: !!projectId,
   });
+  const { data: cognition } = useQuery({
+    queryKey: ['project-cognition', projectId],
+    queryFn: () => getCognition(projectId!),
+    enabled: !!projectId,
+    retry: false,
+  });
+  const { data: knowledgeData } = useQuery({
+    queryKey: ['project-knowledge-overview', projectId],
+    queryFn: () => getProjectKnowledge(projectId!, { limit: 200 }),
+    enabled: !!projectId,
+    retry: false,
+  });
 
-  // 重新扫描项目仓库（profile_data 唯一写入路径）
+  const entries = knowledgeData?.items ?? [];
+  const profile = profileData?.scan ?? profileData?.profile_data ?? null;
+  const knowledgeProfile = profileData?.knowledge_profile ?? null;
+  const health = profileData?.derived?.health ?? null;
+  const warnings = profileData?.warnings ?? [];
+
   const scanMutation = useMutation({
     mutationFn: () => scanProjectProfile(projectId!),
     onSuccess: (res) => {
@@ -580,66 +183,157 @@ export default function ProjectProfilePage() {
       }
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['project', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
     },
     onError: (err: unknown) => {
-      message.error(err instanceof Error ? err.message : '项目画像扫描失败，请稍后重试');
+      message.error(extractErrorMessage(err, '项目画像扫描失败，请稍后重试'));
     },
   });
 
+  const rebuildMutation = useMutation({
+    mutationFn: () => rebuildProjectKnowledge(projectId!),
+    onSuccess: (res) => {
+      const bits = [
+        res.status ? `状态 ${res.status}` : null,
+        res.decision ? `决策 ${res.decision}` : null,
+        res.batch_id ? `批次 ${res.batch_id}` : null,
+      ].filter(Boolean);
+      message.success(`知识画像重建已提交${bits.length ? `：${bits.join('，')}` : ''}`);
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-pending', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '重建知识画像失败')),
+  });
+
+  const verifyMutation = useMutation({
+    mutationFn: (nodeId: string) => verifyKnowledge(projectId!, nodeId),
+    onSuccess: () => {
+      message.success('已完成人工验证');
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '人工验证失败')),
+  });
+
+  const correctMutation = useMutation({
+    mutationFn: async (entry: KnowledgeEntry) => {
+      const nodeId = entry.knowledge_id ?? entry.id ?? '';
+      return updateKnowledgeNode(projectId!, nodeId, {
+        base_version: Number((entry as KnowledgeEntry & { version?: number }).version ?? 1),
+        content: editContent,
+        title: entry.title ?? entry.topic,
+        properties: entry.properties ?? {},
+        tags: entry.tags ?? [],
+      });
+    },
+    onSuccess: (res) => {
+      message.success(`修正候选已提交（${res.status ?? 'pending_review'}）`);
+      setEditingEntry(null);
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交修正失败')),
+  });
+
+  const profileMutation = useMutation({
+    mutationFn: () =>
+      putKnowledgeProfile(projectId!, {
+        operation_id: `ui-profile:${projectId}:${Date.now()}`,
+        profile: {
+          name: profileForm.name.trim(),
+          description: profileForm.description.trim(),
+          architecture: profileForm.architecture.trim() || '未识别架构风格',
+          tech_stack: profileForm.tech_stack
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+      }),
+    onSuccess: (res) => {
+      message.success(`画像编辑已提交（${res.status ?? 'pending_review'}）`);
+      setEditProfileOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交画像编辑失败')),
+  });
+
+  const grouped = useMemo(() => {
+    const result: Record<string, KnowledgeEntry[]> = {};
+    for (const section of SECTIONS) {
+      result[section.key] = entries.filter((entry) => {
+        const type = entryType(entry);
+        if (!section.types.includes(type)) return false;
+        if (type === 'ModuleProfile' && (entry.properties?.module_kind ?? 'business') === 'code_directory') {
+          if (section.key !== 'architecture') return false;
+        }
+        if (section.tagFilter) {
+          const tags = (entry.tags ?? []).map((tag) => String(tag).toLowerCase());
+          return section.tagFilter.some((token) => tags.some((tag) => tag.includes(token)));
+        }
+        return true;
+      });
+    }
+    return result;
+  }, [entries]);
+
   if (projectLoading || profileLoading) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '400px' }}>
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '300px' }}>
         <Spin size="large" />
       </div>
     );
   }
 
-  const profile = profileData?.scan ?? profileData?.profile_data ?? null;
-  const knowledgeProfile = profileData?.knowledge_profile ?? null;
-  const completeness = computeCompleteness(profile, knowledgeProfile);
-  const completenessColor = completeness >= 80 ? 'var(--state-success)' : completeness >= 50 ? 'var(--state-warning)' : 'var(--state-error)';
+  const dimensions = cognition?.dimensions ?? [];
+  const readyDimensions = dimensions.filter((d) => d.status === 'ready').length;
+  const attentionCount = cognition?.attention?.length ?? 0;
+  const canReview = true;
+  const profileProps = (knowledgeProfile?.properties as Record<string, unknown> | undefined) ?? {};
+  const scan = profile ?? {};
+  const scanMeta = (profileData?.scan_meta as Record<string, unknown> | undefined) ?? {};
+  const techStack = scan.tech_stack;
+  const techList = Array.isArray(techStack)
+    ? techStack.map(String)
+    : techStack && typeof techStack === 'object'
+      ? Object.values(techStack as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []))
+      : [];
 
-  const techStack = parseTechStack(profile);
-  const moduleCounts = profileData?.derived?.module_knowledge_counts ?? {};
-  const modules = parseModules(profile).map((m) => ({
-    ...m,
-    knowledge_count: m.knowledge_count || moduleCounts[m.name] || 0,
-  }));
-  const constraints = parseConstraints(profile);
-  const health = parseHealth(profileData?.derived?.health ?? null);
+  const openEditProfile = () => {
+    setProfileForm({
+      name: String(profileProps.name ?? project?.name ?? ''),
+      description: String(profileProps.description ?? scan.description ?? project?.description ?? ''),
+      architecture: String(profileProps.architecture ?? scan.architecture_style ?? ''),
+      tech_stack: Array.isArray(profileProps.tech_stack)
+        ? profileProps.tech_stack.join(', ')
+        : techList.join(', '),
+    });
+    setEditProfileOpen(true);
+  };
 
   return (
-    <div>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <PageHeader
         back
-        backTo={projectId ? `/projects` : undefined}
-        title={project?.name ?? '项目画像'}
+        backTo="/projects"
+        title={project?.name ?? '项目蓝图'}
         subtitle={project?.description ?? undefined}
         actions={
           <>
-            {/* AI 画像完整度徽章 */}
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                padding: '4px 10px',
-                fontSize: 'var(--text-xs)',
-                fontWeight: 500,
-                color: completenessColor,
-                background: `${completenessColor}1A`,
-                border: `1px solid ${completenessColor}40`,
-                borderRadius: '9999px',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              <Sparkles size={12} />
-              画像完整度 {completeness}%
+            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              7 维度覆盖 {readyDimensions}/{dimensions.length || 7} · 待处理问题 {attentionCount} · 画像
+              {knowledgeProfile ? '已建立' : '未建立'}
             </span>
+            <Button variant="ghost" size="small" onClick={openEditProfile}>编辑画像</Button>
+            <Button
+              variant="ghost"
+              size="small"
+              disabled={rebuildMutation.isPending}
+              onClick={() => rebuildMutation.mutate()}
+            >
+              {rebuildMutation.isPending ? '提交中...' : '重建知识画像'}
+            </Button>
             <Button
               variant="accent"
               size="small"
-              icon={<Sparkles size={14} />}
               disabled={scanMutation.isPending}
               onClick={() => scanMutation.mutate()}
             >
@@ -649,44 +343,203 @@ export default function ProjectProfilePage() {
         }
       />
 
+      <nav aria-label="蓝图章节" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
+        {SECTIONS.map((section) => (
+          <a key={section.key} href={`#${section.key}`} style={{ color: '#7C3AED' }}>
+            {section.label}
+          </a>
+        ))}
+      </nav>
+
       {profileError ? (
-        <div style={emptyBoxStyle}>
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="加载画像数据失败，请稍后重试" />
-        </div>
-      ) : !profile && !knowledgeProfile ? (
-        <div style={emptyBoxStyle}>
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={
-              <span style={{ color: 'var(--color-text-tertiary)' }}>
-                暂无画像数据，点击右上角"重新扫描"生成
-              </span>
-            }
-          />
-        </div>
+        <Empty description="加载画像数据失败，请稍后重试" />
+      ) : !profile && !knowledgeProfile && entries.length === 0 ? (
+        <Empty description="暂无画像数据，点击右上角“重新扫描”生成" />
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-          {profile && (
-            <>
-              <TechStackCard groups={techStack} />
-              <ModuleStructureCard modules={modules} />
-              <ConstraintsCard constraints={constraints} />
-              <HealthCard health={health} />
-            </>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          {warnings.length > 0 && (
+            <div style={{ fontSize: '12px', color: 'var(--state-warning)' }}>提示：{warnings.join('；')}</div>
           )}
-          <KnowledgeProfileCard profile={knowledgeProfile} />
+          <section id="overview" style={sectionStyle}>
+            <h2 style={sectionTitleStyle}>Overview</h2>
+            {knowledgeProfile ? (
+              <div style={{ fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div>
+                  画像：{String(profileProps.name ?? project?.name ?? '')} · 版本 v
+                  {String(knowledgeProfile.version ?? 1)} · freshness {String(knowledgeProfile.freshness ?? '—')}
+                </div>
+                <div>{String(profileProps.description ?? knowledgeProfile.content ?? '')}</div>
+                <div>架构：{String(profileProps.architecture ?? '—')}</div>
+              </div>
+            ) : (
+              <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>暂无已审批的 ProjectProfile</p>
+            )}
+            <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+              scan：{profile ? `schema v${String(scanMeta.schema_version ?? scan.schema_version ?? '—')} · 扫描时间 ${String(scanMeta.scanned_at ?? '—')}` : '尚未扫描'}
+            </div>
+          </section>
+
+          {SECTIONS.filter((section) => section.key !== 'identity').map((section) => (
+            <section key={section.key} id={section.key} style={sectionStyle}>
+              <h2 style={sectionTitleStyle}>{section.label}</h2>
+              {section.key === 'technology' && (
+                <div style={{ fontSize: '13px', marginBottom: '8px' }}>
+                  <div>技术栈：{techList.join(', ') || '—'}</div>
+                  <div>架构风格：{String(scan.architecture_style ?? '—')}</div>
+                  <div>健康度：{health ? `${health.total} 条 · stale ${health.stale} · 评分 ${health.score}` : '—'}</div>
+                </div>
+              )}
+              {section.key === 'runtime_evolution' && (
+                <div style={{ fontSize: '13px', marginBottom: '8px' }}>
+                  {cognition?.sources?.map((src) => (
+                    <div key={src.source_id}>
+                      {src.source_id} · revision {src.revision ?? '—'} · index {src.index_status}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(grouped[section.key] ?? []).length === 0 ? (
+                <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>
+                  {section.key === 'data_integration' ? '暂无专属数据/集成实体（unknown）' : '暂无条目'}
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '10px' }}>
+                  {(grouped[section.key] ?? []).map((entry) => {
+                    const nodeId = entry.knowledge_id ?? entry.id ?? '';
+                    return (
+                      <EntryCard
+                        key={nodeId}
+                        entry={entry}
+                        canReview={canReview}
+                        verifying={verifyMutation.isPending}
+                        onOpen={() => setDrawerNodeId(nodeId)}
+                        onVerify={() => verifyMutation.mutate(nodeId)}
+                        onCorrect={() => {
+                          setEditingEntry(entry);
+                          setEditContent(entry.content ?? '');
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ))}
+
+          <section id="identity" style={sectionStyle}>
+            <h2 style={sectionTitleStyle}>Identity & Business Context</h2>
+            {(grouped.identity ?? []).length === 0 ? (
+              <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>暂无条目</p>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '10px' }}>
+                {(grouped.identity ?? []).map((entry) => {
+                  const nodeId = entry.knowledge_id ?? entry.id ?? '';
+                  return (
+                    <EntryCard
+                      key={nodeId}
+                      entry={entry}
+                      canReview={canReview}
+                      verifying={verifyMutation.isPending}
+                      onOpen={() => setDrawerNodeId(nodeId)}
+                      onVerify={() => verifyMutation.mutate(nodeId)}
+                      onCorrect={() => {
+                        setEditingEntry(entry);
+                        setEditContent(entry.content ?? '');
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+            待审队列：
+            <Link to={`/projects/${projectId}/knowledge/pending`} style={{ color: '#7C3AED' }}>
+              前往审批
+            </Link>
+          </div>
         </div>
       )}
+
+      <Modal
+        open={!!editingEntry}
+        title="提交知识修正"
+        onCancel={() => setEditingEntry(null)}
+        onOk={() => editingEntry && correctMutation.mutate(editingEntry)}
+        okText="提交修正"
+        confirmLoading={correctMutation.isPending}
+      >
+        <Input.TextArea
+          rows={5}
+          value={editContent}
+          onChange={(e) => setEditContent(e.target.value)}
+          aria-label="修正内容"
+        />
+      </Modal>
+
+      <Modal
+        open={editProfileOpen}
+        title="编辑知识画像"
+        onCancel={() => setEditProfileOpen(false)}
+        onOk={() => profileMutation.mutate()}
+        okText="提交候选"
+        confirmLoading={profileMutation.isPending}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <Input
+            value={profileForm.name}
+            onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))}
+            placeholder="画像名称"
+          />
+          <Input.TextArea
+            rows={3}
+            value={profileForm.description}
+            onChange={(e) => setProfileForm((f) => ({ ...f, description: e.target.value }))}
+            placeholder="项目描述"
+          />
+          <Input
+            value={profileForm.architecture}
+            onChange={(e) => setProfileForm((f) => ({ ...f, architecture: e.target.value }))}
+            placeholder="架构风格"
+          />
+          <Input
+            value={profileForm.tech_stack}
+            onChange={(e) => setProfileForm((f) => ({ ...f, tech_stack: e.target.value }))}
+            placeholder="技术栈（逗号分隔）"
+          />
+        </div>
+      </Modal>
+
+      <NodeDetailDrawer
+        projectId={projectId!}
+        nodeId={drawerNodeId}
+        open={!!drawerNodeId}
+        onClose={() => setDrawerNodeId(null)}
+        onSelectNode={(id) => setDrawerNodeId(id)}
+      />
     </div>
   );
 }
 
-/* ===================== 共享样式 ===================== */
-
-const emptyBoxStyle = {
+const sectionStyle: React.CSSProperties = {
   background: 'var(--color-surface)',
   border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-lg)',
-  padding: '48px 0',
-  textAlign: 'center',
-} as const;
+  borderRadius: '8px',
+  padding: '16px',
+};
+const sectionTitleStyle: React.CSSProperties = { margin: '0 0 10px', fontSize: '15px' };
+const entryCardStyle: React.CSSProperties = {
+  border: '1px solid var(--color-border-light)',
+  borderRadius: '8px',
+  padding: '12px',
+  background: 'var(--color-bg)',
+};
+const linkButtonStyle: React.CSSProperties = {
+  border: 'none',
+  background: 'transparent',
+  color: '#7C3AED',
+  cursor: 'pointer',
+  padding: 0,
+  fontSize: '12px',
+};
