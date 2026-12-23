@@ -59,6 +59,43 @@ class EventPublisher:
         """设置数据库会话工厂。"""
         self._db_session_factory = factory
 
+    def sync_sequence_floor(self, session_id: str, max_sequence: int) -> None:
+        """将 Session 事件序号下限提升到已持久化的最大序号。"""
+        if max_sequence > self._sequences.get(session_id, 0):
+            self._sequences[session_id] = int(max_sequence)
+
+    async def ensure_session_sequence(self, session_id: str) -> int:
+        """从 PG 同步 Session 已持久化的最大事件序号。
+
+        服务重启或从检查点恢复已存在 Session 时，内存序号计数器会从 0 开始；
+        若不先对齐，新事件会与历史事件触发 (session_id, sequence) 唯一约束冲突。
+        """
+        current = self._sequences.get(session_id, 0)
+        if not self._db_session_factory:
+            return current
+        try:
+            session_uuid = UUID(session_id)
+        except (ValueError, TypeError, AttributeError):
+            return current
+        try:
+            from sqlalchemy import func, select
+
+            from reqradar.kernel.models import Event as EventModel
+
+            async with self._db_session_factory() as db_session:
+                db_max = (
+                    await db_session.execute(
+                        select(func.max(EventModel.sequence)).where(
+                            EventModel.session_id == session_uuid
+                        )
+                    )
+                ).scalar()
+        except Exception as e:
+            logger.warning("同步事件序号失败: session=%s error=%s", session_id, e)
+            return self._sequences.get(session_id, 0)
+        self.sync_sequence_floor(session_id, int(db_max or 0))
+        return self._sequences.get(session_id, 0)
+
     def publish(
         self,
         session_id: str,

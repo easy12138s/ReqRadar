@@ -1545,6 +1545,8 @@ class SessionService:
                 sm = await self._load_from_pg(session_id)
                 if sm:
                     self._sessions[session_id] = sm
+                    # 已存在的 Session 可能保留历史事件：对齐事件序号，避免重启/恢复后 UNIQUE 冲突
+                    await self._publisher.ensure_session_sequence(session_id)
                     return sm
             except Exception as e:
                 logger.debug("从 PG 加载 Session 失败: %s", e)
@@ -1753,6 +1755,7 @@ class SessionService:
 
             from reqradar.kernel.models import Checkpoint as CheckpointModel
             from reqradar.kernel.models import CognitiveSession
+            from reqradar.kernel.models import Event as EventModel
 
             # 查询非终态的 Session
             terminal_statuses = {
@@ -1815,6 +1818,20 @@ class SessionService:
                     for version_row in version_result:
                         sid = str(version_row.session_id)
                         self._checkpoint_mgr.sync_version(sid, version_row.max_version)
+
+                    # 同步事件序号下限，避免重启后新事件与历史事件序号冲突
+                    event_result = await db_session.execute(
+                        select(
+                            EventModel.session_id,
+                            func.max(EventModel.sequence).label("max_sequence"),
+                        )
+                        .where(EventModel.session_id.in_(session_uuids))
+                        .group_by(EventModel.session_id)
+                    )
+                    for event_row in event_result:
+                        self._publisher.sync_sequence_floor(
+                            str(event_row.session_id), int(event_row.max_sequence or 0)
+                        )
 
                 logger.info("从 PG 加载 %d 个活跃 Session", loaded_count)
                 return loaded_count

@@ -1406,6 +1406,143 @@ class TestSessionPersistence:
         with pytest.raises(ValueError):
             await broken_storage.drain()
 
+    async def test_restart_restores_event_sequence_after_checkpoint_restore(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from uuid import UUID
+
+        from sqlalchemy import func, select
+
+        from reqradar.kernel.models import Event as EventModel
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        first = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="event-seq-restore")
+        info = await first.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await first._publisher.drain(info.session_id)
+        await first.checkpoint(info.session_id)
+        await first._publisher.drain(info.session_id)
+        await first._checkpoint_storage.drain(info.session_id)
+
+        async with factory() as db:
+            old_max = (
+                await db.execute(
+                    select(func.max(EventModel.sequence)).where(
+                        EventModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            old_count = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(EventModel)
+                    .where(EventModel.session_id == UUID(info.session_id))
+                )
+            ).scalar_one()
+        assert old_max == 2
+
+        # 模拟服务重启：新进程/新 EventPublisher 处理同一历史 Session
+        second = _make_persistent_service(runtime_pg)
+        restored = await second.restore_checkpoint(info.session_id, 1)
+        assert restored["status"] == "READY"
+        await second._publisher.drain(info.session_id)
+
+        async with factory() as db:
+            new_max = (
+                await db.execute(
+                    select(func.max(EventModel.sequence)).where(
+                        EventModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+            new_count = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(EventModel)
+                    .where(EventModel.session_id == UUID(info.session_id))
+                )
+            ).scalar_one()
+        assert new_max == old_max + 1
+        assert new_count == old_count + 1
+
+        second._publisher.publish(
+            session_id=info.session_id,
+            event_type=EventType.SESSION_STARTED,
+            event_level=EventLevel.SESSION,
+            producer="session_service",
+        )
+        await second._publisher.drain(info.session_id)
+        async with factory() as db:
+            final_max = (
+                await db.execute(
+                    select(func.max(EventModel.sequence)).where(
+                        EventModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+        assert final_max == new_max + 1
+
+    async def test_load_active_sessions_syncs_event_sequence(
+        self, runtime_pg, seed_project
+    ) -> None:
+        import asyncio
+        from uuid import UUID
+
+        from sqlalchemy import func, select
+
+        from reqradar.kernel.models import Event as EventModel
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        first = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="event-seq-active")
+        info = await first.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+        await first._publisher.drain(info.session_id)
+        sm = await first._get(info.session_id)
+        sm.transition(SessionStatus.RUNNING)
+        await asyncio.to_thread(
+            first._update_pg_status_sync, info.session_id, SessionStatus.RUNNING, sm.state
+        )
+        async with factory() as db:
+            old_max = (
+                await db.execute(
+                    select(func.max(EventModel.sequence)).where(
+                        EventModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+        assert old_max == 1
+
+        second = _make_persistent_service(runtime_pg)
+        assert await second.load_active_sessions() >= 1
+        second._publisher.publish(
+            session_id=info.session_id,
+            event_type=EventType.SESSION_STARTED,
+            event_level=EventLevel.SESSION,
+            producer="session_service",
+        )
+        await second._publisher.drain(info.session_id)
+        async with factory() as db:
+            new_max = (
+                await db.execute(
+                    select(func.max(EventModel.sequence)).where(
+                        EventModel.session_id == UUID(info.session_id)
+                    )
+                )
+            ).scalar_one()
+        assert new_max == old_max + 1
+
 
 # ===========================================================================
 # TestReviewRegressions — 取消竞态、配置覆盖、按 Session drain、环境隔离
