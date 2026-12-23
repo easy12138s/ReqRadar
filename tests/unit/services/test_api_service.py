@@ -2261,6 +2261,77 @@ class TestProjectProfileRebuild:
         assert body["warnings"]
 
 
+class TestIndexReconcileFreshness:
+    """T1.6：索引成功 best-effort 调用 freshness reconcile，失败不影响索引返回。"""
+
+    def test_index_success_calls_reconcile(
+        self, mock_knowledge: AsyncMock, client: TestClient, tmp_path
+    ):
+        import uuid
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from services.api import knowledge_proxy
+        from services.api.app import app, get_db_session
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            name="p",
+            repo_path=str(repo),
+            status="creating",
+            indexed_at=None,
+            indexed_revision=None,
+            index_metadata=None,
+            profile_data=None,
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session.commit = AsyncMock()
+        fake_session.refresh = AsyncMock()
+
+        async def _override_db():
+            yield fake_session
+
+        fake_response = SimpleNamespace(status_code=200, text="ok")
+
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return fake_response
+
+        reconcile = AsyncMock(return_value={"degraded": True})
+        app.dependency_overrides[get_db_session] = _override_db
+        with (
+            patch("services.api.app._git_head_revision", return_value="rev-abc"),
+            patch("services.api.app.httpx.AsyncClient", _FakeAsyncClient),
+            patch.object(knowledge_proxy, "reconcile_source_freshness", reconcile),
+        ):
+            try:
+                resp = client.post(
+                    f"/api/v2/projects/{PROJECT_ID}/index", headers=AUTH_HEADER
+                )
+            finally:
+                app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["indexed_revision"] == "rev-abc"
+        reconcile.assert_awaited_once()
+        args = reconcile.call_args.args
+        assert args[0]["user_id"] == VALID_USER["user_id"]
+        assert args[1] == PROJECT_ID
+        assert args[2] == {f"repo:{PROJECT_ID}": "rev-abc"}
+
+
 class TestKnowledgeNodeUpdateRoute:
     """T1.4 ModuleProfile 更新候选 API（权限/版本/冲突）。"""
 

@@ -2744,6 +2744,16 @@ async def index_project(
     await session.commit()
     await session.refresh(project)
 
+    if index_ok and attempted_revision:
+        try:
+            await knowledge_proxy.reconcile_source_freshness(
+                user, project_id, {f"repo:{project_id}": attempted_revision}
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort，不影响索引结果
+            logger.warning(
+                "index reconcile source freshness failed: project=%s error=%s", project_id, exc
+            )
+
     return {
         "project_id": project_id,
         "status": project.status,

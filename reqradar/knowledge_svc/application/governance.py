@@ -229,3 +229,135 @@ async def mark_stale_nodes(
         "cutoff": iso_utc(cutoff),
         "checked_at": effective_now.isoformat(),
     }
+
+
+def _match_source_revision(
+    node: KnowledgeNode, source_revisions: dict[str, str]
+) -> tuple[str, str, str] | None:
+    """匹配节点 source 引用的数据源版本；返回 (source_id, recorded_revision, current_revision)。"""
+    source = node.source if isinstance(node.source, dict) else {}
+    if not source_revisions:
+        return None
+
+    def _current(source_id: Any) -> str | None:
+        if not isinstance(source_id, str) or not source_id:
+            return None
+        if source_id not in source_revisions:
+            return None
+        current = str(source_revisions.get(source_id) or "").strip()
+        return current or None
+
+    code_refs: list[dict[str, Any]] = []
+    single = source.get("code_ref")
+    if isinstance(single, dict):
+        code_refs.append(single)
+    many = source.get("code_refs")
+    if isinstance(many, list):
+        code_refs.extend(item for item in many if isinstance(item, dict))
+    for ref in code_refs:
+        current = _current(ref.get("source_id"))
+        recorded = ref.get("repo_revision")
+        if current and recorded not in (None, "") and str(recorded).strip():
+            if str(recorded) != current:
+                return (str(ref["source_id"]), str(recorded), current)
+
+    doc_refs: list[dict[str, Any]] = []
+    doc_single = source.get("doc_ref")
+    if isinstance(doc_single, dict):
+        doc_refs.append(doc_single)
+    doc_many = source.get("doc_refs")
+    if isinstance(doc_many, list):
+        doc_refs.extend(item for item in doc_many if isinstance(item, dict))
+    for ref in doc_refs:
+        raw_context_id = ref.get("raw_context_id")
+        if raw_context_id in (None, ""):
+            continue
+        source_id = f"doc:{raw_context_id}"
+        current = _current(source_id)
+        recorded = ref.get("content_hash")
+        if current and recorded not in (None, "") and str(recorded).strip():
+            if str(recorded) != current:
+                return (source_id, str(recorded), current)
+
+    source_id = source.get("source_id")
+    current = _current(source_id)
+    recorded = source.get("source_revision")
+    if current and recorded not in (None, "") and str(recorded).strip():
+        if str(recorded) != current:
+            return (str(source_id), str(recorded), current)
+    return None
+
+
+async def reconcile_source_freshness(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    source_revisions: dict[str, str],
+    dry_run: bool = False,
+    limit: int = 500,
+    actor: str = "system:freshness-sync",
+) -> dict[str, Any]:
+    """按数据源版本差异把引用旧版本的 active approved 节点标记为 stale。
+
+    不修改 status/confidence_score/quality；不删除节点；不 commit（由调用方控制事务）。
+    """
+    effective_limit = max(1, min(int(limit), 2000))
+    rows = list(
+        (
+            await session.execute(
+                select(KnowledgeNode)
+                .where(
+                    KnowledgeNode.project_id == project_id,
+                    KnowledgeNode.status == "approved",
+                    KnowledgeNode.is_deleted.is_(False),
+                    KnowledgeNode.freshness == "active",
+                )
+                .order_by(KnowledgeNode.created_at.asc(), KnowledgeNode.id.asc())
+                .limit(effective_limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    hits: list[tuple[KnowledgeNode, str, str, str]] = []
+    for node in rows:
+        matched = _match_source_revision(node, source_revisions)
+        if matched is not None:
+            hits.append((node, matched[0], matched[1], matched[2]))
+    node_ids = [str(node.id) for node, *_ in hits]
+    result: dict[str, Any] = {
+        "project_id": str(project_id),
+        "checked": len(rows),
+        "marked": len(hits),
+        "node_ids": node_ids,
+        "dry_run": bool(dry_run),
+    }
+    if dry_run or not hits:
+        return result
+
+    for node, _source_id, _recorded, _current in hits:
+        node.freshness = "stale"
+        node.version += 1
+    await session.flush()
+    await record_revisions_bulk(
+        session,
+        [node for node, *_ in hits],
+        action="mark_stale_source",
+        actor=actor,
+    )
+    for node, source_id, recorded_revision, current_revision in hits:
+        await write_audit_log(
+            session,
+            actor=actor,
+            action="mark_stale",
+            target_type="node",
+            target_id=node.id,
+            project_id=node.project_id,
+            detail={
+                "reason": "source_revision_changed",
+                "source_id": source_id,
+                "recorded_revision": recorded_revision,
+                "current_revision": current_revision,
+            },
+        )
+    return result

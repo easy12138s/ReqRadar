@@ -1049,6 +1049,22 @@ async def submit_profile_rebuild(
     }
 
 
+async def reconcile_source_freshness(
+    user: dict[str, Any],
+    project_id: str,
+    source_revisions: dict[str, str],
+) -> dict[str, Any]:
+    """按数据源版本差异标记 stale（best-effort：异常仅日志降级）。"""
+    try:
+        principal = user_principal(user, project_id=project_id)
+        return await knowledge_client.reconcile_freshness(
+            principal, project_id, source_revisions
+        )
+    except Exception as exc:  # noqa: BLE001 - freshness 同步失败不影响主流程
+        logger.warning("reconcile source freshness degraded: %s", exc)
+        return {"degraded": True, "error": type(exc).__name__}
+
+
 async def project_knowledge_stats(user: dict[str, Any], project_id: str) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     try:

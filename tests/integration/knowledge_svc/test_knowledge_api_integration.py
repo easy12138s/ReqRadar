@@ -2107,3 +2107,145 @@ def test_code_ref_validation_and_persistence(client, settings, project_id):
     assert source["code_ref"]["symbol_kind"] == "function"
     assert len(source["code_refs"]) == 2
     assert source["code_refs"][0]["line_start"] == 10
+
+
+def test_freshness_reconcile_marks_stale_and_records_revision(
+    client, settings, project_id
+):
+    """T1.6：数据源 revision 变化 -> 节点 stale + revision + 审计；dry_run/重复不变。"""
+    pm = _principal(project_id)
+    source_id = f"repo:{project_id}"
+    old_rev = "rev-old"
+    new_rev = "rev-new"
+
+    def _submit_code(op):
+        return _call(
+            client,
+            settings,
+            "POST",
+            f"{BASE}/submit",
+            pm,
+            payload={
+                "project_id": str(project_id),
+                "batch_type": "submit_knowledge",
+                "operation_id": op,
+                "items": [
+                    {
+                        "item_type": "node",
+                        "action": "create",
+                        "entity_type": "CodeSnippet",
+                        "payload": {
+                            "title": "版本绑定代码",
+                            "content": "代码内容",
+                            "properties": {
+                                "name": "verify",
+                                "type": "function",
+                                "responsibility": "校验",
+                                "file_path": "src/a.py",
+                            },
+                            "tags": ["code"],
+                            "source": {
+                                "origin": "user",
+                                "code_refs": [
+                                    {
+                                        "source_id": source_id,
+                                        "repo_revision": old_rev,
+                                        "file_path": "src/a.py",
+                                        "symbol_kind": "file",
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+
+    submitted = _submit_code(f"op-rev-{uuid.uuid4()}")
+    assert submitted.status_code == 200, submitted.text
+    approved = _approve(client, settings, pm, submitted.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+
+    dry = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/freshness/reconcile",
+        pm,
+        payload={
+            "source_revisions": {source_id: new_rev},
+            "dry_run": True,
+        },
+    )
+    assert dry.status_code == 200, dry.text
+    assert dry.json()["marked"] == 1
+    assert dry.json()["dry_run"] is True
+    unchanged = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert unchanged["freshness"] == "active"
+    assert unchanged["version"] == 1
+
+    applied = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/freshness/reconcile",
+        pm,
+        payload={
+            "source_revisions": {source_id: new_rev},
+            "dry_run": False,
+        },
+    )
+    assert applied.status_code == 200, applied.text
+    applied_data = applied.json()
+    assert applied_data["marked"] == 1
+    assert node_id in applied_data["node_ids"]
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert detail["freshness"] == "stale"
+    assert detail["status"] == "approved"
+    assert detail["version"] == 2
+    assert detail["confidence_score"] == unchanged["confidence_score"]
+    assert detail["quality"] == unchanged["quality"]
+
+    revs = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/nodes/{node_id}/revisions",
+        pm,
+    ).json()
+    assert revs["items"][0]["version"] == 2
+    assert revs["items"][0]["action"] == "mark_stale_source"
+
+    audit = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/audit",
+        pm,
+        params={
+            "project_id": str(project_id),
+            "target_type": "node",
+            "target_id": node_id,
+            "action": "mark_stale",
+        },
+    )
+    assert audit.status_code == 200, audit.text
+    audit_items = audit.json()["items"]
+    assert audit_items
+    assert audit_items[0]["detail"]["reason"] == "source_revision_changed"
+    assert audit_items[0]["detail"]["source_id"] == source_id
+    assert audit_items[0]["detail"]["recorded_revision"] == old_rev
+    assert audit_items[0]["detail"]["current_revision"] == new_rev
+
+    # 已 stale 节点不再重复处理
+    again = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/freshness/reconcile",
+        pm,
+        payload={"source_revisions": {source_id: new_rev}},
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["marked"] == 0

@@ -63,6 +63,14 @@ class RestoreRequest(BaseModel):
     operation_id: str | None = None
 
 
+class FreshnessReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_revisions: dict[str, str] = Field(default_factory=dict)
+    dry_run: bool = False
+    limit: int = Field(default=500, ge=1, le=2000)
+
+
 class SubmissionProcessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

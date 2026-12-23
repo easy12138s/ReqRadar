@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
+
+from reqradar.knowledge_svc.application import governance as governance_module
 from reqradar.knowledge_svc.application.governance import (
+    _match_source_revision,
     build_initial_quality,
     initial_confidence_for_source,
+    reconcile_source_freshness,
 )
 
 
@@ -69,3 +77,139 @@ def test_conflict_threshold_default_and_type_override(monkeypatch):
         monkeypatch.delenv("CONFLICT_SIMILARITY_THRESHOLD", raising=False)
         monkeypatch.delenv("CONFLICT_THRESHOLD_BY_TYPE", raising=False)
         get_settings.cache_clear()
+
+
+def _stale_candidate_node(**source_overrides):
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        type="CodeSnippet",
+        title="代码",
+        content="内容",
+        properties={},
+        tags=[],
+        freshness="active",
+        status="approved",
+        confidence_score=0.7,
+        quality={"human_verified": False},
+        version=1,
+        source=source_overrides or {"code_ref": {"source_id": "repo:p1", "repo_revision": "old"}},
+    )
+
+
+def test_match_source_revision_rules():
+    node = _stale_candidate_node(
+        code_ref={"source_id": "repo:p1", "repo_revision": "rev-old"},
+        doc_ref={"raw_context_id": "rc-1", "content_hash": "hash-old"},
+        source_id="generic:p1",
+        source_revision="g-old",
+    )
+    assert _match_source_revision(node, {"repo:p1": "rev-new"}) == (
+        "repo:p1",
+        "rev-old",
+        "rev-new",
+    )
+    assert _match_source_revision(node, {"repo:p1": "rev-old"}) is None
+    assert _match_source_revision(
+        _stale_candidate_node(doc_ref={"raw_context_id": "rc-1", "content_hash": "h1"}),
+        {"doc:rc-1": "h2"},
+    ) == ("doc:rc-1", "h1", "h2")
+    assert _match_source_revision(
+        _stale_candidate_node(source_id="src:1", source_revision="v1"),
+        {"src:1": "v2"},
+    ) == ("src:1", "v1", "v2")
+    assert _match_source_revision(_stale_candidate_node(), {"other": "x"}) is None
+    assert _match_source_revision(
+        _stale_candidate_node(code_ref={"source_id": "repo:p1"}),
+        {"repo:p1": "rev-new"},
+    ) is None
+
+
+class _ScalarsResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+
+class _ReconcileSession:
+    def __init__(self, rows):
+        self.rows = rows
+        self.flushed = 0
+
+    async def execute(self, stmt):
+        return _ScalarsResult(self.rows)
+
+    async def flush(self):
+        self.flushed += 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_source_freshness_marks_stale_with_revision_and_audit(monkeypatch):
+    stale_node = _stale_candidate_node()
+    same_node = _stale_candidate_node(
+        code_ref={"source_id": "repo:p1", "repo_revision": "rev-new"}
+    )
+    no_ref_node = _stale_candidate_node(source={"origin": "user"})
+    session = _ReconcileSession([stale_node, same_node, no_ref_node])
+    revision_mock = AsyncMock()
+    audit_mock = AsyncMock()
+    monkeypatch.setattr(governance_module, "record_revisions_bulk", revision_mock)
+    monkeypatch.setattr(governance_module, "write_audit_log", audit_mock)
+
+    result = await reconcile_source_freshness(
+        session,
+        project_id=stale_node.project_id,
+        source_revisions={"repo:p1": "rev-new"},
+    )
+
+    assert result["checked"] == 3
+    assert result["marked"] == 1
+    assert result["node_ids"] == [str(stale_node.id)]
+    assert result["dry_run"] is False
+    assert stale_node.freshness == "stale"
+    assert stale_node.version == 2
+    assert stale_node.status == "approved"
+    assert stale_node.confidence_score == 0.7
+    assert stale_node.quality == {"human_verified": False}
+    assert same_node.freshness == "active" and same_node.version == 1
+    assert no_ref_node.freshness == "active" and no_ref_node.version == 1
+    revision_mock.assert_awaited_once()
+    assert revision_mock.call_args.kwargs["action"] == "mark_stale_source"
+    audit_mock.assert_awaited_once()
+    audit_kwargs = audit_mock.call_args.kwargs
+    assert audit_kwargs["action"] == "mark_stale"
+    assert audit_kwargs["detail"] == {
+        "reason": "source_revision_changed",
+        "source_id": "repo:p1",
+        "recorded_revision": "old",
+        "current_revision": "rev-new",
+    }
+
+
+@pytest.mark.asyncio
+async def test_reconcile_source_freshness_dry_run_does_not_mutate(monkeypatch):
+    stale_node = _stale_candidate_node()
+    session = _ReconcileSession([stale_node])
+    revision_mock = AsyncMock()
+    audit_mock = AsyncMock()
+    monkeypatch.setattr(governance_module, "record_revisions_bulk", revision_mock)
+    monkeypatch.setattr(governance_module, "write_audit_log", audit_mock)
+
+    result = await reconcile_source_freshness(
+        session,
+        project_id=stale_node.project_id,
+        source_revisions={"repo:p1": "rev-new"},
+        dry_run=True,
+    )
+
+    assert result["marked"] == 1
+    assert result["dry_run"] is True
+    assert stale_node.freshness == "active"
+    assert stale_node.version == 1
+    revision_mock.assert_not_awaited()
+    audit_mock.assert_not_awaited()

@@ -39,6 +39,7 @@ from services.knowledge.dependencies import (
 )
 from services.knowledge.schemas import (
     ApproveRequest,
+    FreshnessReconcileRequest,
     GraphTraverseRequest,
     ProfilePutRequest,
     ReindexRequest,
@@ -253,6 +254,28 @@ async def mark_stale_nodes(
         limit=limit,
     )
     await session.commit()
+    return result
+
+
+@router.post("/projects/{project_id}/freshness/reconcile")
+async def reconcile_source_freshness(
+    project_id: uuid.UUID,
+    body: FreshnessReconcileRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    policy.require_project_view(principal, project_id)
+    result = await governance_app.reconcile_source_freshness(
+        session,
+        project_id=project_id,
+        source_revisions=body.source_revisions,
+        dry_run=body.dry_run,
+        limit=body.limit,
+        actor=principal.actor_id,
+    )
+    if not body.dry_run:
+        await session.commit()
     return result
 
 

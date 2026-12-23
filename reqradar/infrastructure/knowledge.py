@@ -469,6 +469,25 @@ class KnowledgeServiceClient:
             params={"project_id": project_id},
         )
 
+    async def reconcile_freshness(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        source_revisions: dict[str, str],
+        dry_run: bool = False,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/projects/{project_id}/freshness/reconcile",
+            principal=principal,
+            payload={
+                "source_revisions": source_revisions,
+                "dry_run": dry_run,
+                "limit": limit,
+            },
+        )
+
     async def get_batch(self, principal: PrincipalContext, batch_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/batches/{batch_id}", principal=principal)
 
