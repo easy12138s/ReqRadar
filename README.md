@@ -86,8 +86,8 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-buil
 - 前端入口：<http://localhost:28080>（默认管理员 `admin` / `admin123`，首次启动由 auth-service 创建）
 - API 直连：<http://localhost:28000>（仅本机回环）；MCP：<http://localhost:29000/mcp>（仅本机回环）
 - PostgreSQL：`127.0.0.1:25432`（独立 volume `reqradar-local-pgdata`，不读取旧 `reqradar_pgdata`）
-- 修改 `.env` 中 `LLM_API_KEY` 等变量后，重启 LLM 相关服务：
-  `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --force-recreate api-service cognitive-rt output-service`
+- 修改 `.env` 中 `LLM_API_KEY` 等变量后，重启 LLM 相关服务（同时重建 frontend，让 nginx 重新解析 api-service 上游地址）：
+  `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build --force-recreate api-service cognitive-rt output-service frontend`
 
 ## 开发与验证命令
 
