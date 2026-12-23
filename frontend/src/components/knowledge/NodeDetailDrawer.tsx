@@ -21,7 +21,10 @@ import {
   deprecateKnowledge,
   getKnowledgeChangelog,
   getKnowledgeDetail,
+  getKnowledgeNodeRevision,
   getKnowledgeSubgraph,
+  listKnowledgeNodeRevisions,
+  restoreKnowledgeNodeRevision,
   verifyKnowledge,
 } from '@/api/knowledge';
 import type { KnowledgeEntry } from '@/types/knowledge';
@@ -112,11 +115,15 @@ export default function NodeDetailDrawer({
   const queryClient = useQueryClient();
   const [deprecateOpen, setDeprecateOpen] = useState(false);
   const [deprecateReason, setDeprecateReason] = useState('');
+  const [selectedRevision, setSelectedRevision] = useState<number | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<number | null>(null);
 
   useEffect(() => {
     if (!open) {
       setDeprecateOpen(false);
       setDeprecateReason('');
+      setSelectedRevision(null);
+      setRestoreTarget(null);
     }
   }, [open]);
 
@@ -137,6 +144,36 @@ export default function NodeDetailDrawer({
     queryFn: () =>
       getKnowledgeChangelog(projectId, { knowledge_id: nodeId!, limit: 12, scope: 'node' }),
     enabled: open && !!nodeId,
+  });
+
+  const revisionsQuery = useQuery({
+    queryKey: ['node-revisions', projectId, nodeId],
+    queryFn: () => listKnowledgeNodeRevisions(projectId, nodeId!, { limit: 20 }),
+    enabled: open && !!nodeId,
+    retry: false,
+  });
+
+  const snapshotQuery = useQuery({
+    queryKey: ['node-revision', projectId, nodeId, selectedRevision],
+    queryFn: () => getKnowledgeNodeRevision(projectId, nodeId!, selectedRevision!),
+    enabled: open && !!nodeId && selectedRevision != null,
+    retry: false,
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (version: number) =>
+      restoreKnowledgeNodeRevision(projectId, nodeId!, {
+        version,
+        operation_id: `ui-restore:${nodeId}:${version}:${Date.now()}`,
+      }),
+    onSuccess: () => {
+      message.success('已恢复到该历史版本（生成新版本，状态不变）');
+      setRestoreTarget(null);
+      invalidateProjectKnowledge(queryClient, projectId);
+      void queryClient.invalidateQueries({ queryKey: ['node-revisions', projectId, nodeId] });
+      void queryClient.invalidateQueries({ queryKey: ['node-revision', projectId, nodeId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '恢复历史版本失败')),
   });
 
   const verifyMutation = useMutation({
@@ -219,7 +256,36 @@ export default function NodeDetailDrawer({
 
   const sourceEntries = useMemo(() => {
     const source = detail?.source ?? {};
-    return Object.entries(source).filter(([, value]) => value !== undefined && value !== null && value !== '');
+    return Object.entries(source).filter(
+      ([key, value]) =>
+        key !== 'evidence' &&
+        key !== 'code_ref' &&
+        key !== 'code_refs' &&
+        value !== undefined &&
+        value !== null &&
+        value !== '',
+    );
+  }, [detail]);
+
+  const evidenceList = useMemo(() => {
+    const source = (detail?.source ?? {}) as Record<string, unknown>;
+    const raw = source.evidence;
+    if (Array.isArray(raw)) {
+      return raw.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
+    }
+    return [];
+  }, [detail]);
+
+  const codeRefs = useMemo(() => {
+    const source = (detail?.source ?? {}) as Record<string, unknown>;
+    const refs: Record<string, unknown>[] = [];
+    if (source.code_ref && typeof source.code_ref === 'object') refs.push(source.code_ref as Record<string, unknown>);
+    if (Array.isArray(source.code_refs)) {
+      for (const ref of source.code_refs) {
+        if (ref && typeof ref === 'object') refs.push(ref as Record<string, unknown>);
+      }
+    }
+    return refs;
   }, [detail]);
 
   return (
@@ -577,6 +643,121 @@ export default function NodeDetailDrawer({
               )}
             </div>
 
+            <div style={sectionStyle}>
+              <div style={sectionTitleStyle}>证据</div>
+              {evidenceList.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {evidenceList.map((ev, idx) => (
+                    <div
+                      key={`${String(ev.evidence_id ?? idx)}-${idx}`}
+                      style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', border: '1px solid var(--color-border-light)', borderRadius: 6, padding: '6px 8px' }}
+                    >
+                      <div>
+                        <strong>{String(ev.kind ?? 'evidence')}</strong>
+                        {' · '}
+                        {String(ev.source_uri ?? '')}
+                      </div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{String(ev.excerpt ?? '')}</div>
+                      <div style={{ color: 'var(--color-text-quaternary)' }}>
+                        {String(ev.observed_at ?? '')} {ev.session_id ? `· session ${String(ev.session_id)}` : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>
+                  {(() => {
+                    const source = (detail.source ?? {}) as Record<string, unknown>;
+                    const ref = source.source_ref ?? source.evidence_id;
+                    return ref ? `引用：${String(ref)}` : '暂无证据摘要';
+                  })()}
+                </div>
+              )}
+            </div>
+
+            <div style={sectionStyle}>
+              <div style={sectionTitleStyle}>代码引用</div>
+              {codeRefs.length === 0 ? (
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>暂无代码引用</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {codeRefs.map((ref, idx) => {
+                    const path = String(ref.file_path ?? '');
+                    return (
+                      <div key={`${path}-${idx}`} style={{ fontSize: 'var(--text-xs)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <code>{path}</code>
+                        <span>{String(ref.symbol_kind ?? '')}</span>
+                        {ref.qualified_name ? <span>{String(ref.qualified_name)}</span> : null}
+                        {ref.line_start != null ? (
+                          <span>L{String(ref.line_start)}-{String(ref.line_end ?? '?')}</span>
+                        ) : null}
+                        {path && (
+                          <button
+                            type="button"
+                            style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                            onClick={() => {
+                              navigator.clipboard?.writeText(path).then(
+                                () => message.success('代码路径已复制'),
+                                () => message.warning('复制失败'),
+                              );
+                            }}
+                          >
+                            复制路径
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div style={sectionStyle}>
+              <div style={sectionTitleStyle}>历史版本</div>
+              {revisionsQuery.isLoading ? (
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>加载版本...</div>
+              ) : (revisionsQuery.data?.items ?? []).length === 0 ? (
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>暂无历史版本</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {(revisionsQuery.data?.items ?? []).map((rev) => (
+                    <div key={`${rev.version}-${rev.action}`} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', flexWrap: 'wrap' }}>
+                      <span>v{rev.version}</span>
+                      <span>{rev.action}</span>
+                      <span style={{ color: 'var(--color-text-tertiary)' }}>{rev.actor ?? '—'}</span>
+                      <span style={{ color: 'var(--color-text-quaternary)' }}>{rev.created_at ? formatTimeAgo(rev.created_at) : '—'}</span>
+                      <button
+                        type="button"
+                        style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                        onClick={() => setSelectedRevision(rev.version)}
+                      >
+                        查看快照
+                      </button>
+                      <button
+                        type="button"
+                        style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                        onClick={() => setRestoreTarget(rev.version)}
+                      >
+                        恢复到此版本
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {selectedRevision != null && (
+                <div style={{ marginTop: 8, padding: '8px', border: '1px solid var(--color-border-light)', borderRadius: 6, fontSize: 'var(--text-xs)' }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>v{selectedRevision} 快照</div>
+                  {snapshotQuery.isLoading ? (
+                    <Spin size="small" />
+                  ) : snapshotQuery.data ? (
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{snapshotQuery.data.content}</div>
+                  ) : (
+                    <div style={{ color: 'var(--color-text-quaternary)' }}>快照加载失败</div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {sourceEntries.length > 0 && (
               <div style={sectionStyle}>
                 <div style={sectionTitleStyle}>来源 / 溯源</div>
@@ -649,6 +830,22 @@ export default function NodeDetailDrawer({
           </div>
         )}
       </Drawer>
+
+      <Modal
+        title="恢复到此历史版本"
+        open={restoreTarget != null}
+        okText="确认恢复"
+        cancelText="取消"
+        confirmLoading={restoreMutation.isPending}
+        onCancel={() => setRestoreTarget(null)}
+        onOk={() => {
+          if (restoreTarget != null) restoreMutation.mutate(restoreTarget);
+        }}
+      >
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+          确认恢复到 v{restoreTarget}？恢复会生成一个新版本，且不改变当前节点的 status / freshness / quality。
+        </div>
+      </Modal>
 
       <Modal
         title="废弃知识"

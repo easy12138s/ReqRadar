@@ -373,4 +373,59 @@ export async function verifyKnowledge(
   return data;
 }
 
+export interface KnowledgeRevision {
+  id?: string;
+  seq?: number;
+  version: number;
+  action: string;
+  title?: string;
+  content?: string;
+  content_truncated?: boolean;
+  properties?: Record<string, unknown>;
+  tags?: string[];
+  source?: Record<string, unknown>;
+  quality?: Record<string, unknown>;
+  freshness?: string;
+  status?: string;
+  confidence_score?: number;
+  actor?: string;
+  operation_id?: string | null;
+  created_at?: string | null;
+}
+
+export async function listKnowledgeNodeRevisions(
+  projectId: string,
+  nodeId: string,
+  params?: { limit?: number; offset?: number },
+): Promise<{ node_id: string; total: number; items: KnowledgeRevision[] }> {
+  const { data } = await client.get(
+    `/projects/${projectId}/knowledge/nodes/${nodeId}/revisions`,
+    { params },
+  );
+  return data;
+}
+
+export async function getKnowledgeNodeRevision(
+  projectId: string,
+  nodeId: string,
+  version: number,
+): Promise<KnowledgeRevision> {
+  const { data } = await client.get(
+    `/projects/${projectId}/knowledge/nodes/${nodeId}/revisions/${version}`,
+  );
+  return data;
+}
+
+export async function restoreKnowledgeNodeRevision(
+  projectId: string,
+  nodeId: string,
+  body: { version: number; operation_id?: string },
+): Promise<KnowledgeEntry & { version?: number }> {
+  const { data } = await client.post(
+    `/projects/${projectId}/knowledge/nodes/${nodeId}/restore`,
+    body,
+  );
+  return data;
+}
+
 export type { KnowledgeAuditItem };
