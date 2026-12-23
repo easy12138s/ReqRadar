@@ -979,6 +979,7 @@ def build_release_sync_payload(
         "tags": ["requirement", "release"],
         "release_id": external_id,
         "document_id": release_code,
+        "source_ref": f"reqradar://releases/{external_id}",
         "requirement_key": requirement_key,
     }
     if supersedes_external_id:
