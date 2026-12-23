@@ -37,6 +37,7 @@ _ROLE_BATCH_TYPES: dict[str, frozenset[str]] = {
             "generate_rule_edges",
             "submit_knowledge",
             "sync_requirement",
+            "profile_rebuild",
         }
     ),
     "pm": frozenset(
@@ -47,6 +48,7 @@ _ROLE_BATCH_TYPES: dict[str, frozenset[str]] = {
             "generate_rule_edges",
             "submit_knowledge",
             "sync_requirement",
+            "profile_rebuild",
         }
     ),
     "dev": frozenset(
@@ -82,6 +84,7 @@ _ROLE_NODE_TYPES: dict[str, frozenset[str] | None] = {
             "Risk",
             "Glossary",
             "Requirement",
+            "ModuleProfile",
         }
     ),
     "service": frozenset({"Requirement"}),

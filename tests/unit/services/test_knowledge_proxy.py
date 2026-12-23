@@ -172,6 +172,7 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
 @pytest.mark.asyncio
 async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
     pid = str(uuid.uuid4())
+    mock_k.get_profile.return_value = {"profile": None}
     mock_k.submit.return_value = {
         "batch_id": "b-1",
         "status": "pending_review",
@@ -182,6 +183,7 @@ async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
         "description": "项目描述",
         "tech_stack": {"backend": ["python"], "database": ["postgres"]},
         "architecture_style": "微服务",
+        "scan_meta": {"scanner_version": "repo_scan@2", "source_revision": "sha-1"},
         "modules": [{"name": "auth", "description": "鉴权", "code_path": "src/auth"}],
         "constraints": [{"text": "必须走统一鉴权"}],
     }
@@ -189,12 +191,97 @@ async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
         _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
     )
     assert res["status"] == "pending_review"
-    assert res["pending"] == 3
+    assert res["pending"] == 1
     args = mock_k.submit.call_args
     items = args.kwargs["items"]
-    assert {i["entity_type"] for i in items} == {"ProjectProfile", "ModuleProfile", "Constraint"}
-    assert args.kwargs["batch_type"] == "submit_knowledge"
+    assert len(items) == 1
+    item = items[0]
+    assert item["entity_type"] == "ProjectProfile"
+    assert item["action"] == "create"
+    assert item["payload"]["source"] == {
+        "source_ref": "profile:rebuild",
+        "generated_by": "repo_scan@2",
+        "repo_revision": "sha-1",
+    }
+    assert item["payload"]["properties"]["tech_stack"] == ["python", "postgres"]
+    assert args.kwargs["batch_type"] == "profile_rebuild"
     assert "profile-rebuild:" in args.kwargs["operation_id"]
+
+
+@pytest.mark.asyncio
+async def test_submit_profile_rebuild_updates_existing_with_base_version(mock_k):
+    pid = str(uuid.uuid4())
+    mock_k.get_profile.return_value = {
+        "profile": {
+            "node_id": "node-1",
+            "version": 3,
+            "title": "旧标题",
+            "content": "旧描述",
+            "properties": {"name": "ReqRadar"},
+        }
+    }
+    mock_k.submit.return_value = {
+        "batch_id": "b-2",
+        "status": "pending_review",
+        "decision": None,
+        "created": [],
+    }
+    profile = {
+        "description": "新描述",
+        "tech_stack": {"backend": ["python"]},
+        "architecture_style": "微服务",
+    }
+
+    res = await submit_profile_rebuild(
+        _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
+    )
+    assert res["batch_id"] == "b-2"
+    args = mock_k.submit.call_args
+    items = args.kwargs["items"]
+    assert len(items) == 1
+    payload = items[0]["payload"]
+    assert items[0]["action"] == "update"
+    assert items[0]["entity_type"] == "ProjectProfile"
+    assert payload["node_id"] == "node-1"
+    assert payload["base_version"] == 3
+    assert args.kwargs["batch_type"] == "profile_rebuild"
+    op1 = args.kwargs["operation_id"]
+
+    # 内容不变重试：operation_id 稳定（含 base_version）
+    await submit_profile_rebuild(
+        _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
+    )
+    assert mock_k.submit.call_args.kwargs["operation_id"] == op1
+
+
+@pytest.mark.asyncio
+async def test_submit_profile_rebuild_noop_when_content_unchanged(mock_k):
+    pid = str(uuid.uuid4())
+    profile = {
+        "description": "项目描述",
+        "tech_stack": ["python"],
+        "architecture_style": "微服务",
+    }
+    mock_k.get_profile.return_value = {
+        "profile": {
+            "node_id": "node-1",
+            "version": 4,
+            "title": "项目知识画像: ReqRadar",
+            "content": "项目描述",
+            "properties": {
+                "name": "ReqRadar",
+                "description": "项目描述",
+                "tech_stack": ["python"],
+                "architecture": "微服务",
+            },
+        }
+    }
+    res = await submit_profile_rebuild(
+        _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
+    )
+    assert res["status"] == "noop"
+    assert res["total"] == 0
+    mock_k.submit.assert_not_awaited()
 
 
 def test_build_release_sync_payload_uses_release_external_id():

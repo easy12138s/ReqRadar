@@ -14,6 +14,7 @@ def test_initial_confidence_by_origin():
     assert initial_confidence_for_source({"origin": "user"}) == (0.9, "human_confirmed")
     assert initial_confidence_for_source({"origin": "import"})[0] == 0.85
     assert initial_confidence_for_source({"origin": "mcp"})[0] == 0.75
+    assert initial_confidence_for_source({"origin": "scan"}) == (0.6, "scan_generated")
 
 
 def test_analysis_confidence_depends_on_evidence():
@@ -44,6 +45,11 @@ def test_initial_quality_marks_human_verified():
     assert q_agent["human_verified"] is False
     assert "last_verified_at" not in q_agent
     assert q_agent["initial_confidence"] == 0.7
+
+    q_scan = build_initial_quality({"origin": "scan"}, 0.6, "scan_generated", now=now)
+    assert q_scan["human_verified"] is False
+    assert "last_verified_at" not in q_scan
+    assert q_scan["confidence_basis"] == "scan_generated"
 
 
 def test_conflict_threshold_default_and_type_override(monkeypatch):

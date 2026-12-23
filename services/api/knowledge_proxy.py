@@ -759,9 +759,20 @@ async def submit_profile_rebuild(
     project_name: str,
     profile: dict[str, Any],
 ) -> dict[str, Any]:
-    """把项目画像重建结果作为知识候选批次提交 knowledge-service（不再直写 L3）。"""
+    """把项目画像重建结果作为知识候选批次提交 knowledge-service（不再直写 L3）。
+
+    - 仅生成 1 条 ProjectProfile 候选；已存在画像时走 update + base_version；
+    - 批次类型为 profile_rebuild（knowledge-service 强制 origin=scan 并保护人工确认节点）。
+    """
     principal = user_principal(user, project_id=project_id)
-    items: list[dict[str, Any]] = []
+    try:
+        existing_data = await knowledge_client.get_profile(principal, project_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    existing = existing_data.get("profile") if isinstance(existing_data, dict) else None
+    if not isinstance(existing, dict) or not existing.get("node_id"):
+        existing = None
+
     description = str(profile.get("description") or project_name)
     tech_stack = profile.get("tech_stack")
     if isinstance(tech_stack, dict):
@@ -773,87 +784,63 @@ async def submit_profile_rebuild(
     architecture = str(
         profile.get("architecture_style") or profile.get("architecture") or "未识别架构风格"
     )
-    items.append(
+    scan_meta = profile.get("scan_meta") if isinstance(profile.get("scan_meta"), dict) else {}
+    title = f"项目知识画像: {project_name}"
+    properties = {
+        "name": project_name,
+        "description": description,
+        "tech_stack": tech_stack or [],
+        "architecture": architecture,
+    }
+    source = {
+        "source_ref": "profile:rebuild",
+        "generated_by": scan_meta.get("scanner_version"),
+        "repo_revision": scan_meta.get("source_revision"),
+    }
+    base_payload: dict[str, Any] = {
+        "title": title,
+        "content": description,
+        "properties": properties,
+        "tags": ["project_profile", "rebuild"],
+        "source": source,
+    }
+
+    if existing is not None:
+        existing_props = existing.get("properties")
+        if (
+            existing.get("title") == title
+            and existing.get("content") == description
+            and isinstance(existing_props, dict)
+            and existing_props == properties
+        ):
+            return {
+                "project_id": project_id,
+                "created": 0,
+                "considered": 0,
+                "total": 0,
+                "pending": 0,
+                "batch_id": None,
+                "status": "noop",
+                "decision": None,
+            }
+        action = "update"
+        payload = {
+            **base_payload,
+            "node_id": str(existing.get("node_id")),
+            "base_version": int(existing.get("version") or 1),
+        }
+    else:
+        action = "create"
+        payload = base_payload
+
+    items = [
         {
             "item_type": "node",
-            "action": "create",
+            "action": action,
             "entity_type": "ProjectProfile",
-            "payload": {
-                "title": f"项目知识画像: {project_name}",
-                "content": description,
-                "properties": {
-                    "name": project_name,
-                    "description": description,
-                    "tech_stack": tech_stack or [],
-                    "architecture": architecture,
-                },
-                "tags": ["project_profile", "rebuild"],
-                "source": {"origin": "import", "source_ref": "profile:rebuild"},
-            },
+            "payload": payload,
         }
-    )
-    for mod in profile.get("modules") or []:
-        if not isinstance(mod, dict) or not mod.get("name"):
-            continue
-        name = str(mod["name"])
-        desc = str(mod.get("description") or f"模块 {name}")
-        code_path = str(mod.get("code_path") or mod.get("path") or "")
-        props: dict[str, Any] = {"module_name": name, "responsibility": desc}
-        if code_path:
-            props["paths"] = [code_path]
-        items.append(
-            {
-                "item_type": "node",
-                "action": "create",
-                "entity_type": "ModuleProfile",
-                "payload": {
-                    "title": name,
-                    "content": desc,
-                    "properties": props,
-                    "tags": ["module_profile", "rebuild"],
-                    "source": {"origin": "import", "source_ref": "profile:rebuild"},
-                },
-            }
-        )
-    for c in profile.get("constraints") or []:
-        if isinstance(c, str):
-            text, source = c.strip(), "project_profile"
-        elif isinstance(c, dict):
-            text = str(c.get("text") or c.get("description") or "").strip()
-            source = str(c.get("source") or "project_profile")
-        else:
-            continue
-        if not text:
-            continue
-        items.append(
-            {
-                "item_type": "node",
-                "action": "create",
-                "entity_type": "Constraint",
-                "payload": {
-                    "title": text[:80],
-                    "content": text,
-                    "properties": {
-                        "constraint_type": "project_rule",
-                        "description": text,
-                        "scope": "project",
-                        "severity": "medium",
-                        "source_doc": source,
-                    },
-                    "tags": ["constraint", "rebuild"],
-                    "source": {"origin": "import", "source_ref": f"profile:{source}"},
-                },
-            }
-        )
-    if not items:
-        return {
-            "project_id": project_id,
-            "created": 0,
-            "considered": 0,
-            "total": 0,
-            "pending": 0,
-            "status": "noop",
-        }
+    ]
     digest = hashlib.sha256(
         json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
@@ -864,7 +851,7 @@ async def submit_profile_rebuild(
             project_id=project_id,
             operation_id=operation_id,
             items=items,
-            batch_type="submit_knowledge",
+            batch_type="profile_rebuild",
         )
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc

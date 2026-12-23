@@ -39,6 +39,7 @@ _SOURCE_CONFIDENCE: dict[str, tuple[float, str]] = {
     "import": (0.85, "imported"),
     "approved-pipeline": (0.85, "approved_pipeline"),
     "mcp": (0.75, "mcp_submitted"),
+    "scan": (0.6, "scan_generated"),
 }
 _HUMAN_VERIFIED_ORIGINS = frozenset({"user", "import", "approved-pipeline"})
 

@@ -75,6 +75,9 @@ def _default_origin(principal: PrincipalContext, batch_type: str = "submit_knowl
     if batch_type == "sync_requirement":
         # Release/Requirement 投影同步来自可信内部服务，统一按导入来源治理。
         return "import"
+    if batch_type == "profile_rebuild":
+        # 扫描重建画像属于扫描来源，不得伪装为用户/导入来源绕过人工确认保护。
+        return "scan"
     mapped = _DEFAULT_ORIGIN_BY_CALLER.get(principal.caller_service)
     if mapped:
         return mapped
@@ -228,6 +231,35 @@ async def _safe_enqueue_embed(
         )
 
 
+async def _effective_lax_mode(
+    session: AsyncSession,
+    prepared: list[dict[str, Any]],
+    *,
+    batch_type: str,
+    principal_lax: bool,
+) -> bool:
+    """profile_rebuild 更新人工确认节点时强制人工审批，其余批次保持原行为。"""
+    if not principal_lax or batch_type != "profile_rebuild":
+        return principal_lax
+    update_ids = [
+        nid
+        for nid in (
+            _parse_uuid((it.get("payload") or {}).get("node_id"))
+            for it in prepared
+            if it.get("item_type") == "node" and it.get("action") == "update"
+        )
+        if nid is not None
+    ]
+    if not update_ids:
+        return principal_lax
+    target_nodes = await get_nodes_by_ids(
+        session, node_ids=update_ids, status=None, include_deleted=False
+    )
+    if any(bool((node.quality or {}).get("human_verified")) for node in target_nodes):
+        return False
+    return principal_lax
+
+
 async def submit_knowledge(
     session: AsyncSession,
     *,
@@ -261,6 +293,10 @@ async def submit_knowledge(
     if update_types:
         policy.require_submit(principal, project_id, batch_type, update_types)
 
+    effective_lax = await _effective_lax_mode(
+        session, prepared, batch_type=batch_type, principal_lax=principal.lax_mode
+    )
+
     try:
         batch, decision, conflict_hint = await submit_batch_with_mode(
             session,
@@ -271,7 +307,7 @@ async def submit_knowledge(
             items=prepared,
             operation_id=str(operation_id),
             submission_id=submission_id,
-            lax_mode=principal.lax_mode,
+            lax_mode=effective_lax,
             graph_store=graph_store,
             embedding_client=embedding_client,
             vector_searcher=vector_searcher,

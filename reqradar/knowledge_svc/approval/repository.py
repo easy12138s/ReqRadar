@@ -36,6 +36,7 @@ BATCH_TYPES: frozenset[str] = frozenset(
         "generate_rule_edges",  # 规则边生成器提交的边批次
         "submit_knowledge",  # 通用知识候选提交（ReqRadar 知识沉淀）
         "sync_requirement",  # Requirement 投影同步（需求发布/更新/归档）
+        "profile_rebuild",  # 项目画像扫描重建候选
     }
 )
 

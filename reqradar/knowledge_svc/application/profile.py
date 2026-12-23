@@ -107,6 +107,7 @@ async def put_profile(
             "entity_type": "ProjectProfile",
             "payload": {
                 "node_id": str(existing.id),
+                "base_version": existing.version,
                 "title": title,
                 "content": content,
                 "properties": properties,

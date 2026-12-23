@@ -1815,3 +1815,130 @@ def test_project_archive_cancels_pending_batches(client, settings, project_id):
     detail = _call(client, settings, "GET", f"{BASE}/batches/{batch_id}", pm)
     assert detail.status_code == 200
     assert detail.json()["status"] == "rejected"
+
+
+def test_profile_rebuild_update_reuses_node_and_protects_human_verified(
+    client, settings, project_id, session_factory, monkeypatch
+):
+    """T0.3：profile_rebuild 更新复用同一节点、origin=scan、人工确认节点强制人工审批。"""
+    from sqlalchemy import func, select
+
+    from reqradar.knowledge_svc.config import get_settings
+    from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
+
+    monkeypatch.setenv("LAX_MODE_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        pm = _principal(project_id, lax_mode=True)
+        title = "项目知识画像: RebuildTest"
+        base_props = {
+            "name": "RebuildTest",
+            "description": "初始描述",
+            "tech_stack": ["python"],
+            "architecture": "modular",
+        }
+
+        def _submit(action, description, *, node_id=None, base_version=None, op=None):
+            payload = {
+                "title": title,
+                "content": description,
+                "properties": {**base_props, "description": description},
+                "tags": ["project_profile", "rebuild"],
+                "source": {"source_ref": "profile:rebuild"},
+            }
+            if action == "update":
+                payload["node_id"] = node_id
+                payload["base_version"] = base_version
+            return _call(
+                client,
+                settings,
+                "POST",
+                f"{BASE}/submit",
+                pm,
+                payload={
+                    "project_id": str(project_id),
+                    "batch_type": "profile_rebuild",
+                    "operation_id": op or f"pr-{uuid.uuid4()}",
+                    "items": [
+                        {
+                            "item_type": "node",
+                            "action": action,
+                            "entity_type": "ProjectProfile",
+                            "payload": payload,
+                        }
+                    ],
+                },
+            )
+
+        created = _submit("create", "初始描述")
+        assert created.status_code == 200, created.text
+        created_data = created.json()
+        assert created_data["status"] == "pending_review"
+        approved = _approve(client, settings, pm, created_data["batch_id"])
+        assert approved.status_code == 200, approved.text
+        node_id = approved.json()["created"][0]["node_id"]
+
+        got = _call(
+            client, settings, "GET", f"{BASE}/profile", pm, params={"project_id": str(project_id)}
+        )
+        profile = got.json()["profile"]
+        assert profile["node_id"] == node_id
+        assert profile["source"]["origin"] == "scan"
+        assert profile["quality"]["human_verified"] is False
+        assert profile["confidence_score"] == 0.6
+        assert profile["version"] == 1
+
+        # 非人工确认节点：profile_rebuild 更新在 lax 模式无冲突自动通过
+        updated = _submit(
+            "update", "更新描述1", node_id=node_id, base_version=profile["version"]
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["status"] == "approved"
+        assert updated.json()["decision"] == "auto_approved"
+
+        # 人工验证后：扫描重建更新必须进入待审，不能自动覆盖
+        verified = _call(
+            client, settings, "POST", f"{BASE}/nodes/{node_id}/verify", pm, payload={}
+        )
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["version"] == 3
+        assert verified.json()["quality"]["human_verified"] is True
+
+        protected = _submit("update", "更新描述2", node_id=node_id, base_version=3)
+        assert protected.status_code == 200, protected.text
+        assert protected.json()["status"] == "pending_review"
+        assert protected.json()["decision"] is None
+        got_protected = _call(
+            client, settings, "GET", f"{BASE}/profile", pm, params={"project_id": str(project_id)}
+        )
+        assert got_protected.json()["profile"]["properties"]["description"] == "更新描述1"
+        assert got_protected.json()["profile"]["version"] == 3
+
+        # 过期的 base_version 审批时返回版本冲突（409）
+        stale = _submit("update", "过期基线描述", node_id=node_id, base_version=1)
+        assert stale.status_code == 200, stale.text
+        conflict = _approve(client, settings, pm, stale.json()["batch_id"])
+        assert conflict.status_code == 409, conflict.text
+        assert conflict.json()["error"]["code"] == "CONFLICT"
+
+        # 全项目只存在一个 ProjectProfile 节点
+        import asyncio
+
+        async def _count_profiles():
+            async with session_factory() as s:
+                return (
+                    await s.execute(
+                        select(func.count())
+                        .select_from(KnowledgeNode)
+                        .where(
+                            KnowledgeNode.project_id == project_id,
+                            KnowledgeNode.type == "ProjectProfile",
+                            KnowledgeNode.is_deleted.is_(False),
+                        )
+                    )
+                ).scalar_one()
+
+        assert asyncio.run(_count_profiles()) == 1
+    finally:
+        monkeypatch.delenv("LAX_MODE_ENABLED", raising=False)
+        get_settings.cache_clear()
