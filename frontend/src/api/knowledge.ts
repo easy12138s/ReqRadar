@@ -1,25 +1,53 @@
 import client from './client';
-import type { KnowledgeEntry, KnowledgeQueryParams } from '@/types';
+import type {
+  KnowledgeAuditItem,
+  KnowledgeAuditResponse,
+  KnowledgeEntry,
+  KnowledgeGraphResponse,
+  KnowledgeOutboxItem,
+  KnowledgeOutboxStats,
+  KnowledgeOverview,
+  KnowledgeQueryParams,
+  KnowledgeReindexTask,
+  KnowledgeSubgraphResponse,
+  KnowledgeTreeResponse,
+} from '@/types/knowledge';
 
-export async function queryKnowledge(params: KnowledgeQueryParams): Promise<{ items: KnowledgeEntry[] }> {
+export async function queryKnowledge(params: KnowledgeQueryParams): Promise<{
+  items: KnowledgeEntry[];
+  total: number;
+  degraded?: boolean;
+  degraded_reason?: string | null;
+  query_terms?: string[];
+  candidates_total?: number;
+}> {
   const { project_id, ...body } = params;
   const { data } = await client.post(`/projects/${project_id}/knowledge`, body);
   return data;
 }
 
-export async function getProjectKnowledge(projectId: string, types?: string): Promise<{ items: KnowledgeEntry[] }> {
+export async function getProjectKnowledge(projectId: string, types?: string): Promise<{ items: KnowledgeEntry[]; total?: number }> {
   const { data } = await client.get(`/projects/${projectId}/knowledge`, {
     params: types ? { knowledge_types: types } : undefined,
   });
   return data;
 }
 
+export async function getKnowledgeDetail(projectId: string, knowledgeId: string): Promise<KnowledgeEntry> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/${knowledgeId}`);
+  return data;
+}
+
 /** 最近知识更新条目（Dashboard 卡片用） */
 export interface RecentKnowledgeItem {
   id: string;
+  knowledge_id?: string;
+  project_id?: string;
   knowledge_type: string;
+  node_type?: string;
   freshness: string;
   updated_at: string;
+  topic?: string;
   payload: Record<string, unknown>;
 }
 
@@ -85,6 +113,119 @@ export async function putKnowledgeProfile(
   return data;
 }
 
+/** 项目知识可视化总览 */
+export async function getKnowledgeOverview(projectId: string): Promise<KnowledgeOverview> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/overview`);
+  return data;
+}
+
+/** 项目知识图谱节点页 + 内部关系边 */
+export async function getKnowledgeGraph(
+  projectId: string,
+  params?: {
+    node_types?: string[];
+    status?: string;
+    freshness?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<KnowledgeGraphResponse> {
+  const search = new URLSearchParams();
+  if (params?.node_types?.length) search.set('node_types', params.node_types.join(','));
+  if (params?.status) search.set('status', params.status);
+  if (params?.freshness) search.set('freshness', params.freshness);
+  if (params?.q) search.set('q', params.q);
+  if (params?.limit != null) search.set('limit', String(params.limit));
+  if (params?.offset != null) search.set('offset', String(params.offset));
+  const query = search.toString();
+  const { data } = await client.get(`/projects/${projectId}/graph${query ? `?${query}` : ''}`);
+  return data;
+}
+
+/** 需求中心关系树（Requirement + 一跳关联资产） */
+export async function getKnowledgeGraphTree(
+  projectId: string,
+  params?: { status?: string; q?: string; limit?: number; offset?: number },
+): Promise<KnowledgeTreeResponse> {
+  const { data } = await client.get(`/projects/${projectId}/graph/tree`, { params });
+  return data;
+}
+
+/** 节点子图（详情抽屉关系/邻居展开） */
+export async function getKnowledgeSubgraph(
+  projectId: string,
+  nodeId: string,
+  params?: { depth?: number; max_nodes?: number },
+): Promise<KnowledgeSubgraphResponse> {
+  const { data } = await client.get(`/projects/${projectId}/graph/subgraph`, {
+    params: { node_id: nodeId, depth: params?.depth ?? 1, max_nodes: params?.max_nodes ?? 60 },
+  });
+  return data;
+}
+
+/** 知识变更/审计日志 */
+export async function getKnowledgeChangelog(
+  projectId: string,
+  params?: {
+    scope?: 'node' | 'all';
+    knowledge_id?: string;
+    knowledge_type?: string;
+    change_type?: string;
+    actor?: string;
+    limit?: number;
+  },
+): Promise<KnowledgeAuditResponse> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/changelog`, { params });
+  return data;
+}
+
+/** 向量重建任务列表 */
+export async function getKnowledgeReindexTasks(
+  projectId: string,
+  params?: { limit?: number; offset?: number },
+): Promise<{ items: KnowledgeReindexTask[]; limit: number; offset: number }> {
+  const { data } = await client.get(`/projects/${projectId}/knowledge/reindex`, { params });
+  return data;
+}
+
+/** 创建向量重建任务（全项目或指定节点） */
+export async function createKnowledgeReindex(
+  projectId: string,
+  body?: { node_ids?: string[]; batch_size?: number },
+): Promise<{ task_id: string; project_id: string; reused?: boolean }> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/reindex`, body ?? {});
+  return data;
+}
+
+/** 知识 outbox 状态统计 */
+export async function getKnowledgeOutboxStats(): Promise<{ stats: KnowledgeOutboxStats }> {
+  const { data } = await client.get(`/knowledge/outbox/stats`);
+  return data;
+}
+
+/** 知识 outbox 列表（管理员） */
+export async function listKnowledgeOutbox(params?: {
+  status?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ items: KnowledgeOutboxItem[]; total: number; limit: number; offset: number }> {
+  const { data } = await client.get(`/knowledge/outbox`, { params });
+  return data;
+}
+
+/** 人工重投 dead_letter outbox */
+export async function requeueKnowledgeOutbox(outboxId: string): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/knowledge/outbox/${outboxId}/requeue`);
+  return data;
+}
+
+/** 清理过期 outbox */
+export async function cleanupKnowledgeOutbox(): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/knowledge/outbox/cleanup`);
+  return data;
+}
+
 /** 待审知识候选批次 */
 export interface PendingKnowledgeBatch {
   batch_id: string;
@@ -92,8 +233,12 @@ export interface PendingKnowledgeBatch {
   submission_id?: string | null;
   batch_type: string;
   status: string;
+  operation_id?: string | null;
   submitted_by?: string;
   submitted_at?: string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  review_comment?: string | null;
   title?: string | null;
   entity_types?: string[];
   item_count?: number;
@@ -196,3 +341,5 @@ export async function verifyKnowledge(
   });
   return data;
 }
+
+export type { KnowledgeAuditItem };

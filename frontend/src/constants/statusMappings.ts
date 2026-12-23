@@ -56,13 +56,56 @@ export const knowledgeTypeConfig: Record<KnowledgeType, { color: string; label: 
   ModuleProfile: { color: '#16A34A', label: '模块' },
   Constraint: { color: '#DC2626', label: '约束' },
   Glossary: { color: '#3B82F6', label: '术语' },
-  Risk: { color: '#DC2626', label: '风险' },
+  Risk: { color: '#EA580C', label: '风险' },
   Incident: { color: '#06B6D4', label: '事件' },
   Decision: { color: '#7C3AED', label: '决策' },
   CodeSnippet: { color: '#2563EB', label: '代码' },
   Solution: { color: '#059669', label: '方案' },
   DesignIntent: { color: '#9333EA', label: '设计意图' },
-  Pitfall: { color: '#EA580C', label: '踩坑' },
+  Pitfall: { color: '#B45309', label: '踩坑' },
+};
+
+/* ===================== 知识关系边类型 ===================== */
+
+export const edgeTypeConfig: Record<string, { color: string; label: string }> = {
+  implements: { color: '#2563EB', label: '实现' },
+  depends_on: { color: '#0891B2', label: '依赖' },
+  realized_by: { color: '#0284C7', label: '实现为' },
+  embodies: { color: '#9333EA', label: '体现' },
+  traces_to: { color: '#4F46E5', label: '追溯到' },
+  conflicts_with: { color: '#DC2626', label: '冲突' },
+  duplicates: { color: '#EA580C', label: '重复' },
+  relates_to: { color: '#6B7280', label: '关联' },
+  supersedes: { color: '#CA8A04', label: '替代' },
+  version_of: { color: '#D97706', label: '版本' },
+  described_by: { color: '#16A34A', label: '描述' },
+  references: { color: '#059669', label: '引用' },
+};
+
+/* ===================== 知识审计动作 ===================== */
+
+export const auditActionConfig: Record<string, { color: string; label: string }> = {
+  submit: { color: '#2563EB', label: '提交候选' },
+  approve: { color: '#16A34A', label: '审批通过' },
+  reject: { color: '#DC2626', label: '审批拒绝' },
+  write: { color: '#7C3AED', label: '写入节点' },
+  update: { color: '#0891B2', label: '更新' },
+  verify: { color: '#16A34A', label: '人工验证' },
+  archive: { color: '#F97316', label: '归档/废弃' },
+  supersede: { color: '#CA8A04', label: '替代' },
+  archive_project: { color: '#DC2626', label: '归档项目' },
+  reindex: { color: '#6B7280', label: '向量重建' },
+};
+
+/* ===================== 知识审批批次类型 ===================== */
+
+export const batchTypeConfig: Record<string, { color: string; label: string }> = {
+  submit_knowledge: { color: '#2563EB', label: '知识提交' },
+  sync_requirement: { color: '#CA8A04', label: '需求同步' },
+  publish_requirement: { color: '#CA8A04', label: '需求发布' },
+  update_requirement_relations: { color: '#0891B2', label: '关系更新' },
+  update_node: { color: '#7C3AED', label: '节点修订' },
+  publish_dev_artifacts: { color: '#16A34A', label: '研发产出' },
 };
 
 /* ===================== 检查点类型（仅需 color 与 label） ===================== */

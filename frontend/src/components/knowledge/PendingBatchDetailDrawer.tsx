@@ -1,0 +1,472 @@
+import { useQuery } from '@tanstack/react-query';
+import { Drawer, Spin } from 'antd';
+import { AlertTriangle, ArrowRight, CheckCircle2, Copy, FileText, GitBranch, Layers, XCircle } from 'lucide-react';
+import { getKnowledgeBatch } from '@/api/knowledge';
+import type { PendingKnowledgeBatch } from '@/api/knowledge';
+import { batchTypeConfig, edgeTypeConfig, knowledgeTypeConfig } from '@/constants/statusMappings';
+import { formatDateTime, truncateId } from '@/utils/format';
+import { getBatchTypeLabel, getEdgeTypeLabel, getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
+import Button from '@/components/ui/Button';
+import StatusTag from '@/components/ui/StatusTag';
+
+interface PendingBatchDetailDrawerProps {
+  projectId: string;
+  batchId: string | null;
+  open: boolean;
+  onClose: () => void;
+  onOpenNode?: (nodeId: string) => void;
+  onApprove?: (batch: PendingKnowledgeBatch) => void;
+  onReject?: (batch: PendingKnowledgeBatch) => void;
+  onAuto?: (batch: PendingKnowledgeBatch) => void;
+  busy?: boolean;
+  /** 列表页已有的批次摘要（详情未返回时展示基础信息） */
+  fallback?: PendingKnowledgeBatch | null;
+}
+
+const sectionStyle = {
+  marginBottom: 18,
+} as const;
+
+const sectionTitleStyle = {
+  fontSize: 'var(--text-xs)',
+  fontWeight: 600,
+  color: 'var(--color-text-tertiary)',
+  textTransform: 'uppercase',
+  letterSpacing: '0.04em',
+  marginBottom: 8,
+  display: 'flex',
+  alignItems: 'center',
+  gap: 6,
+} as const;
+
+export function isAnalysisOrigin(batch?: Pick<PendingKnowledgeBatch, 'operation_id'> | null): boolean {
+  return Boolean(batch?.operation_id && batch.operation_id.startsWith('analysis:'));
+}
+
+function StatusBadge({ status }: { status: string }) {
+  const map: Record<string, { color: string; label: string }> = {
+    pending_review: { color: '#CA8A04', label: '待审批' },
+    approved: { color: '#16A34A', label: '已通过' },
+    rejected: { color: '#DC2626', label: '已拒绝' },
+  };
+  const cfg = map[status] ?? { color: '#6B7280', label: status };
+  return <StatusTag color={cfg.color} bg={`${cfg.color}1A`} label={cfg.label} size="small" />;
+}
+
+function ItemCard({
+  item,
+  onOpenNode,
+}: {
+  item: NonNullable<PendingKnowledgeBatch['items']>[number];
+  onOpenNode?: (nodeId: string) => void;
+}) {
+  const payload = item.payload ?? {};
+  const isEdge = item.item_type === 'edge';
+  const title = typeof payload.title === 'string' ? payload.title : '';
+  const content = typeof payload.content === 'string' ? payload.content : '';
+  const fromRef = typeof payload.from_ref === 'string' ? payload.from_ref : '';
+  const toRef = typeof payload.to_ref === 'string' ? payload.to_ref : '';
+  const properties = (payload.properties ?? {}) as Record<string, unknown>;
+  const propEntries = Object.entries(properties).filter(([, v]) => v !== undefined && v !== null && v !== '');
+  const actionColor = item.action === 'create' ? '#16A34A' : item.action === 'update' ? '#2563EB' : '#DC2626';
+  const actionLabel = item.action === 'create' ? '新建' : item.action === 'update' ? '更新' : '删除';
+  const entityCfg = isEdge
+    ? edgeTypeConfig[item.entity_type]
+    : knowledgeTypeConfig[item.entity_type as keyof typeof knowledgeTypeConfig];
+  const entityColor = entityCfg?.color ?? '#6B7280';
+  const entityLabel = isEdge ? getEdgeTypeLabel(item.entity_type) : getKnowledgeTypeLabel(item.entity_type);
+
+  return (
+    <div
+      style={{
+        border: '1px solid var(--color-border-light)',
+        borderRadius: 'var(--radius-md)',
+        padding: '12px 14px',
+        background: 'var(--color-surface)',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+        <span className="mono" style={{ fontSize: 11, color: 'var(--color-text-quaternary)' }}>
+          #{item.seq}
+        </span>
+        <span
+          style={{
+            fontSize: 10,
+            fontWeight: 500,
+            color: actionColor,
+            background: `${actionColor}14`,
+            borderRadius: 4,
+            padding: '1px 6px',
+          }}
+        >
+          {actionLabel}
+        </span>
+        <span
+          style={{
+            fontSize: 10,
+            fontWeight: 500,
+            color: entityColor,
+            background: `${entityColor}14`,
+            borderRadius: 4,
+            padding: '1px 6px',
+          }}
+        >
+          {isEdge ? `关系 · ${entityLabel}` : entityLabel}
+        </span>
+        {item.target_id && onOpenNode && (
+          <button type="button" className="knowledge-link-btn" onClick={() => onOpenNode(item.target_id!)}>
+            查看目标节点 <ArrowRight size={11} />
+          </button>
+        )}
+      </div>
+
+      {isEdge ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-xs)' }}>
+          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }}>
+            {truncateId(fromRef, 12)}
+          </code>
+          <ArrowRight size={13} color="var(--color-text-tertiary)" />
+          <span style={{ color: entityColor, fontWeight: 500 }}>{entityLabel}</span>
+          <ArrowRight size={13} color="var(--color-text-tertiary)" />
+          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }}>
+            {truncateId(toRef, 12)}
+          </code>
+        </div>
+      ) : (
+        <>
+          {title && (
+            <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: 4, wordBreak: 'break-word' }}>
+              {title}
+            </div>
+          )}
+          {content && (
+            <pre
+              style={{
+                margin: 0,
+                fontSize: 'var(--text-xs)',
+                color: 'var(--color-text-secondary)',
+                fontFamily: 'inherit',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                lineHeight: 1.6,
+                maxHeight: 180,
+                overflowY: 'auto',
+                background: 'var(--color-bg)',
+                borderRadius: 6,
+                padding: '8px 10px',
+              }}
+            >
+              {content}
+            </pre>
+          )}
+        </>
+      )}
+
+      {propEntries.length > 0 && (
+        <details style={{ marginTop: 8 }}>
+          <summary style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', cursor: 'pointer' }}>
+            属性字段 ({propEntries.length})
+          </summary>
+          <div
+            style={{
+              marginTop: 6,
+              display: 'grid',
+              gridTemplateColumns: '120px minmax(0, 1fr)',
+              gap: '4px 8px',
+              fontSize: 'var(--text-xs)',
+            }}
+          >
+            {propEntries.map(([key, value]) => (
+              <div key={key} style={{ display: 'contents' }}>
+                <span className="mono" style={{ color: 'var(--color-text-tertiary)', wordBreak: 'break-all' }}>
+                  {key}
+                </span>
+                <span style={{ color: 'var(--color-text-secondary)', wordBreak: 'break-word' }}>
+                  {typeof value === 'object' ? JSON.stringify(value) : String(value)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
+export default function PendingBatchDetailDrawer({
+  projectId,
+  batchId,
+  open,
+  onClose,
+  onOpenNode,
+  onApprove,
+  onReject,
+  onAuto,
+  busy,
+  fallback,
+}: PendingBatchDetailDrawerProps) {
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: ['knowledge-batch', projectId, batchId],
+    queryFn: () => getKnowledgeBatch(projectId, batchId!),
+    enabled: open && !!batchId,
+  });
+  const batch = data ? { ...(fallback ?? {}), ...data } : fallback ?? null;
+  const items = batch?.items ?? [];
+  const conflictHint = batch?.conflict_hint;
+  const conflictCfg = batchTypeConfig[batch?.batch_type ?? ''] ?? { color: '#6B7280', label: getBatchTypeLabel(batch?.batch_type) };
+  const analysisOrigin = isAnalysisOrigin(batch);
+  const pending = batch?.status === 'pending_review';
+
+  return (
+    <Drawer
+      title={
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
+            批次详情
+          </span>
+          {batch && <StatusBadge status={batch.status} />}
+        </div>
+      }
+      placement="right"
+      width={600}
+      open={open}
+      onClose={onClose}
+      footer={
+        batch && pending ? (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+            <Button
+              variant="ghost"
+              size="small"
+              disabled={busy || analysisOrigin}
+              title={analysisOrigin ? '分析来源候选必须人工审批' : undefined}
+              onClick={() => onAuto?.(batch)}
+            >
+              自动判定
+            </Button>
+            <Button variant="ghost" size="small" disabled={busy} icon={<XCircle size={13} />} onClick={() => onReject?.(batch)}>
+              拒绝
+            </Button>
+            <Button variant="accent" size="small" disabled={busy} icon={<CheckCircle2 size={13} />} onClick={() => onApprove?.(batch)}>
+              通过并入库
+            </Button>
+          </div>
+        ) : null
+      }
+    >
+      {isLoading && !fallback ? (
+        <div style={{ display: 'flex', justifyContent: 'center', padding: '80px 0' }}>
+          <Spin />
+        </div>
+      ) : isError && !batch ? (
+        <div style={{ padding: '40px 0', textAlign: 'center', color: 'var(--color-text-secondary)' }}>
+          <p>加载批次详情失败</p>
+          <Button variant="ghost" size="small" onClick={() => void refetch()}>
+            重试
+          </Button>
+        </div>
+      ) : !batch ? null : (
+        <div>
+          <div style={{ marginBottom: 14 }}>
+            <h2 style={{ margin: '0 0 8px 0', fontSize: 17, fontWeight: 600, color: 'var(--color-text-primary)', wordBreak: 'break-word' }}>
+              {batch.title || '知识候选批次'}
+            </h2>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <StatusTag color={conflictCfg.color} bg={`${conflictCfg.color}1A`} label={conflictCfg.label} size="small" />
+              {(batch.entity_types ?? []).map((type) => (
+                <span
+                  key={type}
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--color-text-secondary)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 9999,
+                    padding: '1px 8px',
+                  }}
+                >
+                  {getKnowledgeTypeLabel(type)}
+                </span>
+              ))}
+              {analysisOrigin && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--state-warning)',
+                    background: 'var(--state-warning-bg)',
+                    borderRadius: 9999,
+                    padding: '1px 8px',
+                  }}
+                >
+                  分析来源 · 需人工审批
+                </span>
+              )}
+              {batch.conflict?.has_conflict && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--state-warning)',
+                    background: 'var(--state-warning-bg)',
+                    borderRadius: 9999,
+                    padding: '1px 8px',
+                  }}
+                >
+                  冲突 {batch.conflict.conflicting_count}
+                </span>
+              )}
+              {batch.duplicates?.exact_content_pending && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--state-error)',
+                    background: 'var(--state-error-bg)',
+                    borderRadius: 9999,
+                    padding: '1px 8px',
+                  }}
+                >
+                  重复内容
+                </span>
+              )}
+              {batch.duplicates?.same_title_approved && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--state-warning)',
+                    background: 'var(--state-warning-bg)',
+                    borderRadius: 9999,
+                    padding: '1px 8px',
+                  }}
+                >
+                  同名已入库
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+              gap: '8px 14px',
+              padding: '12px 0',
+              borderTop: '1px solid var(--color-divider)',
+              borderBottom: '1px solid var(--color-divider)',
+              marginBottom: 18,
+              fontSize: 'var(--text-xs)',
+              color: 'var(--color-text-secondary)',
+            }}
+          >
+            <div>
+              <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>提交人</div>
+              <div>{batch.submitted_by || '—'}</div>
+            </div>
+            <div>
+              <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>提交时间</div>
+              <div>{formatDateTime(batch.submitted_at)}</div>
+            </div>
+            <div>
+              <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>候选数量</div>
+              <div>{batch.item_count ?? items.length} 项</div>
+            </div>
+            <div>
+              <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>操作幂等键</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <code className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={batch.operation_id ?? ''}>
+                  {batch.operation_id ? truncateId(batch.operation_id, 28) : '—'}
+                </code>
+                {batch.operation_id && (
+                  <button
+                    type="button"
+                    className="knowledge-icon-btn"
+                    title="复制操作幂等键"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(batch.operation_id ?? '');
+                    }}
+                  >
+                    <Copy size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
+            {batch.reviewed_by && (
+              <div>
+                <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>审核人</div>
+                <div>{batch.reviewed_by}</div>
+              </div>
+            )}
+            {batch.reviewed_at && (
+              <div>
+                <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>审核时间</div>
+                <div>{formatDateTime(batch.reviewed_at)}</div>
+              </div>
+            )}
+            {batch.review_comment && (
+              <div style={{ gridColumn: '1 / -1' }}>
+                <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>审核意见</div>
+                <div>{batch.review_comment}</div>
+              </div>
+            )}
+          </div>
+
+          {batch.summary && (
+            <div style={sectionStyle}>
+              <div style={sectionTitleStyle}>
+                <FileText size={12} /> 摘要
+              </div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
+                {batch.summary}
+              </div>
+            </div>
+          )}
+
+          {conflictHint && Object.keys(conflictHint).length > 0 && (
+            <div style={sectionStyle}>
+              <div style={sectionTitleStyle}>
+                <AlertTriangle size={12} /> 冲突检测提示
+              </div>
+              <pre
+                style={{
+                  margin: 0,
+                  padding: '8px 10px',
+                  background: 'var(--state-warning-bg)',
+                  border: '1px solid var(--state-warning-border)',
+                  borderRadius: 6,
+                  fontSize: 11,
+                  color: 'var(--color-text-secondary)',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  maxHeight: 180,
+                  overflowY: 'auto',
+                }}
+              >
+                {JSON.stringify(conflictHint, null, 2)}
+              </pre>
+            </div>
+          )}
+
+          <div style={sectionStyle}>
+            <div style={sectionTitleStyle}>
+              <Layers size={12} /> 候选内容 ({items.length})
+            </div>
+            {isLoading && items.length === 0 ? (
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>加载候选项...</div>
+            ) : items.length === 0 ? (
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>暂无候选项明细</div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {items.map((item) => (
+                  <ItemCard key={item.id} item={item} onOpenNode={onOpenNode} />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {!pending && (
+            <div className="knowledge-hint-bar" style={{ marginTop: 8 }}>
+              <GitBranch size={14} style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }} />
+              <span>该批次已处理完成，仅展示历史记录。</span>
+            </div>
+          )}
+        </div>
+      )}
+    </Drawer>
+  );
+}

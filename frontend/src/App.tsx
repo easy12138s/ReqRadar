@@ -13,7 +13,13 @@ const SessionDetailPage = lazy(() => import('@/pages/SessionDetailPage'));
 const SessionEventsPage = lazy(() => import('@/pages/SessionEventsPage'));
 const ReportPage = lazy(() => import('@/pages/ReportPage'));
 const KnowledgeHubPage = lazy(() => import('@/pages/KnowledgeHubPage'));
+const KnowledgeProjectShell = lazy(() => import('@/pages/KnowledgeProjectShell'));
+const KnowledgeOverviewPage = lazy(() => import('@/pages/KnowledgeOverviewPage'));
 const KnowledgeDashboard = lazy(() => import('@/pages/KnowledgeDashboard'));
+const KnowledgeGraphPage = lazy(() => import('@/pages/KnowledgeGraphPage'));
+const KnowledgePendingPage = lazy(() => import('@/pages/KnowledgePendingPage'));
+const KnowledgeAuditPage = lazy(() => import('@/pages/KnowledgeAuditPage'));
+const KnowledgeOpsPage = lazy(() => import('@/pages/KnowledgeOpsPage'));
 const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
 
 // 新增页面（Phase 6 实现，当前为占位）
@@ -56,8 +62,15 @@ export default function App() {
                     <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                     <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
                     <Route path="/knowledge" element={<KnowledgeHubPage />} />
-                    <Route path="/knowledge/:projectId" element={<KnowledgeDashboard />} />
-                    <Route path="/knowledge/:projectId/manage" element={<KnowledgeManagePage />} />
+                    <Route path="/knowledge/:projectId" element={<KnowledgeProjectShell />}>
+                      <Route index element={<KnowledgeOverviewPage />} />
+                      <Route path="entries" element={<KnowledgeDashboard />} />
+                      <Route path="graph" element={<KnowledgeGraphPage />} />
+                      <Route path="pending" element={<KnowledgePendingPage />} />
+                      <Route path="audit" element={<KnowledgeAuditPage />} />
+                      <Route path="ops" element={<KnowledgeOpsPage />} />
+                      <Route path="manage" element={<KnowledgeManagePage />} />
+                    </Route>
                     <Route path="/projects" element={<ProjectsPage />} />
                     <Route path="/projects/:projectId/profile" element={<ProjectProfilePage />} />
                     <Route path="/settings" element={<SettingsPage />} />
