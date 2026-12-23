@@ -19,6 +19,8 @@ interface PendingBatchDetailDrawerProps {
   onReject?: (batch: PendingKnowledgeBatch) => void;
   onAuto?: (batch: PendingKnowledgeBatch) => void;
   busy?: boolean;
+  /** 当前项目角色是否具备审批能力（无能力仅展示详情，不显示操作按钮） */
+  canReview?: boolean;
   /** 列表页已有的批次摘要（详情未返回时展示基础信息） */
   fallback?: PendingKnowledgeBatch | null;
 }
@@ -203,6 +205,7 @@ export default function PendingBatchDetailDrawer({
   onReject,
   onAuto,
   busy,
+  canReview = true,
   fallback,
 }: PendingBatchDetailDrawerProps) {
   const { data, isLoading, isError, refetch } = useQuery({
@@ -232,7 +235,7 @@ export default function PendingBatchDetailDrawer({
       open={open}
       onClose={onClose}
       footer={
-        batch && pending ? (
+        batch && pending && canReview ? (
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
             <Button
               variant="ghost"

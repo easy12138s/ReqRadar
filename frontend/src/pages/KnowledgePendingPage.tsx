@@ -28,6 +28,8 @@ import { batchTypeConfig, knowledgeTypeConfig } from '@/constants/statusMappings
 import { formatTimeAgo, truncateId } from '@/utils/format';
 import { getBatchTypeLabel, getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
 import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
@@ -49,6 +51,9 @@ function batchEntityLabel(type: string): string {
 export default function KnowledgePendingPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
+  const canReview = capabilities.canReview;
   const [batchTypeFilter, setBatchTypeFilter] = useState('');
   const [keyword, setKeyword] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -208,6 +213,7 @@ export default function KnowledgePendingPage() {
   };
 
   const handleApproveBulk = () => {
+    if (!canReview) return;
     const ids = filtered.filter((b) => selectedIds.has(b.batch_id)).map((b) => b.batch_id);
     if (ids.length === 0) return;
     Modal.confirm({
@@ -226,13 +232,13 @@ export default function KnowledgePendingPage() {
   };
 
   const handleReject = (ids: string[]) => {
-    if (ids.length === 0) return;
+    if (!canReview || ids.length === 0) return;
     setRejectTarget({ ids });
     setRejectReason('');
   };
 
   const confirmReject = () => {
-    if (!rejectTarget) return;
+    if (!canReview || !rejectTarget) return;
     const reason = rejectReason.trim();
     if (!reason) {
       message.warning('请填写拒绝原因');
@@ -288,6 +294,15 @@ export default function KnowledgePendingPage() {
         </span>
       </div>
 
+      {!canReview && (
+        <div className="knowledge-hint-bar" style={{ marginBottom: 12 }}>
+          <ShieldCheck size={15} style={{ color: 'var(--rr-accent)', flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>
+            当前项目角色无可用的审批操作，仅可查看待审批次与候选项详情。
+          </span>
+        </div>
+      )}
+
       <div className="knowledge-toolbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320 }}>
@@ -335,7 +350,7 @@ export default function KnowledgePendingPage() {
           </span>
         </div>
 
-        {filtered.length > 0 && (
+        {canReview && filtered.length > 0 && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
             <Checkbox
               checked={allVisibleSelected}
@@ -424,13 +439,15 @@ export default function KnowledgePendingPage() {
                 className={`knowledge-pending-card${selected ? ' selected' : ''}`}
               >
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
-                  <div style={{ paddingTop: 2 }}>
-                    <Checkbox
-                      checked={selected}
-                      onChange={() => toggleSelect(batch.batch_id)}
-                      aria-label={`选择批次 ${batch.title ?? batch.batch_id}`}
-                    />
-                  </div>
+                  {canReview && (
+                    <div style={{ paddingTop: 2 }}>
+                      <Checkbox
+                        checked={selected}
+                        onChange={() => toggleSelect(batch.batch_id)}
+                        aria-label={`选择批次 ${batch.title ?? batch.batch_id}`}
+                      />
+                    </div>
+                  )}
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap' }}>
                       <button
@@ -575,34 +592,38 @@ export default function KnowledgePendingPage() {
                     <Button variant="ghost" size="small" icon={<Eye size={13} />} onClick={() => handleOpenDetail(batch)}>
                       详情
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="small"
-                      icon={<Sparkles size={13} />}
-                      disabled={busy || analysisOrigin}
-                      title={analysisOrigin ? '分析来源候选必须人工审批，不能自动判定' : undefined}
-                      onClick={() => autoMutation.mutate(batch.batch_id)}
-                    >
-                      自动判定
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="small"
-                      icon={<XCircle size={13} />}
-                      disabled={busy}
-                      onClick={() => handleReject([batch.batch_id])}
-                    >
-                      拒绝
-                    </Button>
-                    <Button
-                      variant="accent"
-                      size="small"
-                      icon={<CheckCircle2 size={13} />}
-                      disabled={busy}
-                      onClick={() => approveMutation.mutate(batch.batch_id)}
-                    >
-                      通过
-                    </Button>
+                    {canReview && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          icon={<Sparkles size={13} />}
+                          disabled={busy || analysisOrigin}
+                          title={analysisOrigin ? '分析来源候选必须人工审批，不能自动判定' : undefined}
+                          onClick={() => autoMutation.mutate(batch.batch_id)}
+                        >
+                          自动判定
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          icon={<XCircle size={13} />}
+                          disabled={busy}
+                          onClick={() => handleReject([batch.batch_id])}
+                        >
+                          拒绝
+                        </Button>
+                        <Button
+                          variant="accent"
+                          size="small"
+                          icon={<CheckCircle2 size={13} />}
+                          disabled={busy}
+                          onClick={() => approveMutation.mutate(batch.batch_id)}
+                        >
+                          通过
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -625,6 +646,7 @@ export default function KnowledgePendingPage() {
         fallback={detailBatch}
         onClose={() => setDetailBatch(null)}
         busy={busy}
+        canReview={canReview}
         onOpenNode={(id) => setNodeId(id)}
         onApprove={(batch) => approveMutation.mutate(batch.batch_id)}
         onReject={(batch) => handleReject([batch.batch_id])}

@@ -1,0 +1,109 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { UserProfile } from '@/types/auth';
+
+const authUser: { current: UserProfile | null } = { current: null };
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: authUser.current, token: 't', loading: false, login: vi.fn(), logout: vi.fn() }),
+}));
+
+const getPendingMock = vi.fn();
+const approveMock = vi.fn();
+const rejectMock = vi.fn();
+const processMock = vi.fn();
+
+vi.mock('@/api/knowledge', () => ({
+  getPendingKnowledge: (...args: unknown[]) => getPendingMock(...args),
+  approveKnowledgeBatch: (...args: unknown[]) => approveMock(...args),
+  rejectKnowledgeBatch: (...args: unknown[]) => rejectMock(...args),
+  processKnowledgeBatches: (...args: unknown[]) => processMock(...args),
+  getKnowledgeBatch: vi.fn(),
+  getKnowledgeDetail: vi.fn(),
+  getKnowledgeSubgraph: vi.fn(),
+  getKnowledgeChangelog: vi.fn(),
+  verifyKnowledge: vi.fn(),
+  createKnowledgeReindex: vi.fn(),
+  deprecateKnowledge: vi.fn(),
+}));
+
+import KnowledgePendingPage from '@/pages/KnowledgePendingPage';
+
+function user(role: string): UserProfile {
+  return {
+    user_id: 'u1',
+    username: 'tester',
+    email: 't@example.com',
+    role: 'user',
+    is_active: true,
+    is_superuser: false,
+    project_scope: ['p-1'],
+    project_roles: { 'p-1': role },
+  };
+}
+
+function renderPage() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/projects/p-1/knowledge/pending']}>
+        <Routes>
+          <Route path="/projects/:projectId/knowledge/pending" element={<KnowledgePendingPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe('KnowledgePendingPage review capability gating', () => {
+  beforeEach(() => {
+    getPendingMock.mockReset();
+    approveMock.mockReset();
+    rejectMock.mockReset();
+    processMock.mockReset();
+    getPendingMock.mockResolvedValue({
+      batches: [
+        {
+          batch_id: 'b-1',
+          batch_type: 'submit_knowledge',
+          status: 'pending_review',
+          title: '待审候选',
+          summary: '候选摘要',
+          submitted_by: 'u1',
+          submitted_at: '2026-12-23T00:00:00+00:00',
+          entity_types: ['Glossary'],
+          item_count: 1,
+          items: [],
+          conflict: { has_conflict: false, conflicting_count: 0 },
+          duplicates: {},
+        },
+      ],
+      total: 1,
+      summary: { pending_total: 1 },
+    });
+  });
+
+  it.each(['viewer', 'dev'])('hides review actions for %s role', async (role) => {
+    authUser.current = user(role);
+    renderPage();
+    expect(await screen.findByText('待审候选')).toBeInTheDocument();
+    expect(screen.queryByText('通过')).not.toBeInTheDocument();
+    expect(screen.queryByText('拒绝')).not.toBeInTheDocument();
+    expect(screen.queryByText('自动判定')).not.toBeInTheDocument();
+    expect(screen.queryByText('批量通过')).not.toBeInTheDocument();
+    expect(screen.getByText(/当前项目角色无可用的审批操作/)).toBeInTheDocument();
+    expect(screen.getByText('详情')).toBeInTheDocument();
+  });
+
+  it('shows review actions for pm role', async () => {
+    authUser.current = user('pm');
+    renderPage();
+    expect(await screen.findByText('待审候选')).toBeInTheDocument();
+    expect(screen.getByText('通过')).toBeInTheDocument();
+    expect(screen.getByText('拒绝')).toBeInTheDocument();
+    expect(screen.getByText('自动判定')).toBeInTheDocument();
+    expect(screen.getByText('全选当前筛选')).toBeInTheDocument();
+    expect(screen.queryByText(/当前项目角色无可用的审批操作/)).not.toBeInTheDocument();
+  });
+});
