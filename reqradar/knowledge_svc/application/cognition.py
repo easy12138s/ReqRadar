@@ -5,8 +5,13 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from reqradar.knowledge_svc.errors import UserInputError
+
 EVIDENCE_MAX_ITEMS = 20
 EVIDENCE_EXCERPT_MAX = 500
+CODE_REFS_MAX_ITEMS = 50
+CODE_REF_SYMBOL_KINDS = frozenset({"file", "directory", "module", "class", "function", "method"})
+_CODE_REF_OPTIONAL_STR_KEYS = ("repo_revision", "qualified_name", "code_module_id")
 
 EVIDENCE_WHITELIST: tuple[str, ...] = (
     "evidence_id",
@@ -56,15 +61,104 @@ def _normalize_evidence_entry(item: dict[str, Any]) -> dict[str, Any] | None:
     return entry
 
 
-def normalize_source(source: dict[str, Any] | None) -> dict[str, Any]:
-    """清洗 source.evidence 列表，保留其余 source 字段原样。
+def _normalize_repo_file_path(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise UserInputError("code_ref.file_path 必须为非空字符串")
+    path = value.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    if not path:
+        raise UserInputError("code_ref.file_path 必须为非空字符串")
+    return path
 
-    - 白名单键；excerpt 截断 500；丢弃非 dict/全空条目；最多 20 条；
-    - evidence 非 list 时丢弃该键（保留 evidence_id/source_ref 等旧字段）。
+
+def normalize_code_ref(ref: dict[str, Any]) -> dict[str, Any]:
+    """校验并规范化 source.code_ref（未知键丢弃，非法抛 UserInputError）。"""
+    if not isinstance(ref, dict):
+        raise UserInputError("code_ref 必须为对象")
+
+    source_id = ref.get("source_id")
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise UserInputError("code_ref.source_id 必须为非空字符串")
+    file_path = _normalize_repo_file_path(ref.get("file_path"))
+    symbol_kind = ref.get("symbol_kind")
+    if not isinstance(symbol_kind, str) or symbol_kind.strip().lower() not in CODE_REF_SYMBOL_KINDS:
+        raise UserInputError(
+            f"code_ref.symbol_kind 非法: {symbol_kind!r}，合法值: {sorted(CODE_REF_SYMBOL_KINDS)}"
+        )
+
+    normalized: dict[str, Any] = {
+        "source_id": source_id.strip(),
+        "file_path": file_path,
+        "symbol_kind": symbol_kind.strip().lower(),
+    }
+    for key in _CODE_REF_OPTIONAL_STR_KEYS:
+        if key not in ref or ref[key] is None:
+            continue
+        value = ref[key]
+        if not isinstance(value, str):
+            raise UserInputError(f"code_ref.{key} 必须为字符串")
+        if value.strip():
+            normalized[key] = value.strip()
+        elif key != "qualified_name":
+            raise UserInputError(f"code_ref.{key} 不能为空字符串")
+
+    line_start = ref.get("line_start")
+    line_end = ref.get("line_end")
+    for key, value in (("line_start", line_start), ("line_end", line_end)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UserInputError(f"code_ref.{key} 必须为整数")
+        if value < 0:
+            raise UserInputError(f"code_ref.{key} 不能为负数")
+        normalized[key] = value
+    if (
+        "line_start" in normalized
+        and "line_end" in normalized
+        and normalized["line_start"] > normalized["line_end"]
+    ):
+        raise UserInputError("code_ref.line_start 不能大于 line_end")
+    return normalized
+
+
+def _normalize_code_refs_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise UserInputError("source.code_refs 必须为数组")
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for item in value:
+        ref = normalize_code_ref(item)
+        key = (
+            ref["source_id"],
+            ref["file_path"],
+            ref.get("qualified_name"),
+            ref["symbol_kind"],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(ref)
+        if len(normalized) >= CODE_REFS_MAX_ITEMS:
+            break
+    return normalized
+
+
+def normalize_source(source: dict[str, Any] | None) -> dict[str, Any]:
+    """清洗 source.evidence 与 code_ref/code_refs，保留其余 source 字段原样。
+
+    - evidence 白名单键；excerpt 截断 500；丢弃非 dict/全空条目；最多 20 条；
+      evidence 非 list 时丢弃该键（保留 evidence_id/source_ref 等旧字段）；
+    - code_ref 单对象校验；code_refs 数组逐项校验、去重、最多 50 条；非法抛 UserInputError。
     """
     if not isinstance(source, dict):
         return {}
     result = copy.deepcopy(source)
+    if "code_ref" in result:
+        result["code_ref"] = normalize_code_ref(result["code_ref"])
+    if "code_refs" in result:
+        result["code_refs"] = _normalize_code_refs_list(result["code_refs"])
     if "evidence" not in result:
         return result
     raw_evidence = result.get("evidence")

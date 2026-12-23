@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from reqradar.knowledge_svc.application.cognition import (
+    CODE_REFS_MAX_ITEMS,
     EVIDENCE_EXCERPT_MAX,
     EVIDENCE_MAX_ITEMS,
+    normalize_code_ref,
     normalize_source,
 )
+from reqradar.knowledge_svc.errors import UserInputError
 
 
 def test_normalize_source_cleans_whitelist_and_truncates():
@@ -85,3 +90,78 @@ def test_normalize_source_non_list_evidence_dropped_and_legacy_kept():
 def test_normalize_source_handles_none_and_non_dict():
     assert normalize_source(None) == {}
     assert normalize_source({"origin": "user"}) == {"origin": "user"}
+
+
+def test_normalize_code_ref_valid_and_normalizes_path():
+    ref = {
+        "source_id": "repo:p1",
+        "repo_revision": "abc123",
+        "file_path": ".\\src\\modules\\auth.py",
+        "qualified_name": "AuthService.login",
+        "symbol_kind": "method",
+        "line_start": 10,
+        "line_end": 30,
+        "code_module_id": "m-1",
+        "unknown_key": "dropped",
+    }
+    out = normalize_code_ref(ref)
+    assert out == {
+        "source_id": "repo:p1",
+        "repo_revision": "abc123",
+        "file_path": "src/modules/auth.py",
+        "qualified_name": "AuthService.login",
+        "symbol_kind": "method",
+        "line_start": 10,
+        "line_end": 30,
+        "code_module_id": "m-1",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not-dict",
+        {},
+        {"source_id": "", "file_path": "a.py", "symbol_kind": "file"},
+        {"source_id": "repo:p1", "file_path": "", "symbol_kind": "file"},
+        {"source_id": "repo:p1", "file_path": "./", "symbol_kind": "file"},
+        {"source_id": "repo:p1", "file_path": "a.py", "symbol_kind": "unknown"},
+        {"source_id": "repo:p1", "file_path": "a.py", "symbol_kind": "file", "line_start": -1},
+        {
+            "source_id": "repo:p1",
+            "file_path": "a.py",
+            "symbol_kind": "file",
+            "line_start": 10,
+            "line_end": 5,
+        },
+        {"source_id": "repo:p1", "file_path": "a.py", "symbol_kind": "file", "line_start": "1"},
+    ],
+)
+def test_normalize_code_ref_rejects_invalid(bad):
+    with pytest.raises(UserInputError):
+        normalize_code_ref(bad)
+
+
+def test_normalize_source_code_ref_and_code_refs_dedupe_and_cap():
+    base = {
+        "source_id": "repo:p1",
+        "file_path": "src/a.py",
+        "qualified_name": "A.fn",
+        "symbol_kind": "function",
+    }
+    refs = [
+        dict(base, file_path=f"src/a{i}.py", line_start=i)
+        for i in range(CODE_REFS_MAX_ITEMS + 5)
+    ]
+    refs.insert(1, dict(base, file_path="src/a0.py"))  # 去重
+    out = normalize_source({"code_ref": base, "code_refs": refs})
+    assert out["code_ref"]["file_path"] == "src/a.py"
+    assert len(out["code_refs"]) == CODE_REFS_MAX_ITEMS
+    assert out["code_refs"][0]["line_start"] == 0
+
+    with pytest.raises(UserInputError):
+        normalize_source({"code_ref": {"source_id": "repo:p1", "file_path": "a.py"}})
+    with pytest.raises(UserInputError):
+        normalize_source({"code_refs": "not-a-list"})
+    with pytest.raises(UserInputError):
+        normalize_source({"code_refs": [{"source_id": "repo:p1"}]})

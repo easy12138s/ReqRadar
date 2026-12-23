@@ -279,6 +279,17 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     "file_path": "auth.py",
                 },
                 "file_path": "auth.py",
+                "source": {
+                    "code_ref": {
+                        "source_id": "repo:<project_id>",
+                        "repo_revision": "<commit-sha>",
+                        "file_path": "auth.py",
+                        "qualified_name": "verify_token",
+                        "symbol_kind": "function",
+                        "line_start": 10,
+                        "line_end": 30,
+                    }
+                },
             },
         ),
         input_schema=_schema(

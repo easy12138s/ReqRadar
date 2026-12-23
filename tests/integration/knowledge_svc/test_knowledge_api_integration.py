@@ -2010,3 +2010,100 @@ def test_source_evidence_snapshot_persists_with_node(client, settings, project_i
     assert entry["session_id"] == "session-deleted-later"
     assert len(entry["excerpt"]) == 500
     assert "unexpected" not in entry
+
+
+def test_code_ref_validation_and_persistence(client, settings, project_id):
+    """T1.2：非法 code_ref 返回 400；合法 source.code_ref/code_refs 入库且可读。"""
+    pm = _principal(project_id)
+    invalid = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"op-bad-ref-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "CodeSnippet",
+                    "payload": {
+                        "title": "坏引用",
+                        "content": "invalid",
+                        "properties": {
+                            "name": "bad_fn",
+                            "type": "function",
+                            "responsibility": "bad",
+                            "file_path": "src/a.py",
+                        },
+                        "tags": ["code"],
+                        "source": {"code_ref": {"source_id": "repo:p", "file_path": "a.py"}},
+                    },
+                }
+            ],
+        },
+    )
+    assert invalid.status_code == 400, invalid.text
+    assert invalid.json()["error"]["code"] == "INVALID_INPUT"
+
+    code_ref = {
+        "source_id": f"repo:{project_id}",
+        "repo_revision": "abc123",
+        "file_path": "./src/a.py",
+        "qualified_name": "verify_token",
+        "symbol_kind": "function",
+        "line_start": 10,
+        "line_end": 20,
+    }
+    valid = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"op-good-ref-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "CodeSnippet",
+                    "payload": {
+                        "title": "令牌校验",
+                        "content": "校验令牌",
+                        "properties": {
+                            "name": "verify_token",
+                            "type": "function",
+                            "responsibility": "校验令牌",
+                            "file_path": "src/a.py",
+                        },
+                        "tags": ["code"],
+                        "source": {
+                            "origin": "user",
+                            "code_ref": code_ref,
+                            "code_refs": [
+                                code_ref,
+                                dict(code_ref, file_path="src/b.py", line_start=30, line_end=40),
+                            ],
+                        },
+                    },
+                }
+            ],
+        },
+    )
+    assert valid.status_code == 200, valid.text
+    approved = _approve(client, settings, pm, valid.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm)
+    assert detail.status_code == 200, detail.text
+    source = detail.json()["source"]
+    assert source["code_ref"]["file_path"] == "src/a.py"
+    assert source["code_ref"]["symbol_kind"] == "function"
+    assert len(source["code_refs"]) == 2
+    assert source["code_refs"][0]["line_start"] == 10
