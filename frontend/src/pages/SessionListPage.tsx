@@ -33,7 +33,7 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
       }),
   });
 
-  const allSessions = data?.sessions ?? [];
+  const allSessions = useMemo(() => data?.sessions ?? [], [data]);
 
   // 客户端过滤：状态 + 关键词（匹配 session_id 与 requirement_text）
   const filteredSessions = useMemo(() => {
