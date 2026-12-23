@@ -71,6 +71,14 @@ class FreshnessReconcileRequest(BaseModel):
     limit: int = Field(default=500, ge=1, le=2000)
 
 
+class WatermarkCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=128)
+    source_revisions: dict[str, str] = Field(default_factory=dict)
+    indexed_revision: str | None = Field(default=None, max_length=64)
+
+
 class SubmissionProcessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

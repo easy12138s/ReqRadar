@@ -179,6 +179,38 @@ def test_evidence_entry_without_id_still_generated():
     assert entry["excerpt"] == "hello"
 
 
+def test_document_evidence_generates_doc_refs_without_fabrication():
+    p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
+    data = _agent_data()
+    data["evidence_list"].append(
+        {
+            "id": "ev-doc-1",
+            "type": "analysis",
+            "source": "doc:rc-1#p2",
+            "content": "存在风险：文档中的接口说明缺少限流约定",
+            "confidence": "high",
+            "raw_context_id": "rc-1",
+            "content_hash": "sha256-abc",
+            "section_path": "2.1 接口约定",
+            "page_number": 2,
+            "dimensions": ["risk"],
+        }
+    )
+    candidates = p.extract_candidates(data, project_id="p1", session_id="s1")
+    doc_risk = next(
+        c for c in candidates if c["source"].get("evidence_id") == "ev-doc-1"
+    )
+    assert doc_risk["source"]["doc_refs"][0] == {
+        "raw_context_id": "rc-1",
+        "content_hash": "sha256-abc",
+        "section_path": "2.1 接口约定",
+        "page_number": 2,
+    }
+    # 缺少 raw_context_id/content_hash 时不编造 doc_refs
+    plain = next(c for c in candidates if c["source"].get("evidence_id") == "ev-001")
+    assert "doc_refs" not in plain["source"]
+
+
 @pytest.mark.asyncio
 async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]

@@ -479,6 +479,58 @@ class KnowledgeServiceClient:
             params={"project_id": project_id},
         )
 
+    async def create_watermark(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        label: str,
+        source_revisions: dict[str, str] | None = None,
+        indexed_revision: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "label": label,
+            "source_revisions": source_revisions or {},
+        }
+        if indexed_revision is not None:
+            payload["indexed_revision"] = indexed_revision
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/projects/{project_id}/watermarks",
+            principal=principal,
+            payload=payload,
+        )
+
+    async def list_watermarks(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/projects/{project_id}/watermarks",
+            principal=principal,
+            params={"limit": limit, "offset": offset},
+        )
+
+    async def diff_watermarks(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        from_id: str,
+        to_id: str | None = "latest",
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/projects/{project_id}/changes",
+            principal=principal,
+            params={"from": from_id, "to": to_id or "latest"},
+        )
+
     async def reconcile_freshness(
         self,
         principal: PrincipalContext,

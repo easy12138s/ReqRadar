@@ -1263,6 +1263,75 @@ async def create_knowledge_node(
     )
 
 
+@app.post("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}/revalidate")
+async def revalidate_knowledge_node(
+    project_id: str,
+    node_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """复核 stale 节点：仅返回代码版本差异提示，不自动改内容。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import Project
+
+    authz.require_project_access(user, project_id, action="复核知识节点")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    project = (
+        await session.execute(select(Project).where(Project.id == pid))
+    ).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    entry = await knowledge_proxy.get_knowledge_detail(user, project_id, node_id)
+    current_revision = project.indexed_revision
+    scan_meta = {}
+    if isinstance(project.profile_data, dict) and isinstance(
+        project.profile_data.get("scan_meta"), dict
+    ):
+        scan_meta = project.profile_data["scan_meta"]
+    if not current_revision and scan_meta.get("source_revision"):
+        current_revision = str(scan_meta["source_revision"])
+    source = entry.get("source") if isinstance(entry.get("source"), dict) else {}
+    refs: list[dict] = []
+    if isinstance(source.get("code_ref"), dict):
+        refs.append(source["code_ref"])
+    if isinstance(source.get("code_refs"), list):
+        refs.extend(r for r in source["code_refs"] if isinstance(r, dict))
+    expected_source_id = f"repo:{project_id}"
+    diffs: list[dict] = []
+    for ref in refs:
+        recorded = ref.get("repo_revision")
+        source_id = ref.get("source_id")
+        if not recorded or not current_revision:
+            continue
+        if source_id and str(source_id) != expected_source_id:
+            continue
+        if str(recorded) != str(current_revision):
+            diffs.append(
+                {
+                    "source_id": str(source_id or expected_source_id),
+                    "file_path": ref.get("file_path"),
+                    "recorded_revision": str(recorded),
+                    "current_revision": str(current_revision),
+                }
+            )
+    return {
+        "project_id": project_id,
+        "node_id": node_id,
+        "current_revision": current_revision,
+        "stale": bool(diffs),
+        "diffs": diffs,
+        "message": (
+            "节点引用的代码版本已变化，请人工确认后验证或提交修正（不会自动覆盖内容）"
+            if diffs
+            else "未发现代码版本差异"
+        ),
+    }
+
+
 @app.put("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}")
 async def update_knowledge_node(
     project_id: str,
@@ -2291,6 +2360,45 @@ async def get_project_cognition(
     return await cognition_view.build_cognition_view(session, user, project_id)
 
 
+@app.get("/api/v2/projects/{project_id}/cognition/watermarks")
+async def list_cognition_watermarks(
+    project_id: str,
+    user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """认知水位列表（历史时间线）。"""
+    authz.require_project_access(user, project_id, action="查看认知水位")
+    return await knowledge_proxy.list_watermarks(
+        user, project_id, limit=limit, offset=offset
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/cognition/watermarks")
+async def create_cognition_watermark(
+    project_id: str,
+    body: dict,
+    user: CurrentUser,
+):
+    """手动创建认知水位（manage 权限）。"""
+    authz.require_project_access(user, project_id, manage=True, action="创建认知水位")
+    return await knowledge_proxy.create_watermark(user, project_id, body)
+
+
+@app.get("/api/v2/projects/{project_id}/cognition/changes")
+async def get_cognition_changes(
+    project_id: str,
+    user: CurrentUser,
+    from_id: str = Query(alias="from", description="起始水位 ID"),
+    to_id: str | None = Query(default="latest", alias="to", description="目标水位 ID 或 latest"),
+):
+    """查询两个认知水位之间的认知差异。"""
+    authz.require_project_access(user, project_id, action="查看认知差异")
+    return await knowledge_proxy.diff_watermarks(
+        user, project_id, from_id=from_id, to_id=to_id or "latest"
+    )
+
+
 @app.get("/api/v2/projects/{project_id}")
 async def get_project(
     project_id: str,
@@ -2799,9 +2907,26 @@ async def index_project(
 
     if index_ok and attempted_revision:
         try:
-            await knowledge_proxy.reconcile_source_freshness(
+            reconcile_result = await knowledge_proxy.reconcile_source_freshness(
                 user, project_id, {f"repo:{project_id}": attempted_revision}
             )
+            if not isinstance(reconcile_result, dict) or not reconcile_result.get("degraded"):
+                try:
+                    await knowledge_proxy.create_watermark(
+                        user,
+                        project_id,
+                        {
+                            "label": f"index:{attempted_revision[:40]}",
+                            "source_revisions": {f"repo:{project_id}": attempted_revision},
+                            "indexed_revision": attempted_revision,
+                        },
+                    )
+                except Exception as wm_exc:  # noqa: BLE001 - 水位失败不影响索引
+                    logger.warning(
+                        "index create cognition watermark failed: project=%s error=%s",
+                        project_id,
+                        wm_exc,
+                    )
         except Exception as exc:  # noqa: BLE001 - best-effort，不影响索引结果
             logger.warning(
                 "index reconcile source freshness failed: project=%s error=%s", project_id, exc
@@ -2865,7 +2990,23 @@ async def ingest_document_to_project(
                     status_code=resp.status_code,
                     detail=f"文档摄取失败: {resp.text}",
                 )
-            return resp.json()
+            data = resp.json()
+            raw_context_id = str(data.get("raw_context_id") or "")
+            content_hash = str(data.get("content_hash") or "")
+            if raw_context_id and content_hash:
+                try:
+                    await knowledge_proxy.reconcile_source_freshness(
+                        user, project_id, {f"doc:{raw_context_id}": content_hash}
+                    )
+                except Exception as reconcile_exc:  # noqa: BLE001 - best-effort
+                    logger.warning(
+                        "document ingest reconcile freshness failed: project=%s error=%s",
+                        project_id,
+                        reconcile_exc,
+                    )
+            return data
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"文档摄取失败: {e}") from e
 

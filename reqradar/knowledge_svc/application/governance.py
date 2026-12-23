@@ -332,6 +332,12 @@ async def reconcile_source_freshness(
         "node_ids": node_ids,
         "dry_run": bool(dry_run),
     }
+    try:
+        from reqradar.knowledge_svc.observability.metrics import COGNITION_RECONCILE_MARKED
+
+        COGNITION_RECONCILE_MARKED.observe(len(hits))
+    except Exception:  # noqa: BLE001
+        pass
     if dry_run or not hits:
         return result
 

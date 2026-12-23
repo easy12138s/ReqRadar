@@ -12,6 +12,8 @@ EVIDENCE_EXCERPT_MAX = 500
 CODE_REFS_MAX_ITEMS = 50
 CODE_REF_SYMBOL_KINDS = frozenset({"file", "directory", "module", "class", "function", "method"})
 _CODE_REF_OPTIONAL_STR_KEYS = ("repo_revision", "qualified_name", "code_module_id")
+DOC_REFS_MAX_ITEMS = 50
+_DOC_REF_OPTIONAL_STR_KEYS = ("chunk_id", "section_path")
 
 EVIDENCE_WHITELIST: tuple[str, ...] = (
     "evidence_id",
@@ -145,12 +147,67 @@ def _normalize_code_refs_list(value: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+def normalize_doc_ref(ref: dict[str, Any]) -> dict[str, Any]:
+    """校验并规范化 source.doc_ref（稳定身份 source_id = doc:<raw_context_id>）。"""
+    if not isinstance(ref, dict):
+        raise UserInputError("doc_ref 必须为对象")
+    raw_context_id = ref.get("raw_context_id")
+    if not isinstance(raw_context_id, str) or not raw_context_id.strip():
+        raise UserInputError("doc_ref.raw_context_id 必须为非空字符串")
+    content_hash = ref.get("content_hash")
+    if not isinstance(content_hash, str) or not content_hash.strip():
+        raise UserInputError("doc_ref.content_hash 必须为非空字符串")
+    normalized: dict[str, Any] = {
+        "raw_context_id": raw_context_id.strip(),
+        "content_hash": content_hash.strip(),
+    }
+    for key in _DOC_REF_OPTIONAL_STR_KEYS:
+        if key not in ref or ref[key] is None:
+            continue
+        value = ref[key]
+        if not isinstance(value, str):
+            raise UserInputError(f"doc_ref.{key} 必须为字符串")
+        if value.strip():
+            normalized[key] = value.strip()
+    page_number = ref.get("page_number")
+    if page_number is not None:
+        if isinstance(page_number, bool) or not isinstance(page_number, int):
+            raise UserInputError("doc_ref.page_number 必须为整数")
+        if page_number < 0:
+            raise UserInputError("doc_ref.page_number 不能为负数")
+        normalized["page_number"] = page_number
+    return normalized
+
+
+def _normalize_doc_refs_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise UserInputError("source.doc_refs 必须为数组")
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for item in value:
+        ref = normalize_doc_ref(item)
+        key = (
+            ref["raw_context_id"],
+            ref.get("chunk_id"),
+            ref.get("section_path"),
+            ref["content_hash"],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(ref)
+        if len(normalized) >= DOC_REFS_MAX_ITEMS:
+            break
+    return normalized
+
+
 def normalize_source(source: dict[str, Any] | None) -> dict[str, Any]:
-    """清洗 source.evidence 与 code_ref/code_refs，保留其余 source 字段原样。
+    """清洗 source.evidence 与 code_ref/code_refs、doc_ref/doc_refs，保留其余 source 字段原样。
 
     - evidence 白名单键；excerpt 截断 500；丢弃非 dict/全空条目；最多 20 条；
       evidence 非 list 时丢弃该键（保留 evidence_id/source_ref 等旧字段）；
-    - code_ref 单对象校验；code_refs 数组逐项校验、去重、最多 50 条；非法抛 UserInputError。
+    - code_ref 单对象校验；code_refs 数组逐项校验、去重、最多 50 条；非法抛 UserInputError；
+    - doc_ref 单对象校验（raw_context_id + content_hash）；doc_refs 数组逐项校验、去重、最多 50 条。
     """
     if not isinstance(source, dict):
         return {}
@@ -159,6 +216,10 @@ def normalize_source(source: dict[str, Any] | None) -> dict[str, Any]:
         result["code_ref"] = normalize_code_ref(result["code_ref"])
     if "code_refs" in result:
         result["code_refs"] = _normalize_code_refs_list(result["code_refs"])
+    if "doc_ref" in result:
+        result["doc_ref"] = normalize_doc_ref(result["doc_ref"])
+    if "doc_refs" in result:
+        result["doc_refs"] = _normalize_doc_refs_list(result["doc_refs"])
     if "evidence" not in result:
         return result
     raw_evidence = result.get("evidence")

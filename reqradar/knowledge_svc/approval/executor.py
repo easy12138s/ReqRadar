@@ -13,6 +13,7 @@ audit_log / 状态更新 / target_id 回填）在同一 AsyncSession 内，任�
 """
 
 import copy
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -53,6 +54,8 @@ from reqradar.knowledge_svc.knowledge.repository import (
 from reqradar.knowledge_svc.knowledge.revisions import record_revision
 from reqradar.knowledge_svc.observability.metrics import APPROVAL_BATCHES
 from reqradar.knowledge_svc.search.vector import VectorSearcher
+
+logger = logging.getLogger(__name__)
 
 
 async def _build_conflict_query_vectors(
@@ -296,6 +299,27 @@ async def review_approve(
         batch.review_comment = review_comment
 
     await session.flush()
+
+    # 4.5 ProjectProfile 审批通过后 best-effort 创建认知水位（P3 T3.3）
+    if any(
+        item.item_type == "node"
+        and item.entity_type == "ProjectProfile"
+        and item.action in {"create", "update"}
+        for item in batch.items
+    ):
+        try:
+            from reqradar.knowledge_svc.application.watermarks import create_watermark_row
+
+            async with session.begin_nested():
+                await create_watermark_row(
+                    session,
+                    project_id=batch.project_id,
+                    label="profile_approved",
+                    source_revisions={},
+                    created_by=reviewed_by,
+                )
+        except Exception as exc:  # noqa: BLE001 - 水位失败不阻断审批
+            logger.warning("create profile approval watermark failed: %s", exc)
 
     # 5. 写审计日志
     await write_audit_log(

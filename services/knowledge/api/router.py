@@ -22,6 +22,7 @@ from reqradar.knowledge_svc.application import revisions as revisions_app
 from reqradar.knowledge_svc.application import search as search_app
 from reqradar.knowledge_svc.application import stats as stats_app
 from reqradar.knowledge_svc.application import submit as submit_app
+from reqradar.knowledge_svc.application import watermarks as watermarks_app
 from reqradar.knowledge_svc.application.principal import (
     AuthorizationPolicy,
     PrincipalContext,
@@ -52,6 +53,7 @@ from services.knowledge.schemas import (
     SubmissionProcessRequest,
     SubmitRequest,
     VerifyRequest,
+    WatermarkCreateRequest,
 )
 
 router = APIRouter()
@@ -256,6 +258,68 @@ async def mark_stale_nodes(
     )
     await session.commit()
     return result
+
+
+@router.post("/projects/{project_id}/watermarks")
+async def create_watermark(
+    project_id: uuid.UUID,
+    body: WatermarkCreateRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    result = await watermarks_app.create_watermark(
+        session,
+        principal,
+        project_id,
+        body.label,
+        body.source_revisions,
+        indexed_revision=body.indexed_revision,
+        policy=policy,
+    )
+    await session.commit()
+    return result
+
+
+@router.get("/projects/{project_id}/watermarks")
+async def list_watermarks(
+    project_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await watermarks_app.list_watermarks(
+        session, principal, project_id, limit=limit, offset=offset, policy=policy
+    )
+
+
+@router.get("/projects/{project_id}/watermarks/{watermark_id}")
+async def get_watermark(
+    project_id: uuid.UUID,
+    watermark_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await watermarks_app.get_watermark(
+        session, principal, project_id, watermark_id, policy=policy
+    )
+
+
+@router.get("/projects/{project_id}/changes")
+async def diff_watermarks(
+    project_id: uuid.UUID,
+    from_id: uuid.UUID = Query(alias="from"),
+    to_id: str | None = Query(default="latest", alias="to"),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await watermarks_app.diff_watermarks(
+        session, principal, project_id, from_id, to_id, policy=policy
+    )
 
 
 @router.post("/projects/{project_id}/freshness/reconcile")

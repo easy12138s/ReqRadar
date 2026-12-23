@@ -288,7 +288,22 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                         "symbol_kind": "function",
                         "line_start": 10,
                         "line_end": 30,
-                    }
+                    },
+                    "doc_refs": [
+                        {
+                            "raw_context_id": "<raw-context-uuid>",
+                            "content_hash": "<document-sha256>",
+                            "section_path": "2.1 登录流程",
+                        }
+                    ],
+                    "evidence": [
+                        {
+                            "evidence_id": "ev-001",
+                            "kind": "session_evidence",
+                            "source_uri": "auth.py",
+                            "excerpt": "关键证据摘要（<=500 字）",
+                        }
+                    ],
                 },
             },
         ),

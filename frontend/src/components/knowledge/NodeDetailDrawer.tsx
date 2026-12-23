@@ -721,7 +721,15 @@ export default function NodeDetailDrawer({
             </div>
 
             <div style={sectionStyle}>
-              <div style={sectionTitleStyle}>历史版本</div>
+              <div style={sectionTitleStyle}>
+                历史版本
+                <a
+                  href={`/app/v2/projects/${projectId}/activity`}
+                  style={{ marginLeft: '8px', fontWeight: 400, textTransform: 'none', letterSpacing: 0, color: '#7C3AED' }}
+                >
+                  查看历史
+                </a>
+              </div>
               {revisionsQuery.isLoading ? (
                 <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>加载版本...</div>
               ) : (revisionsQuery.data?.items ?? []).length === 0 ? (

@@ -219,6 +219,34 @@ class KnowledgeNodeRevision(Base):
     )
 
 
+class CognitionWatermark(Base):
+    """认知水位（P3 gate：用于认知差异对比与历史时间线）。"""
+
+    __tablename__ = "cognition_watermark"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    revision_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_revisions: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    indexed_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_cognition_watermark_project_created", "project_id", "created_at"),
+    )
+
+
 class NodeEmbedding(Base):
     """节点多向量 facet 表（按字段独立 embed，检索 max-pooling）。"""
 

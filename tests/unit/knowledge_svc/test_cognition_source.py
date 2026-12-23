@@ -9,6 +9,7 @@ from reqradar.knowledge_svc.application.cognition import (
     EVIDENCE_EXCERPT_MAX,
     EVIDENCE_MAX_ITEMS,
     normalize_code_ref,
+    normalize_doc_ref,
     normalize_source,
 )
 from reqradar.knowledge_svc.errors import UserInputError
@@ -165,3 +166,44 @@ def test_normalize_source_code_ref_and_code_refs_dedupe_and_cap():
         normalize_source({"code_refs": "not-a-list"})
     with pytest.raises(UserInputError):
         normalize_source({"code_refs": [{"source_id": "repo:p1"}]})
+
+
+def test_normalize_doc_ref_valid_and_invalid():
+    ref = {
+        "raw_context_id": "rc-1",
+        "chunk_id": "c-1",
+        "content_hash": "hash-1",
+        "section_path": "1.2 架构",
+        "page_number": 3,
+        "unknown": "drop",
+    }
+    assert normalize_doc_ref(ref) == {
+        "raw_context_id": "rc-1",
+        "chunk_id": "c-1",
+        "content_hash": "hash-1",
+        "section_path": "1.2 架构",
+        "page_number": 3,
+    }
+    for bad in (
+        "not-dict",
+        {},
+        {"raw_context_id": "rc-1"},
+        {"content_hash": "h"},
+        {"raw_context_id": "rc-1", "content_hash": "h", "page_number": -1},
+        {"raw_context_id": "rc-1", "content_hash": "h", "page_number": "x"},
+    ):
+        with pytest.raises(UserInputError):
+            normalize_doc_ref(bad)
+
+
+def test_normalize_source_doc_ref_and_doc_refs_dedupe_cap():
+    base = {"raw_context_id": "rc-1", "content_hash": "hash-1"}
+    refs = [dict(base, chunk_id=f"c-{i}", content_hash=f"h-{i}") for i in range(55)]
+    refs.insert(1, dict(base, chunk_id="c-0", content_hash="h-0"))
+    out = normalize_source({"doc_ref": base, "doc_refs": refs})
+    assert out["doc_ref"]["raw_context_id"] == "rc-1"
+    assert len(out["doc_refs"]) == 50
+    with pytest.raises(UserInputError):
+        normalize_source({"doc_refs": "bad"})
+    with pytest.raises(UserInputError):
+        normalize_source({"doc_ref": {"raw_context_id": "rc-1"}})

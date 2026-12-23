@@ -1100,6 +1100,48 @@ async def submit_profile_rebuild(
     }
 
 
+async def create_watermark(
+    user: dict[str, Any], project_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.create_watermark(
+            principal,
+            project_id,
+            label=str(body.get("label") or "").strip(),
+            source_revisions=body.get("source_revisions")
+            if isinstance(body.get("source_revisions"), dict)
+            else {},
+            indexed_revision=body.get("indexed_revision"),
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def list_watermarks(
+    user: dict[str, Any], project_id: str, *, limit: int = 50, offset: int = 0
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.list_watermarks(
+            principal, project_id, limit=limit, offset=offset
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def diff_watermarks(
+    user: dict[str, Any], project_id: str, *, from_id: str, to_id: str | None = "latest"
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.diff_watermarks(
+            principal, project_id, from_id=from_id, to_id=to_id or "latest"
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
 async def reconcile_source_freshness(
     user: dict[str, Any],
     project_id: str,

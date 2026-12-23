@@ -76,6 +76,48 @@ def _short_title(text: str, limit: int = 80) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
+def _doc_refs_from_evidence(ev: dict[str, Any]) -> list[dict[str, Any]]:
+    """从文档证据中提取 doc_refs；缺少 raw_context_id/content_hash 时跳过不编造。"""
+    explicit = ev.get("doc_refs")
+    refs: list[dict[str, Any]] = []
+    if isinstance(explicit, list):
+        for item in explicit:
+            if isinstance(item, dict):
+                refs.append(dict(item))
+    single = ev.get("doc_ref")
+    if isinstance(single, dict):
+        refs.append(dict(single))
+    raw_context_id = ev.get("raw_context_id")
+    content_hash = ev.get("content_hash")
+    if isinstance(raw_context_id, str) and raw_context_id.strip() and isinstance(content_hash, str) and content_hash.strip():
+        ref: dict[str, Any] = {
+            "raw_context_id": raw_context_id.strip(),
+            "content_hash": content_hash.strip(),
+        }
+        if isinstance(ev.get("chunk_id"), str) and ev.get("chunk_id").strip():
+            ref["chunk_id"] = ev["chunk_id"].strip()
+        if isinstance(ev.get("section_path"), str) and ev.get("section_path").strip():
+            ref["section_path"] = ev["section_path"].strip()
+        page_number = ev.get("page_number")
+        if isinstance(page_number, int) and not isinstance(page_number, bool) and page_number >= 0:
+            ref["page_number"] = page_number
+        refs.append(ref)
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for ref in refs:
+        key = (
+            ref.get("raw_context_id"),
+            ref.get("chunk_id"),
+            ref.get("section_path"),
+            ref.get("content_hash"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(ref)
+    return deduped
+
+
 def _evidence_entry(ev: dict[str, Any], session_id: str, observed_at: str) -> dict[str, Any]:
     """构造长期证据摘要条目（附录 A.4 白名单字段）。"""
     source_uri = str(ev.get("source_uri") or ev.get("source") or "")
@@ -341,6 +383,9 @@ class KnowledgePrecipitator:
                 "confidence": _confidence_float(ev.get("confidence")),
                 "evidence": [_evidence_entry(ev, session_id, observed_at)],
             }
+            doc_refs = _doc_refs_from_evidence(ev)
+            if doc_refs:
+                ev_source["doc_refs"] = doc_refs
             if ev_type == "term":
                 term = ""
                 definition = content
@@ -432,6 +477,11 @@ class KnowledgePrecipitator:
                         "source_ref": f"evidence:{ev.get('id')}",
                         "confidence": _confidence_float(ev.get("confidence")),
                         "evidence": [_evidence_entry(ev, session_id, observed_at)],
+                        **(
+                            {"doc_refs": _doc_refs_from_evidence(ev)}
+                            if _doc_refs_from_evidence(ev)
+                            else {}
+                        ),
                     },
                 )
                 count += 1

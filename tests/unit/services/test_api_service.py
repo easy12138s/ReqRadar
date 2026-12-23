@@ -2477,6 +2477,54 @@ class TestKnowledgeNodeUpdateRoute:
             app.dependency_overrides[get_current_user] = lambda: VALID_USER
         assert viewer_resp.status_code == 403
 
+    def test_revalidate_returns_diff_hint_without_writing(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            indexed_revision="rev-new",
+            profile_data=None,
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        node = self._module_node()
+        node["source"] = {
+            "code_refs": [
+                {
+                    "source_id": f"repo:{PROJECT_ID}",
+                    "repo_revision": "rev-old",
+                    "file_path": "src/auth",
+                    "symbol_kind": "directory",
+                }
+            ]
+        }
+        mock_knowledge.get_node.return_value = node
+
+        async def _override_db():
+            yield fake_session
+
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.post(
+                f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/mod-1/revalidate",
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["stale"] is True
+        assert body["diffs"][0]["recorded_revision"] == "rev-old"
+        assert body["diffs"][0]["current_revision"] == "rev-new"
+        mock_knowledge.submit.assert_not_awaited()
+        mock_knowledge.update_node.assert_not_awaited()
+
     def test_stale_base_version_returns_409(
         self, mock_knowledge: AsyncMock, client: TestClient
     ):

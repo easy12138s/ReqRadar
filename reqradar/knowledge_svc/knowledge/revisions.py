@@ -16,6 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode, KnowledgeNodeRevision
 
 
+def _record_write_metric(action: str, count: int = 1) -> None:
+    try:
+        from reqradar.knowledge_svc.observability.metrics import KNOWLEDGE_REVISION_WRITES
+
+        KNOWLEDGE_REVISION_WRITES.labels(action=str(action)[:32]).inc(count)
+    except Exception:  # noqa: BLE001 - 指标失败不影响业务
+        pass
+
+
 def snapshot_node(node: KnowledgeNode) -> dict[str, Any]:
     """返回节点当前完整快照（深拷贝 JSON 字段，避免后续变更影响快照）。"""
     return {
@@ -93,6 +102,7 @@ async def record_revision(
         ).first()
         if exists is None:
             session.add(KnowledgeNodeRevision(**values))
+            _record_write_metric(action)
         return
     stmt = (
         pg_insert(KnowledgeNodeRevision)
@@ -100,6 +110,7 @@ async def record_revision(
         .on_conflict_do_nothing(index_elements=["node_id", "version"])
     )
     await session.execute(stmt)
+    _record_write_metric(action)
 
 
 async def record_revisions_bulk(
@@ -129,11 +140,13 @@ async def record_revisions_bulk(
             ).first()
             if exists is None:
                 session.add(KnowledgeNodeRevision(**values))
+                _record_write_metric(action)
         return len(rows)
     stmt = pg_insert(KnowledgeNodeRevision).values(rows).on_conflict_do_nothing(
         index_elements=["node_id", "version"]
     )
     await session.execute(stmt)
+    _record_write_metric(action, len(rows))
     return len(rows)
 
 

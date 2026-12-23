@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Spin, Empty, Tag, Modal, Input, message } from 'antd';
 import { getProject, getProjectProfile, scanProjectProfile } from '@/api/projects';
 import {
+  deprecateKnowledge,
   getProjectKnowledge,
   putKnowledgeProfile,
   rebuildProjectKnowledge,
@@ -76,17 +77,21 @@ function EntryCard({
   onOpen,
   onVerify,
   onCorrect,
+  onArchive,
   verifying,
   canReview,
   canWrite,
+  canManage,
 }: {
   entry: KnowledgeEntry;
   onOpen: () => void;
   onVerify: () => void;
   onCorrect: () => void;
+  onArchive: () => void;
   verifying: boolean;
   canReview: boolean;
   canWrite: boolean;
+  canManage: boolean;
 }) {
   const evidence = evidenceEntries(entry);
   const quality = (entry as KnowledgeEntry & { quality?: Record<string, unknown> }).quality ?? {};
@@ -132,6 +137,9 @@ function EntryCard({
         )}
         {canWrite && (
           <button type="button" onClick={onCorrect} style={linkButtonStyle}>提交修正</button>
+        )}
+        {canManage && entry.freshness === 'stale' && (
+          <button type="button" onClick={onArchive} style={linkButtonStyle}>归档</button>
         )}
       </div>
     </article>
@@ -242,6 +250,22 @@ export default function ProjectProfilePage() {
       void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
     },
     onError: (err: unknown) => message.error(extractErrorMessage(err, '提交修正失败')),
+  });
+
+  const archiveMutation = useMutation({
+    mutationFn: (entry: KnowledgeEntry) =>
+      deprecateKnowledge(
+        projectId!,
+        entry.knowledge_id ?? entry.id ?? '',
+        entryType(entry) || 'Glossary',
+        'stale_archived',
+      ),
+    onSuccess: () => {
+      message.success('知识节点已归档');
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '归档失败')),
   });
 
   const profileMutation = useMutation({
@@ -428,9 +452,11 @@ export default function ProjectProfilePage() {
                         entry={entry}
                         canReview={canReview}
                         canWrite={canWrite}
+                        canManage={canManage}
                         verifying={verifyMutation.isPending}
                         onOpen={() => setDrawerNodeId(nodeId)}
                         onVerify={() => verifyMutation.mutate(nodeId)}
+                        onArchive={() => archiveMutation.mutate(entry)}
                         onCorrect={() => {
                           setEditingEntry(entry);
                           setEditContent(entry.content ?? '');
@@ -457,9 +483,11 @@ export default function ProjectProfilePage() {
                       entry={entry}
                       canReview={canReview}
                       canWrite={canWrite}
+                      canManage={canManage}
                       verifying={verifyMutation.isPending}
                       onOpen={() => setDrawerNodeId(nodeId)}
                       onVerify={() => verifyMutation.mutate(nodeId)}
+                      onArchive={() => archiveMutation.mutate(entry)}
                       onCorrect={() => {
                         setEditingEntry(entry);
                         setEditContent(entry.content ?? '');

@@ -164,6 +164,79 @@ async def test_build_cognition_view_with_stats_and_items(
 
 
 @pytest.mark.asyncio
+async def test_attention_rules_module_without_code_ref_and_scan_older_than_index(
+    runtime_pg, seed_project, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from reqradar.kernel.models import Project
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    async with factory() as session:
+        await session.execute(
+            update(Project)
+            .where(Project.id == __import__("uuid").UUID(pid))
+            .values(
+                indexed_at=datetime(2026, 12, 23, 12, 0, tzinfo=UTC),
+                indexed_revision="rev-new",
+                profile_data={
+                    "schema_version": 2,
+                    "scan_meta": {"scanned_at": "2026-12-23T08:00:00+00:00"},
+                    "name": "demo",
+                },
+            )
+        )
+        await session.commit()
+
+    async def _stats(*_args, **_kwargs):
+        return {
+            "approved": 1,
+            "total": 1,
+            "by_type": {"ModuleProfile": 1},
+            "by_freshness": {"active": 1},
+        }
+
+    async def _profile(*_args, **_kwargs):
+        return {"node_id": "p1"}
+
+    async def _items(*_args, **_kwargs):
+        return {
+            "items": [
+                {
+                    "node_id": "m1",
+                    "node_type": "ModuleProfile",
+                    "freshness": "active",
+                    "properties": {"module_name": "auth", "module_kind": "business"},
+                    "source": {},
+                    "tags": [],
+                }
+            ],
+            "total": 1,
+        }
+
+    async def _pending(*_args, **_kwargs):
+        return {"summary": {"pending_total": 0}}
+
+    async def _changelog(*_args, **_kwargs):
+        return {"items": []}
+
+    monkeypatch.setattr(knowledge_proxy, "project_knowledge_stats", _stats)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_profile", _profile)
+    monkeypatch.setattr(knowledge_proxy, "list_project_knowledge", _items)
+    monkeypatch.setattr(knowledge_proxy, "list_pending_batches", _pending)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_changelog", _changelog)
+
+    async with factory() as session:
+        view = await cognition_view.build_cognition_view(session, _user(), pid)
+    kinds = {a["kind"] for a in view["attention"]}
+    assert "module_without_code_ref" in kinds
+    assert "scan_older_than_index" in kinds
+
+
+@pytest.mark.asyncio
 async def test_build_portfolio_combines_batch_data(runtime_pg, seed_project, monkeypatch):
     factory = runtime_pg["async_factory"]
     pid1 = await seed_project(factory, name="Ready Project")

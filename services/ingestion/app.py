@@ -89,6 +89,7 @@ class IngestResponse(BaseModel):
     raw_context_id: str = Field(description="L0 原始上下文 ID")
     items_count: int = Field(description="摄取条目数")
     embedding_ids: list[str] | None = Field(default=None, description="Chunk/Module ID 列表")
+    content_hash: str | None = Field(default=None, description="文档内容哈希（版本绑定）")
 
 
 # ── 应用生命周期 ────────────────────────────────────────────────────────
@@ -439,6 +440,7 @@ async def ingest_document(
         raw_context_id=str(raw_id),
         items_count=len(chunk_datas),
         embedding_ids=chunk_ids,
+        content_hash=content_hash,
     )
 
 

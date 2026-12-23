@@ -101,6 +101,22 @@ REINDEX_TASKS = Counter(
     ["status"],
 )
 
+# Project Cognition V2：revision 写入数 / reconcile 标记数 / 水位创建数
+KNOWLEDGE_REVISION_WRITES = Counter(
+    "reqradar_knowledge_revision_writes_total",
+    "知识节点 revision 写入次数",
+    ["action"],
+)
+COGNITION_RECONCILE_MARKED = Histogram(
+    "reqradar_cognition_reconcile_marked_nodes",
+    "单次 freshness reconcile 标记 stale 的节点数",
+    buckets=(0, 1, 5, 10, 50, 100, 500, 1000, 5000),
+)
+COGNITION_WATERMARKS_CREATED = Counter(
+    "reqradar_cognition_watermarks_created_total",
+    "认知水位创建次数",
+)
+
 
 def get_metrics_body() -> bytes:
     """返回 Prometheus 文本格式的指标输出。"""

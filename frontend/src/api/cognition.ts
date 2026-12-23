@@ -226,6 +226,65 @@ export async function submitNodeCreate(
   return data;
 }
 
+export interface WatermarkItem {
+  id: string;
+  project_id: string;
+  label: string;
+  revision_seq: number;
+  source_revisions: Record<string, string>;
+  indexed_revision?: string | null;
+  created_by?: string | null;
+  created_at?: string | null;
+}
+
+export async function listWatermarks(
+  projectId: string,
+  params?: { limit?: number; offset?: number },
+): Promise<{ project_id: string; total: number; items: WatermarkItem[] }> {
+  const { data } = await client.get(`/projects/${projectId}/cognition/watermarks`, { params });
+  return data;
+}
+
+export async function createWatermark(
+  projectId: string,
+  body: { label: string; source_revisions?: Record<string, string>; indexed_revision?: string },
+): Promise<WatermarkItem> {
+  const { data } = await client.post(`/projects/${projectId}/cognition/watermarks`, body);
+  return data;
+}
+
+export interface CognitionChanges {
+  project_id: string;
+  from: { watermark_id: string; revision_seq: number };
+  to: { watermark_id: string; revision_seq: number };
+  added: ChangeItem[];
+  updated: ChangeItem[];
+  stale: ChangeItem[];
+  archived: ChangeItem[];
+  superseded: ChangeItem[];
+  restored: ChangeItem[];
+  summary: Record<string, number>;
+}
+
+export interface ChangeItem {
+  node_id: string;
+  version: number;
+  action: string;
+  title: string;
+  freshness: string;
+  status: string;
+  actor?: string;
+  created_at?: string | null;
+}
+
+export async function getCognitionChanges(
+  projectId: string,
+  params: { from: string; to?: string },
+): Promise<CognitionChanges> {
+  const { data } = await client.get(`/projects/${projectId}/cognition/changes`, { params });
+  return data;
+}
+
 export async function updateKnowledgeNode(
   projectId: string,
   nodeId: string,
