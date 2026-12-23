@@ -194,3 +194,52 @@ def test_prepare_items_enforces_project_actor_and_provenance():
         pass
     else:  # pragma: no cover
         raise AssertionError("expected UserInputError")
+
+
+def test_update_payload_schema_validated_at_submission():
+    """node+update 非法属性在提交阶段即拒绝，避免候选进入队列后审批才失败。"""
+    import pytest
+
+    from reqradar.knowledge_svc.approval.validation import (
+        PayloadValidationError,
+        _validate_item_payload,
+    )
+
+    base = {
+        "item_type": "node",
+        "action": "update",
+        "entity_type": "Glossary",
+        "payload": {
+            "node_id": str(uuid.uuid4()),
+            "title": "访问令牌",
+            "content": "新正文",
+            "properties": {"term": "访问令牌", "definition": "新定义"},
+            "tags": ["auth"],
+        },
+    }
+    _validate_item_payload(base, 0)
+
+    invalid = {
+        "item_type": "node",
+        "action": "update",
+        "entity_type": "Glossary",
+        "payload": {
+            "node_id": str(uuid.uuid4()),
+            "content": "新正文",
+            "properties": {"term": "访问令牌", "definition": "x", "audit_note": "bad"},
+        },
+    }
+    with pytest.raises(PayloadValidationError, match="未知字段"):
+        _validate_item_payload(invalid, 0)
+
+    bad_patch = {
+        "item_type": "node",
+        "action": "update",
+        "entity_type": "Glossary",
+        "payload": {
+            "node_id": str(uuid.uuid4()),
+            "properties_patch": {"unknown_field": 1},
+        },
+    }
+    with pytest.raises(PayloadValidationError, match="未知字段"):
+        _validate_item_payload(bad_patch, 0)

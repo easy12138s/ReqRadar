@@ -9,12 +9,14 @@
 
 from typing import Any
 
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type, get_node_def
 from reqradar.knowledge_svc.knowledge.schema import (
     SchemaValidationError,
     validate_attribution,
     validate_edge_properties,
     validate_edge_type,
     validate_node,
+    validate_node_type,
 )
 
 
@@ -142,5 +144,29 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
                 raise PayloadValidationError(f"item[{idx}] {key} 必须为数组")
         if "properties_patch" in payload and not isinstance(payload["properties_patch"], dict):
             raise PayloadValidationError(f"item[{idx}] properties_patch 必须为对象")
+        # node + update 提交时做强校验：避免非法候选进入待审队列、直到审批写入时才失败。
+        # properties 为全量替换（必须满足节点必填+字段白名单+枚举）；
+        # properties_patch 为局部合并（校验字段白名单，完整校验在审批执行合并后由 update_node 完成）。
+        try:
+            validate_node_type(entity_type)
+        except SchemaValidationError as e:
+            raise PayloadValidationError(f"item[{idx}] node+update 校验失败: {e}") from e
+        props = payload.get("properties")
+        if props is not None:
+            try:
+                validate_node(entity_type, props)
+            except SchemaValidationError as e:
+                raise PayloadValidationError(f"item[{idx}] node+update 校验失败: {e}") from e
+        patch = payload.get("properties_patch")
+        if isinstance(patch, dict):
+            canonical = canonical_node_type(entity_type)
+            defn = get_node_def(canonical)
+            allowed = set(defn.required_fields | defn.optional_fields)
+            unknown = set(patch.keys()) - allowed
+            if unknown:
+                raise PayloadValidationError(
+                    f"item[{idx}] node+update properties_patch 含未知字段: "
+                    f"{sorted(unknown)}，合法字段: {sorted(allowed)}"
+                )
 
     # node + update：提交时做强校验；edge+update / delete 已在函数入口拒绝。

@@ -267,11 +267,18 @@ async def get_project_overview(
     pending_by_type = {str(bt): int(cnt) for bt, cnt in pending_rows}
     pending_total = sum(pending_by_type.values())
 
+    # 最近变更：过滤纯向量重建触发的 update 噪声，保留业务意义的提交/审批/写入/验证/归档等事件
     audit_rows = (
         (
             await session.execute(
                 select(AuditLog)
-                .where(AuditLog.project_id == project_id)
+                .where(
+                    AuditLog.project_id == project_id,
+                    ~(
+                        (AuditLog.action == "update")
+                        & (AuditLog.detail["trigger"].astext == "reindex")
+                    ),
+                )
                 .order_by(AuditLog.created_at.desc(), AuditLog.id.asc())
                 .limit(8)
             )

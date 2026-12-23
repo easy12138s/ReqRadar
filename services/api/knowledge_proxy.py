@@ -305,9 +305,37 @@ async def update_knowledge(
     patch: dict[str, Any] = dict(patch_raw) if isinstance(patch_raw, dict) else {}
     node_props_raw = node.get("properties")
     node_props: dict[str, Any] = dict(node_props_raw) if isinstance(node_props_raw, dict) else {}
-    properties: dict[str, Any] = {**node_props, **patch}
+    # 顶层字段（标题/正文/标签）与领域属性分流：避免 content/title/tags 等落入 properties
+    # 触发 knowledge-service schema 未知字段校验失败（候选提交成功但审批时报错）。
+    reserved_keys = {
+        "title",
+        "topic",
+        "content",
+        "tags",
+        "properties",
+        "properties_patch",
+        "node_id",
+        "id",
+        "knowledge_type",
+        "freshness",
+        "status",
+        "reason",
+        "source",
+        "base_version",
+    }
+    properties: dict[str, Any] = dict(node_props)
+    for nested_key in ("properties", "properties_patch"):
+        nested = patch.get(nested_key)
+        if isinstance(nested, dict):
+            properties.update(nested)
+    for key, value in patch.items():
+        if key not in reserved_keys:
+            properties[key] = value
     title = str(patch.get("title") or patch.get("topic") or node.get("title") or "")
-    content = str(patch.get("content") or node.get("content") or "")
+    content_value = patch.get("content")
+    content = str(content_value) if content_value is not None else str(node.get("content") or "")
+    tags_value = patch.get("tags")
+    tags = list(tags_value) if isinstance(tags_value, list) else list(node.get("tags") or [])
     operation_id = str(body.get("operation_id") or f"api-update:{knowledge_id}:{uuid.uuid4().hex}")
     items = [
         {
@@ -319,7 +347,7 @@ async def update_knowledge(
                 "title": title,
                 "content": content,
                 "properties": properties,
-                "tags": patch.get("tags") or node.get("tags") or [],
+                "tags": tags,
                 "source": {
                     "origin": "user",
                     "source_ref": f"api://knowledge/{knowledge_id}/update",
@@ -599,6 +627,7 @@ async def recent_knowledge(
             {
                 "id": entry["knowledge_id"],
                 "knowledge_id": entry["knowledge_id"],
+                "project_id": entry["project_id"],
                 "knowledge_type": entry["knowledge_type"],
                 "node_type": entry["node_type"],
                 "freshness": entry["freshness"],
@@ -875,8 +904,14 @@ async def graph_subgraph(
         )
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
-    data["total_nodes"] = len(data.get("nodes") or [])
-    data["total_edges"] = len(data.get("edges") or [])
+    raw_nodes = data.get("nodes") or []
+    data["nodes"] = [
+        graph_node_to_entry(n, project_id=project_id) if isinstance(n, dict) else n
+        for n in raw_nodes
+    ]
+    data["edges"] = data.get("edges") or []
+    data["total_nodes"] = len(data["nodes"])
+    data["total_edges"] = len(data["edges"])
     return data
 
 

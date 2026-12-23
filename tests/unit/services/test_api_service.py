@@ -985,6 +985,33 @@ class TestKnowledgeRoutes:
         assert body["status"] == "pending_review"
         mock_knowledge.submit.assert_called_once()
 
+    def test_update_knowledge_separates_content_title_tags_from_properties(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        resp = client.put(
+            "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/k-001",
+            json={
+                "knowledge_type": "glossary",
+                "patch": {
+                    "title": "积分引擎",
+                    "content": "更新后的正文",
+                    "tags": ["domain", "v2"],
+                    "definition": "新定义",
+                },
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        item = mock_knowledge.submit.call_args.kwargs["items"][0]
+        assert item["payload"]["title"] == "积分引擎"
+        assert item["payload"]["content"] == "更新后的正文"
+        assert item["payload"]["tags"] == ["domain", "v2"]
+        props = item["payload"]["properties"]
+        assert props["definition"] == "新定义"
+        assert props["term"] == "积分"
+        for key in ("title", "content", "tags", "topic"):
+            assert key not in props
+
     def test_deprecate_knowledge(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.post(
             "/api/v2/projects/11111111-1111-1111-1111-111111111111/knowledge/k-001/deprecate",
