@@ -96,6 +96,91 @@ TOOL_SPECS: dict[str, ToolSpec] = {
             }
         ),
     ),
+    "get_project_cognition": ToolSpec(
+        name="get_project_cognition",
+        category="project",
+        description=(
+            "读取项目认知状态：画像/索引状态、七维度覆盖、attention、source revisions 与关键条目。"
+            "level=summary 返回精简状态与 attention；level=overview 返回维度计数与关键条目标题。"
+        ),
+        scopes=("read",),
+        examples=(
+            {"level": "summary"},
+            {"level": "overview", "dimension": "governance"},
+        ),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "level": {
+                    "type": "string",
+                    "enum": ["summary", "overview"],
+                    "default": "summary",
+                },
+                "dimension": {
+                    "type": "string",
+                    "enum": [
+                        "identity",
+                        "domain",
+                        "architecture",
+                        "technology",
+                        "data_integration",
+                        "governance",
+                        "runtime_evolution",
+                    ],
+                },
+            }
+        ),
+    ),
+    "get_module_context": ToolSpec(
+        name="get_module_context",
+        category="context",
+        description=(
+            "按模块名定位业务 ModuleProfile（默认排除 code_directory 代码目录），返回职责/边界/"
+            "输入输出/关联需求/code_refs 解析后的 CodeModule 摘要/关联知识（限预算）。"
+        ),
+        scopes=("read",),
+        examples=({"module": "auth"},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "module": {"type": "string", "description": "业务模块名称"},
+                "detail_level": _DETAIL,
+            },
+            required=["module"],
+        ),
+    ),
+    "get_task_context": ToolSpec(
+        name="get_task_context",
+        category="context",
+        description=(
+            "按任务组装项目认知上下文：项目认知摘要 → 命中业务模块（含代码引用）→ 相关需求 → "
+            "约束/决策/风险 → CodeSnippet → 证据与 freshness；无匹配项列入 unknown 列表。"
+        ),
+        scopes=("read",),
+        examples=(
+            {
+                "task": "实现邮箱登录并评估认证模块影响",
+                "files": ["auth.py"],
+                "modules": ["auth"],
+                "budget_tokens": 2000,
+            },
+        ),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "task": {"type": "string", "description": "当前开发任务描述"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "modules": {"type": "array", "items": {"type": "string"}},
+                "budget_tokens": {
+                    "type": "integer",
+                    "minimum": 256,
+                    "maximum": 16000,
+                },
+                "detail_level": _DETAIL,
+            },
+            required=["task"],
+        ),
+    ),
     "search_knowledge": ToolSpec(
         name="search_knowledge",
         category="search",

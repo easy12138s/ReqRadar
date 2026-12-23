@@ -32,6 +32,7 @@ from services.integration.mcp_format import (
     json_size,
     normalize_detail_level,
     project_knowledge_item,
+    response_budget_chars,
 )
 from services.integration.mcp_identity import (
     MCPIdentityError,
@@ -205,6 +206,53 @@ def _normalize_tags(values: str | list[str] | None) -> list[str] | None:
     return list(dict.fromkeys(tags)) or None
 
 
+def _compact_evidence(item: dict[str, Any]) -> list[dict[str, Any]]:
+    source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    raw = source.get("evidence")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for ev in raw[:3]:
+        if not isinstance(ev, dict):
+            continue
+        out.append(
+            {
+                "evidence_id": ev.get("evidence_id"),
+                "kind": ev.get("kind"),
+                "source_uri": ev.get("source_uri"),
+                "excerpt": str(ev.get("excerpt") or "")[:160],
+                "observed_at": ev.get("observed_at"),
+                "session_id": ev.get("session_id"),
+            }
+        )
+    return out
+
+
+def _compact_code_refs(item: dict[str, Any]) -> list[dict[str, Any]]:
+    source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    refs: list[Any] = []
+    if isinstance(source.get("code_ref"), dict):
+        refs.append(source["code_ref"])
+    if isinstance(source.get("code_refs"), list):
+        refs.extend(source["code_refs"])
+    out: list[dict[str, Any]] = []
+    for ref in refs[:10]:
+        if not isinstance(ref, dict):
+            continue
+        out.append(
+            {
+                "source_id": ref.get("source_id"),
+                "repo_revision": ref.get("repo_revision"),
+                "file_path": ref.get("file_path"),
+                "qualified_name": ref.get("qualified_name"),
+                "symbol_kind": ref.get("symbol_kind"),
+                "line_start": ref.get("line_start"),
+                "line_end": ref.get("line_end"),
+            }
+        )
+    return out
+
+
 def _format_node_item(item: dict[str, Any], detail_level: str) -> dict[str, Any]:
     """统一 graph/list/search 条目的投影格式。"""
     projected = project_knowledge_item(item, detail_level)
@@ -212,7 +260,159 @@ def _format_node_item(item: dict[str, Any], detail_level: str) -> dict[str, Any]
         projected["edge_types"] = list(item.get("edge_types") or [])
     if item.get("depth") is not None:
         projected["depth"] = item.get("depth")
+    evidence = _compact_evidence(item)
+    if evidence:
+        projected["evidence"] = evidence
+    code_refs = _compact_code_refs(item)
+    if code_refs:
+        projected["code_refs"] = code_refs
     return projected
+
+
+async def _build_module_context(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    module_name: str,
+    db_session_factory: Any = None,
+) -> dict[str, Any]:
+    """定位业务 ModuleProfile 并组装职责/关联/代码聚合/相关知识（预算内）。"""
+    target = str(module_name or "").strip()
+    if not target:
+        raise ValueError("module 不能为空")
+    listed = await service_client.list_knowledge(
+        principal,
+        project_id,
+        params={
+            "project_id": project_id,
+            "node_type": "ModuleProfile",
+            "status": "approved",
+            "limit": 200,
+        },
+    )
+    raw_items = listed.get("items") if isinstance(listed, dict) else []
+    candidates = [
+        item
+        for item in (raw_items or [])
+        if isinstance(item, dict)
+        and str(item.get("type") or item.get("node_type") or "") == "ModuleProfile"
+        and (item.get("properties") or {}).get("module_kind") != "code_directory"
+    ]
+    if not candidates:
+        search = await service_client.query_knowledge(
+            project_id,
+            target,
+            knowledge_types=["ModuleProfile"],
+            top_k=5,
+            principal=principal,
+        )
+        candidates = [
+            item
+            for item in (search.get("fused") or [])
+            if isinstance(item, dict)
+            and str(item.get("node_type") or item.get("type") or "") == "ModuleProfile"
+            and (item.get("properties") or {}).get("module_kind") != "code_directory"
+        ]
+    if not candidates:
+        return {
+            "project_id": project_id,
+            "found": False,
+            "module": None,
+            "code_modules": [],
+            "related_knowledge": [],
+            "warnings": [f"module_not_found:{target}"],
+        }
+    target_lower = target.lower()
+    selected = next(
+        (
+            item
+            for item in candidates
+            if str((item.get("properties") or {}).get("module_name") or item.get("title") or "").strip().lower()
+            == target_lower
+        ),
+        None,
+    )
+    if selected is None:
+        selected = next(
+            (
+                item
+                for item in candidates
+                if target_lower
+                in str((item.get("properties") or {}).get("module_name") or item.get("title") or "")
+                .strip()
+                .lower()
+            ),
+            None,
+        )
+    if selected is None:
+        return {
+            "project_id": project_id,
+            "found": False,
+            "module": None,
+            "code_modules": [],
+            "related_knowledge": [],
+            "warnings": [f"module_not_found:{target}"],
+        }
+    props = selected.get("properties") if isinstance(selected.get("properties"), dict) else {}
+    source = selected.get("source") if isinstance(selected.get("source"), dict) else {}
+    refs: list[dict[str, Any]] = []
+    if isinstance(source.get("code_refs"), list):
+        refs.extend(r for r in source["code_refs"] if isinstance(r, dict))
+    if isinstance(source.get("code_ref"), dict):
+        refs.append(source["code_ref"])
+    prefixes = [str(ref.get("file_path")) for ref in refs if ref.get("file_path")]
+    if not prefixes and isinstance(props.get("paths"), list):
+        prefixes = [str(p) for p in props["paths"] if p]
+    code_modules: list[dict[str, Any]] = []
+    if prefixes and db_session_factory is not None:
+        try:
+            code_view = await asyncio.to_thread(
+                mcp_project_data.read_code_modules_by_prefixes,
+                db_session_factory,
+                project_id,
+                prefixes,
+                limit=50,
+            )
+            code_modules = code_view.get("items") or []
+        except Exception:  # noqa: BLE001
+            code_modules = []
+    related: list[dict[str, Any]] = []
+    try:
+        search = await service_client.query_knowledge(
+            project_id,
+            str(props.get("module_name") or selected.get("title") or target),
+            knowledge_types=["Constraint", "Decision", "Risk", "Glossary", "Requirement"],
+            top_k=5,
+            principal=principal,
+        )
+        related = [
+            _format_node_item(item, "summary")
+            for item in (search.get("fused") or [])
+            if isinstance(item, dict)
+        ]
+    except Exception:  # noqa: BLE001
+        related = []
+    payload = {
+        "project_id": project_id,
+        "found": True,
+        "module": {
+            "node_id": str(selected.get("node_id") or selected.get("id") or ""),
+            "module_name": str(props.get("module_name") or selected.get("title") or target),
+            "responsibility": str(props.get("responsibility") or selected.get("content") or ""),
+            "module_kind": str(props.get("module_kind") or "business"),
+            "business_domain": props.get("business_domain"),
+            "boundary": props.get("boundary"),
+            "inputs": props.get("inputs") or [],
+            "outputs": props.get("outputs") or [],
+            "related_requirements": props.get("related_requirements") or [],
+            "code_refs": refs,
+            "freshness": selected.get("freshness") or "active",
+            "confidence_score": selected.get("confidence_score"),
+        },
+        "code_modules": code_modules,
+        "related_knowledge": related,
+    }
+    return enforce_budget(payload)
 
 
 async def _search_impl(
@@ -413,6 +613,35 @@ def register_tools(
                 profile_updated_at = profile.get("updated_at") or scan_meta.get("scanned_at")
             if not profile_updated_at:
                 profile_updated_at = snapshot.get("updated_at")
+            by_type_summary = knowledge_summary.get("by_type") or {}
+            by_freshness_summary = knowledge_summary.get("by_freshness") or {}
+            profile_status = (
+                "present"
+                if int(by_type_summary.get("ProjectProfile", 0) or 0) > 0
+                or (isinstance(profile, dict) and bool(profile.get("name")))
+                else "missing"
+            )
+            stale_k = int(by_freshness_summary.get("stale", 0) or 0)
+            conflict_k = int(by_freshness_summary.get("conflicted", 0) or 0)
+            attention_count = (
+                (0 if profile_status == "present" else 1)
+                + (1 if snapshot["index_status"] in {"stale", "failed"} else 0)
+                + (1 if stale_k > 0 else 0)
+                + (1 if conflict_k > 0 else 0)
+            )
+            dimensions_ready = sum(
+                1
+                for ready in (
+                    profile_status == "present",
+                    bool(profile.get("tech_stack") or profile.get("modules")),
+                    int(by_type_summary.get("Glossary", 0) or 0) > 0,
+                    int(by_type_summary.get("Requirement", 0) or 0) > 0,
+                    int(by_type_summary.get("Constraint", 0) or 0) > 0,
+                    stale_k == 0 and conflict_k == 0,
+                    snapshot["index_status"] == "ready",
+                )
+                if ready
+            )
             payload: dict[str, Any] = {
                 "project_id": snapshot["project_id"],
                 "name": snapshot["name"],
@@ -422,6 +651,12 @@ def register_tools(
                 "modules": modules,
                 "profile_version": profile_version,
                 "profile_updated_at": profile_updated_at,
+                "cognition": {
+                    "profile_status": profile_status,
+                    "index_status": snapshot["index_status"],
+                    "dimensions_ready": int(dimensions_ready),
+                    "attention_count": int(attention_count),
+                },
                 "index_status": snapshot["index_status"],
                 "repository_revision": snapshot["repository_revision"],
                 "repository_revision_at": snapshot["repository_revision_at"],
@@ -452,6 +687,519 @@ def register_tools(
                     "repository_revision": payload.get("repository_revision"),
                     "indexed_revision": payload.get("indexed_revision"),
                 },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "get_project_cognition")
+    async def get_project_cognition(
+        project_id: str | None = None,
+        level: str = "summary",
+        dimension: str | None = None,
+    ) -> dict:
+        """读取项目认知摘要/维度视图（summary 紧凑；overview 含维度与关键条目）。"""
+        tool_name = "get_project_cognition"
+        started = time.monotonic()
+        args = {"project_id": project_id, "level": level, "dimension": dimension}
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level_value = str(level or "summary").strip().lower()
+            if level_value not in {"summary", "overview"}:
+                raise ValueError("level 必须为 summary 或 overview")
+            valid_dimensions = {
+                "identity",
+                "domain",
+                "architecture",
+                "technology",
+                "data_integration",
+                "governance",
+                "runtime_evolution",
+            }
+            if dimension is not None and str(dimension).strip() not in valid_dimensions:
+                raise ValueError(f"dimension 非法: {dimension}")
+            dim_filter = str(dimension).strip() if dimension is not None else None
+            cognition: dict[str, Any] = {}
+            getter = getattr(service_client, "get_project_cognition", None)
+            if callable(getter):
+                try:
+                    raw = await getter(
+                        principal, effective, level=level_value, dimension=dim_filter
+                    )
+                except TypeError:
+                    raw = await getter(principal, effective)
+                if isinstance(raw, dict):
+                    cognition = raw
+            if not cognition:
+                stats = await service_client.get_knowledge_stats(principal, effective)
+                type_counts = (
+                    stats.get("by_type") if isinstance(stats.get("by_type"), dict) else {}
+                )
+                freshness_counts = (
+                    stats.get("by_freshness")
+                    if isinstance(stats.get("by_freshness"), dict)
+                    else {}
+                )
+                fallback_stale = int(freshness_counts.get("stale", 0) or 0)
+                fallback_conflict = int(freshness_counts.get("conflicted", 0) or 0)
+
+                def _fallback_dim(
+                    key: str, label: str, count: int, stale_count: int = 0, conflict: int = 0
+                ) -> dict[str, Any]:
+                    if conflict > 0:
+                        st = "conflict"
+                    elif stale_count > 0:
+                        st = "stale"
+                    elif count <= 0:
+                        st = "empty"
+                    else:
+                        st = "ready"
+                    return {
+                        "key": key,
+                        "label": label,
+                        "status": st,
+                        "item_count": count,
+                        "stale_count": stale_count,
+                        "pending_count": 0,
+                    }
+
+                identity_count = (
+                    int(type_counts.get("ProjectProfile", 0) or 0)
+                    + int(type_counts.get("Glossary", 0) or 0)
+                    + int(type_counts.get("Requirement", 0) or 0)
+                )
+                domain_count = (
+                    identity_count
+                    + int(type_counts.get("ModuleProfile", 0) or 0)
+                    + int(type_counts.get("Constraint", 0) or 0)
+                )
+                governance_count = (
+                    int(type_counts.get("Constraint", 0) or 0)
+                    + int(type_counts.get("Decision", 0) or 0)
+                    + int(type_counts.get("Risk", 0) or 0)
+                )
+                fallback_dimensions = [
+                    _fallback_dim(
+                        "identity",
+                        "Identity & Business Context",
+                        identity_count,
+                        min(identity_count, fallback_stale),
+                    ),
+                    _fallback_dim(
+                        "domain",
+                        "Business Domain",
+                        domain_count,
+                        min(domain_count, fallback_stale),
+                    ),
+                    _fallback_dim(
+                        "architecture",
+                        "Architecture",
+                        int(type_counts.get("ModuleProfile", 0) or 0)
+                        + int(type_counts.get("Decision", 0) or 0),
+                    ),
+                    _fallback_dim(
+                        "technology",
+                        "Technology & Code",
+                        int(type_counts.get("CodeSnippet", 0) or 0),
+                    ),
+                    _fallback_dim("data_integration", "Data & Integration", 0),
+                    _fallback_dim(
+                        "governance",
+                        "Engineering Governance",
+                        governance_count,
+                        min(governance_count, fallback_stale),
+                        min(governance_count, fallback_conflict),
+                    ),
+                    _fallback_dim(
+                        "runtime_evolution",
+                        "Runtime & Evolution",
+                        sum(int(v or 0) for v in freshness_counts.values()),
+                        fallback_stale,
+                    ),
+                ]
+                fallback_attention: list[dict[str, Any]] = []
+                if int(type_counts.get("ProjectProfile", 0) or 0) <= 0:
+                    fallback_attention.append(
+                        {"kind": "profile_missing", "count": 1, "message": "尚未建立项目知识画像"}
+                    )
+                if fallback_stale > 0:
+                    fallback_attention.append(
+                        {
+                            "kind": "stale_knowledge",
+                            "count": fallback_stale,
+                            "message": f"{fallback_stale} 条知识已过期",
+                        }
+                    )
+                cognition = {
+                    "profile_status": "present"
+                    if int(type_counts.get("ProjectProfile", 0) or 0) > 0
+                    else "missing",
+                    "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
+                    "dimensions": fallback_dimensions,
+                    "dimensions_ready": sum(
+                        1 for d in fallback_dimensions if d.get("status") == "ready"
+                    ),
+                    "attention": fallback_attention,
+                    "attention_count": len(fallback_attention),
+                    "source_revisions": {},
+                    "index_status": "unknown",
+                }
+            snapshot = {}
+            if db_session_factory is not None:
+                snap = await asyncio.to_thread(
+                    mcp_project_data.read_project_snapshot, db_session_factory, effective
+                )
+                if isinstance(snap, dict):
+                    snapshot = snap
+            scan_meta: dict[str, Any] = {}
+            profile_data = snapshot.get("profile_data")
+            if isinstance(profile_data, dict) and isinstance(profile_data.get("scan_meta"), dict):
+                scan_meta = profile_data["scan_meta"]
+            source_revisions = (
+                dict(cognition.get("source_revisions") or {})
+                if isinstance(cognition.get("source_revisions"), dict)
+                else {}
+            )
+            revision = scan_meta.get("source_revision") or snapshot.get("indexed_revision")
+            if revision:
+                source_revisions.setdefault(f"repo:{effective}", str(revision))
+            dimensions = [
+                d for d in (cognition.get("dimensions") or []) if isinstance(d, dict)
+            ]
+            if dim_filter:
+                dimensions = [d for d in dimensions if d.get("key") == dim_filter]
+            attention = [
+                a for a in (cognition.get("attention") or []) if isinstance(a, dict)
+            ]
+            base = {
+                "project_id": effective,
+                "level": level_value,
+                "dimension": dim_filter,
+                "profile_status": cognition.get("profile_status") or "missing",
+                "index_status": snapshot.get("index_status")
+                or cognition.get("index_status")
+                or "unknown",
+                "source_revisions": source_revisions,
+                "knowledge_total": int(cognition.get("knowledge_total") or 0),
+                "pending_reviews": int(cognition.get("pending_reviews") or 0),
+                "dimensions_ready": int(
+                    cognition.get("dimensions_ready")
+                    or sum(1 for d in dimensions if d.get("status") == "ready")
+                ),
+                "attention_count": len(attention),
+            }
+            if level_value == "summary":
+                payload: dict[str, Any] = {
+                    **base,
+                    "attention": attention[:3],
+                    "attention_truncated": len(attention) > 3,
+                }
+            else:
+                key_items = [
+                    item
+                    for item in (cognition.get("key_items") or [])
+                    if isinstance(item, dict)
+                ]
+                payload = {
+                    **base,
+                    "dimensions": dimensions,
+                    "attention": attention,
+                    "key_items": key_items[:12],
+                }
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={
+                    "level": level_value,
+                    "dimension": dim_filter,
+                    "attention_count": len(attention),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "get_module_context")
+    async def get_module_context(
+        module: str,
+        project_id: str | None = None,
+        detail_level: str = "summary",
+    ) -> dict:
+        """获取业务模块职责/边界/关联需求与聚合代码位置。"""
+        tool_name = "get_module_context"
+        started = time.monotonic()
+        args = {"module": module, "project_id": project_id, "detail_level": detail_level}
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            normalize_detail_level(detail_level)
+            payload = await _build_module_context(
+                service_client, principal, effective, module, db_session_factory
+            )
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"found": bool(payload.get("found"))},
+                returned_count=len(payload.get("code_modules") or [])
+                + len(payload.get("related_knowledge") or []),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "get_task_context")
+    async def get_task_context(
+        task: str,
+        project_id: str | None = None,
+        files: list[str] | None = None,
+        modules: list[str] | None = None,
+        budget_tokens: int | None = None,
+        detail_level: str = "standard",
+    ) -> dict:
+        """按任务组装项目认知上下文（模块/需求/约束/代码/证据），无匹配项列入 unknown。"""
+        tool_name = "get_task_context"
+        started = time.monotonic()
+        args = {
+            "task": task,
+            "project_id": project_id,
+            "files": files,
+            "modules": modules,
+            "budget_tokens": budget_tokens,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            task_text = str(task or "").strip()
+            if not task_text:
+                raise ValueError("task 不能为空")
+            level = normalize_detail_level(detail_level)
+            files_list = [str(f).strip() for f in (files or []) if str(f).strip()]
+            module_names = [str(m).strip() for m in (modules or []) if str(m).strip()]
+            max_chars = response_budget_chars()
+            if budget_tokens is not None:
+                try:
+                    budget_value = int(budget_tokens)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("budget_tokens 必须为正整数") from exc
+                if budget_value <= 0:
+                    raise ValueError("budget_tokens 必须为正整数")
+                max_chars = max(1000, min(max_chars, budget_value * 4))
+            unknown: list[str] = []
+            warnings: list[str] = []
+
+            cognition_summary: dict[str, Any] = {}
+            getter = getattr(service_client, "get_project_cognition", None)
+            if callable(getter):
+                try:
+                    raw_cog = await getter(principal, effective, level="summary")
+                    if isinstance(raw_cog, dict):
+                        cognition_summary = {
+                            "profile_status": raw_cog.get("profile_status") or "missing",
+                            "knowledge_total": int(raw_cog.get("knowledge_total") or 0),
+                            "attention_count": int(raw_cog.get("attention_count") or 0),
+                            "dimensions_ready": int(raw_cog.get("dimensions_ready") or 0),
+                            "source_revisions": raw_cog.get("source_revisions") or {},
+                            "attention": (raw_cog.get("attention") or [])[:3],
+                        }
+                except TypeError:
+                    raw_cog = await getter(principal, effective)
+                    if isinstance(raw_cog, dict):
+                        cognition_summary = raw_cog
+            if not cognition_summary:
+                stats = await service_client.get_knowledge_stats(principal, effective)
+                cognition_summary = {
+                    "profile_status": "missing",
+                    "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
+                    "attention_count": 0,
+                    "dimensions_ready": 0,
+                    "source_revisions": {},
+                }
+
+            if not module_names:
+                module_search = await service_client.query_knowledge(
+                    effective,
+                    task_text,
+                    knowledge_types=["ModuleProfile"],
+                    top_k=5,
+                    principal=principal,
+                )
+                for item in module_search.get("fused") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                    if props.get("module_kind") == "code_directory":
+                        continue
+                    name = str(props.get("module_name") or item.get("title") or "").strip()
+                    if name and name not in module_names:
+                        module_names.append(name)
+                    if len(module_names) >= 3:
+                        break
+            module_contexts: list[dict[str, Any]] = []
+            for name in module_names[:5]:
+                ctx = await _build_module_context(
+                    service_client, principal, effective, name, db_session_factory
+                )
+                if ctx.get("found"):
+                    module_contexts.append(
+                        {
+                            "module": ctx.get("module"),
+                            "code_modules": (ctx.get("code_modules") or [])[:10],
+                        }
+                    )
+                else:
+                    unknown.append(f"module:{name}")
+            if not module_contexts:
+                unknown.append("modules")
+
+            requirements_raw = await service_client.query_knowledge(
+                effective,
+                task_text,
+                knowledge_types=["Requirement"],
+                top_k=5,
+                principal=principal,
+            )
+            requirements = [
+                _format_node_item(item, "summary")
+                for item in (requirements_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            if not requirements:
+                unknown.append("requirements")
+
+            governance_raw = await service_client.query_knowledge(
+                effective,
+                task_text,
+                knowledge_types=["Constraint", "Decision", "Risk"],
+                top_k=5,
+                principal=principal,
+            )
+            rules = [
+                _format_node_item(item, "summary")
+                for item in (governance_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            if not rules:
+                unknown.append("constraints_decisions_risks")
+
+            snippet_query = task_text
+            if files_list:
+                snippet_query = f"{task_text} {' '.join(files_list[:5])}"
+            snippets_raw = await service_client.query_knowledge(
+                effective,
+                snippet_query,
+                knowledge_types=["CodeSnippet"],
+                top_k=5,
+                principal=principal,
+            )
+            snippets_all = [
+                _format_node_item(item, "summary")
+                for item in (snippets_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            snippets = snippets_all
+            if files_list:
+                filtered = [
+                    item
+                    for item in snippets_all
+                    if any(f in str(item.get("file_path") or "") for f in files_list)
+                ]
+                if filtered:
+                    snippets = filtered
+            if not snippets:
+                unknown.append("code_snippets")
+
+            evidence: list[dict[str, Any]] = []
+            stale_titles: list[str] = []
+            active_count = 0
+            for collection in (requirements, rules, snippets):
+                for item in collection:
+                    if item.get("freshness") == "stale":
+                        stale_titles.append(str(item.get("title") or item.get("id") or ""))
+                    elif item.get("freshness") == "active":
+                        active_count += 1
+                    for ev in item.get("evidence") or []:
+                        if isinstance(ev, dict) and len(evidence) < 5:
+                            evidence.append(
+                                {
+                                    "evidence_id": ev.get("evidence_id"),
+                                    "kind": ev.get("kind"),
+                                    "source_uri": ev.get("source_uri"),
+                                    "excerpt": str(ev.get("excerpt") or "")[:160],
+                                    "observed_at": ev.get("observed_at"),
+                                }
+                            )
+            if stale_titles:
+                warnings.append("stale_context_present")
+            payload = {
+                "project_id": effective,
+                "task": task_text,
+                "detail_level": level,
+                "project_cognition": cognition_summary,
+                "modules": module_contexts,
+                "requirements": requirements,
+                "rules": rules,
+                "code_snippets": snippets,
+                "evidence": evidence,
+                "freshness": {
+                    "active_count": active_count,
+                    "stale_count": len(stale_titles),
+                    "stale_titles": stale_titles[:5],
+                },
+                "unknown": unknown,
+                "warnings": warnings,
+            }
+            payload = enforce_budget(payload, max_chars=max_chars)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"unknown_count": len(payload.get("unknown") or [])},
+                returned_count=len(payload.get("modules") or [])
+                + len(payload.get("requirements") or [])
+                + len(payload.get("rules") or [])
+                + len(payload.get("code_snippets") or []),
             )
         except Exception as exc:  # noqa: BLE001
             return _failure(

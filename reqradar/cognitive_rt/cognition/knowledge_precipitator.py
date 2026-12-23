@@ -76,6 +76,78 @@ def _short_title(text: str, limit: int = 80) -> str:
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
+_CODE_FILE_EXTS = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".vue",
+        ".sql",
+        ".sh",
+        ".rb",
+        ".php",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+    }
+)
+_NON_CODE_SOURCE_PREFIXES = (
+    "llm_extract:",
+    "step:",
+    "risk:",
+    "doc:",
+    "report:",
+    "evidence:",
+    "http://",
+    "https://",
+)
+
+
+def _code_refs_from_evidence(
+    ev: dict[str, Any], project_id: str, indexed_revision: str
+) -> list[dict[str, Any]]:
+    """代码证据在项目有 indexed_revision 时生成 source.code_refs；否则跳过不编造。"""
+    if not indexed_revision or not project_id:
+        return []
+    raw = str(ev.get("source_uri") or ev.get("source") or "").strip()
+    if not raw or raw.lower().startswith(_NON_CODE_SOURCE_PREFIXES):
+        return []
+    path = raw
+    if ":" in raw and not raw.startswith("/"):
+        head, tail = raw.split(":", 1)
+        if tail.strip().isdigit():
+            path = head
+    path = path.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    if not path or "://" in path:
+        return []
+    ext = ("." + path.rsplit(".", 1)[1].lower()) if "." in path.rsplit("/", 1)[-1] else ""
+    ev_type = str(ev.get("type") or "").lower()
+    if ext not in _CODE_FILE_EXTS and not (
+        ev_type == "code" and ("/" in path or "." in path)
+    ):
+        return []
+    return [
+        {
+            "source_id": f"repo:{project_id}",
+            "repo_revision": indexed_revision,
+            "file_path": path,
+            "symbol_kind": "file",
+        }
+    ]
+
+
 def _doc_refs_from_evidence(ev: dict[str, Any]) -> list[dict[str, Any]]:
     """从文档证据中提取 doc_refs；缺少 raw_context_id/content_hash 时跳过不编造。"""
     explicit = ev.get("doc_refs")
@@ -323,6 +395,9 @@ class KnowledgePrecipitator:
         """从 Agent 快照/最终报告中提取本体合规的候选节点。"""
         evidence_list = agent_data.get("evidence_list") or []
         report = agent_data.get("final_report_data") or agent_data.get("report_data") or {}
+        indexed_revision = str(
+            agent_data.get("project_indexed_revision") or agent_data.get("indexed_revision") or ""
+        ).strip()
         observed_at = datetime.now(UTC).isoformat()
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
@@ -386,6 +461,9 @@ class KnowledgePrecipitator:
             doc_refs = _doc_refs_from_evidence(ev)
             if doc_refs:
                 ev_source["doc_refs"] = doc_refs
+            code_refs = _code_refs_from_evidence(ev, project_id, indexed_revision)
+            if code_refs:
+                ev_source["code_refs"] = code_refs
             if ev_type == "term":
                 term = ""
                 definition = content
@@ -480,6 +558,15 @@ class KnowledgePrecipitator:
                         **(
                             {"doc_refs": _doc_refs_from_evidence(ev)}
                             if _doc_refs_from_evidence(ev)
+                            else {}
+                        ),
+                        **(
+                            {
+                                "code_refs": _code_refs_from_evidence(
+                                    ev, project_id, indexed_revision
+                                )
+                            }
+                            if _code_refs_from_evidence(ev, project_id, indexed_revision)
                             else {}
                         ),
                     },

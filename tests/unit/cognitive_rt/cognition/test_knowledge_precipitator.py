@@ -211,6 +211,34 @@ def test_document_evidence_generates_doc_refs_without_fabrication():
     assert "doc_refs" not in plain["source"]
 
 
+def test_code_evidence_generates_code_refs_only_with_indexed_revision():
+    p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
+    data = _agent_data()
+    data["project_indexed_revision"] = "rev-abc"
+    data["evidence_list"] = [
+        {
+            "id": "ev-code-1",
+            "type": "analysis",
+            "source": "src/auth/login.py:12",
+            "content": "存在风险：登录入口缺少限流",
+            "confidence": "high",
+            "dimensions": ["risk"],
+        }
+    ]
+    candidates = p.extract_candidates(data, project_id="p1", session_id="s1")
+    assert candidates
+    assert candidates[0]["source"]["code_refs"][0] == {
+        "source_id": "repo:p1",
+        "repo_revision": "rev-abc",
+        "file_path": "src/auth/login.py",
+        "symbol_kind": "file",
+    }
+    # 无 indexed_revision 时跳过，不编造 code_refs
+    data.pop("project_indexed_revision")
+    candidates_without = p.extract_candidates(data, project_id="p1", session_id="s1")
+    assert "code_refs" not in candidates_without[0]["source"]
+
+
 @pytest.mark.asyncio
 async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]

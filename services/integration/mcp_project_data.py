@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from reqradar.kernel.models import (
     Chunk,
@@ -168,6 +168,68 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
                 "published_releases": release_published,
             },
         }
+
+
+def read_code_modules_by_prefixes(
+    sync_factory: Any,
+    project_id: str,
+    prefixes: list[str],
+    *,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """按仓库相对路径前缀查询非 stale CodeModule 摘要（MCP 模块认知用）。"""
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None or not prefixes:
+        return {"items": [], "total": 0, "truncated": False}
+    normalized: list[str] = []
+    for raw in prefixes:
+        value = str(raw or "").strip().replace("\\", "/")
+        while value.startswith("./"):
+            value = value[2:]
+        value = value.strip("/")
+        if value and value not in normalized:
+            normalized.append(value)
+    if not normalized:
+        return {"items": [], "total": 0, "truncated": False}
+    clauses = [CodeModule.project_id == pid, CodeModule.is_stale.is_(False)]
+    path_clauses = []
+    for prefix in normalized:
+        path_clauses.append(CodeModule.file_path == prefix)
+        path_clauses.append(CodeModule.file_path.startswith(f"{prefix}/", autoescape=True))
+    effective_limit = max(1, min(int(limit), 200))
+    with sync_factory() as session:
+        total = int(
+            session.execute(
+                select(func.count())
+                .select_from(CodeModule)
+                .where(*clauses, or_(*path_clauses))
+            ).scalar_one()
+            or 0
+        )
+        rows = (
+            session.execute(
+                select(CodeModule)
+                .where(*clauses, or_(*path_clauses))
+                .order_by(CodeModule.file_path.asc(), CodeModule.line_start.asc())
+                .limit(effective_limit)
+            )
+            .scalars()
+            .all()
+        )
+        items = [
+            {
+                "id": str(m.id),
+                "module_type": m.module_type,
+                "qualified_name": m.qualified_name,
+                "short_name": m.short_name,
+                "file_path": m.file_path,
+                "line_start": m.line_start,
+                "line_end": m.line_end,
+                "signature": m.signature,
+            }
+            for m in rows
+        ]
+    return {"items": items, "total": total, "truncated": total > len(items)}
 
 
 def read_code_impact(

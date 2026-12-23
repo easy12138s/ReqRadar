@@ -1,0 +1,244 @@
+"""Project Cognition V2 T4.x MCP 认知工具测试。"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+
+from services.integration.mcp_audit import AuditLog
+from services.integration.mcp_identity import reset_mcp_context, set_mcp_context
+from services.integration.mcp_keys import KeyManager
+from tests.unit.services.test_mcp_identity import (
+    PROJECT_A,
+    FakeServiceClient,
+    _key,
+)
+
+
+class FakeMCP:
+    def __init__(self) -> None:
+        self.tools: dict[str, object] = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _register(fake_client=None, db_factory=None):
+    from services.integration.mcp_tools import register_tools
+
+    mcp = FakeMCP()
+    audit = AuditLog()
+    client = fake_client or FakeServiceClient()
+    register_tools(mcp, client, audit, KeyManager(), db_session_factory=db_factory)
+    return mcp.tools, client, audit
+
+
+def _ctx(role: str = "dev", scopes: list[str] | None = None):
+    key = _key(scopes=scopes or ["read"], role=role, project_id=PROJECT_A)
+    return set_mcp_context(key, "req-cog")
+
+
+@pytest.mark.asyncio
+async def test_get_project_cognition_summary_and_dimension_filter():
+    tools, client, _ = _register()
+    tokens = _ctx()
+    try:
+        summary = await tools["get_project_cognition"]()
+        assert summary["project_id"] == PROJECT_A
+        assert summary["level"] == "summary"
+        assert "dimensions" not in summary
+        assert "attention" in summary
+        assert "attention_count" in summary
+
+        overview = await tools["get_project_cognition"](
+            level="overview", dimension="governance"
+        )
+        assert overview["level"] == "overview"
+        assert len(overview["dimensions"]) == 1
+        assert overview["dimensions"][0]["key"] == "governance"
+        assert "key_items" in overview
+
+        bad = await tools["get_project_cognition"](level="bad")
+        assert bad["error"]["code"] == "INVALID_ARGUMENTS"
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_get_module_context_returns_business_module_and_code_refs():
+    class ModuleClient(FakeServiceClient):
+        async def list_knowledge(self, principal, project_id, *, params=None):
+            self.calls.append(("list", project_id, params, principal))
+            return {
+                "items": [
+                    {
+                        "node_id": "mod-1",
+                        "project_id": project_id,
+                        "type": "ModuleProfile",
+                        "title": "auth",
+                        "content": "认证与授权",
+                        "properties": {
+                            "module_name": "auth",
+                            "responsibility": "认证与授权",
+                            "module_kind": "business",
+                            "boundary": "不负责用户资料",
+                            "inputs": ["凭证"],
+                            "outputs": ["令牌"],
+                            "related_requirements": ["REQ-001"],
+                        },
+                        "source": {
+                            "origin": "user",
+                            "code_refs": [
+                                {
+                                    "source_id": f"repo:{project_id}",
+                                    "file_path": "src/auth",
+                                    "symbol_kind": "directory",
+                                }
+                            ],
+                        },
+                        "freshness": "active",
+                    },
+                    {
+                        "node_id": "dir-1",
+                        "project_id": project_id,
+                        "type": "ModuleProfile",
+                        "title": "auth_dir",
+                        "properties": {
+                            "module_name": "auth",
+                            "responsibility": "目录",
+                            "module_kind": "code_directory",
+                        },
+                        "source": {},
+                    },
+                ]
+            }
+
+    tools, _, _ = _register(ModuleClient())
+    tokens = _ctx()
+    try:
+        result = await tools["get_module_context"](module="auth")
+        assert result["found"] is True
+        assert result["module"]["node_id"] == "mod-1"
+        assert result["module"]["module_name"] == "auth"
+        assert result["module"]["boundary"] == "不负责用户资料"
+        assert result["module"]["related_requirements"] == ["REQ-001"]
+        assert result["module"]["code_refs"][0]["file_path"] == "src/auth"
+        assert "related_knowledge" in result
+        missing = await tools["get_module_context"](module="not_exist")
+        assert missing["found"] is False
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_get_task_context_returns_structured_sections_and_unknown():
+    tools, client, _ = _register()
+    tokens = _ctx()
+    try:
+        result = await tools["get_task_context"](
+            task="实现邮箱登录",
+            files=["auth.py"],
+            modules=["auth"],
+            budget_tokens=1200,
+        )
+        assert result["project_id"] == PROJECT_A
+        assert result["task"] == "实现邮箱登录"
+        assert "project_cognition" in result
+        for key in ("modules", "requirements", "rules", "code_snippets", "evidence", "freshness", "unknown"):
+            assert key in result
+        assert isinstance(result["unknown"], list)
+        assert result["unknown"]  # 假数据里无 ModuleProfile/Requirement 匹配
+        assert client.calls
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_get_knowledge_context_center_includes_evidence_and_code_refs():
+    class RichNodeClient(FakeServiceClient):
+        async def get_knowledge_node(self, principal, node_id):
+            return {
+                "node_id": node_id,
+                "project_id": PROJECT_A,
+                "type": "CodeSnippet",
+                "title": "登录校验",
+                "content": "代码",
+                "properties": {"name": "login", "type": "function", "responsibility": "登录", "file_path": "auth.py"},
+                "status": "approved",
+                "freshness": "active",
+                "version": 2,
+                "source": {
+                    "origin": "user",
+                    "evidence": [
+                        {
+                            "evidence_id": "ev-1",
+                            "kind": "session_evidence",
+                            "source_uri": "auth.py",
+                            "excerpt": "x" * 300,
+                            "observed_at": "2026-12-23T00:00:00+00:00",
+                            "session_id": "s-1",
+                        }
+                    ],
+                    "code_refs": [
+                        {
+                            "source_id": f"repo:{PROJECT_A}",
+                            "repo_revision": "abc123",
+                            "file_path": "auth.py",
+                            "symbol_kind": "function",
+                            "qualified_name": "login",
+                        }
+                    ],
+                },
+            }
+
+    tools, _, _ = _register(RichNodeClient())
+    tokens = _ctx()
+    try:
+        result = await tools["get_knowledge_context"](node_id="mod-1")
+        center = result["center"]
+        assert center["evidence"][0]["evidence_id"] == "ev-1"
+        assert len(center["evidence"][0]["excerpt"]) == 160
+        assert center["code_refs"][0]["file_path"] == "auth.py"
+        assert center["code_refs"][0]["symbol_kind"] == "function"
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_get_project_info_includes_cognition_summary(runtime_pg, seed_project):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import update
+
+    from reqradar.kernel.models import Project
+
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    pid = await seed_project(factory, name="cog-info")
+    async with factory() as session:
+        await session.execute(
+            update(Project)
+            .where(Project.id == uuid.UUID(pid))
+            .values(indexed_at=datetime.now(UTC), indexed_revision="abc")
+        )
+        await session.commit()
+    tools, _, _ = _register(db_factory=sync_factory)
+    key = _key(scopes=["read"], role="dev", project_id=pid)
+    tokens = set_mcp_context(key, "req-info")
+    try:
+        result = await tools["get_project_info"]()
+        assert "cognition" in result
+        assert set(result["cognition"]) == {
+            "profile_status",
+            "index_status",
+            "dimensions_ready",
+            "attention_count",
+        }
+        assert result["cognition"]["profile_status"] == "missing"
+    finally:
+        reset_mcp_context(tokens)

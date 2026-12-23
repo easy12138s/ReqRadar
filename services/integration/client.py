@@ -166,6 +166,191 @@ class ServiceClient:
     async def get_knowledge_stats(self, principal: PrincipalContext, project_id: str) -> dict:
         return await self._knowledge.stats(principal, project_id)
 
+    async def get_project_cognition(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        level: str = "summary",
+        dimension: str | None = None,
+    ) -> dict:
+        """认知读取（MCP 工具）：聚合知识统计、画像、节点摘要与待审数量。"""
+        stats = await self.get_knowledge_stats(principal, project_id)
+        profile_node = None
+        try:
+            profile_data = await self._knowledge.get_profile(principal, project_id)
+            profile_node = (
+                profile_data.get("profile") if isinstance(profile_data, dict) else None
+            )
+        except Exception:  # noqa: BLE001 - 画像不可用降级
+            profile_node = None
+        pending_total = 0
+        try:
+            pending = await self._knowledge.list_pending(
+                principal, params={"project_id": project_id, "limit": 1}
+            )
+            if isinstance(pending, dict):
+                summary = pending.get("summary") if isinstance(pending.get("summary"), dict) else {}
+                pending_total = int(summary.get("pending_total", pending.get("total", 0)) or 0)
+        except Exception:  # noqa: BLE001
+            pending_total = 0
+        items: list[dict] = []
+        try:
+            listed = await self._knowledge.list_nodes(
+                principal,
+                params={"project_id": project_id, "status": "approved", "limit": 100},
+            )
+            raw_items = listed.get("items") if isinstance(listed, dict) else []
+            items = [it for it in raw_items if isinstance(it, dict)]
+        except Exception:  # noqa: BLE001
+            items = []
+        type_counts = {
+            str(k): int(v or 0)
+            for k, v in (
+                stats.get("by_type").items() if isinstance(stats.get("by_type"), dict) else []
+            )
+        }
+        by_freshness = {
+            str(k): int(v or 0)
+            for k, v in (
+                stats.get("by_freshness").items()
+                if isinstance(stats.get("by_freshness"), dict)
+                else []
+            )
+        }
+        stale_total = int(by_freshness.get("stale", 0) or 0)
+        conflicted_total = int(by_freshness.get("conflicted", 0) or 0)
+
+        def _status(item_count: int, stale_count: int, conflicted: int, has_scan: bool = False):
+            if conflicted > 0:
+                return "conflict"
+            if stale_count > 0:
+                return "stale"
+            if item_count <= 0 and not has_scan:
+                return "empty"
+            if item_count <= 0 and has_scan:
+                return "partial"
+            return "ready"
+
+        dim_defs = [
+            ("identity", "Identity & Business Context"),
+            ("domain", "Business Domain"),
+            ("architecture", "Architecture"),
+            ("technology", "Technology & Code"),
+            ("data_integration", "Data & Integration"),
+            ("governance", "Engineering Governance"),
+            ("runtime_evolution", "Runtime & Evolution"),
+        ]
+        dimensions: list[dict] = []
+        for key, label in dim_defs:
+            if key == "identity":
+                count = (
+                    int(type_counts.get("ProjectProfile", 0) or 0)
+                    + int(type_counts.get("Glossary", 0) or 0)
+                    + int(type_counts.get("Requirement", 0) or 0)
+                )
+                status = _status(count, min(count, stale_total), 0)
+            elif key == "domain":
+                count = (
+                    int(type_counts.get("Glossary", 0) or 0)
+                    + int(type_counts.get("ModuleProfile", 0) or 0)
+                    + int(type_counts.get("Constraint", 0) or 0)
+                    + int(type_counts.get("Requirement", 0) or 0)
+                )
+                status = _status(count, min(count, stale_total), 0)
+            elif key == "architecture":
+                count = int(type_counts.get("ModuleProfile", 0) or 0) + int(
+                    type_counts.get("Decision", 0) or 0
+                )
+                status = _status(count, 0, 0)
+            elif key == "technology":
+                count = int(type_counts.get("CodeSnippet", 0) or 0)
+                status = _status(count, 0, 0)
+            elif key == "data_integration":
+                count = 0
+                status = "empty"
+            elif key == "governance":
+                count = (
+                    int(type_counts.get("Constraint", 0) or 0)
+                    + int(type_counts.get("Decision", 0) or 0)
+                    + int(type_counts.get("Risk", 0) or 0)
+                )
+                status = _status(count, min(count, stale_total), min(count, conflicted_total))
+            else:
+                count = (
+                    sum(by_freshness.values())
+                    + int(type_counts.get("Requirement", 0) or 0)
+                )
+                status = _status(count, stale_total, conflicted_total)
+            if dimension and key != dimension:
+                continue
+            dimensions.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "status": status,
+                    "item_count": count,
+                    "stale_count": min(count, stale_total) if key not in {"technology"} else 0,
+                    "pending_count": 0,
+                }
+            )
+        attention: list[dict] = []
+        profile_present = bool(profile_node)
+        if not profile_present:
+            attention.append(
+                {"kind": "profile_missing", "count": 1, "message": "尚未建立项目知识画像"}
+            )
+        if pending_total > 0:
+            attention.append(
+                {
+                    "kind": "pending_reviews",
+                    "count": pending_total,
+                    "message": f"{pending_total} 个知识候选等待审批",
+                }
+            )
+        if stale_total > 0:
+            attention.append(
+                {
+                    "kind": "stale_knowledge",
+                    "count": stale_total,
+                    "message": f"{stale_total} 条知识已过期",
+                }
+            )
+        if conflicted_total > 0:
+            attention.append(
+                {
+                    "kind": "conflicts",
+                    "count": conflicted_total,
+                    "message": f"{conflicted_total} 条知识存在冲突",
+                }
+            )
+        key_items = [
+            {
+                "node_id": str(item.get("node_id") or item.get("id") or ""),
+                "node_type": str(item.get("type") or item.get("node_type") or ""),
+                "title": str(item.get("title") or ""),
+                "freshness": item.get("freshness") or "active",
+            }
+            for item in items[:12]
+        ]
+        return {
+            "project_id": project_id,
+            "level": level,
+            "dimension": dimension,
+            "profile_status": "present" if profile_present else "missing",
+            "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
+            "pending_reviews": pending_total,
+            "by_type": type_counts,
+            "by_freshness": by_freshness,
+            "dimensions": dimensions,
+            "dimensions_ready": sum(1 for d in dimensions if d["status"] == "ready"),
+            "attention": attention,
+            "attention_count": len(attention),
+            "key_items": key_items,
+            "source_revisions": {},
+            "index_status": "unknown",
+        }
+
     async def get_knowledge_node(self, principal: PrincipalContext, node_id: str) -> dict:
         return await self._knowledge.get_node(principal, node_id)
 
