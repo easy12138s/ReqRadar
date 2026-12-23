@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Table, Spin, Empty } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -17,14 +17,20 @@ import Button from '@/components/ui/Button';
  * 路由：/sessions
  * 拉取最近 100 条会话，支持按状态/关键词在客户端过滤，行点击进入详情
  */
-export default function SessionListPage() {
+export default function SessionListPage({ projectId }: { projectId?: string }) {
   const navigate = useNavigate();
+  const params = useParams<{ projectId?: string }>();
+  const effectiveProjectId = projectId ?? params.projectId;
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<SessionStatus | ''>('');
 
   const { data, isLoading } = useQuery({
-    queryKey: ['sessions'],
-    queryFn: () => listSessions({ limit: 100 }),
+    queryKey: ['sessions', effectiveProjectId ?? 'all'],
+    queryFn: () =>
+      listSessions({
+        limit: 100,
+        ...(effectiveProjectId ? { project_id: effectiveProjectId } : {}),
+      }),
   });
 
   const allSessions = data?.sessions ?? [];

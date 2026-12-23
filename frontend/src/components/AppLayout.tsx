@@ -31,10 +31,10 @@ interface NavItemDef {
 
 /** 主导航项 */
 const mainNavItems: NavItemDef[] = [
-  { key: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={18} />, path: '/dashboard', matchPrefixes: ['/dashboard'] },
+  { key: 'projects', label: '项目', icon: <FolderKanban size={18} />, path: '/projects', matchPrefixes: ['/projects'] },
   { key: 'sessions', label: '分析会话', icon: <Activity size={18} />, path: '/sessions', matchPrefixes: ['/sessions'] },
   { key: 'knowledge', label: '知识库', icon: <BookOpen size={18} />, path: '/knowledge', matchPrefixes: ['/knowledge'] },
-  { key: 'projects', label: '项目管理', icon: <FolderKanban size={18} />, path: '/projects', matchPrefixes: ['/projects'] },
+  { key: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={18} />, path: '/dashboard', matchPrefixes: ['/dashboard'] },
 ];
 
 /** 新建分析项（分隔线下方） */
@@ -91,9 +91,13 @@ function useBreadcrumb(): string {
   const sessionId = rootSegment === 'sessions' && segments.length >= 2 ? segments[1] : null;
   const knowledgeProjectId =
     rootSegment === 'knowledge' && segments.length >= 2 ? segments[1] : null;
+  const workspaceProjectId =
+    rootSegment === 'projects' && segments.length >= 2 && segments[1] !== 'new'
+      ? segments[1]
+      : null;
   const profileProjectId =
     rootSegment === 'projects' && segments[2] === 'profile' ? segments[1] : null;
-  const projectId = knowledgeProjectId ?? profileProjectId;
+  const projectId = knowledgeProjectId ?? workspaceProjectId ?? profileProjectId;
 
   const sessionQuery = useQuery({
     queryKey: ['session', sessionId],
@@ -151,6 +155,26 @@ function useBreadcrumb(): string {
       if (profileProjectId) {
         if (projectName) parts.push(projectName);
         parts.push('项目画像');
+      } else if (workspaceProjectId) {
+        if (projectName) parts.push(projectName);
+        const sub = segments[2];
+        const subLabel =
+          sub === 'cognition'
+            ? segments[3] === 'modules'
+              ? '模块'
+              : '蓝图'
+            : sub === 'knowledge'
+              ? '知识库'
+              : sub === 'analysis'
+                ? '分析会话'
+                : sub === 'activity'
+                  ? '活动'
+                  : sub === 'sources'
+                    ? '数据源'
+                    : sub === 'settings'
+                      ? '设置'
+                      : '概览';
+        parts.push(subLabel);
       }
       return parts.join(' / ');
     }
@@ -162,6 +186,7 @@ function useBreadcrumb(): string {
     sessionId,
     sessionTitle,
     knowledgeProjectId,
+    workspaceProjectId,
     profileProjectId,
     projectName,
   ]);
@@ -547,7 +572,7 @@ function SearchBox() {
                   onMouseDown={(e) => {
                     e.preventDefault();
                     setFocused(false);
-                    navigate(`/projects/${p.id}/profile`);
+                    navigate(`/projects/${p.id}`);
                   }}
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>

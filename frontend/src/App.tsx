@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
 import { Spin } from 'antd';
 import { AuthProvider } from '@/context/AuthContext';
 import AuthGuard from '@/components/AuthGuard';
@@ -31,6 +31,32 @@ const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
 const McpPage = lazy(() => import('@/pages/McpPage'));
 const SessionListPage = lazy(() => import('@/pages/SessionListPage'));
 const SearchResultsPage = lazy(() => import('@/pages/SearchResultsPage'));
+const ProjectWorkspaceShell = lazy(() => import('@/pages/ProjectWorkspaceShell'));
+const ProjectOverviewPage = lazy(() => import('@/pages/ProjectOverviewPage'));
+const ProjectModulesPage = lazy(() => import('@/pages/ProjectModulesPage'));
+const ProjectModuleDetailPage = lazy(() => import('@/pages/ProjectModuleDetailPage'));
+const ProjectActivityPage = lazy(() => import('@/pages/ProjectActivityPage'));
+const ProjectSourcesPage = lazy(() => import('@/pages/ProjectSourcesPage'));
+const ProjectSettingsPage = lazy(() => import('@/pages/ProjectSettingsPage'));
+const ProjectOnboardingPage = lazy(() => import('@/pages/ProjectOnboardingPage'));
+
+export function LegacyKnowledgeRedirect() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const location = useLocation();
+  const prefix = `/knowledge/${projectId ?? ''}`;
+  const rest = location.pathname.startsWith(prefix) ? location.pathname.slice(prefix.length) : '';
+  return (
+    <Navigate
+      to={`/projects/${projectId}/knowledge${rest}${location.search}${location.hash}`}
+      replace
+    />
+  );
+}
+
+export function LegacyProfileRedirect() {
+  const { projectId } = useParams<{ projectId: string }>();
+  return <Navigate to={`/projects/${projectId}/cognition/profile`} replace />;
+}
 
 const PageSpinner = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
@@ -62,17 +88,37 @@ export default function App() {
                     <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                     <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
                     <Route path="/knowledge" element={<KnowledgeHubPage />} />
-                    <Route path="/knowledge/:projectId" element={<KnowledgeProjectShell />}>
-                      <Route index element={<KnowledgeOverviewPage />} />
-                      <Route path="entries" element={<KnowledgeDashboard />} />
-                      <Route path="graph" element={<KnowledgeGraphPage />} />
-                      <Route path="pending" element={<KnowledgePendingPage />} />
-                      <Route path="audit" element={<KnowledgeAuditPage />} />
-                      <Route path="ops" element={<KnowledgeOpsPage />} />
-                      <Route path="manage" element={<KnowledgeManagePage />} />
-                    </Route>
+                    <Route path="/knowledge/:projectId/*" element={<LegacyKnowledgeRedirect />} />
                     <Route path="/projects" element={<ProjectsPage />} />
-                    <Route path="/projects/:projectId/profile" element={<ProjectProfilePage />} />
+                    <Route path="/projects/new" element={<ProjectOnboardingPage />} />
+                    <Route path="/projects/:projectId" element={<ProjectWorkspaceShell />}>
+                      <Route index element={<ProjectOverviewPage />} />
+                      <Route path="cognition/profile" element={<ProjectProfilePage />} />
+                      <Route path="cognition/domain" element={<ProjectProfilePage />} />
+                      <Route path="cognition/architecture" element={<ProjectProfilePage />} />
+                      <Route path="cognition/data" element={<ProjectProfilePage />} />
+                      <Route path="cognition/governance" element={<ProjectProfilePage />} />
+                      <Route path="cognition/runtime" element={<ProjectProfilePage />} />
+                      <Route path="cognition/modules" element={<ProjectModulesPage />} />
+                      <Route path="cognition/modules/:nodeId" element={<ProjectModuleDetailPage />} />
+                      <Route path="knowledge" element={<KnowledgeProjectShell />}>
+                        <Route index element={<KnowledgeOverviewPage />} />
+                        <Route path="entries" element={<KnowledgeDashboard />} />
+                        <Route path="graph" element={<KnowledgeGraphPage />} />
+                        <Route path="pending" element={<KnowledgePendingPage />} />
+                        <Route path="audit" element={<KnowledgeAuditPage />} />
+                        <Route path="ops" element={<KnowledgeOpsPage />} />
+                        <Route path="manage" element={<KnowledgeManagePage />} />
+                      </Route>
+                      <Route path="analysis" element={<SessionListPage />} />
+                      <Route path="activity" element={<ProjectActivityPage />} />
+                      <Route path="sources" element={<ProjectSourcesPage />} />
+                      <Route path="settings" element={<ProjectSettingsPage />} />
+                    </Route>
+                    <Route
+                      path="/projects/:projectId/profile"
+                      element={<LegacyProfileRedirect />}
+                    />
                     <Route path="/settings" element={<SettingsPage />} />
                     <Route path="/settings/mcp" element={<McpPage />} />
                     <Route path="*" element={<Navigate to="/dashboard" replace />} />
