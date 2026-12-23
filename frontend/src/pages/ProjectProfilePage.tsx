@@ -15,6 +15,8 @@ import { updateKnowledgeNode } from '@/api/cognition';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 
 interface DimensionSection {
   key: string;
@@ -76,6 +78,7 @@ function EntryCard({
   onCorrect,
   verifying,
   canReview,
+  canWrite,
 }: {
   entry: KnowledgeEntry;
   onOpen: () => void;
@@ -83,6 +86,7 @@ function EntryCard({
   onCorrect: () => void;
   verifying: boolean;
   canReview: boolean;
+  canWrite: boolean;
 }) {
   const evidence = evidenceEntries(entry);
   const quality = (entry as KnowledgeEntry & { quality?: Record<string, unknown> }).quality ?? {};
@@ -116,15 +120,19 @@ function EntryCard({
       )}
       <div style={{ marginTop: '8px', display: 'flex', gap: '10px', fontSize: '12px' }}>
         <button type="button" onClick={onOpen} style={linkButtonStyle}>查看详情</button>
-        <button
-          type="button"
-          onClick={onVerify}
-          disabled={verifying || !canReview}
-          style={{ ...linkButtonStyle, opacity: verifying || !canReview ? 0.5 : 1 }}
-        >
-          人工验证
-        </button>
-        <button type="button" onClick={onCorrect} style={linkButtonStyle}>提交修正</button>
+        {canReview && (
+          <button
+            type="button"
+            onClick={onVerify}
+            disabled={verifying}
+            style={{ ...linkButtonStyle, opacity: verifying ? 0.5 : 1 }}
+          >
+            人工验证
+          </button>
+        )}
+        {canWrite && (
+          <button type="button" onClick={onCorrect} style={linkButtonStyle}>提交修正</button>
+        )}
       </div>
     </article>
   );
@@ -133,6 +141,8 @@ function EntryCard({
 export default function ProjectProfilePage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
   const [drawerNodeId, setDrawerNodeId] = useState<string | null>(null);
   const [editingEntry, setEditingEntry] = useState<KnowledgeEntry | null>(null);
   const [editContent, setEditContent] = useState('');
@@ -167,7 +177,7 @@ export default function ProjectProfilePage() {
     retry: false,
   });
 
-  const entries = knowledgeData?.items ?? [];
+  const entries = useMemo(() => knowledgeData?.items ?? [], [knowledgeData]);
   const profile = profileData?.scan ?? profileData?.profile_data ?? null;
   const knowledgeProfile = profileData?.knowledge_profile ?? null;
   const health = profileData?.derived?.health ?? null;
@@ -286,7 +296,9 @@ export default function ProjectProfilePage() {
   const dimensions = cognition?.dimensions ?? [];
   const readyDimensions = dimensions.filter((d) => d.status === 'ready').length;
   const attentionCount = cognition?.attention?.length ?? 0;
-  const canReview = true;
+  const canReview = capabilities.canReview;
+  const canManage = capabilities.canManage;
+  const canWrite = capabilities.canWrite;
   const profileProps = (knowledgeProfile?.properties as Record<string, unknown> | undefined) ?? {};
   const scan = profile ?? {};
   const scanMeta = (profileData?.scan_meta as Record<string, unknown> | undefined) ?? {};
@@ -322,23 +334,27 @@ export default function ProjectProfilePage() {
               7 维度覆盖 {readyDimensions}/{dimensions.length || 7} · 待处理问题 {attentionCount} · 画像
               {knowledgeProfile ? '已建立' : '未建立'}
             </span>
-            <Button variant="ghost" size="small" onClick={openEditProfile}>编辑画像</Button>
-            <Button
-              variant="ghost"
-              size="small"
-              disabled={rebuildMutation.isPending}
-              onClick={() => rebuildMutation.mutate()}
-            >
-              {rebuildMutation.isPending ? '提交中...' : '重建知识画像'}
-            </Button>
-            <Button
-              variant="accent"
-              size="small"
-              disabled={scanMutation.isPending}
-              onClick={() => scanMutation.mutate()}
-            >
-              {scanMutation.isPending ? '扫描中...' : '重新扫描'}
-            </Button>
+            {canManage && (
+              <>
+                <Button variant="ghost" size="small" onClick={openEditProfile}>编辑画像</Button>
+                <Button
+                  variant="ghost"
+                  size="small"
+                  disabled={rebuildMutation.isPending}
+                  onClick={() => rebuildMutation.mutate()}
+                >
+                  {rebuildMutation.isPending ? '提交中...' : '重建知识画像'}
+                </Button>
+                <Button
+                  variant="accent"
+                  size="small"
+                  disabled={scanMutation.isPending}
+                  onClick={() => scanMutation.mutate()}
+                >
+                  {scanMutation.isPending ? '扫描中...' : '重新扫描'}
+                </Button>
+              </>
+            )}
           </>
         }
       />
@@ -411,6 +427,7 @@ export default function ProjectProfilePage() {
                         key={nodeId}
                         entry={entry}
                         canReview={canReview}
+                        canWrite={canWrite}
                         verifying={verifyMutation.isPending}
                         onOpen={() => setDrawerNodeId(nodeId)}
                         onVerify={() => verifyMutation.mutate(nodeId)}
@@ -439,6 +456,7 @@ export default function ProjectProfilePage() {
                       key={nodeId}
                       entry={entry}
                       canReview={canReview}
+                      canWrite={canWrite}
                       verifying={verifyMutation.isPending}
                       onOpen={() => setDrawerNodeId(nodeId)}
                       onVerify={() => verifyMutation.mutate(nodeId)}
@@ -453,12 +471,14 @@ export default function ProjectProfilePage() {
             )}
           </section>
 
-          <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-            待审队列：
-            <Link to={`/projects/${projectId}/knowledge/pending`} style={{ color: '#7C3AED' }}>
-              前往审批
-            </Link>
-          </div>
+          {canReview && (
+            <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+              待审队列：
+              <Link to={`/projects/${projectId}/knowledge/pending`} style={{ color: '#7C3AED' }}>
+                前往审批
+              </Link>
+            </div>
+          )}
         </div>
       )}
 

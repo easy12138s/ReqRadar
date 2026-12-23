@@ -38,6 +38,8 @@ import { formatConfidence, formatDateTime, formatTimeAgo, truncateId } from '@/u
 import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 
 interface NodeDetailDrawerProps {
   projectId: string;
@@ -113,6 +115,8 @@ export default function NodeDetailDrawer({
   expanding,
 }: NodeDetailDrawerProps) {
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
   const [deprecateOpen, setDeprecateOpen] = useState(false);
   const [deprecateReason, setDeprecateReason] = useState('');
   const [selectedRevision, setSelectedRevision] = useState<number | null>(null);
@@ -246,8 +250,10 @@ export default function NodeDetailDrawer({
     ? knowledgeTypeConfig[detail.knowledge_type] ?? { color: '#6B7280', label: detail.node_type ?? detail.knowledge_type }
     : null;
   const freshCfg = detail ? freshnessConfig[detail.freshness] ?? freshnessConfig.active : null;
-  const canVerify = detail && (detail.freshness === 'active' || detail.freshness === 'stale');
-  const canDeprecate = detail && detail.status !== 'archived' && !detail.is_deleted;
+  const canVerify =
+    detail && capabilities.canReview && (detail.freshness === 'active' || detail.freshness === 'stale');
+  const canDeprecate =
+    detail && capabilities.canManage && detail.status !== 'archived' && !detail.is_deleted;
 
   const propertyEntries = useMemo(() => {
     const props = detail?.properties ?? {};
@@ -448,15 +454,17 @@ export default function NodeDetailDrawer({
                     {expanding ? '展开中...' : '在图中展开邻居'}
                   </Button>
                 )}
-                <Button
-                  variant="ghost"
-                  size="small"
-                  icon={<RefreshCw size={13} />}
-                  disabled={reindexMutation.isPending}
-                  onClick={() => reindexMutation.mutate()}
-                >
-                  {reindexMutation.isPending ? '提交中...' : '重新嵌入'}
-                </Button>
+                {capabilities.canManage && (
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    icon={<RefreshCw size={13} />}
+                    disabled={reindexMutation.isPending}
+                    onClick={() => reindexMutation.mutate()}
+                  >
+                    {reindexMutation.isPending ? '提交中...' : '重新嵌入'}
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="small"
@@ -733,13 +741,15 @@ export default function NodeDetailDrawer({
                       >
                         查看快照
                       </button>
-                      <button
-                        type="button"
-                        style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
-                        onClick={() => setRestoreTarget(rev.version)}
-                      >
-                        恢复到此版本
-                      </button>
+                      {capabilities.canManage && (
+                        <button
+                          type="button"
+                          style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                          onClick={() => setRestoreTarget(rev.version)}
+                        >
+                          恢复到此版本
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>

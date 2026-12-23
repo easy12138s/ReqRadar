@@ -1152,6 +1152,7 @@ async def verify_knowledge(
     user: CurrentUser,
 ):
     """人工验证知识节点：提升置信度并刷新 last_verified_at。"""
+    authz.require_project_access(user, project_id, manage=True, action="验证知识")
     return await knowledge_proxy.verify_knowledge(user, project_id, kid, {"note": req.note})
 
 
@@ -2731,7 +2732,7 @@ async def index_project(
 
     from reqradar.kernel.models import Project
 
-    authz.require_project_access(user, project_id, write=True, action="索引项目")
+    authz.require_project_access(user, project_id, manage=True, action="索引项目")
     try:
         pid = UUID(project_id)
     except ValueError as exc:
@@ -2827,7 +2828,7 @@ async def ingest_document_to_project(
 
     from reqradar.kernel.models import Project
 
-    authz.require_project_access(user, project_id, write=True, action="摄取文档")
+    authz.require_project_access(user, project_id, manage=True, action="摄取文档")
     try:
         pid = UUID(project_id)
     except ValueError as exc:

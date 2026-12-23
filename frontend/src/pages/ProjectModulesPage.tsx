@@ -6,6 +6,8 @@ import { getProjectKnowledge } from '@/api/knowledge';
 import { getModuleCode, submitNodeCreate, updateKnowledgeNode } from '@/api/cognition';
 import type { KnowledgeEntry } from '@/types/knowledge';
 import Button from '@/components/ui/Button';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 
 type ViewMode = 'business' | 'code_directory' | 'dependencies';
 
@@ -69,6 +71,8 @@ function ModuleDependencyRow({ projectId, entry }: { projectId: string; entry: K
 export default function ProjectModulesPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
   const [view, setView] = useState<ViewMode>('business');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
@@ -80,7 +84,7 @@ export default function ProjectModulesPage() {
     enabled: !!projectId,
   });
 
-  const allModules = data?.items ?? [];
+  const allModules = useMemo(() => data?.items ?? [], [data]);
   const businessModules = useMemo(
     () => allModules.filter((item) => item.properties?.module_kind !== 'code_directory'),
     [allModules],
@@ -201,7 +205,7 @@ export default function ProjectModulesPage() {
             </button>
           ))}
         </div>
-        {view === 'business' && (
+        {view === 'business' && capabilities.canWrite && (
           <Button variant="accent" size="small" onClick={openCreate}>新建业务模块</Button>
         )}
       </div>
@@ -222,7 +226,9 @@ export default function ProjectModulesPage() {
                     <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontWeight: 600, color: 'inherit' }}>
                       {String(props.module_name ?? entry.title ?? '模块')}
                     </Link>
-                    <button type="button" onClick={() => openEdit(entry)} style={linkButtonStyle}>编辑</button>
+                    {capabilities.canWrite && (
+                      <button type="button" onClick={() => openEdit(entry)} style={linkButtonStyle}>编辑</button>
+                    )}
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)', marginTop: '4px' }}>
                     领域：{String(props.business_domain || '—')}

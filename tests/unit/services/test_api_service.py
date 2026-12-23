@@ -2276,6 +2276,30 @@ class TestCognitionRoutes:
         assert resp.json()["project"]["id"] == PROJECT_ID
         mocked.assert_awaited_once()
 
+    def test_manage_only_routes_forbid_dev_and_viewer(self, client: TestClient):
+        from services.api.app import app, get_current_user
+
+        for role, expected_code in (("dev", 403), ("viewer", 403)):
+            user = {
+                **VALID_USER,
+                "project_roles": {pid: role for pid in _TEST_PROJECT_IDS},
+            }
+            app.dependency_overrides[get_current_user] = lambda u=user: u
+            try:
+                for method, path in (
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/profile/scan"),
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/profile/rebuild"),
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/knowledge/rebuild"),
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/index"),
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/ingest"),
+                    ("post", f"/api/v2/projects/{PROJECT_ID}/knowledge/k-001/verify"),
+                ):
+                    kwargs = {"json": {}} if path.endswith("/verify") else {}
+                    resp = getattr(client, method)(path, headers=AUTH_HEADER, **kwargs)
+                    assert resp.status_code == expected_code, (role, path, resp.status_code)
+            finally:
+                app.dependency_overrides[get_current_user] = lambda: VALID_USER
+
     def test_get_projects_portfolio(self, client: TestClient):
         payload = {
             "items": [{"id": PROJECT_ID, "cognition": {"status": "ready"}}],

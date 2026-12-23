@@ -16,6 +16,8 @@ export interface UserProfile {
   role: string;
   is_active: boolean;
   is_superuser: boolean;
+  project_scope?: string[] | null;
+  project_roles?: Record<string, string> | null;
 }
 
 export interface VerifyTokenResponse {

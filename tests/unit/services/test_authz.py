@@ -31,6 +31,39 @@ def test_admin_and_project_role_resolution():
     assert exc.value.status_code == 403
 
 
+def test_project_role_capability_matrix():
+    pid = str(uuid.uuid4())
+    expected = {
+        "owner": (True, True, True, "pm"),
+        "admin": (True, True, True, "pm"),
+        "pm": (True, True, True, "pm"),
+        "dev": (True, False, False, "dev"),
+        "viewer": (False, False, False, "viewer"),
+    }
+    for role, (write_ok, manage_ok, review_ok, knowledge_role) in expected.items():
+        user = {
+            "user_id": f"u-{role}",
+            "role": "user",
+            "project_scope": [pid],
+            "project_roles": {pid: role},
+        }
+        assert authz.require_project_access(user, pid) == role
+        assert authz.knowledge_role_for_project(user, pid) == knowledge_role
+        if write_ok:
+            assert authz.require_project_access(user, pid, write=True) == role
+        else:
+            with pytest.raises(HTTPException) as exc:
+                authz.require_project_access(user, pid, write=True)
+            assert exc.value.status_code == 403
+        if manage_ok:
+            assert authz.require_project_access(user, pid, manage=True) == role
+        else:
+            with pytest.raises(HTTPException) as exc:
+                authz.require_project_access(user, pid, manage=True)
+            assert exc.value.status_code == 403
+        assert review_ok == (role in authz.MANAGE_ROLES)
+
+
 def test_unowned_project_and_viewer_denied():
     pid = str(uuid.uuid4())
     other = str(uuid.uuid4())
