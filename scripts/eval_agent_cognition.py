@@ -87,7 +87,19 @@ def _count_items(value: Any) -> int:
         return len(value)
     if isinstance(value, dict):
         total = 0
-        for key in ("modules", "requirements", "rules", "code_snippets", "dimensions", "key_items", "fused", "items"):
+        for key in (
+            "modules",
+            "requirements",
+            "rules",
+            "code_snippets",
+            "dimensions",
+            "key_items",
+            "code_modules",
+            "related_knowledge",
+            "attention",
+            "fused",
+            "items",
+        ):
             if isinstance(value.get(key), list):
                 total += len(value[key])
         return total
