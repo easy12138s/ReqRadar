@@ -14,9 +14,9 @@ import {
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useAuth } from '@/context/AuthContext';
-import { listSessions } from '@/api/sessions';
-import { listProjects } from '@/api/projects';
-import { truncateId } from '@/utils/format';
+import { getSession, listSessions } from '@/api/sessions';
+import { getProject, listProjects } from '@/api/projects';
+import { formatTimeAgo } from '@/utils/format';
 
 /** 侧边栏导航项定义 */
 interface NavItemDef {
@@ -47,29 +47,124 @@ const bottomNavItems: NavItemDef[] = [
   { key: 'settings', label: '系统设置', icon: <Settings size={18} />, path: '/settings', matchPrefixes: ['/settings'] },
 ];
 
+const BREADCRUMB_ROOT_MAP: Record<string, string> = {
+  dashboard: 'Dashboard',
+  sessions: '分析会话',
+  analysis: '新建分析',
+  knowledge: '知识库',
+  projects: '项目管理',
+  settings: '系统设置',
+  search: '全局搜索',
+};
+
+const SESSION_SUBPAGE_MAP: Record<string, string> = {
+  events: '事件流',
+  report: '分析报告',
+  checkpoints: '检查点',
+};
+
+const KNOWLEDGE_SUBPAGE_MAP: Record<string, string> = {
+  entries: '知识条目',
+  graph: '知识图谱',
+  pending: '待审队列',
+  audit: '变更审计',
+  ops: '运维',
+  manage: '知识管理',
+};
+
+/** 面包屑中实体名称截断，避免过长标题撑破顶栏 */
+function truncateBreadcrumbText(text: string, max = 28): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
+}
+
 /**
  * 根据当前路径生成面包屑文本
- * 规则：取路径第一段，映射为中文标签；详情页追加 ID 片段
+ * 规则：路由段映射为中文标签；详情页解析实体名称（项目名/需求摘要），不回显 UUID
  */
 function useBreadcrumb(): string {
   const { pathname } = useLocation();
+  const segments = useMemo(() => pathname.split('/').filter(Boolean), [pathname]);
+  const rootSegment = segments[0] ?? 'dashboard';
+
+  const sessionId = rootSegment === 'sessions' && segments.length >= 2 ? segments[1] : null;
+  const knowledgeProjectId =
+    rootSegment === 'knowledge' && segments.length >= 2 ? segments[1] : null;
+  const profileProjectId =
+    rootSegment === 'projects' && segments[2] === 'profile' ? segments[1] : null;
+  const projectId = knowledgeProjectId ?? profileProjectId;
+
+  const sessionQuery = useQuery({
+    queryKey: ['session', sessionId],
+    queryFn: () => getSession(sessionId!),
+    enabled: !!sessionId,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const projectQuery = useQuery({
+    queryKey: ['project', projectId],
+    queryFn: () => getProject(projectId!),
+    enabled: !!projectId,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const sessionTitle = truncateBreadcrumbText(sessionQuery.data?.requirement_text ?? '');
+  const projectName = projectQuery.data?.name?.trim() ?? '';
+
   return useMemo(() => {
-    const segments = pathname.split('/').filter(Boolean);
     if (segments.length === 0) return 'Dashboard';
-    const rootMap: Record<string, string> = {
-      dashboard: 'Dashboard',
-      sessions: '分析会话',
-      analysis: '新建分析',
-      knowledge: '知识库',
-      projects: '项目管理',
-      settings: '系统设置',
-      search: '全局搜索',
-    };
-    const root = rootMap[segments[0]] ?? segments[0];
-    if (segments.length === 1) return root;
-    // 详情页：root / id
-    return `${root} / ${segments.slice(1).join('/')}`;
-  }, [pathname]);
+    if (rootSegment === 'analysis') return '新建分析';
+    if (rootSegment === 'settings') {
+      return segments[1] === 'mcp' ? '系统设置 / MCP 管理' : '系统设置';
+    }
+    if (rootSegment === 'search') return '全局搜索';
+
+    if (rootSegment === 'sessions') {
+      const parts = ['分析会话'];
+      if (sessionId) {
+        parts.push(sessionTitle || '会话详情');
+        const subpage = segments[2];
+        if (subpage && SESSION_SUBPAGE_MAP[subpage]) {
+          parts.push(SESSION_SUBPAGE_MAP[subpage]);
+        }
+        if (subpage === 'report' && segments[3] === 'release') {
+          parts.push('版本发布');
+        }
+      }
+      return parts.join(' / ');
+    }
+
+    if (rootSegment === 'knowledge') {
+      const parts = ['知识库'];
+      if (knowledgeProjectId) {
+        if (projectName) parts.push(projectName);
+        const subpage = segments[2];
+        parts.push(KNOWLEDGE_SUBPAGE_MAP[subpage] ?? (subpage ? '知识详情' : '总览'));
+      }
+      return parts.join(' / ');
+    }
+
+    if (rootSegment === 'projects') {
+      const parts = ['项目管理'];
+      if (profileProjectId) {
+        if (projectName) parts.push(projectName);
+        parts.push('项目画像');
+      }
+      return parts.join(' / ');
+    }
+
+    return BREADCRUMB_ROOT_MAP[rootSegment] ?? 'Dashboard';
+  }, [
+    segments,
+    rootSegment,
+    sessionId,
+    sessionTitle,
+    knowledgeProjectId,
+    profileProjectId,
+    projectName,
+  ]);
 }
 
 /** 单个导航项 */
@@ -439,7 +534,7 @@ function SearchBox() {
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {s.requirement_text ? s.requirement_text.slice(0, 40) : '未命名会话'}
                   </span>
-                  <span style={{ color: '#999999', flexShrink: 0 }}>{truncateId(s.session_id, 8)}</span>
+                  <span style={{ color: '#999999', flexShrink: 0 }}>{formatTimeAgo(s.created_at)}</span>
                 </div>
               ))}
               {projectHits.length > 0 && (

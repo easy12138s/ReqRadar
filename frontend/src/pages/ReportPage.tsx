@@ -13,7 +13,7 @@ import type { ReportTaskResponse } from '@/api/reports';
 import { getSession, getDimensions } from '@/api/sessions';
 import { getSessionEvidence } from '@/api/evidence';
 import { dimensionDefs } from '@/constants/statusMappings';
-import { formatDateTime, truncateId } from '@/utils/format';
+import { formatDateTime } from '@/utils/format';
 
 /** 报告任务状态展示配置：内联定义（statusMappings 中无对应映射） */
 const reportStatusConfig: Record<ReportTaskResponse['status'], { color: string; bg: string; label: string }> = {
@@ -476,17 +476,20 @@ export default function ReportPage() {
             {statusCfg && (
               <StatusTag color={statusCfg.color} bg={statusCfg.bg} label={statusCfg.label} />
             )}
-            {sessionId && (
+            {session?.requirement_text && (
               <span
+                title={session.requirement_text}
                 style={{
-                  fontFamily: 'var(--font-mono)',
                   fontSize: 'var(--text-sm)',
                   color: 'var(--color-text-secondary)',
                   fontWeight: 500,
+                  maxWidth: '420px',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
                 }}
               >
-                {truncateId(sessionId, 12)}
+                {session.requirement_text}
               </span>
             )}
             <div style={{ flex: 1 }} />
@@ -517,15 +520,19 @@ export default function ReportPage() {
               报告信息
             </h3>
 
-            <MetaRow label="Session ID">
+            <MetaRow label="需求摘要">
               <span
+                title={session?.requirement_text ?? undefined}
                 style={{
-                  fontFamily: 'var(--font-mono)',
                   fontSize: 'var(--text-xs)',
                   color: 'var(--color-text-secondary)',
+                  maxWidth: '220px',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
                 }}
               >
-                {sessionId ? truncateId(sessionId, 12) : '-'}
+                {session?.requirement_text || '-'}
               </span>
             </MetaRow>
             <MetaRow label="分析时间">{formatDateTime(session?.started_at)}</MetaRow>

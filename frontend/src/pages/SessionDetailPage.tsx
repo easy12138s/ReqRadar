@@ -8,6 +8,7 @@ import {
   Cpu, FileCheck, AlertTriangle, Lightbulb, ChevronRight,
 } from 'lucide-react';
 import { getSession, getSessionEvents, cancelSession, getDimensions } from '@/api/sessions';
+import { getProject } from '@/api/projects';
 import { getSessionEvidence } from '@/api/evidence';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
 import { useAuth } from '@/context/AuthContext';
@@ -16,7 +17,7 @@ import type { EventType } from '@/types';
 import { sessionStatusConfig, dimensionStatusConfig, dimensionDefs } from '@/constants/statusMappings';
 import type { DimensionDef } from '@/constants/statusMappings';
 import type { DimensionStatus } from '@/types/dimension';
-import { formatDateTime, formatTimeAgo, truncateId, formatDuration, formatConfidence } from '@/utils/format';
+import { formatDateTime, formatTimeAgo, formatDuration, formatConfidence } from '@/utils/format';
 import Button from '@/components/ui/Button';
 import PulseDot from '@/components/ui/PulseDot';
 import CodeBlock from '@/components/ui/CodeBlock';
@@ -471,7 +472,7 @@ export default function SessionDetailPage() {
 
 /**
  * 顶部 sticky 会话头部条
- * 显示 Session ID、需求标题、状态徽章、操作按钮
+ * 显示需求标题、状态徽章、操作按钮
  */
 function SessionHeader({ session, isRunning, onCancel, onReport }: {
   session: SessionResponse;
@@ -503,15 +504,6 @@ function SessionHeader({ session, isRunning, onCancel, onReport }: {
         flexWrap: 'wrap',
       }}
     >
-      <span
-        style={{
-          fontFamily: 'var(--font-mono)',
-          fontSize: 'var(--text-xs)',
-          color: 'var(--color-text-tertiary)',
-        }}
-      >
-        {truncateId(session.session_id)}
-      </span>
       <span
         style={{
           fontSize: 'var(--text-base)',
@@ -977,17 +969,23 @@ function QuickActionRow({ action, isLast }: {
 }
 
 /**
- * 会话信息卡片：项目 ID / 创建时间 / 持续时间 / 推理步骤 / 检查点版本
+ * 会话信息卡片：所属项目 / 创建时间 / 持续时间 / 推理步骤 / 检查点版本
  */
 function SessionInfoCard({ session }: { session: SessionResponse }) {
   // 使用惰性初始化避免在渲染期间调用不纯的 Date.now()
   const [now] = useState(() => Date.now());
+  const { data: project } = useQuery({
+    queryKey: ['project', session.project_id],
+    queryFn: () => getProject(session.project_id),
+    enabled: !!session.project_id,
+    staleTime: 60_000,
+  });
   const startMs = session.started_at ? new Date(session.started_at).getTime() : null;
   const endMs = session.finished_at ? new Date(session.finished_at).getTime() : now;
   const durationSec = startMs ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
 
   const infoItems = [
-    { label: '项目 ID', value: truncateId(session.project_id) },
+    { label: '所属项目', value: project?.name || '—' },
     { label: '创建时间', value: formatDateTime(session.created_at) },
     { label: '持续时间', value: startMs ? formatDuration(durationSec) : '-' },
     { label: '推理步骤', value: String(session.total_reasoning_steps) },

@@ -7,7 +7,7 @@ import { Search } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionResponse, SessionStatus } from '@/types';
-import { formatTimeAgo, truncateId } from '@/utils/format';
+import { formatTimeAgo } from '@/utils/format';
 import PageHeader from '@/components/ui/PageHeader';
 import StatusTag from '@/components/ui/StatusTag';
 import Button from '@/components/ui/Button';
@@ -43,17 +43,6 @@ export default function SessionListPage() {
   }, [allSessions, search, statusFilter]);
 
   const columns: ColumnsType<SessionResponse> = [
-    {
-      title: 'Session ID',
-      dataIndex: 'session_id',
-      key: 'session_id',
-      width: 140,
-      render: (id: string) => (
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-          {truncateId(id, 10)}
-        </span>
-      ),
-    },
     {
       title: '需求摘要',
       dataIndex: 'requirement_text',
@@ -164,7 +153,7 @@ export default function SessionListPage() {
             />
             <input
               type="text"
-              placeholder="搜索 Session ID 或需求..."
+              placeholder="搜索需求摘要..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               style={searchInputStyle}

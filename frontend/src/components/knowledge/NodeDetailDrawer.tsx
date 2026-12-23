@@ -230,9 +230,9 @@ export default function NodeDetailDrawer({
             <span style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
               知识详情
             </span>
-            {detail && (
+            {detail?.requirement_key && (
               <code style={{ fontSize: 11, color: 'var(--color-text-quaternary)', fontWeight: 400 }}>
-                {truncateId(detail.knowledge_id, 10)}
+                {detail.requirement_key}
               </code>
             )}
           </div>

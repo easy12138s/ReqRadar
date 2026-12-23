@@ -7,7 +7,7 @@ import { listSessions } from '@/api/sessions';
 import { listProjects } from '@/api/projects';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types';
-import { formatTimeAgo, truncateId } from '@/utils/format';
+import { formatTimeAgo } from '@/utils/format';
 import PageHeader from '@/components/ui/PageHeader';
 import StatusTag from '@/components/ui/StatusTag';
 
@@ -82,7 +82,7 @@ export default function SearchResultsPage() {
                         {session.requirement_text || '未命名会话'}
                       </div>
                       <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginTop: 4 }}>
-                        {truncateId(session.session_id, 12)} · {formatTimeAgo(session.created_at)}
+                        {formatTimeAgo(session.created_at)}
                       </div>
                     </div>
                     <StatusTag color={cfg.color} bg={cfg.bg} label={cfg.label} size="small" />
@@ -110,7 +110,7 @@ export default function SearchResultsPage() {
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>{project.name}</div>
                     <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {project.description || project.repo_path || project.id}
+                      {project.description || project.repo_path || '暂无描述'}
                     </div>
                   </div>
                   <ArrowRight size={14} style={{ color: 'var(--color-text-tertiary)' }} />

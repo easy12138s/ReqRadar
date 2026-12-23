@@ -6,6 +6,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { Rocket, Eye, Send, AlertCircle } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { getSession } from '@/api/sessions';
+import { getProject } from '@/api/projects';
 import { listReleases, createRelease, publishRelease } from '@/api/releases';
 import type { ReleaseRecord } from '@/api/releases';
 import { releaseStatusConfig } from '@/constants/statusMappings';
@@ -63,6 +64,12 @@ export default function ReleaseControlPage() {
   });
 
   const projectId = session?.project_id ?? null;
+  const { data: project } = useQuery({
+    queryKey: ['project', projectId],
+    queryFn: () => getProject(projectId!),
+    enabled: !!projectId,
+    staleTime: 60_000,
+  });
 
   const {
     data: releasesData,
@@ -239,7 +246,7 @@ export default function ReleaseControlPage() {
         back
         backTo={`/sessions/${sessionId}/report`}
         title="版本发布控制"
-        subtitle={projectId ? `项目 ${projectId}` : undefined}
+        subtitle={project?.name ? `项目：${project.name}` : undefined}
       />
 
       {/* 发布列表 */}

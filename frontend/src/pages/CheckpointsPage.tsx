@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Spin, Empty, Button, message } from 'antd';
 import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
+import { getSession } from '@/api/sessions';
 import { checkpointTypeConfig } from '@/constants/statusMappings';
 import type { CheckpointRecord } from '@/types';
 import { formatDateTime } from '@/utils/format';
@@ -155,6 +156,17 @@ export default function CheckpointsPage() {
     queryFn: () => getCheckpoints(sessionId!),
     enabled: !!sessionId,
   });
+  const { data: session } = useQuery({
+    queryKey: ['session', sessionId],
+    queryFn: () => getSession(sessionId!),
+    enabled: !!sessionId,
+    staleTime: 60_000,
+  });
+  const sessionTitle = session?.requirement_text
+    ? (session.requirement_text.length > 40
+      ? `${session.requirement_text.slice(0, 40)}...`
+      : session.requirement_text)
+    : undefined;
 
   const handleRestore = async (version: number) => {
     if (!sessionId || restoringVersion !== null) return;
@@ -199,7 +211,7 @@ export default function CheckpointsPage() {
     <div>
       <PageHeader
         title="检查点历史"
-        subtitle={sessionId ? `会话 ${sessionId}` : undefined}
+        subtitle={sessionTitle ? `会话：${sessionTitle}` : undefined}
         back
         backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'}
       />

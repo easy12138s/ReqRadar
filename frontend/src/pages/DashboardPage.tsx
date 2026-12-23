@@ -8,7 +8,7 @@ import { listSessions } from '@/api/sessions';
 import { getRecentKnowledge, getHotTopics } from '@/api/knowledge';
 import type { SessionResponse, SessionStatus } from '@/types';
 import { sessionStatusConfig } from '@/constants/statusMappings';
-import { formatTimeAgo, truncateId, formatNumber } from '@/utils/format';
+import { formatTimeAgo, formatNumber } from '@/utils/format';
 import StatCard from '@/components/ui/StatCard';
 import StatusTag from '@/components/ui/StatusTag';
 import Button from '@/components/ui/Button';
@@ -80,17 +80,6 @@ export default function DashboardPage() {
   const totalReasoningSteps = sessions.reduce((sum, s) => sum + s.total_reasoning_steps, 0);
 
   const columns: ColumnsType<SessionResponse> = [
-    {
-      title: 'Session ID',
-      dataIndex: 'session_id',
-      key: 'session_id',
-      width: 120,
-      render: (id: string) => (
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-          {truncateId(id)}
-        </span>
-      ),
-    },
     {
       title: '需求摘要',
       dataIndex: 'requirement_text',
