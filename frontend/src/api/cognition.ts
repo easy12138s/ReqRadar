@@ -69,6 +69,7 @@ export interface PortfolioItem {
   status: string;
   source_type?: string | null;
   repo_path?: string | null;
+  tech_stack?: Record<string, unknown> | string[] | null;
   index_status: string;
   indexed_at?: string | null;
   last_sync_at?: string | null;

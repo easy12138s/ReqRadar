@@ -871,6 +871,9 @@ async def build_portfolio(
                 "status": project.status,
                 "source_type": project.source_type,
                 "repo_path": project.repo_path,
+                "tech_stack": (
+                    scan.get("tech_stack") if isinstance(scan, dict) and scan.get("tech_stack") else {}
+                ),
                 "index_status": index_status,
                 "indexed_at": _iso(project.indexed_at),
                 "last_sync_at": _iso(project.last_sync_at),
