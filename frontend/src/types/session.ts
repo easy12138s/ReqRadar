@@ -23,7 +23,9 @@ export interface SessionResponse {
   finished_at: string | null;
   error_message: string | null;
   total_reasoning_steps: number;
+  total_tool_calls?: number;
   last_checkpoint_version: number;
+  report_data?: Record<string, unknown> | null;
 }
 
 export interface CreateSessionRequest {
