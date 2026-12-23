@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
-from services.api import authz, knowledge_proxy, project_profile
+from services.api import authz, code_links, knowledge_proxy, project_profile
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -1129,6 +1129,58 @@ async def verify_knowledge(
 ):
     """人工验证知识节点：提升置信度并刷新 last_verified_at。"""
     return await knowledge_proxy.verify_knowledge(user, project_id, kid, {"note": req.note})
+
+
+@app.get("/api/v2/projects/{project_id}/code/modules")
+async def list_project_code_modules(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    path_prefix: str | None = Query(default=None, description="仓库相对路径前缀"),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """查询项目代码模块列表（只读聚合，支持路径前缀过滤）。"""
+    from uuid import UUID
+
+    authz.require_project_access(user, project_id, action="查看代码模块")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    return await code_links.list_code_modules(
+        session, pid, path_prefix=path_prefix, limit=limit, offset=offset
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/modules/{node_id}/code")
+async def get_project_module_code(
+    project_id: str,
+    node_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    """查看业务 ModuleProfile 关联的代码模块与依赖边摘要。"""
+    from uuid import UUID
+
+    authz.require_project_access(user, project_id, action="查看模块代码")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    entry = await knowledge_proxy.get_knowledge_detail(user, project_id, node_id)
+    if entry.get("node_type") != "ModuleProfile":
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "MODULE_NOT_FOUND", "message": "模块不存在"}},
+        )
+    module_node = {
+        "node_id": entry.get("knowledge_id"),
+        "source": entry.get("source") or {},
+        "properties": entry.get("properties") or {},
+    }
+    return await code_links.module_code_view(session, pid, module_node, limit=limit)
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}/revisions")
