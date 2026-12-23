@@ -2,7 +2,7 @@
 
 ## 基线
 
-- 上游项目：MemLake（`D:\EasyFiles\private\project\MemLake`）
+- 上游项目：MemLake（本地上游仓库，基线见下）
 - 基线 commit：`c22b50d`
 - 导出日期：2026-12-22
 - 导出方式：受控 snapshot（vendor）——只迁入核心领域模块，不复制 `gateway/auth/visual/cli/deploy/tests`（测试按 ReqRadar 适配重写）。
