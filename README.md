@@ -63,6 +63,32 @@ ReqRadar 解决的核心问题：**统一需求口径，让 AI 编码助手获�
 - 旧 index-service L3/记忆写接口、`/internal/v2/memory/query` 与旧 entity-links BFF 接口返回 `410 Gone`（`LEGACY_KNOWLEDGE_API_REMOVED` / `LEGACY_LINKS_API_REMOVED`），旧 `l3_knowledge`/`entity_links` 表已由迁移删除；
 - 所有服务支持 `OBS_LOG_FORMAT=json` 结构化日志与 `X-Request-Id`/`X-Trace-Id` 透传，并提供 `/metrics`（内网可达）。
 
+## 本地全量运行（低冲突端口 / 全新数据）
+
+```bash
+# 1. 复制并填写 .env（至少填写 LLM_API_KEY；MiniMax 默认已配置为 MiniMax-M3.1-Flash + medium 思考）
+copy .env.example .env
+
+# 2. 首次构建业务服务镜像（embedding 复用本地已有 CPU 模型镜像 reqradar-embedding:latest，勿重建）
+docker compose -f docker-compose.yml -f docker-compose.local.yml build ^
+  auth-service api-service cognitive-rt index-service output-service integration-service ingestion-service knowledge-service frontend
+
+# 3. 启动基础设施并执行主库 + knowledge 迁移（首次全新数据）
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d postgres redis embedding
+DATABASE_URL=postgresql+asyncpg://reqradar:reqradar_dev@127.0.0.1:25432/reqradar ^
+KNOWLEDGE_DATABASE_URL=postgresql+psycopg_async://reqradar:reqradar_dev@127.0.0.1:25432/reqradar ^
+python scripts/migrate.py
+
+# 4. 启动全部服务
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build
+```
+
+- 前端入口：<http://localhost:28080>（默认管理员 `admin` / `admin123`，首次启动由 auth-service 创建）
+- API 直连：<http://localhost:28000>（仅本机回环）；MCP：<http://localhost:29000/mcp>（仅本机回环）
+- PostgreSQL：`127.0.0.1:25432`（独立 volume `reqradar-local-pgdata`，不读取旧 `reqradar_pgdata`）
+- 修改 `.env` 中 `LLM_API_KEY` 等变量后，重启 LLM 相关服务：
+  `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --force-recreate api-service cognitive-rt output-service`
+
 ## 开发与验证命令
 
 ```bash

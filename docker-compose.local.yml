@@ -1,0 +1,62 @@
+# ReqRadar 本地全量运行覆盖配置（全新数据、低冲突端口）
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#
+# 访问入口：
+#   - 前端界面：http://localhost:28080
+#   - API 直连：http://localhost:28000（仅本机回环）
+#   - MCP：http://localhost:29000/mcp（仅本机回环）
+#   - PostgreSQL：127.0.0.1:25432（仅本机回环，库名 reqradar）
+#
+# 说明：
+#   - 使用独立的 Docker volume（reqradar-local-*），不读取旧 reqradar_pgdata 数据；
+#     首次启动后需执行一次主库 + knowledge 迁移（scripts/migrate.py）。
+#   - 默认关闭 traefik（profiles: edge），由 frontend nginx 统一代理 /api/v2 与 WebSocket；
+#     如需 Traefik 边缘网关可加 --profile edge。
+#   - embedding 复用已构建的本地 CPU 模型镜像 reqradar-embedding:latest
+#     （Qwen3-Embedding-0.6B + bge-reranker-base），请勿使用 --build 重建该镜像。
+
+name: reqradar-local
+
+services:
+  traefik:
+    profiles: ["edge"]
+
+  postgres:
+    ports: !override
+      - "127.0.0.1:25432:5432"
+
+  redis:
+    ports: !override []
+
+  api-service:
+    ports: !override
+      - "127.0.0.1:28000:8000"
+    depends_on:
+      knowledge-service:
+        condition: service_started
+
+  cognitive-rt:
+    depends_on:
+      knowledge-service:
+        condition: service_started
+
+  integration-service:
+    ports: !override
+      - "127.0.0.1:29000:9000"
+
+  ingestion-service:
+    ports: !override []
+
+  frontend:
+    ports: !override
+      - "28080:80"
+
+volumes:
+  pgdata:
+    name: reqradar-local-pgdata
+  redisdata:
+    name: reqradar-local-redisdata
+  project-data:
+    name: reqradar-local-project-data
