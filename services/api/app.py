@@ -121,6 +121,13 @@ class KnowledgeVerifyRequest(BaseModel):
     note: str | None = Field(default=None, description="验证备注")
 
 
+class KnowledgeRestoreRequest(BaseModel):
+    """恢复知识历史版本请求。"""
+
+    version: int = Field(ge=1, description="目标历史版本号")
+    operation_id: str | None = Field(default=None, description="幂等操作标识")
+
+
 class KnowledgeReindexRequest(BaseModel):
     """知识向量重建请求。"""
 
@@ -1122,6 +1129,45 @@ async def verify_knowledge(
 ):
     """人工验证知识节点：提升置信度并刷新 last_verified_at。"""
     return await knowledge_proxy.verify_knowledge(user, project_id, kid, {"note": req.note})
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}/revisions")
+async def get_knowledge_node_revisions(
+    project_id: str,
+    node_id: str,
+    user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """查询知识节点历史版本列表（代理 knowledge-service）。"""
+    return await knowledge_proxy.list_node_revisions(
+        user, project_id, node_id, limit=limit, offset=offset
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}/revisions/{version}")
+async def get_knowledge_node_revision(
+    project_id: str,
+    node_id: str,
+    version: int,
+    user: CurrentUser,
+):
+    """查询知识节点指定历史版本完整快照（代理 knowledge-service）。"""
+    return await knowledge_proxy.get_node_revision(user, project_id, node_id, version)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/nodes/{node_id}/restore")
+async def restore_knowledge_node(
+    project_id: str,
+    node_id: str,
+    req: KnowledgeRestoreRequest,
+    user: CurrentUser,
+):
+    """恢复知识节点到指定历史版本（生成新版本，不改变状态）。"""
+    authz.require_project_access(user, project_id, manage=True, action="恢复知识版本")
+    return await knowledge_proxy.restore_node_revision(
+        user, project_id, node_id, version=req.version, operation_id=req.operation_id
+    )
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/{kid}")

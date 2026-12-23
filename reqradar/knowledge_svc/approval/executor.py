@@ -50,6 +50,7 @@ from reqradar.knowledge_svc.knowledge.repository import (
     regenerate_node_vectors_batch,
     update_node,
 )
+from reqradar.knowledge_svc.knowledge.revisions import record_revision
 from reqradar.knowledge_svc.observability.metrics import APPROVAL_BATCHES
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
@@ -503,6 +504,7 @@ async def _execute_edge_create(
         to_node.freshness = "superseded"
         to_node.version += 1
         await session.flush()
+        await record_revision(session, to_node, action="supersede", actor=actor)
         await write_audit_log(
             session,
             actor=actor,

@@ -334,6 +334,48 @@ class KnowledgeServiceClient:
     async def get_node(self, principal: PrincipalContext, node_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/nodes/{node_id}", principal=principal)
 
+    async def list_node_revisions(
+        self,
+        principal: PrincipalContext,
+        node_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/nodes/{node_id}/revisions",
+            principal=principal,
+            params={"limit": limit, "offset": offset},
+        )
+
+    async def get_node_revision(
+        self, principal: PrincipalContext, node_id: str, version: int
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/nodes/{node_id}/revisions/{int(version)}",
+            principal=principal,
+        )
+
+    async def restore_node_revision(
+        self,
+        principal: PrincipalContext,
+        node_id: str,
+        *,
+        version: int,
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"version": int(version)}
+        if operation_id:
+            payload["operation_id"] = operation_id
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/nodes/{node_id}/restore",
+            principal=principal,
+            payload=payload,
+        )
+
     async def archive_project_knowledge(
         self,
         principal: PrincipalContext,

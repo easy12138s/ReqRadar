@@ -16,8 +16,10 @@ from typing import Any
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     Float,
+    Identity,
     Index,
     Integer,
     String,
@@ -141,6 +143,12 @@ class KnowledgeNode(Base):
         Index("idx_node_tsv", "content_tsv", postgresql_using="gin"),
         Index("idx_node_requirement_key", "requirement_key"),
         Index(
+            "idx_node_source_gin",
+            "source",
+            postgresql_using="gin",
+            postgresql_ops={"source": "jsonb_path_ops"},
+        ),
+        Index(
             "idx_node_code_name",
             text("(properties->>'name')"),
             postgresql_where=text("type = 'CodeSnippet'"),
@@ -155,6 +163,59 @@ class KnowledgeNode(Base):
             "requirement_key",
             name="uq_node_project_requirement_key",
         ),
+    )
+
+
+class KnowledgeNodeRevision(Base):
+    """知识节点版本历史（append-only，每次 version 递增写入一条同版本快照）。"""
+
+    __tablename__ = "knowledge_node_revision"
+
+    seq: Mapped[int] = mapped_column(
+        BigInteger,
+        Identity(always=True),
+        nullable=False,
+        comment="全局单调水位（P3 水位使用）",
+    )
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=text("gen_random_uuid()"),
+    )
+    node_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    properties: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    tags: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    quality: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    freshness: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    confidence_score: Mapped[float] = mapped_column(Float, nullable=False)
+    requirement_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)
+    operation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("node_id", "version", name="uq_node_revision_node_version"),
+        UniqueConstraint("seq", name="uq_node_revision_seq"),
+        Index("idx_node_revision_project_seq", "project_id", "seq"),
+        Index("idx_node_revision_node", "node_id", "version"),
     )
 
 

@@ -18,6 +18,7 @@ from reqradar.knowledge_svc.application import nodes as nodes_app
 from reqradar.knowledge_svc.application import profile as profile_app
 from reqradar.knowledge_svc.application import reindex as reindex_app
 from reqradar.knowledge_svc.application import requirements as requirements_app
+from reqradar.knowledge_svc.application import revisions as revisions_app
 from reqradar.knowledge_svc.application import search as search_app
 from reqradar.knowledge_svc.application import stats as stats_app
 from reqradar.knowledge_svc.application import submit as submit_app
@@ -43,6 +44,7 @@ from services.knowledge.schemas import (
     ReindexRequest,
     RejectRequest,
     RequirementSyncRequest,
+    RestoreRequest,
     SearchRequest,
     StatsBatchRequest,
     SubmissionProcessRequest,
@@ -283,6 +285,59 @@ async def archive_node(
         reason=reason,
         freshness=freshness,
         policy=policy,
+    )
+
+
+@router.get("/nodes/{node_id}/revisions")
+async def list_node_revisions(
+    node_id: uuid.UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await revisions_app.list_node_revisions(
+        session, principal, node_id, limit=limit, offset=offset, policy=policy
+    )
+
+
+@router.get("/nodes/{node_id}/revisions/{version}")
+async def get_node_revision(
+    node_id: uuid.UUID,
+    version: int,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await revisions_app.get_node_revision(
+        session, principal, node_id, version, policy=policy
+    )
+
+
+@router.post("/nodes/{node_id}/restore")
+async def restore_node_revision(
+    node_id: uuid.UUID,
+    body: RestoreRequest,
+    request: Request,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    graph_store: AGEGraphStore = Depends(get_graph_store),
+    embedding_client: EmbeddingClient = Depends(get_embedding_client_dep),
+    vector_searcher: VectorSearcher = Depends(get_vector_searcher),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await revisions_app.restore_node_revision(
+        session,
+        principal,
+        node_id,
+        body.version,
+        body.operation_id,
+        graph_store,
+        embedding_client,
+        vector_searcher,
+        policy,
+        request.app.state.session_factory,
     )
 
 

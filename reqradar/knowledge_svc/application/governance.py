@@ -32,6 +32,10 @@ from reqradar.knowledge_svc.knowledge.repository import (
     get_node,
     get_node_ids_with_vectors,
 )
+from reqradar.knowledge_svc.knowledge.revisions import (
+    record_revision,
+    record_revisions_bulk,
+)
 
 # 来源 → (基础置信度, 说明)
 _SOURCE_CONFIDENCE: dict[str, tuple[float, str]] = {
@@ -123,6 +127,7 @@ async def verify_node(
         node.freshness = "active"
     node.version += 1
     await session.flush()
+    await record_revision(session, node, action="verify", actor=principal.actor_id)
 
     await write_audit_log(
         session,
@@ -213,6 +218,9 @@ async def mark_stale_nodes(
             },
         )
     await session.flush()
+    await record_revisions_bulk(
+        session, nodes, action="mark_stale", actor="system:freshness-sweep"
+    )
 
     return {
         "marked": len(nodes),

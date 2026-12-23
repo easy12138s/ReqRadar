@@ -24,6 +24,10 @@ from reqradar.knowledge_svc.knowledge.repository import (
     get_node,
     get_node_ids_with_vectors,
 )
+from reqradar.knowledge_svc.knowledge.revisions import (
+    record_revision,
+    record_revisions_bulk,
+)
 from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy
 
 
@@ -250,6 +254,9 @@ async def archive_project_nodes(
         node.is_deleted = True
         node.version += 1
     await session.flush()
+    await record_revisions_bulk(
+        session, nodes, action="archive_project", actor=principal.actor_id
+    )
     if nodes or cancelled_batch_ids:
         await write_audit_log(
             session,
@@ -307,6 +314,8 @@ async def archive_node(
         if freshness is not None:
             node.freshness = freshness
         node.version += 1
+        await session.flush()
+        await record_revision(session, node, action="archive", actor=principal.actor_id)
         await write_audit_log(
             session,
             actor=principal.actor_id,

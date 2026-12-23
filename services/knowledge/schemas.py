@@ -56,6 +56,13 @@ class VerifyRequest(BaseModel):
     note: str | None = None
 
 
+class RestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    operation_id: str | None = None
+
+
 class SubmissionProcessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

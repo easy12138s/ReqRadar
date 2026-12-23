@@ -30,6 +30,7 @@ from reqradar.knowledge_svc.errors import ConflictError, NotFoundError, UserInpu
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.repository import get_node_ids_with_vectors
+from reqradar.knowledge_svc.knowledge.revisions import record_revision
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 
@@ -83,6 +84,14 @@ async def sync_requirement(
             existing.status = "archived"
             existing.is_deleted = True
             existing.version += 1
+            await session.flush()
+            await record_revision(
+                session,
+                existing,
+                action="requirement_sync",
+                actor=principal.actor_id,
+                operation_id=operation_id,
+            )
             await write_audit_log(
                 session,
                 actor=principal.actor_id,

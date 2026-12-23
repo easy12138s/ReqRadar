@@ -337,6 +337,66 @@ async def get_knowledge_detail(
     return entry
 
 
+async def _get_owned_node(
+    user: dict[str, Any], project_id: str, node_id: str
+) -> tuple[PrincipalContext, dict[str, Any]]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        node = await knowledge_client.get_node(principal, node_id)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    if str(node.get("project_id")) != str(project_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "KNOWLEDGE_NOT_FOUND", "message": "知识不存在"}},
+        )
+    return principal, node
+
+
+async def list_node_revisions(
+    user: dict[str, Any],
+    project_id: str,
+    node_id: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    principal, _ = await _get_owned_node(user, project_id, node_id)
+    try:
+        return await knowledge_client.list_node_revisions(
+            principal, node_id, limit=limit, offset=offset
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def get_node_revision(
+    user: dict[str, Any], project_id: str, node_id: str, version: int
+) -> dict[str, Any]:
+    principal, _ = await _get_owned_node(user, project_id, node_id)
+    try:
+        return await knowledge_client.get_node_revision(principal, node_id, version)
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
+async def restore_node_revision(
+    user: dict[str, Any],
+    project_id: str,
+    node_id: str,
+    *,
+    version: int,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    principal, _ = await _get_owned_node(user, project_id, node_id)
+    try:
+        return await knowledge_client.restore_node_revision(
+            principal, node_id, version=version, operation_id=operation_id
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+
+
 async def update_knowledge(
     user: dict[str, Any], project_id: str, knowledge_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:

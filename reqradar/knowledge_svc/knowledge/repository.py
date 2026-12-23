@@ -32,6 +32,7 @@ from reqradar.knowledge_svc.errors import UserInputError
 from reqradar.knowledge_svc.knowledge.embed import build_embed_facets
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode, NodeEmbedding
+from reqradar.knowledge_svc.knowledge.revisions import record_revision
 from reqradar.knowledge_svc.knowledge.schema import (
     validate_attribution,
     validate_edge_type,
@@ -160,6 +161,7 @@ async def create_node(
     )
     session.add(node)
     await session.flush()  # 触发 server_default 生成 id 与 created_at
+    await record_revision(session, node, action="create", actor=created_by)
 
     # 多向量 facet 写入：generate_vector 必须提供 embedding_client 才可写。
     if generate_vector:
@@ -477,6 +479,8 @@ async def update_node(
     expected_version: int | None = None,
     actor: str,
     regenerate_vector: bool = True,
+    revision_action: str = "update",
+    operation_id: str | None = None,
 ) -> KnowledgeNode:
     """更新节点字段并版本递增。
 
@@ -558,6 +562,13 @@ async def update_node(
         await graph_store.sync_node_title(session, node.id, node.title)
 
     await session.flush()
+    await record_revision(
+        session,
+        node,
+        action=revision_action,
+        actor=actor,
+        operation_id=operation_id,
+    )
 
     await write_audit_log(
         session,

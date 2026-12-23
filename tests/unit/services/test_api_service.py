@@ -604,6 +604,34 @@ def mock_knowledge():
         "archived": 3,
         "node_ids": [],
     }
+    k.list_node_revisions.return_value = {
+        "node_id": "k-001",
+        "total": 2,
+        "limit": 50,
+        "offset": 0,
+        "items": [
+            {
+                "version": 2,
+                "action": "update",
+                "title": "积分计算引擎",
+                "content": "v2",
+                "content_truncated": False,
+            }
+        ],
+    }
+    k.get_node_revision.return_value = {
+        "node_id": "k-001",
+        "version": 1,
+        "action": "create",
+        "title": "积分计算引擎",
+        "content": "v1",
+        "content_truncated": False,
+    }
+    k.restore_node_revision.return_value = {
+        **node,
+        "version": 3,
+        "content": "v1",
+    }
     k.close = AsyncMock()
     k._original = knowledge_proxy.knowledge_client
     return k
@@ -2231,3 +2259,80 @@ class TestProjectProfileRebuild:
         assert body["derived"]["health"] is None
         assert body["derived"]["module_knowledge_counts"] == {}
         assert body["warnings"]
+
+
+class TestKnowledgeRevisionRoutes:
+    """T0.4 知识版本历史 BFF 代理路由。"""
+
+    def test_list_and_get_node_revisions(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        base = f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/k-001"
+        resp = client.get(f"{base}/revisions?limit=10&offset=0", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 2
+        mock_knowledge.list_node_revisions.assert_awaited_once()
+        assert mock_knowledge.list_node_revisions.call_args.kwargs == {
+            "limit": 10,
+            "offset": 0,
+        }
+
+        resp2 = client.get(f"{base}/revisions/1", headers=AUTH_HEADER)
+        assert resp2.status_code == 200
+        assert resp2.json()["version"] == 1
+        mock_knowledge.get_node_revision.assert_awaited_once()
+
+    def test_restore_revision_requires_manage(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        from services.api.app import app, get_current_user
+
+        base = f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/k-001/restore"
+        resp = client.post(
+            base,
+            json={"version": 1, "operation_id": "op-r1"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["version"] == 3
+        mock_knowledge.restore_node_revision.assert_awaited_once()
+
+        viewer = {
+            **VALID_USER,
+            "project_roles": {pid: "viewer" for pid in _TEST_PROJECT_IDS},
+        }
+        app.dependency_overrides[get_current_user] = lambda: viewer
+        try:
+            forbidden = client.post(
+                base,
+                json={"version": 1, "operation_id": "op-r2"},
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides[get_current_user] = lambda: VALID_USER
+        assert forbidden.status_code == 403
+
+    def test_revision_node_project_mismatch_returns_404(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        mock_knowledge.get_node.return_value = {
+            "node_id": "k-foreign",
+            "project_id": "22222222-2222-2222-2222-222222222222",
+            "type": "Glossary",
+            "title": "other",
+            "content": "",
+            "properties": {},
+            "tags": [],
+            "source": {},
+            "status": "approved",
+            "freshness": "active",
+            "confidence_score": 0.8,
+            "version": 1,
+            "created_at": "",
+        }
+        resp = client.get(
+            f"/api/v2/projects/{PROJECT_ID}/knowledge/nodes/k-foreign/revisions",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 404
+        mock_knowledge.list_node_revisions.assert_not_awaited()
