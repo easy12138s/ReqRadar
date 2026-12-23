@@ -1,0 +1,471 @@
+"""MCP 工具统一注册元数据。
+
+工具注册、tools/list 可见性、tools/call 授权、工具目录、文档与权限测试
+统一以本模块为唯一事实来源。新增工具未声明元数据时默认拒绝注册与调用。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+TOOL_CATEGORIES = {
+    "project": "项目认知",
+    "search": "检索",
+    "context": "上下文",
+    "impact": "影响分析",
+    "write": "知识写入",
+    "approval": "提交与审批",
+    "runtime": "分析运行时",
+    "governance": "知识治理",
+}
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """单个 MCP 工具的完整元数据。"""
+
+    name: str
+    category: str
+    description: str
+    scopes: tuple[str, ...] = ("read",)
+    roles: frozenset[str] | None = None
+    visibility: str = "dev"  # dev: 默认 Dev 工具面；pm/admin: 受控治理工具
+    deprecated: bool = False
+    default_visible: bool = True
+    examples: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    output_profile: str = "detail_level: summary|standard|full"
+    input_schema: dict[str, Any] = field(
+        default_factory=lambda: {"type": "object", "properties": {}}
+    )
+
+    def to_catalog_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "category": self.category,
+            "category_label": TOOL_CATEGORIES.get(self.category, self.category),
+            "description": self.description,
+            "scopes": list(self.scopes),
+            "roles": sorted(self.roles) if self.roles is not None else ["admin", "pm", "dev"],
+            "visibility": self.visibility,
+            "deprecated": self.deprecated,
+            "default_visible": self.default_visible and not self.deprecated,
+            "examples": list(self.examples),
+            "output_profile": self.output_profile,
+            "input_schema": self.input_schema,
+        }
+
+
+def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    if required:
+        data["required"] = required
+    return data
+
+
+_DETAIL = {
+    "type": "string",
+    "enum": ["summary", "standard", "full"],
+    "default": "summary",
+    "description": "输出详细程度：summary 默认紧凑；full 返回完整正文与扩展属性",
+}
+_PROJECT_ID = {
+    "type": "string",
+    "description": "可选项目 ID；省略时使用 MCP Key 绑定项目，显式传入必须与绑定项目一致",
+}
+
+
+TOOL_SPECS: dict[str, ToolSpec] = {
+    "get_project_info": ToolSpec(
+        name="get_project_info",
+        category="project",
+        description=(
+            "获取项目初始化上下文：项目画像摘要、技术栈、模块概览、知识统计、索引状态与仓库版本。"
+            "适合编码 Agent 第一步了解项目。"
+        ),
+        scopes=("read",),
+        examples=({"detail_level": "summary"},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "detail_level": _DETAIL,
+            }
+        ),
+    ),
+    "search_knowledge": ToolSpec(
+        name="search_knowledge",
+        category="search",
+        description=(
+            "统一检索项目知识/需求。使用 preset 选择 requirements/dev_assets/project_context/all；"
+            "默认返回紧凑摘要，需要全文时传 detail_level=full。"
+        ),
+        scopes=("read",),
+        examples=(
+            {"query": "登录令牌", "preset": "requirements", "top_k": 5},
+            {"query": "认证实现", "preset": "dev_assets", "detail_level": "standard"},
+        ),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "query": {"type": "string", "description": "检索关键词/问题"},
+                "preset": {
+                    "type": "string",
+                    "enum": ["requirements", "dev_assets", "project_context", "all"],
+                    "default": "all",
+                },
+                "node_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选，进一步限定知识类型（不能突破 preset 权限边界）",
+                },
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "freshness": {"type": "string", "description": "如 active/stale"},
+                "include_history": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "requirements preset 下是否包含历史/被替代版本",
+                },
+                "min_score": {"type": "number"},
+                "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                "detail_level": _DETAIL,
+            },
+            required=["query"],
+        ),
+    ),
+    "list_knowledge": ToolSpec(
+        name="list_knowledge",
+        category="search",
+        description=(
+            "精确枚举项目知识节点，支持类型/标签/状态/新鲜度/external_id/requirement_key 过滤与分页；"
+            "不使用语义检索。"
+        ),
+        scopes=("read",),
+        examples=({"node_type": "Requirement", "external_id": "REQ-001", "limit": 20},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "node_type": {"type": "string"},
+                "tags": {"type": "string", "description": "逗号分隔标签"},
+                "external_id": {"type": "string"},
+                "requirement_key": {"type": "string"},
+                "status": {"type": "string", "default": "approved"},
+                "freshness": {"type": "string"},
+                "confidence_min": {"type": "number"},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "default": 0, "minimum": 0},
+                "detail_level": _DETAIL,
+            }
+        ),
+    ),
+    "search_requirements": ToolSpec(
+        name="search_requirements",
+        category="search",
+        description="兼容入口：搜索项目需求投影。新调用方建议使用 search_knowledge(preset='requirements')。",
+        scopes=("read",),
+        deprecated=True,
+        default_visible=False,
+        examples=({"query": "邮箱登录", "limit": 10},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 20},
+            }
+        ),
+    ),
+    "search_project_knowledge": ToolSpec(
+        name="search_project_knowledge",
+        category="search",
+        description="兼容别名：等价于 search_knowledge。",
+        scopes=("read",),
+        deprecated=True,
+        default_visible=False,
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "query": {"type": "string"},
+                "knowledge_types": {"type": "array", "items": {"type": "string"}},
+                "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+            },
+            required=["query"],
+        ),
+    ),
+    "get_project_knowledge": ToolSpec(
+        name="get_project_knowledge",
+        category="search",
+        description="兼容入口：按类型/主题获取项目知识。新调用方建议使用 search_knowledge(preset=...)。",
+        scopes=("read",),
+        deprecated=True,
+        default_visible=False,
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "knowledge_types": {"type": "string", "description": "逗号分隔知识类型"},
+                "topics": {"type": "string"},
+            }
+        ),
+    ),
+    "get_knowledge_context": ToolSpec(
+        name="get_knowledge_context",
+        category="context",
+        description=(
+            "获取知识节点及其关联上下文：返回中心节点摘要、按类型分组的邻居、关系类型与深度。"
+            "query 匹配多个候选时返回待消歧列表，不静默随机展开。"
+        ),
+        scopes=("read",),
+        examples=({"node_id": "<knowledge-node-id>", "depth": 1, "limit": 20},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "node_id": {"type": "string"},
+                "query": {"type": "string"},
+                "seed_policy": {
+                    "type": "string",
+                    "enum": ["disambiguate", "top"],
+                    "default": "disambiguate",
+                },
+                "depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                "edge_types": {"type": "array", "items": {"type": "string"}},
+                "node_types": {"type": "array", "items": {"type": "string"}},
+                "detail_level": _DETAIL,
+            }
+        ),
+    ),
+    "analyze_impact_scope": ToolSpec(
+        name="analyze_impact_scope",
+        category="impact",
+        description=(
+            "分析需求/知识/模块的影响范围。组合知识关系图、代码依赖图与需求-代码追踪关系，"
+            "输出直接关联、间接关联与潜在候选，并标明来源/证据与可信分类。"
+        ),
+        scopes=("read",),
+        examples=({"requirement_id": "<node-or-requirement-id>", "depth": 2, "limit": 50},),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "requirement_id": {"type": "string"},
+                "node_id": {"type": "string"},
+                "module": {"type": "string"},
+                "query": {"type": "string"},
+                "depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
+                "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
+                "detail_level": _DETAIL,
+            }
+        ),
+    ),
+    "propose_knowledge": ToolSpec(
+        name="propose_knowledge",
+        category="write",
+        description=(
+            "提交开发资产/知识候选（默认进入审批队列）。operation_id 必须幂等；"
+            "建议提供 git_commit/file_path/line_range/requirement_id 等来源上下文。"
+        ),
+        scopes=("write",),
+        examples=(
+            {
+                "operation_id": "auth-login-001",
+                "entity_type": "CodeSnippet",
+                "title": "登录令牌校验",
+                "content": "...",
+                "properties": {
+                    "name": "verify_token",
+                    "type": "function",
+                    "responsibility": "...",
+                    "file_path": "auth.py",
+                },
+                "file_path": "auth.py",
+            },
+        ),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "operation_id": {"type": "string"},
+                "entity_type": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "properties": {"type": "object"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "items": {"type": "array", "items": {"type": "object"}},
+                "git_commit": {"type": "string"},
+                "file_path": {"type": "string"},
+                "line_range": {"type": "string"},
+                "branch": {"type": "string"},
+                "requirement_id": {"type": "string"},
+            },
+            required=["operation_id"],
+        ),
+    ),
+    "update_knowledge": ToolSpec(
+        name="update_knowledge",
+        category="write",
+        description=(
+            "提交已有知识节点的更新候选（需审批，不允许直接修改正式节点）。"
+            "必须指定 expected_version 以做版本冲突检查。"
+        ),
+        scopes=("write",),
+        examples=(
+            {
+                "operation_id": "update-pitfall-001",
+                "node_id": "<node-id>",
+                "expected_version": 2,
+                "properties_patch": {"solution": "新方案"},
+            },
+        ),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "node_id": {"type": "string"},
+                "operation_id": {"type": "string"},
+                "expected_version": {"type": "integer", "minimum": 1},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "properties_patch": {"type": "object"},
+                "tags_add": {"type": "array", "items": {"type": "string"}},
+                "tags_remove": {"type": "array", "items": {"type": "string"}},
+            },
+            required=["node_id", "operation_id"],
+        ),
+    ),
+    "get_submission": ToolSpec(
+        name="get_submission",
+        category="approval",
+        description="查询一次批量提交（submission_id 分组）下的审批批次摘要。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "submission_id": {"type": "string"},
+                "detail_level": _DETAIL,
+            },
+            required=["submission_id"],
+        ),
+    ),
+    "get_knowledge_batch": ToolSpec(
+        name="get_knowledge_batch",
+        category="approval",
+        description="查询单个知识审批批次状态、摘要与条目详情。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "batch_id": {"type": "string"},
+                "detail_level": _DETAIL,
+            },
+            required=["batch_id"],
+        ),
+    ),
+    "verify_knowledge_node": ToolSpec(
+        name="verify_knowledge_node",
+        category="governance",
+        description="人工验证知识节点（PM/Admin 治理能力，Dev 不可用）。",
+        scopes=("write",),
+        roles=frozenset({"pm", "admin"}),
+        visibility="pm",
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "node_id": {"type": "string"},
+                "note": {"type": "string"},
+            },
+            required=["node_id"],
+        ),
+    ),
+    "review_knowledge_batch": ToolSpec(
+        name="review_knowledge_batch",
+        category="governance",
+        description="审批知识批次（仅 admin 角色 + admin scope）。",
+        scopes=("admin",),
+        roles=frozenset({"admin"}),
+        visibility="admin",
+        input_schema=_schema(
+            {
+                "batch_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["approve", "reject"]},
+                "review_comment": {"type": "string"},
+            },
+            required=["batch_id", "action"],
+        ),
+    ),
+    "list_sessions": ToolSpec(
+        name="list_sessions",
+        category="runtime",
+        description="列出当前 Key 绑定项目的分析 Session 摘要。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "project_id": _PROJECT_ID,
+                "status": {"type": "string"},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+            }
+        ),
+    ),
+    "get_session_detail": ToolSpec(
+        name="get_session_detail",
+        category="runtime",
+        description="获取分析 Session 详情/状态摘要（校验项目归属）。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "session_id": {"type": "string"},
+                "detail_level": _DETAIL,
+            },
+            required=["session_id"],
+        ),
+    ),
+    "get_evidence": ToolSpec(
+        name="get_evidence",
+        category="runtime",
+        description="分页获取分析 Session 证据列表（校验项目归属）。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "session_id": {"type": "string"},
+                "evidence_type": {"type": "string"},
+                "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "default": 0, "minimum": 0},
+                "detail_level": _DETAIL,
+            },
+            required=["session_id"],
+        ),
+    ),
+    "read_report": ToolSpec(
+        name="read_report",
+        category="runtime",
+        description="读取 Session 最新分析报告；默认返回摘要/元信息，full 返回正文。",
+        scopes=("read",),
+        input_schema=_schema(
+            {
+                "session_id": {"type": "string"},
+                "detail_level": _DETAIL,
+            },
+            required=["session_id"],
+        ),
+    ),
+}
+
+
+def get_tool_spec(name: str) -> ToolSpec | None:
+    return TOOL_SPECS.get(name)
+
+
+def get_tool_catalog() -> list[dict[str, Any]]:
+    categories = {
+        "project": 0,
+        "search": 1,
+        "context": 2,
+        "impact": 3,
+        "write": 4,
+        "approval": 5,
+        "runtime": 6,
+        "governance": 7,
+    }
+    specs = sorted(
+        TOOL_SPECS.values(),
+        key=lambda s: (categories.get(s.category, 99), s.deprecated, s.name),
+    )
+    return [spec.to_catalog_dict() for spec in specs]

@@ -274,6 +274,67 @@ class KeyManager:
         logger.info("MCP 密钥已撤销: key_id=%s", key_id)
         return True
 
+    def rotate_key(self, key_id: str) -> tuple[str, AccessKey] | None:
+        """轮换 Key：生成同权限新 Key 并原子撤销旧 Key（保留审计）。"""
+        old = self._keys.get(key_id)
+        if old is None or old.revoked:
+            return None
+        token = secrets.token_urlsafe(32)
+        raw_key = f"{_KEY_PREFIX}{token}"
+        new_ak = AccessKey(
+            key_id=secrets.token_hex(8),
+            name=old.name,
+            key_hash=self._hash_key(raw_key),
+            key_prefix=raw_key[:10],
+            scopes=list(old.scopes),
+            user_id=old.user_id,
+            project_id=old.project_id,
+            role=old.role,
+        )
+        if self._db_session_factory:
+            session = None
+            try:
+                from reqradar.kernel.models import MCPAccessKey
+
+                session = self._db_session_factory()
+                old_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
+                if old_db is None or not old_db.is_active:
+                    return None
+                revoked_at = datetime.now(UTC)
+                old_db.is_active = False
+                old_db.revoked_at = revoked_at
+                session.add(
+                    MCPAccessKey(
+                        key_id=new_ak.key_id,
+                        user_id=_safe_uuid(old.user_id),
+                        project_id=_safe_uuid(old.project_id),
+                        role=new_ak.role,
+                        key_prefix=new_ak.key_prefix or _KEY_PREFIX,
+                        key_hash=new_ak.key_hash,
+                        name=new_ak.name,
+                        scopes=new_ak.scopes,
+                        is_active=True,
+                        created_at=new_ak.created_at,
+                    )
+                )
+                session.commit()
+                old.status = "revoked"
+                old.revoked_at = revoked_at
+            except Exception:
+                if session:
+                    session.rollback()
+                logger.error("MCPKey 轮换 PG 持久化失败: key_id=%s", key_id, exc_info=True)
+                raise
+            finally:
+                if session:
+                    session.close()
+        else:
+            old.status = "revoked"
+            old.revoked_at = datetime.now(UTC)
+        self._keys[new_ak.key_id] = new_ak
+        logger.info("MCP 密钥已轮换: old=%s new=%s", key_id, new_ak.key_id)
+        return raw_key, new_ak
+
     def load_from_pg(self) -> None:
         """从 PG 加载所有 active 密钥到内存缓存。
 

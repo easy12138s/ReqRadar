@@ -972,16 +972,21 @@ class SessionService:
         session_id: str,
         evidence_type: str | None = None,
         limit: int = 50,
+        offset: int = 0,
     ) -> list[dict]:
         """获取 Session 的证据列表。
 
-        运行中读取 EVIDENCE_ADDED 事件；内存无数据时回查 PG EvidenceRecord。
+        运行中读取 EVIDENCE_MEMORY 事件；内存无数据时回查 PG EvidenceRecord。
+        offset 用于分页，内部取足够窗口后切片返回。
         """
         await self._get(session_id)
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
         events = self._publisher.get_events(session_id)
         evidence = []
         for evt in events:
-            if evt.event_type == "EVIDENCE_ADDED":
+            evt_type = getattr(evt.event_type, "value", evt.event_type)
+            if evt_type == "EVIDENCE_ADDED":
                 payload = evt.payload or {}
                 if evidence_type and payload.get("evidence_type") != evidence_type:
                     continue
@@ -989,11 +994,15 @@ class SessionService:
 
         if not evidence and self._db_session_factory:
             try:
-                evidence = await self._query_evidence_from_pg(session_id, evidence_type, limit)
+                evidence = await self._query_evidence_from_pg(
+                    session_id, evidence_type, limit + offset
+                )
             except Exception as e:
                 logger.warning("PG 证据查询失败: %s", e, exc_info=True)
 
-        return evidence[-limit:]
+        if offset:
+            evidence = evidence[offset:]
+        return evidence[:limit]
 
     async def _query_evidence_from_pg(
         self, session_id: str, evidence_type: str | None, limit: int

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -19,6 +21,14 @@ from reqradar.kernel.observability import (
 from services.integration.client import ServiceClient
 from services.integration.mcp_audit import AuditLog
 from services.integration.mcp_keys import KeyManager
+from services.integration.mcp_monitor import (
+    MetricsSampler,
+    build_key_usage,
+    build_overview,
+    build_search_performance,
+    collect_metrics_snapshot,
+)
+from services.integration.mcp_registry import get_tool_catalog
 from services.integration.mcp_server import MCPServerManager
 from services.integration.mcp_tools import register_tools
 
@@ -33,6 +43,8 @@ _service_client = ServiceClient()
 _key_manager = KeyManager()
 _audit_log = AuditLog()
 _mcp_manager = MCPServerManager()
+_monitor_sampler = MetricsSampler()
+_cleanup_task: asyncio.Task | None = None
 _start_time: float = 0.0
 
 
@@ -98,6 +110,19 @@ def _ensure_sqlite_mcp_schema(sync_engine) -> None:
                     "ALTER TABLE mcp_access_keys ADD COLUMN role VARCHAR(16) DEFAULT 'dev' NOT NULL"
                 )
             )
+        call_columns = {
+            "project_id": "CHAR(36)",
+            "trace_id": "VARCHAR(64)",
+            "outcome": "VARCHAR(16) DEFAULT 'success' NOT NULL",
+            "response_chars": "INTEGER DEFAULT 0 NOT NULL",
+            "returned_count": "INTEGER DEFAULT 0 NOT NULL",
+            "degraded_reason": "TEXT",
+            "detail": "JSON DEFAULT '{}' NOT NULL",
+            "error_code": "VARCHAR(64)",
+        }
+        for column, ddl in call_columns.items():
+            if column not in call_cols:
+                conn.execute(text(f"ALTER TABLE mcp_tool_calls ADD COLUMN {column} {ddl}"))
         if "request_id" not in call_cols:
             conn.execute(text("ALTER TABLE mcp_tool_calls ADD COLUMN request_id VARCHAR(64)"))
 
@@ -118,11 +143,47 @@ async def lifespan(app: FastAPI):
     # 从 PG 加载已存在的 active 密钥到内存缓存
     _key_manager.load_from_pg()
     logger.info("Integration Service 启动")
-    mcp = _mcp_manager.create_server(key_manager=_key_manager)
+    mcp = _mcp_manager.create_server(
+        instructions=(
+            "ReqRadar MCP Server — 面向开发 Agent 的项目认知接口。"
+            "先调用 get_project_info 了解项目，再用 search_knowledge / get_knowledge_context / "
+            "analyze_impact_scope 获取上下文，用 propose_knowledge / update_knowledge 提交候选，"
+            "用 get_submission / get_knowledge_batch 查询审批状态。"
+            "PM/Admin 治理操作请使用 Web 页面。"
+        ),
+        key_manager=_key_manager,
+    )
     if mcp is not None:
-        register_tools(mcp, _service_client, _audit_log, _key_manager)
+        register_tools(
+            mcp,
+            _service_client,
+            _audit_log,
+            _key_manager,
+            db_session_factory=app.state.sync_db_session_factory,
+        )
         await _mcp_manager.start(host=MCP_HOST, port=int(MCP_PORT))
+    _monitor_sampler.start()
+
+    async def _audit_cleanup_loop() -> None:
+        interval = max(
+            300.0,
+            float(os.environ.get("MCP_AUDIT_CLEANUP_INTERVAL_SECONDS", "21600")),
+        )
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                _audit_log.cleanup()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("MCP 审计定时清理失败: %s", exc)
+
+    global _cleanup_task
+    _cleanup_task = asyncio.create_task(_audit_cleanup_loop())
     yield
+    if _cleanup_task is not None:
+        _cleanup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _cleanup_task
+    await _monitor_sampler.stop()
     await _mcp_manager.stop()
     _audit_log.close()
     await _service_client.close()
@@ -265,8 +326,19 @@ async def create_mcp_key(req: CreateKeyRequest):
 
 @app.get("/internal/v2/mcp/keys")
 async def list_mcp_keys():
-    """列出所有 MCP 密钥。"""
+    """列出所有 MCP 密钥（含调用统计）。"""
     keys = _key_manager.list_keys()
+    usage = build_key_usage(getattr(app.state, "sync_db_session_factory", None))
+    for key in keys:
+        stats = usage.get(str(key.get("key_id")), {})
+        key.update(
+            {
+                "call_count": stats.get("call_count", 0),
+                "error_count": stats.get("error_count", 0),
+                "degraded_count": stats.get("degraded_count", 0),
+                "last_call_at": stats.get("last_call_at"),
+            }
+        )
     return {"keys": keys, "total": len(keys)}
 
 
@@ -281,16 +353,72 @@ async def revoke_mcp_key(key_id: str):
     return {"revoked": True, "key_id": key_id}
 
 
+@app.post("/internal/v2/mcp/keys/{key_id}/rotate", status_code=201)
+async def rotate_mcp_key(key_id: str):
+    """轮换 MCP 密钥：生成同权限新 Key 并撤销旧 Key。"""
+    rotated = _key_manager.rotate_key(key_id)
+    if rotated is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": "KEY_NOT_FOUND", "message": f"密钥不存在或已撤销: {key_id}"}},
+        )
+    raw_key, ak = rotated
+    return CreateKeyResponse(
+        key_id=ak.key_id,
+        raw_key=raw_key,
+        name=ak.name,
+        key_prefix=ak.key_prefix,
+        scopes=ak.scopes,
+        status=ak.status,
+        is_active=ak.status == "active",
+        user_id=ak.user_id,
+        project_id=ak.project_id,
+        role=ak.role,
+        created_at=ak.created_at.isoformat(),
+        revoked_at=ak.revoked_at.isoformat() if ak.revoked_at else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # MCP 审计日志
 # ---------------------------------------------------------------------------
 
 
 @app.get("/internal/v2/mcp/audit")
-async def get_mcp_audit(tool_name: str | None = None, key_id: str | None = None, limit: int = 100):
-    """查询 MCP 审计日志。"""
-    entries = _audit_log.query(tool_name=tool_name, key_id=key_id, limit=limit)
-    return {"entries": entries, "total": len(entries)}
+async def get_mcp_audit(
+    tool_name: str | None = None,
+    key_id: str | None = None,
+    outcome: str | None = None,
+    status: str | None = None,
+    request_id: str | None = None,
+    q: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """查询 MCP 审计日志（服务端分页 + 过滤）。"""
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    entries, total = _audit_log.query_page(
+        tool_name=tool_name,
+        key_id=key_id,
+        outcome=outcome,
+        status=status,
+        request_id=request_id,
+        q=q,
+        since=since,
+        until=until,
+        limit=limit,
+        offset=offset,
+    )
+    return {
+        "entries": entries,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(entries) < total,
+    }
 
 
 @app.post("/internal/v2/mcp/audit/cleanup")
@@ -298,6 +426,53 @@ async def cleanup_mcp_audit():
     """清理审计日志。"""
     removed = _audit_log.cleanup()
     return {"removed": removed}
+
+
+@app.get("/internal/v2/mcp/tools")
+async def get_mcp_tools():
+    """统一工具元数据目录。"""
+    return {"tools": get_tool_catalog(), "total": len(get_tool_catalog())}
+
+
+@app.get("/internal/v2/mcp/monitor/overview")
+async def get_mcp_monitor_overview(window: str = "1h"):
+    """MCP 概览监控：Trace 窗口统计 + 实时 Prometheus 指标快照 + 趋势采样。"""
+    try:
+        overview = build_overview(app.state.sync_db_session_factory, _monitor_sampler, window)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    metrics = await collect_metrics_snapshot()
+    overview["metrics"] = metrics
+    overview["service"] = {
+        "mcp_running": _mcp_manager.is_running,
+        "auth_enabled": _mcp_manager.auth_enabled,
+        "mcp_host": MCP_HOST,
+        "mcp_port": MCP_PORT,
+        "mcp_path": MCP_PATH,
+        "transport": "streamable-http",
+        "key_count": len(_key_manager.list_keys()),
+        "active_key_count": len([k for k in _key_manager.list_keys() if k.get("is_active")]),
+        "uptime_seconds": int(time.time() - _start_time) if _start_time else 0,
+    }
+    return overview
+
+
+@app.get("/internal/v2/mcp/monitor/search-performance")
+async def get_mcp_monitor_search_performance(window: str = "1h", slow_limit: int = 20):
+    """检索性能窗口统计：分位、按工具、阶段拆解、慢调用详情。"""
+    try:
+        return build_search_performance(
+            app.state.sync_db_session_factory, window=window, slow_limit=slow_limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/internal/v2/mcp/monitor/recent")
+async def get_mcp_monitor_recent(limit: int = 20):
+    """最近 MCP 工具调用流水。"""
+    entries, _ = _audit_log.query_page(limit=max(1, min(int(limit), 100)))
+    return {"calls": entries}
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +483,7 @@ async def cleanup_mcp_audit():
 @app.get("/internal/v2/mcp/config")
 async def get_mcp_config():
     """查询 MCP 运行时配置（真实状态来自 MCPServerManager）。"""
+    keys = _key_manager.list_keys()
     return {
         "mcp_running": _mcp_manager.is_running,
         "auth_enabled": _mcp_manager.auth_enabled,
@@ -315,7 +491,12 @@ async def get_mcp_config():
         "mcp_port": MCP_PORT,
         "mcp_path": MCP_PATH,
         "transport": "streamable-http",
-        "key_count": len(_key_manager.list_keys()),
+        "key_count": len(keys),
+        "active_key_count": len([k for k in keys if k.get("is_active")]),
+        "tool_count": len(get_tool_catalog()),
+        "deprecated_tool_count": len(
+            [tool for tool in get_tool_catalog() if tool.get("deprecated")]
+        ),
     }
 
 

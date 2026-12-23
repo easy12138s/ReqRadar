@@ -338,3 +338,66 @@ async def test_mcp_run_with_auth_fails_closed_without_asgi_app():
     manager._key_manager = object()
     with pytest.raises(RuntimeError, match="拒绝以无鉴权模式启动"):
         await manager._run_with_auth("127.0.0.1", 0)
+
+
+class TestMCPToolsAndMonitor:
+    def test_tools_catalog_endpoint(self, client: TestClient):
+        resp = client.get("/internal/v2/mcp/tools")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == len(body["tools"])
+        by_name = {tool["name"]: tool for tool in body["tools"]}
+        assert by_name["search_knowledge"]["default_visible"] is True
+        assert by_name["search_project_knowledge"]["deprecated"] is True
+        assert by_name["update_knowledge"]["scopes"] == ["write"]
+
+    def test_rotate_key_endpoint(self, client: TestClient):
+        created = client.post(
+            "/internal/v2/mcp/keys",
+            json=_key_payload(name="rotate-me", role="dev", scopes=["read", "write"]),
+        ).json()
+        resp = client.post(f"/internal/v2/mcp/keys/{created['key_id']}/rotate")
+        assert resp.status_code == 201
+        rotated = resp.json()
+        assert rotated["key_id"] != created["key_id"]
+        assert rotated["raw_key"] != created["raw_key"]
+        assert rotated["role"] == "dev"
+        assert rotated["scopes"] == ["read", "write"]
+        keys = client.get("/internal/v2/mcp/keys").json()["keys"]
+        old = next(k for k in keys if k["key_id"] == created["key_id"])
+        assert old["status"] == "revoked"
+        assert "call_count" in old
+
+    def test_monitor_endpoints(self, client: TestClient, monkeypatch):
+        async def fake_snapshot():
+            return {
+                "timestamp": "2026-12-23T00:00:00+00:00",
+                "gateway": {
+                    "tool_calls": {"total": 0, "by_tool": {}, "by_outcome": {}},
+                    "tool_duration_ms": {"overall": {}, "by_tool": {}},
+                    "response_chars": {},
+                    "returned_count": {},
+                },
+                "knowledge": {},
+                "embedding": {},
+                "degraded_services": [],
+            }
+
+        monkeypatch.setattr("services.integration.app.collect_metrics_snapshot", fake_snapshot)
+        resp = client.get("/internal/v2/mcp/monitor/overview?window=1h")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["window"] == "1h"
+        assert "current" in body
+        assert body["metrics"]["degraded_services"] == []
+
+        perf = client.get("/internal/v2/mcp/monitor/search-performance?window=6h&slow_limit=5")
+        assert perf.status_code == 200
+        assert perf.json()["window"] == "6h"
+
+        recent = client.get("/internal/v2/mcp/monitor/recent?limit=5")
+        assert recent.status_code == 200
+        assert "calls" in recent.json()
+
+        bad = client.get("/internal/v2/mcp/monitor/overview?window=7d")
+        assert bad.status_code == 400

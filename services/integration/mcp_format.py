@@ -1,0 +1,448 @@
+"""MCP 输出格式化：detail_level、类型投影、响应预算与统一错误结构。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from typing import Any
+
+DETAIL_LEVELS = ("summary", "standard", "full")
+
+DEFAULT_TOP_K = 5
+MAX_TOP_K = 20
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 100
+DEFAULT_CONTEXT_LIMIT = 20
+MAX_CONTEXT_LIMIT = 100
+DEFAULT_IMPACT_LIMIT = 50
+MAX_IMPACT_LIMIT = 200
+
+SUMMARY_TEXT_CHARS = 240
+STANDARD_TEXT_CHARS = 1200
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def response_budget_chars() -> int:
+    """单次 MCP 响应预算（字符数，服务端硬限制）。"""
+    return _env_int("MCP_RESPONSE_BUDGET_CHARS", 8192, 2048, 16384)
+
+
+def normalize_detail_level(value: str | None) -> str:
+    level = str(value or "summary").strip().lower()
+    if level not in DETAIL_LEVELS:
+        raise ValueError(f"detail_level 必须为 {list(DETAIL_LEVELS)} 之一")
+    return level
+
+
+def clamp_top_k(
+    value: int | None, *, default: int = DEFAULT_TOP_K, maximum: int = MAX_TOP_K
+) -> int:
+    try:
+        n = int(value if value is not None else default)
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(maximum, n))
+
+
+def clamp_limit(
+    value: int | None, *, default: int = DEFAULT_LIST_LIMIT, maximum: int = MAX_LIST_LIMIT
+) -> int:
+    try:
+        n = int(value if value is not None else default)
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(maximum, n))
+
+
+def _truncate(text: Any, limit: int) -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _props(item: dict[str, Any]) -> dict[str, Any]:
+    props = item.get("properties")
+    return props if isinstance(props, dict) else {}
+
+
+def _node_type(item: dict[str, Any]) -> str:
+    return str(item.get("node_type") or item.get("type") or "")
+
+
+def _node_id(item: dict[str, Any]) -> str:
+    return str(item.get("node_id") or item.get("id") or "")
+
+
+def _pick_props(props: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in keys:
+        if key in props and props[key] not in (None, "", [], {}):
+            out[key] = props[key]
+    return out
+
+
+_TYPE_PROP_FIELDS: dict[str, tuple[str, ...]] = {
+    "Requirement": (
+        "priority",
+        "module",
+        "version",
+        "external_id",
+        "acceptance_criteria",
+        "source_doc",
+    ),
+    "CodeSnippet": (
+        "name",
+        "type",
+        "responsibility",
+        "file_path",
+        "line_start",
+        "line_end",
+        "language",
+    ),
+    "ModuleProfile": ("module_name", "responsibility", "tech_stack", "paths"),
+    "Solution": ("approach", "version", "alternatives"),
+    "DesignIntent": ("rationale", "trade_offs", "references"),
+    "Decision": ("decision_id", "decision", "status", "stage"),
+    "Pitfall": ("symptom", "root_cause", "solution", "severity"),
+    "Risk": ("risk_type", "severity", "risk_description", "mitigation"),
+    "Incident": ("incident_type", "severity", "summary", "root_cause", "resolution"),
+    "Constraint": ("constraint_type", "description", "scope", "rationale", "severity"),
+    "Glossary": ("term", "definition", "aliases", "domain", "module"),
+    "ProjectProfile": ("name", "description", "tech_stack", "architecture", "conventions", "repo"),
+}
+
+
+def _type_summary_fields(item: dict[str, Any], node_type: str) -> dict[str, Any]:
+    props = _props(item)
+    fields: dict[str, Any] = {}
+    if node_type == "Requirement":
+        req_key = item.get("requirement_key")
+        if req_key:
+            fields["requirement_key"] = req_key
+        source_raw = item.get("source")
+        source: dict[str, Any] = source_raw if isinstance(source_raw, dict) else {}
+        if source.get("release_id"):
+            fields["release_id"] = source["release_id"]
+        if item.get("source_doc"):
+            fields["source_doc"] = item.get("source_doc")
+        for key in ("external_id", "priority", "module", "version"):
+            value = props.get(key)
+            if value not in (None, ""):
+                fields[key] = value
+        if "version" not in fields and item.get("version") is not None:
+            fields["version"] = item.get("version")
+        return fields
+
+    if node_type in _TYPE_PROP_FIELDS:
+        picked = _pick_props(props, _TYPE_PROP_FIELDS[node_type])
+        if node_type == "CodeSnippet":
+            # CodeSnippet 的 path/line 字段兼容常见别名
+            if "file_path" not in picked:
+                for key in ("path", "file"):
+                    if props.get(key):
+                        picked["file_path"] = props[key]
+                        break
+            if "line_start" not in picked:
+                line_range = props.get("line_range")
+                if line_range:
+                    picked["line_range"] = line_range
+        fields.update(picked)
+    return fields
+
+
+def _summary_text(item: dict[str, Any], node_type: str) -> str:
+    props = _props(item)
+    content = item.get("content") or ""
+    if content:
+        return _truncate(content, SUMMARY_TEXT_CHARS)
+    for key in (
+        "description",
+        "definition",
+        "responsibility",
+        "risk_description",
+        "summary",
+        "decision",
+        "approach",
+        "rationale",
+        "symptom",
+        "solution",
+    ):
+        value = props.get(key)
+        if value:
+            return _truncate(value, SUMMARY_TEXT_CHARS)
+    return ""
+
+
+def project_knowledge_item(item: dict[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    """按节点类型与 detail_level 输出紧凑知识条目。"""
+    level = normalize_detail_level(detail_level)
+    node_type = _node_type(item)
+    out: dict[str, Any] = {
+        "id": _node_id(item),
+        "node_type": node_type,
+        "title": str(item.get("title") or ""),
+        "summary": _summary_text(item, node_type),
+    }
+    out.update(_type_summary_fields(item, node_type))
+
+    for key in ("status", "freshness", "confidence_score"):
+        if item.get(key) is not None:
+            out[key] = item.get(key)
+    if item.get("version") is not None and "version" not in out:
+        out["version"] = item.get("version")
+    for key in (
+        "score",
+        "rank_score",
+        "rank_score_kind",
+        "score_kind",
+        "vector_score",
+        "vector_ready",
+    ):
+        if item.get(key) is not None:
+            out[key] = item.get(key)
+
+    if level == "summary":
+        return out
+
+    content = item.get("content")
+    if content is not None:
+        out["content"] = (
+            _truncate(content, STANDARD_TEXT_CHARS) if level == "standard" else str(content)
+        )
+    props = _props(item)
+    if props:
+        out["properties"] = copy.deepcopy(props) if level == "full" else _compact_props(props)
+    if item.get("tags"):
+        out["tags"] = list(item.get("tags") or [])
+    if item.get("source"):
+        out["source"] = (
+            copy.deepcopy(item.get("source"))
+            if level == "full"
+            else _compact_source(item.get("source"))
+        )
+    for key in ("created_at", "updated_at", "quality"):
+        if item.get(key) not in (None, "", {}):
+            out[key] = item.get(key)
+    return out
+
+
+def _compact_props(props: dict[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key, value in props.items():
+        if isinstance(value, str):
+            compact[key] = _truncate(value, STANDARD_TEXT_CHARS)
+        elif isinstance(value, (int, float, bool)) or value is None:
+            compact[key] = value
+        elif isinstance(value, list):
+            compact[key] = value[:20]
+        elif isinstance(value, dict):
+            compact[key] = _compact_props(value)
+        else:
+            compact[key] = str(value)[:500]
+    return compact
+
+
+def _compact_source(source: Any) -> dict[str, Any]:
+    if not isinstance(source, dict):
+        return {}
+    allowed = (
+        "origin",
+        "source_ref",
+        "release_id",
+        "document_id",
+        "requirement_key",
+        "project_id",
+        "agent_key_id",
+        "request_id",
+        "created_by",
+    )
+    out = {k: source[k] for k in allowed if source.get(k) not in (None, "")}
+    for key in ("git_commit", "file_path", "line_range", "branch", "requirement_id"):
+        if source.get(key) not in (None, ""):
+            out[key] = source[key]
+    return out
+
+
+def count_items(payload: Any) -> int:
+    if isinstance(payload, dict):
+        for key in ("items", "batches", "entries", "events"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return len(value)
+        if "error" in payload:
+            return 0
+        return 1 if payload else 0
+    if isinstance(payload, list):
+        return len(payload)
+    return 1 if payload is not None else 0
+
+
+def json_size(payload: Any) -> int:
+    try:
+        return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    except (TypeError, ValueError):
+        return len(str(payload))
+
+
+def _truncate_strings(obj: Any, limit: int) -> Any:
+    if isinstance(obj, str):
+        return obj if len(obj) <= limit else obj[: max(0, limit - 1)] + "…"
+    if isinstance(obj, list):
+        return [_truncate_strings(v, limit) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _truncate_strings(v, limit) for k, v in obj.items()}
+    return obj
+
+
+def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
+    """确保响应不超过字符预算；截断时显式标记 truncated/omitted_count。"""
+    budget = max_chars or response_budget_chars()
+    if json_size(payload) <= budget:
+        return payload
+
+    result = copy.deepcopy(payload)
+    if isinstance(result, dict) and isinstance(result.get("items"), list):
+        items = result["items"]
+        original = len(items)
+        while items and json_size(result) > budget:
+            items.pop()
+        omitted = original - len(items)
+        if omitted > 0:
+            result["truncated"] = True
+            result["omitted_count"] = int(result.get("omitted_count") or 0) + omitted
+        if json_size(result) <= budget:
+            return result
+
+    # 仍超预算（例如单条 full 内容很长）：逐级截断字符串字段
+    for limit in (4000, 2000, 1000, 500, 240, 120):
+        shrunk = _truncate_strings(result, limit)
+        if isinstance(shrunk, dict):
+            shrunk["truncated"] = True
+        if json_size(shrunk) <= budget:
+            return shrunk
+    return shrunk
+
+
+def error_payload(exc: BaseException, *, request_id: str = "") -> dict[str, Any]:
+    """统一 MCP 错误结构；不泄露堆栈和内部配置。"""
+    raw_code = getattr(exc, "code", None)
+    status_code = getattr(exc, "status_code", None)
+    message = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+    code = str(raw_code) if isinstance(raw_code, str) and raw_code else ""
+
+    if not code:
+        name = type(exc).__name__
+        if isinstance(exc, (ValueError, TypeError)):
+            code = "INVALID_ARGUMENTS"
+        elif name in {"TimeoutException", "ReadTimeout", "ConnectTimeout"}:
+            code = "UPSTREAM_TIMEOUT"
+        elif "HTTPError" in name:
+            code = "UPSTREAM_UNAVAILABLE"
+        else:
+            code = "MCP_TOOL_ERROR"
+
+    retryable = bool(status_code and int(status_code) >= 500) or code in {
+        "KNOWLEDGE_TIMEOUT",
+        "KNOWLEDGE_UNAVAILABLE",
+        "UPSTREAM_TIMEOUT",
+        "UPSTREAM_UNAVAILABLE",
+    }
+    hints = {
+        "MCP_UNAUTHENTICATED": "请检查 Authorization: Bearer 是否提供有效 MCP Key",
+        "MCP_KEY_REVOKED": "该 Key 已撤销，请创建或轮换新 Key",
+        "MCP_KEY_UNBOUND": "Key 未绑定项目，请使用绑定项目的 Key",
+        "MCP_SCOPE_FORBIDDEN": "当前 Key 缺少该工具所需 scope 或角色权限",
+        "MCP_PROJECT_FORBIDDEN": "只能访问 Key 绑定项目，请省略或传入绑定项目 ID",
+        "INVALID_ARGUMENTS": "请检查参数名称、类型和取值范围",
+        "VERSION_CONFLICT": "节点版本已变化，请重新读取节点后再提交更新",
+        "KNOWLEDGE_UNAVAILABLE": "knowledge-service 暂不可用，可稍后重试",
+        "KNOWLEDGE_TIMEOUT": "knowledge-service 请求超时，可稍后重试",
+    }
+    return {
+        "error": {
+            "code": code,
+            "message": _truncate(message, 500),
+            "hint": hints.get(code, "请检查请求或稍后重试"),
+            "retryable": retryable,
+            "request_id": request_id,
+        }
+    }
+
+
+def compact_conflict_hint(hint: Any) -> dict[str, Any] | None:
+    if not isinstance(hint, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in (
+        "has_conflict",
+        "source",
+        "checked_nodes",
+        "checked_updates",
+        "nodes_with_conflict",
+    ):
+        if key in hint:
+            out[key] = hint[key]
+    details = hint.get("details")
+    if isinstance(details, list):
+        out["details_count"] = len(details)
+        out["details"] = details[:3]
+    return out
+
+
+def compact_batch(batch: dict[str, Any], detail_level: str = "summary") -> dict[str, Any]:
+    level = normalize_detail_level(detail_level)
+    out: dict[str, Any] = {
+        "batch_id": batch.get("batch_id"),
+        "project_id": batch.get("project_id"),
+        "submission_id": batch.get("submission_id"),
+        "batch_type": batch.get("batch_type"),
+        "status": batch.get("status"),
+        "submitted_by": batch.get("submitted_by"),
+        "submitted_at": batch.get("submitted_at"),
+        "reviewed_by": batch.get("reviewed_by"),
+        "reviewed_at": batch.get("reviewed_at"),
+        "review_comment": batch.get("review_comment"),
+        "summary": batch.get("summary"),
+    }
+    hint = compact_conflict_hint(batch.get("conflict_hint"))
+    if hint:
+        out["conflict_hint"] = hint
+    if level in {"standard", "full"}:
+        items = batch.get("items") or []
+        if level == "summary":
+            out["item_count"] = len(items)
+        else:
+            compact_items = []
+            for item in items[:50]:
+                if not isinstance(item, dict):
+                    continue
+                payload_raw = item.get("payload")
+                payload: dict[str, Any] = payload_raw if isinstance(payload_raw, dict) else {}
+                compact_items.append(
+                    {
+                        "id": item.get("id"),
+                        "seq": item.get("seq"),
+                        "item_type": item.get("item_type"),
+                        "action": item.get("action"),
+                        "entity_type": item.get("entity_type"),
+                        "target_id": item.get("target_id"),
+                        "title": payload.get("title") or payload.get("node_id"),
+                    }
+                )
+            out["items"] = compact_items
+            out["item_count"] = len(items)
+            if len(items) > len(compact_items):
+                out["truncated"] = True
+                out["omitted_count"] = len(items) - len(compact_items)
+    else:
+        out["item_count"] = len(batch.get("items") or [])
+    return out

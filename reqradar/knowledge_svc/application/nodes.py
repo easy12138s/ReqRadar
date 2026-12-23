@@ -52,6 +52,7 @@ async def list_nodes(
     node_types: tuple[str, ...] | None = None,
     title: str | None = None,
     external_id: str | None = None,
+    requirement_key: str | None = None,
     tags: tuple[str, ...] | None = None,
     tags_op: str = "all",
     status: str = "approved",
@@ -101,6 +102,8 @@ async def list_nodes(
         clauses.append(KnowledgeNode.title.ilike(f"%{title}%"))
     if external_id:
         clauses.append(KnowledgeNode.properties["external_id"].astext == external_id)
+    if requirement_key:
+        clauses.append(KnowledgeNode.requirement_key == requirement_key)
 
     total = int(
         (

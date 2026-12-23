@@ -7,7 +7,7 @@ from typing import Any
 
 from services.integration.mcp_identity import (
     get_current_access_key,
-    tool_allowed_for_key,
+    tool_visible_for_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,4 +28,4 @@ class MCPToolPolicyMiddleware(Middleware):
         key = get_current_access_key()
         if key is None:
             return []
-        return [tool for tool in tools if tool_allowed_for_key(key, getattr(tool, "name", ""))]
+        return [tool for tool in tools if tool_visible_for_key(key, getattr(tool, "name", ""))]

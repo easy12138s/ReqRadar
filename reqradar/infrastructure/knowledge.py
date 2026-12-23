@@ -234,6 +234,15 @@ class KnowledgeServiceClient:
         )
         if payload is not None:
             headers["Content-Type"] = "application/json"
+        try:
+            from reqradar.kernel.observability import get_request_id, get_trace_id
+
+            if get_request_id() and "X-Request-Id" not in headers:
+                headers["X-Request-Id"] = get_request_id()
+            if get_trace_id():
+                headers["X-Trace-Id"] = get_trace_id()
+        except Exception:  # noqa: BLE001
+            pass
         url = f"{self.base_url}{path}" + (f"?{query}" if query else "")
         try:
             resp = await self._client.request(

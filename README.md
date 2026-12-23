@@ -104,52 +104,68 @@ AI Agent 自动执行以下操作：
    POST /api/auth/password-reset (新增)
    ```
 
-#### 第三步：发布需求版本并接入 MCP
+#### 第三步：创建 MCP Key 并接入 Dev Agent
 
-管理员在 Web 端将分析报告发布为稳定版本：
+管理员在 Web 端「系统设置 → MCP 管理」创建绑定项目的 Dev Key（默认仅 `read` scope；需要提交开发资产时显式授予 `write`）。
 
+MCP 客户端配置：
+
+```json
+{
+  "mcpServers": {
+    "reqradar": {
+      "url": "http://localhost:29000/mcp",
+      "headers": {
+        "Authorization": "Bearer rr_mcp_xxx"
+      }
+    }
+  }
+}
 ```
-Release Code: REQ-LOGIN-001
-Version: v1.0
-Title: 用户登录功能
-Status: published ✅
-```
 
-此时，开发者打开 Trae 开始实现，MCP 工具自动提供完整上下文：
+Dev Agent 推荐工作流：
 
 ```text
-// 开发者通过 MCP 调用检索项目知识/需求：
-search_requirements(query="登录")
-→ 找到 REQ-LOGIN-001 v1.0
+get_project_info()
+→ 了解项目画像、技术栈、知识统计、索引状态与仓库版本
 
-search_project_knowledge(query="用户登录")
-→ 返回相关知识条目（术语表、架构约束、历史决策、风险与代码位置）
+search_knowledge(query="登录令牌", preset="requirements")
+→ 搜索当前有效需求（需求版本/发布语义由服务端 preset 处理）
 
-get_project_knowledge(project_id="<项目 ID>", node_type="Glossary")
-→ 返回项目术语表（JWT = JSON Web Token, bcrypt = 密码哈希算法）
+search_knowledge(query="认证实现", preset="dev_assets")
+→ 搜索 CodeSnippet / Solution / DesignIntent / Pitfall 等开发资产
 
-get_knowledge_context(node_id="<知识节点 ID>")
-→ 返回单条知识的完整上下文、来源与关联关系
-```
+get_knowledge_context(node_id="<知识节点 ID>", depth=1)
+→ 获取中心节点、关联邻居与关系上下文
 
-开发者直接开始写代码，AI 助手已经"理解"了这个需求的全部上下文。
+analyze_impact_scope(requirement_id="<需求节点或需求标识>", depth=2)
+→ 组合知识关系图、代码依赖图与需求-代码追踪关系输出影响范围
 
-#### 第四步：持续沉淀项目记忆
-
-开发过程中发现新的术语、约束或风险时，可以通过 MCP 提交候选知识：
-
-```text
 propose_knowledge(
-  operation_id="login-flow-001",
-  entity_type="Decision",
-  title="登录令牌有效期",
-  content="Access Token 有效期 24 小时，Refresh Token 绑定设备指纹",
-  properties={...}
+  operation_id="auth-login-001",
+  entity_type="CodeSnippet",
+  title="登录令牌校验",
+  content="...",
+  properties={...},
+  file_path="auth.py",
+  git_commit="..."
 )
-→ 进入待审队列，审批通过后成为项目长期知识
+→ 提交开发资产候选，进入审批队列
+
+update_knowledge(node_id="<节点 ID>", operation_id="update-001", expected_version=2, properties_patch={...})
+→ 提交已有知识更新候选（版本冲突检查 + 审批）
+
+get_submission(submission_id="...") / get_knowledge_batch(batch_id="...")
+→ 查询审批状态
+
+list_sessions() / get_evidence(session_id="...") / read_report(session_id="...", detail_level="full")
+→ 查询已有需求分析结果
 ```
 
-后续分析任务会自动检索这些知识，避免重复踩坑、保持团队口径一致。
+说明：
+- 默认返回紧凑摘要（`detail_level=summary`），需要完整内容时显式传 `detail_level=full`；响应受服务端预算限制，超限返回 `truncated` / `omitted_count`。
+- PM/Admin 的审批、画像重建、向量重建、Key 管理和监控页面在 Web 端完成；MCP 默认不向 Dev Key 暴露治理/管理工具。
+- 旧兼容别名（`search_requirements` / `search_project_knowledge` / `get_project_knowledge`）保留可调用但默认不出现在新 Dev 工具列表中。
 
 ---
 

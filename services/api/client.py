@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Any
 
 import httpx
 
@@ -416,17 +417,87 @@ class ServiceClient:
         key_id: str | None = None,
         limit: int = 100,
         jwt: str | None = None,
+        *,
+        offset: int = 0,
+        outcome: str | None = None,
+        status: str | None = None,
+        request_id: str | None = None,
+        q: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict:
         """查询 MCP 审计日志。"""
         client = await self._get_client()
-        params: dict = {"limit": limit}
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
         if tool_name:
             params["tool_name"] = tool_name
         if key_id:
             params["key_id"] = key_id
+        if outcome:
+            params["outcome"] = outcome
+        if status:
+            params["status"] = status
+        if request_id:
+            params["request_id"] = request_id
+        if q:
+            params["q"] = q
+        if since:
+            params["since"] = since
+        if until:
+            params["until"] = until
         resp = await client.get(
             f"{self._integration_url}/internal/v2/mcp/audit",
             params=params,
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def rotate_mcp_key(self, key_id: str, jwt: str | None = None) -> dict:
+        """轮换 MCP 密钥。"""
+        client = await self._get_client()
+        resp = await client.post(
+            f"{self._integration_url}/internal/v2/mcp/keys/{key_id}/rotate",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_mcp_tools(self, jwt: str | None = None) -> dict:
+        """查询 MCP 工具目录。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._integration_url}/internal/v2/mcp/tools",
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_mcp_monitor_overview(self, window: str = "1h", jwt: str | None = None) -> dict:
+        """查询 MCP 概览监控。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._integration_url}/internal/v2/mcp/monitor/overview",
+            params={"window": window},
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_mcp_monitor_search_performance(
+        self, window: str = "1h", slow_limit: int = 20, jwt: str | None = None
+    ) -> dict:
+        """查询 MCP 检索性能统计。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._integration_url}/internal/v2/mcp/monitor/search-performance",
+            params={"window": window, "slow_limit": slow_limit},
+            headers=self._headers(jwt),
+        )
+        return resp.json()
+
+    async def get_mcp_monitor_recent(self, limit: int = 20, jwt: str | None = None) -> dict:
+        """查询最近 MCP 工具调用流水。"""
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._integration_url}/internal/v2/mcp/monitor/recent",
+            params={"limit": limit},
             headers=self._headers(jwt),
         )
         return resp.json()

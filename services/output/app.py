@@ -661,6 +661,7 @@ async def get_latest_report(session_id: str):
         return {"session_id": session_id, "reports": []}
     return {
         "session_id": session_id,
+        "task_id": task.task_id,
         "output_uri": task.output_uri,
         "format": task.output_format,
         "size_bytes": task.size_bytes,

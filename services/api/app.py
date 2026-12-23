@@ -2547,6 +2547,22 @@ async def get_release_changelog(
 # ---------------------------------------------------------------------------
 
 
+def _git_head_revision(repo_path: str) -> str | None:
+    """读取仓库当前 HEAD commit；失败或无 git 时返回 None。"""
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_path, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    revision = (result.stdout or "").strip()
+    return revision if result.returncode == 0 and revision else None
+
+
 @app.post("/api/v2/projects/{project_id}/index")
 async def index_project(
     project_id: str,
@@ -2578,6 +2594,7 @@ async def index_project(
     await session.commit()
 
     indexing_errors: list[str] = []
+    attempted_revision = _git_head_revision(project.repo_path)
 
     # 调 ingestion 代码摄取
     try:
@@ -2607,8 +2624,18 @@ async def index_project(
         except Exception as e:
             indexing_errors.append(f"ingestion Git 不可用: {e}")
 
-    project.status = "ready"
-    project.indexed_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    index_ok = not indexing_errors
+    project.status = "ready" if index_ok or project.indexed_at else "failed"
+    if index_ok:
+        project.indexed_at = now
+        project.indexed_revision = attempted_revision or project.indexed_revision
+    project.index_metadata = {
+        "status": "ready" if index_ok else "failed",
+        "errors": indexing_errors[:20],
+        "revision": attempted_revision,
+        "attempted_at": now.isoformat(),
+    }
     await session.commit()
     await session.refresh(project)
 
@@ -2616,6 +2643,7 @@ async def index_project(
         "project_id": project_id,
         "status": project.status,
         "indexed_at": project.indexed_at.isoformat() if project.indexed_at else None,
+        "indexed_revision": project.indexed_revision,
         "errors": indexing_errors,
     }
 
@@ -3232,7 +3260,7 @@ async def api_create_mcp_key(
         )
     project_role = authz.require_project_access(user, project_id, write=True, action="创建 MCP Key")
     is_admin = authz.is_admin_user(user)
-    role = str(body.get("role") or "pm").strip().lower()
+    role = str(body.get("role") or "dev").strip().lower()
     if role not in {"admin", "pm", "dev"}:
         raise HTTPException(
             status_code=400,
@@ -3352,14 +3380,31 @@ async def api_get_mcp_audit(
     user: CurrentUser,
     tool_name: str | None = Query(default=None, description="按工具名过滤"),
     key_id: str | None = Query(default=None, description="按密钥 ID 过滤"),
-    limit: int = Query(default=100, description="返回条数上限"),
+    outcome: str | None = Query(default=None, description="按结果过滤：success/degraded/error"),
+    status: str | None = Query(default=None, description="兼容状态过滤：success/failed"),
+    request_id: str | None = Query(default=None, description="按 request_id 过滤"),
+    q: str | None = Query(default=None, description="关键词搜索"),
+    since: str | None = Query(default=None, description="起始时间 ISO8601"),
+    until: str | None = Query(default=None, description="结束时间 ISO8601"),
+    limit: int = Query(default=100, ge=1, le=500, description="返回条数上限"),
+    offset: int = Query(default=0, ge=0, description="偏移量"),
 ):
     """查询 MCP 审计日志（仅管理员）。"""
     _require_admin_user(user)
     jwt = _extract_jwt(request)
     try:
         return await service_client.get_mcp_audit(
-            tool_name=tool_name, key_id=key_id, limit=limit, jwt=jwt
+            tool_name=tool_name,
+            key_id=key_id,
+            outcome=outcome,
+            status=status,
+            request_id=request_id,
+            q=q,
+            since=since,
+            until=until,
+            limit=limit,
+            offset=offset,
+            jwt=jwt,
         )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
@@ -3375,6 +3420,114 @@ async def api_get_mcp_config(
     jwt = _extract_jwt(request)
     try:
         return await service_client.get_mcp_config(jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.post("/api/v2/mcp/keys/{key_id}/rotate", status_code=201)
+async def api_rotate_mcp_key(
+    key_id: str,
+    request: Request,
+    user: CurrentUser,
+):
+    """轮换 MCP 密钥（管理员或 Key 所属用户/项目管理员）。"""
+    jwt = _extract_jwt(request)
+    if not authz.is_admin_user(user):
+        try:
+            keys_data = await service_client.list_mcp_keys(jwt=jwt)
+        except httpx.HTTPStatusError as exc:
+            raise await _proxy_error(exc) from exc
+        key_row = next(
+            (k for k in (keys_data.get("keys") or []) if str(k.get("key_id")) == key_id),
+            None,
+        )
+        if key_row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "KEY_NOT_FOUND", "message": "密钥不存在"}},
+            )
+        owner_id = str(key_row.get("user_id") or "")
+        is_owner = owner_id and owner_id == str(user.get("user_id") or "")
+        if not is_owner:
+            key_project = str(key_row.get("project_id") or "")
+            if not key_project:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": "FORBIDDEN", "message": "无权轮换该密钥"}},
+                )
+            authz.require_project_access(user, key_project, manage=True, action="轮换该密钥")
+    try:
+        return await service_client.rotate_mcp_key(key_id, jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.get("/api/v2/mcp/tools")
+async def api_get_mcp_tools(
+    request: Request,
+    user: CurrentUser,
+):
+    """查询 MCP 工具目录（仅管理员）。"""
+    _require_admin_user(user)
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_mcp_tools(jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+def _validate_monitor_window(window: str) -> str:
+    if window not in {"1h", "6h", "24h"}:
+        raise HTTPException(status_code=400, detail="window 必须为 1h/6h/24h")
+    return window
+
+
+@app.get("/api/v2/mcp/monitor/overview")
+async def api_get_mcp_monitor_overview(
+    request: Request,
+    user: CurrentUser,
+    window: str = Query(default="1h"),
+):
+    """查询 MCP 概览监控（仅管理员）。"""
+    _require_admin_user(user)
+    _validate_monitor_window(window)
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_mcp_monitor_overview(window=window, jwt=jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.get("/api/v2/mcp/monitor/search-performance")
+async def api_get_mcp_monitor_search_performance(
+    request: Request,
+    user: CurrentUser,
+    window: str = Query(default="1h"),
+    slow_limit: int = Query(default=20, ge=1, le=50),
+):
+    """查询 MCP 检索性能统计（仅管理员）。"""
+    _require_admin_user(user)
+    _validate_monitor_window(window)
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_mcp_monitor_search_performance(
+            window=window, slow_limit=slow_limit, jwt=jwt
+        )
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+
+
+@app.get("/api/v2/mcp/monitor/recent")
+async def api_get_mcp_monitor_recent(
+    request: Request,
+    user: CurrentUser,
+    limit: int = Query(default=20, ge=1, le=100),
+):
+    """查询最近 MCP 调用流水（仅管理员）。"""
+    _require_admin_user(user)
+    jwt = _extract_jwt(request)
+    try:
+        return await service_client.get_mcp_monitor_recent(limit=limit, jwt=jwt)
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
 

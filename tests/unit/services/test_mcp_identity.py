@@ -279,9 +279,34 @@ class FakeServiceClient:
         self.calls: list[tuple] = []
 
     async def query_knowledge(
-        self, project_id, query, knowledge_types=None, top_k=10, *, principal=None
+        self,
+        project_id,
+        query,
+        knowledge_types=None,
+        top_k=10,
+        *,
+        principal=None,
+        tags=None,
+        freshness=None,
+        confidence_min=None,
+        min_score=None,
+        match_mode="all",
+        fields=None,
     ):
-        self.calls.append(("query", project_id, query, principal))
+        self.calls.append(
+            (
+                "query",
+                project_id,
+                query,
+                principal,
+                {
+                    "knowledge_types": knowledge_types,
+                    "tags": tags,
+                    "freshness": freshness,
+                    "min_score": min_score,
+                },
+            )
+        )
         return {
             "fused": [
                 {
@@ -290,11 +315,98 @@ class FakeServiceClient:
                     "content": "内容",
                     "node_type": "Glossary",
                     "score": 0.9,
+                    "rank_score": 0.03,
+                    "rank_score_kind": "rrf",
+                    "score_kind": "vector",
+                    "vector_ready": True,
                     "confidence_score": 0.8,
+                    "freshness": "active",
+                    "status": "approved",
+                    "properties": {"term": "术语", "definition": "内容"},
+                    "source": {"origin": "import"},
+                    "tags": ["domain"],
                 }
             ],
             "degraded": False,
+            "degraded_reason": None,
+            "rerank_status": "executed",
             "query_terms": ["术语"],
+            "candidates_total": 1,
+            "timing_ms": {"hybrid_total": 12.5, "embed": 4.0, "fuse": 1.0, "rerank": 2.0},
+        }
+
+    async def get_knowledge_stats(self, principal, project_id):
+        self.calls.append(("stats", project_id, principal))
+        return {
+            "project_id": project_id,
+            "total": 2,
+            "approved": 2,
+            "archived": 0,
+            "by_type": {"Glossary": 1, "Requirement": 1},
+            "by_freshness": {"active": 2},
+        }
+
+    async def get_knowledge_node(self, principal, node_id):
+        self.calls.append(("node", node_id, principal))
+        if node_id == "missing":
+            return {}
+        if node_id == "n-other":
+            return {
+                "node_id": "n-other",
+                "project_id": PROJECT_B,
+                "type": "Glossary",
+                "title": "其他项目",
+                "content": "内容",
+                "properties": {},
+                "status": "approved",
+                "version": 1,
+            }
+        return {
+            "node_id": node_id,
+            "project_id": PROJECT_A,
+            "type": "Glossary",
+            "title": "术语",
+            "content": "内容",
+            "properties": {"term": "术语", "definition": "内容"},
+            "source": {"origin": "import"},
+            "status": "approved",
+            "freshness": "active",
+            "version": 2,
+            "confidence_score": 0.8,
+        }
+
+    async def graph_traverse(
+        self,
+        principal,
+        *,
+        project_id,
+        node_id,
+        depth=1,
+        limit=100,
+        edge_types=None,
+        node_types=None,
+        barrier_node_types=None,
+    ):
+        self.calls.append(("traverse", project_id, node_id, depth, edge_types, node_types))
+        return {
+            "project_id": project_id,
+            "node_id": node_id,
+            "items": [
+                {
+                    "node_id": "n-2",
+                    "project_id": project_id,
+                    "type": "Constraint",
+                    "title": "关联节点",
+                    "content": "约束内容",
+                    "properties": {"constraint_type": "arch", "description": "约束"},
+                    "status": "approved",
+                    "freshness": "active",
+                    "edge_types": ["relates_to"],
+                    "depth": 1,
+                }
+            ],
+            "total": 1,
+            "truncated": False,
         }
 
     async def list_knowledge(self, principal, project_id, *, params=None):
@@ -303,38 +415,27 @@ class FakeServiceClient:
             "items": [
                 {
                     "node_id": "n-1",
+                    "project_id": project_id,
                     "title": "术语",
                     "content": "内容",
                     "type": "Glossary",
                     "status": "approved",
                     "freshness": "active",
                     "confidence_score": 0.8,
+                    "properties": {"term": "术语", "definition": "内容"},
+                    "source": {"origin": "import"},
                 }
             ],
             "total": 1,
-            "limit": 50,
+            "limit": 20,
             "offset": 0,
             "has_more": False,
         }
 
-    async def get_knowledge_context(
-        self, principal, *, project_id, node_id, depth=2, limit=20, edge_type=None
+    async def submit_knowledge(
+        self, principal, *, project_id, operation_id, items, batch_type="submit_knowledge"
     ):
-        self.calls.append(("context", project_id, node_id))
-        return {
-            "items": [
-                {
-                    "node_id": "n-2",
-                    "title": "关联节点",
-                    "type": "Constraint",
-                    "edge_types": ["relates_to"],
-                    "depth": 1,
-                }
-            ]
-        }
-
-    async def submit_knowledge(self, principal, *, project_id, operation_id, items):
-        self.calls.append(("submit", project_id, operation_id, items, principal))
+        self.calls.append(("submit", project_id, operation_id, items, principal, batch_type))
         return {
             "batch_id": "b-1",
             "status": "pending_review",
@@ -366,11 +467,15 @@ class FakeServiceClient:
 
     async def get_latest_report(self, session_id):
         self.calls.append(("report", session_id))
-        return {"session_id": session_id, "output_uri": "s3://report"}
+        return {"session_id": session_id, "task_id": "t-1", "output_uri": "s3://report"}
 
-    async def get_evidence(self, session_id, evidence_type=None, limit=50):
-        self.calls.append(("evidence", session_id))
-        return {"items": [{"id": "ev-1", "content": "证据"}]}
+    async def get_report_content(self, task_id):
+        self.calls.append(("report_content", task_id))
+        return {"task_id": task_id, "content": "# 报告正文"}
+
+    async def get_evidence(self, session_id, evidence_type=None, limit=50, offset=0):
+        self.calls.append(("evidence", session_id, offset))
+        return {"items": [{"id": "ev-1", "content": "证据", "type": "code_evidence"}]}
 
     async def get_sessions(self, project_id, status=None, limit=20):
         self.calls.append(("sessions", project_id))
@@ -425,11 +530,13 @@ class TestMcpToolsIdentity:
         tokens = set_mcp_context(key, "req-tool-1")
         try:
             denied = asyncio.run(tools["search_knowledge"](project_id=PROJECT_B, query="术语"))
-            assert denied[0]["code"] == "MCP_PROJECT_FORBIDDEN"
+            assert denied["error"]["code"] == "MCP_PROJECT_FORBIDDEN"
             assert client.calls == []
 
             ok = asyncio.run(tools["search_knowledge"](query="术语"))
-            assert ok[0]["node_type"] == "Glossary"
+            assert ok["items"][0]["node_type"] == "Glossary"
+            assert ok["items"][0]["summary"] == "内容"
+            assert "properties" not in ok["items"][0]
             call = client.calls[-1]
             assert call[0] == "query"
             assert call[1] == PROJECT_A
@@ -441,6 +548,9 @@ class TestMcpToolsIdentity:
             assert entries[-1]["key_id"] == "k-1"
             assert entries[-1]["request_id"] == "req-tool-1"
             assert entries[-1]["success"] is True
+            assert entries[-1]["outcome"] == "success"
+            assert entries[-1]["detail"]["search_timing_ms"]["hybrid_total"] == 12.5
+            assert entries[-1]["response_chars"] > 0
             # 拒绝调用也写审计
             denied_entries = [
                 e for e in audit.query(tool_name="search_knowledge") if not e["success"]
@@ -463,12 +573,12 @@ class TestMcpToolsIdentity:
                     properties={"term": "术语", "definition": "定义"},
                 )
             )
-            assert denied["code"] == "MCP_SCOPE_FORBIDDEN"
+            assert denied["error"]["code"] == "MCP_SCOPE_FORBIDDEN"
             assert client.calls == []
         finally:
             reset_mcp_context(tokens)
 
-        write_key = _key(scopes=["read", "write"], role="pm")
+        write_key = _key(scopes=["read", "write"], role="dev")
         tokens = set_mcp_context(write_key, "req-3")
         try:
             result = asyncio.run(
@@ -478,6 +588,7 @@ class TestMcpToolsIdentity:
                     title="术语",
                     content="定义",
                     properties={"term": "术语", "definition": "定义"},
+                    file_path="glossary.md",
                 )
             )
             assert result["status"] == "pending_review"
@@ -486,7 +597,9 @@ class TestMcpToolsIdentity:
             items = call[3]
             assert items[0]["payload"]["source"]["origin"] == "mcp"
             assert items[0]["payload"]["source"]["agent_key_id"] == "k-1"
-            assert call[4].role == "pm"
+            assert items[0]["payload"]["source"]["file_path"] == "glossary.md"
+            assert call[4].role == "dev"
+            assert call[5] == "submit_dev_artifacts"
             assert audit.query(tool_name="propose_knowledge")[-1]["key_id"] == "k-1"
         finally:
             reset_mcp_context(tokens)
@@ -497,20 +610,21 @@ class TestMcpToolsIdentity:
         tokens = set_mcp_context(key, "req-4")
         try:
             denied = asyncio.run(tools["get_session_detail"](session_id="s-other"))
-            assert denied["code"] == "MCP_PROJECT_FORBIDDEN"
+            assert denied["error"]["code"] == "MCP_PROJECT_FORBIDDEN"
 
             denied_evidence = asyncio.run(tools["get_evidence"](session_id="s-other"))
-            assert denied_evidence[0]["code"] == "MCP_PROJECT_FORBIDDEN"
+            assert denied_evidence["error"]["code"] == "MCP_PROJECT_FORBIDDEN"
 
             own = asyncio.run(tools["get_session_detail"](session_id="s-own"))
             assert own["session_id"] == "s-own"
+            assert "config" not in own
             evidence = asyncio.run(tools["get_evidence"](session_id="s-own"))
-            assert evidence[0]["id"] == "ev-1"
+            assert evidence["items"][0]["id"] == "ev-1"
 
             sessions = asyncio.run(tools["list_sessions"](project_id=PROJECT_B))
-            assert sessions[0]["code"] == "MCP_PROJECT_FORBIDDEN"
+            assert sessions["error"]["code"] == "MCP_PROJECT_FORBIDDEN"
             own_sessions = asyncio.run(tools["list_sessions"]())
-            assert own_sessions[0]["session_id"] == "s-own"
+            assert own_sessions["items"][0]["session_id"] == "s-own"
         finally:
             reset_mcp_context(tokens)
 
@@ -525,6 +639,8 @@ class TestMcpToolsIdentity:
 
             context = asyncio.run(tools["get_knowledge_context"](node_id="n-1"))
             assert context["items"][0]["node_type"] == "Constraint"
+            assert context["center"]["id"] == "n-1"
+            assert context["groups"] == {"Constraint": 1}
 
             batch = asyncio.run(tools["get_knowledge_batch"](batch_id="b-1"))
             assert batch["status"] == "pending_review"
@@ -544,7 +660,7 @@ class TestMcpToolsIdentity:
         tokens = set_mcp_context(pm_key, "req-6")
         try:
             denied = asyncio.run(tools["review_knowledge_batch"](batch_id="b-1", action="approve"))
-            assert denied["code"] == "MCP_SCOPE_FORBIDDEN"
+            assert denied["error"]["code"] == "MCP_SCOPE_FORBIDDEN"
             assert client.calls == []
         finally:
             reset_mcp_context(tokens)
@@ -561,7 +677,7 @@ class TestMcpToolsIdentity:
             no_reason = asyncio.run(
                 tools["review_knowledge_batch"](batch_id="b-1", action="reject")
             )
-            assert no_reason["code"] == "INVALID_ARGUMENTS"
+            assert no_reason["error"]["code"] == "INVALID_ARGUMENTS"
             assert audit.query(tool_name="review_knowledge_batch")[-1]["key_id"] == "k-1"
         finally:
             reset_mcp_context(tokens)

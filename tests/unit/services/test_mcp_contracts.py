@@ -1,0 +1,685 @@
+"""MCP 2.0 契约与可观测性回归测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from reqradar.kernel.models import MCPAccessKey, MCPToolCall
+from services.integration.mcp_audit import AuditLog, sanitize_arguments
+from services.integration.mcp_format import (
+    compact_batch,
+    enforce_budget,
+    error_payload,
+    project_knowledge_item,
+)
+from services.integration.mcp_identity import (
+    MCPIdentityError,
+    reset_mcp_context,
+    set_mcp_context,
+    tool_allowed_for_key,
+    tool_visible_for_key,
+)
+from services.integration.mcp_keys import KeyManager
+from services.integration.mcp_monitor import (
+    MetricsSampler,
+    build_key_usage,
+    build_overview,
+    build_search_performance,
+    histogram_quantile,
+    merge_histograms,
+    parse_prom_text,
+    quantiles_ms,
+)
+from services.integration.mcp_registry import TOOL_SPECS, get_tool_catalog
+from tests.unit.services.test_mcp_identity import (
+    PROJECT_A,
+    USER_A,
+    FakeServiceClient,
+    _key,
+)
+
+
+class FakeMCP:
+    def __init__(self) -> None:
+        self.tools: dict[str, object] = {}
+
+    def tool(self):
+        def decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+
+def _register(fake_client=None, db_factory=None):
+    from services.integration.mcp_tools import register_tools
+
+    mcp = FakeMCP()
+    audit = AuditLog()
+    client = fake_client or FakeServiceClient()
+    register_tools(mcp, client, audit, KeyManager(), db_session_factory=db_factory)
+    return mcp.tools, client, audit
+
+
+class TestToolRegistry:
+    def test_expected_dev_tools_registered_with_metadata(self):
+        expected = {
+            "get_project_info",
+            "search_knowledge",
+            "list_knowledge",
+            "get_knowledge_context",
+            "analyze_impact_scope",
+            "propose_knowledge",
+            "update_knowledge",
+            "get_submission",
+            "get_knowledge_batch",
+            "list_sessions",
+            "get_session_detail",
+            "get_evidence",
+            "read_report",
+        }
+        assert expected.issubset(TOOL_SPECS)
+        for spec in TOOL_SPECS.values():
+            assert spec.category
+            assert spec.description
+            assert spec.scopes
+            assert isinstance(spec.to_catalog_dict()["input_schema"], dict)
+        catalog = get_tool_catalog()
+        assert len(catalog) == len(TOOL_SPECS)
+        by_name = {item["name"]: item for item in catalog}
+        assert by_name["search_project_knowledge"]["deprecated"] is True
+        assert by_name["search_project_knowledge"]["default_visible"] is False
+        assert by_name["search_knowledge"]["category_label"] == "检索"
+
+    def test_fail_closed_permissions_and_deprecated_visibility(self, monkeypatch):
+        dev_read = _key(scopes=["read"], role="dev")
+        dev_write = _key(scopes=["read", "write"], role="dev")
+        admin = _key(scopes=["read", "write", "admin"], role="admin")
+        pm_write = _key(scopes=["read", "write"], role="pm")
+
+        assert tool_allowed_for_key(dev_read, "search_knowledge") is True
+        assert tool_allowed_for_key(dev_read, "search_requirements") is True
+        assert tool_allowed_for_key(dev_read, "propose_knowledge") is False
+        assert tool_allowed_for_key(dev_write, "propose_knowledge") is True
+        assert tool_allowed_for_key(dev_write, "verify_knowledge_node") is False
+        assert tool_allowed_for_key(dev_write, "review_knowledge_batch") is False
+        assert tool_allowed_for_key(pm_write, "verify_knowledge_node") is True
+        assert tool_allowed_for_key(pm_write, "review_knowledge_batch") is False
+        assert tool_allowed_for_key(admin, "review_knowledge_batch") is True
+        # 未注册工具默认拒绝
+        assert tool_allowed_for_key(admin, "unknown_tool") is False
+
+        # 兼容别名默认不出现在 tools/list，但可调用
+        assert tool_visible_for_key(dev_read, "search_knowledge") is True
+        assert tool_visible_for_key(dev_read, "search_requirements") is False
+        monkeypatch.setenv("MCP_EXPOSE_DEPRECATED_TOOLS", "1")
+        assert tool_visible_for_key(dev_read, "search_requirements") is True
+        assert tool_visible_for_key(dev_read, "review_knowledge_batch") is False
+
+    def test_registered_tool_set_matches_registry(self):
+        tools, _, _ = _register()
+        assert set(tools) == set(TOOL_SPECS)
+
+
+class TestOutputContract:
+    def test_detail_level_projection(self):
+        item = {
+            "node_id": "n-1",
+            "type": "Requirement",
+            "title": "登录需求",
+            "content": "很长的需求正文" * 50,
+            "requirement_key": "REQ-1:v1",
+            "properties": {
+                "priority": "P1",
+                "module": "auth",
+                "external_id": "REQ-1",
+                "version": "v1",
+            },
+            "source": {"origin": "import", "release_id": "1", "source_ref": "reqradar://1"},
+            "tags": ["auth"],
+            "status": "approved",
+            "freshness": "active",
+            "version": 2,
+        }
+        summary = project_knowledge_item(item, "summary")
+        assert summary["requirement_key"] == "REQ-1:v1"
+        assert summary["external_id"] == "REQ-1"
+        assert "content" not in summary
+        assert "properties" not in summary
+        assert summary["summary"].endswith("…")
+
+        standard = project_knowledge_item(item, "standard")
+        assert "content" in standard
+        assert "properties" in standard
+        assert standard["source"]["origin"] == "import"
+
+        full = project_knowledge_item(item, "full")
+        assert full["content"] == item["content"]
+        assert full["properties"] == item["properties"]
+
+    def test_budget_truncates_items_with_metadata(self):
+        payload = {
+            "project_id": "p1",
+            "items": [{"id": str(i), "content": "x" * 500} for i in range(20)],
+        }
+        limited = enforce_budget(payload, max_chars=1000)
+        assert len(limited["items"]) < 20
+        assert limited["truncated"] is True
+        assert limited["omitted_count"] == 20 - len(limited["items"])
+        assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1000
+
+    def test_error_payload_unified_shape(self):
+        exc = MCPIdentityError("MCP_PROJECT_FORBIDDEN", "项目不匹配", status_code=403)
+        payload = error_payload(exc, request_id="req-1")
+        assert set(payload["error"]) >= {"code", "message", "hint", "retryable", "request_id"}
+        assert payload["error"]["code"] == "MCP_PROJECT_FORBIDDEN"
+        assert payload["error"]["retryable"] is False
+        assert payload["error"]["request_id"] == "req-1"
+
+    def test_compact_batch_hides_items_in_summary(self):
+        batch = {
+            "batch_id": "b-1",
+            "project_id": "p1",
+            "status": "pending_review",
+            "summary": "1 item",
+            "items": [{"id": "i1", "action": "create", "payload": {"title": "t"}}],
+            "conflict_hint": {"has_conflict": False, "details": []},
+        }
+        summary = compact_batch(batch, "summary")
+        assert summary["item_count"] == 1
+        assert "items" not in summary
+        standard = compact_batch(batch, "standard")
+        assert standard["items"][0]["title"] == "t"
+
+
+class TestDevTools:
+    def _search_key(self):
+        return _key(scopes=["read", "write"], role="dev")
+
+    async def test_search_presets_and_detail_level(self):
+        tools, client, audit = _register()
+        tokens = set_mcp_context(self._search_key(), "req-search")
+        try:
+            result = await tools["search_knowledge"](
+                query="术语", preset="requirements", include_history=False, detail_level="full"
+            )
+            assert result["preset"] == "requirements"
+            assert result["items"][0]["content"] == "内容"
+            assert result["items"][0]["properties"]["term"] == "术语"
+            call = client.calls[-1]
+            assert call[1] == PROJECT_A
+            assert call[4]["knowledge_types"] == ["Requirement"]
+            assert call[4]["freshness"] == "active"
+            entry = audit.query(tool_name="search_knowledge")[-1]
+            assert entry["detail"]["search_timing_ms"]["hybrid_total"] == 12.5
+            assert entry["detail"]["candidates_total"] == 1
+
+            err = await tools["search_knowledge"](
+                query="术语", preset="requirements", node_types=["Glossary"]
+            )
+            assert err["error"]["code"] == "INVALID_ARGUMENTS"
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_get_knowledge_context_disambiguation_and_expand(self):
+        class MultiFake(FakeServiceClient):
+            async def query_knowledge(self, project_id, query, **kwargs):
+                return {
+                    "fused": [
+                        {
+                            "node_id": "n-1",
+                            "title": "节点1",
+                            "node_type": "Glossary",
+                            "content": "a",
+                        },
+                        {
+                            "node_id": "n-2",
+                            "title": "节点2",
+                            "node_type": "Glossary",
+                            "content": "b",
+                        },
+                    ]
+                }
+
+        tools, client, _ = _register(MultiFake())
+        tokens = set_mcp_context(self._search_key(), "req-ctx")
+        try:
+            ambiguous = await tools["get_knowledge_context"](query="术语")
+            assert ambiguous["needs_disambiguation"] is True
+            assert len(ambiguous["candidates"]) == 2
+            assert ambiguous["items"] == []
+
+            expanded = await tools["get_knowledge_context"](query="术语", seed_policy="top")
+            assert expanded["node_id"] == "n-1"
+            assert expanded["items"][0]["node_type"] == "Constraint"
+            assert expanded["center"]["id"] == "n-1"
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_update_knowledge_version_check_and_submit(self):
+        tools, client, audit = _register()
+        tokens = set_mcp_context(self._search_key(), "req-update")
+        try:
+            conflict = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-u1",
+                expected_version=1,
+                properties_patch={"definition": "新定义"},
+            )
+            assert conflict["error"]["code"] == "VERSION_CONFLICT"
+
+            missing_version = await tools["update_knowledge"](
+                node_id="n-1", operation_id="op-u2", content="新内容"
+            )
+            assert missing_version["error"]["code"] == "INVALID_ARGUMENTS"
+
+            ok = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-u3",
+                expected_version=2,
+                properties_patch={"definition": "新定义"},
+                tags_add=["updated"],
+            )
+            assert ok["batch_id"] == "b-1"
+            assert ok["base_version"] == 2
+            call = client.calls[-1]
+            assert call[0] == "submit"
+            item = call[3][0]
+            assert item["action"] == "update"
+            assert item["entity_type"] == "Glossary"
+            assert item["payload"]["node_id"] == "n-1"
+            assert item["payload"]["base_version"] == 2
+            assert item["payload"]["properties_patch"] == {"definition": "新定义"}
+            assert call[5] == "submit_dev_artifacts"
+            assert audit.query(tool_name="update_knowledge")[-1]["detail"]["batch_id"] == "b-1"
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_analyze_impact_scope_combines_sources(self, runtime_pg, seed_project):
+        sync_factory = runtime_pg["sync_factory"]
+        async_factory = runtime_pg["async_factory"]
+        project_id = await seed_project(async_factory, name="impact")
+
+        with sync_factory() as session:
+            from reqradar.kernel.models import CodeDependency, CodeModule
+
+            m1 = CodeModule(
+                project_id=uuid.UUID(project_id),
+                module_type="module",
+                qualified_name="app.auth",
+                short_name="auth",
+                file_path="auth.py",
+                line_start=1,
+            )
+            m2 = CodeModule(
+                project_id=uuid.UUID(project_id),
+                module_type="module",
+                qualified_name="app.session",
+                short_name="session",
+                file_path="session.py",
+                line_start=1,
+            )
+            session.add_all([m1, m2])
+            session.flush()
+            session.add(
+                CodeDependency(
+                    project_id=uuid.UUID(project_id),
+                    source_module_id=m1.id,
+                    target_module_id=m2.id,
+                    dep_type="import",
+                )
+            )
+            session.commit()
+
+        class ImpactFake(FakeServiceClient):
+            async def get_knowledge_node(self, principal, node_id):
+                return {
+                    "node_id": node_id,
+                    "project_id": project_id,
+                    "type": "Requirement",
+                    "title": "登录",
+                    "content": "需求正文",
+                    "requirement_key": "REQ-1:v1",
+                    "properties": {"external_id": "REQ-1", "module": "auth"},
+                    "source": {"release_id": "1"},
+                    "status": "approved",
+                    "version": 1,
+                }
+
+            async def graph_traverse(self, principal, **kwargs):
+                return {
+                    "items": [
+                        {
+                            "node_id": "cs-1",
+                            "project_id": project_id,
+                            "type": "CodeSnippet",
+                            "title": "auth 实现",
+                            "content": "代码",
+                            "properties": {"file_path": "auth.py"},
+                            "edge_types": ["implements"],
+                            "depth": 1,
+                        },
+                        {
+                            "node_id": "pit-1",
+                            "project_id": project_id,
+                            "type": "Pitfall",
+                            "title": "令牌过期踩坑",
+                            "content": "坑",
+                            "properties": {"symptom": "过期", "root_cause": "x", "solution": "y"},
+                            "edge_types": ["described_by"],
+                            "depth": 1,
+                        },
+                    ],
+                    "truncated": False,
+                }
+
+            async def query_knowledge(self, project_id, query, **kwargs):
+                return {
+                    "fused": [{"node_id": "uncertain-1", "title": "候选", "node_type": "Glossary"}]
+                }
+
+        tools, _, _ = _register(ImpactFake(), db_factory=sync_factory)
+        tokens = set_mcp_context(
+            _key(scopes=["read", "write"], role="dev", project_id=project_id), "req-impact"
+        )
+        try:
+            result = await tools["analyze_impact_scope"](requirement_id="n-req", depth=1)
+            assert result["project_id"] == project_id
+            assert result["summary"]["direct_code"] == 1
+            assert result["summary"]["indirect_code"] == 1
+            assert result["direct_code"][0]["file_path"] == "auth.py"
+            assert result["direct_code"][0]["classification"] == "confirmed"
+            assert result["indirect_code"][0]["file_path"] == "session.py"
+            assert result["indirect_code"][0]["classification"] == "derived"
+            assert result["historical_issues"][0]["node_type"] == "Pitfall"
+            assert result["uncertain_candidates"][0]["classification"] == "potential"
+            assert result["partial"] is False
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_get_project_info_with_index_metadata(self, runtime_pg, seed_project):
+        from sqlalchemy import update
+
+        from reqradar.kernel.models import Project
+
+        async_factory = runtime_pg["async_factory"]
+        sync_factory = runtime_pg["sync_factory"]
+        project_id = await seed_project(async_factory, name="profile-info")
+        now = datetime.now(UTC)
+        async with async_factory() as session:
+            await session.execute(
+                update(Project)
+                .where(Project.id == uuid.UUID(project_id))
+                .values(
+                    description="测试项目",
+                    status="ready",
+                    indexed_at=now,
+                    indexed_revision="abc123",
+                    last_sync_at=now,
+                    profile_data={
+                        "description": "画像描述",
+                        "tech_stack": {"backend": ["FastAPI"]},
+                        "architecture_style": "分层架构",
+                        "modules": [{"name": "auth", "description": "认证"}],
+                    },
+                    index_metadata={"status": "ready", "errors": [], "revision": "abc123"},
+                )
+            )
+            await session.commit()
+
+        tools, client, _ = _register(FakeServiceClient(), db_factory=sync_factory)
+        tokens = set_mcp_context(
+            _key(scopes=["read", "write"], role="dev", project_id=project_id), "req-project"
+        )
+        try:
+            result = await tools["get_project_info"]()
+            assert result["project_id"] == project_id
+            assert result["name"] == "profile-info"
+            assert result["architecture"] == "分层架构"
+            assert result["index_status"] == "ready"
+            assert result["indexed_revision"] == "abc123"
+            assert result["modules"][0]["name"] == "auth"
+            assert result["knowledge_summary"]["total"] == 2
+            assert result.get("warnings", []) == []
+        finally:
+            reset_mcp_context(tokens)
+
+
+class TestAuditAndMonitoring:
+    def test_sanitize_arguments_summarizes_query_and_content(self):
+        sanitized = sanitize_arguments(
+            {
+                "query": "x" * 200,
+                "content": "y" * 500,
+                "token": "secret-value",
+                "nest": {"api_key": "abc", "items": list(range(30))},
+            }
+        )
+        assert sanitized["query"]["length"] == 200
+        assert sanitized["query"]["truncated"] is True
+        assert sanitized["content"]["length"] == 500
+        assert sanitized["token"] == "***REDACTED***"
+        assert sanitized["nest"]["api_key"] == "***REDACTED***"
+        assert sanitized["nest"]["items"][-1] == {"_omitted_count": 10}
+
+    def test_audit_record_extended_fields_and_filters(self):
+        audit = AuditLog()
+        tokens = set_mcp_context(_key(), "req-a", "trace-a")
+        try:
+            audit.record(
+                tool_name="search_knowledge",
+                arguments={"query": "登录"},
+                result_summary="ok",
+                duration_ms=25,
+                key_id="k-1",
+                key_name="key-1",
+                request_id="req-a",
+                trace_id="trace-a",
+                project_id=PROJECT_A,
+                outcome="degraded",
+                response_chars=123,
+                returned_count=2,
+                degraded_reason="rerank_unavailable",
+                detail={"candidates_total": 5, "search_timing_ms": {"embed": 3.2}},
+                success=True,
+            )
+            audit.record(
+                tool_name="propose_knowledge",
+                arguments={"operation_id": "op-1"},
+                result_summary="error",
+                duration_ms=5,
+                key_id="k-1",
+                request_id="req-b",
+                success=False,
+                outcome="error",
+                error="boom",
+                error_code="MCP_TOOL_ERROR",
+            )
+        finally:
+            reset_mcp_context(tokens)
+        degraded = audit.query(outcome="degraded")
+        assert len(degraded) == 1
+        entry = degraded[0]
+        assert entry["trace_id"] == "trace-a"
+        assert entry["project_id"] == PROJECT_A
+        assert entry["response_chars"] == 123
+        assert entry["returned_count"] == 2
+        assert entry["degraded_reason"] == "rerank_unavailable"
+        assert entry["detail"]["candidates_total"] == 5
+        assert len(audit.query(q="boom")) == 1
+        assert len(audit.query(request_id="req-a")) == 1
+        assert audit.query_page(tool_name="search_knowledge")[1] == 1
+
+    def test_prometheus_histogram_quantiles(self):
+        text = """
+# HELP reqradar_mcp_tool_duration_seconds test
+reqradar_mcp_tool_duration_seconds_bucket{tool="search_knowledge",le="0.1"} 5
+reqradar_mcp_tool_duration_seconds_bucket{tool="search_knowledge",le="0.5"} 10
+reqradar_mcp_tool_duration_seconds_bucket{tool="search_knowledge",le="+Inf"} 10
+reqradar_mcp_tool_duration_seconds_sum{tool="search_knowledge"} 2.0
+reqradar_mcp_tool_duration_seconds_count{tool="search_knowledge"} 10
+reqradar_mcp_tool_calls_total{tool="search_knowledge",status="success"} 8
+reqradar_mcp_tool_calls_total{tool="search_knowledge",status="error"} 2
+reqradar_mcp_tool_outcome_total{tool="search_knowledge",outcome="success"} 8
+reqradar_mcp_tool_outcome_total{tool="search_knowledge",outcome="error"} 2
+"""
+        parsed = parse_prom_text(text)
+        hists = [h for _, h in parsed.histograms["reqradar_mcp_tool_duration_seconds"]]
+        merged = merge_histograms(hists)
+        assert histogram_quantile(merged, 0.5) is not None
+        quantiles = quantiles_ms(hists)
+        assert quantiles["count"] == 10
+        assert quantiles["p50"] is not None
+        assert parsed.counters["reqradar_mcp_tool_calls_total"][0][1] == 8
+
+    def test_trace_overview_and_search_performance(self, runtime_pg):
+        sync_factory = runtime_pg["sync_factory"]
+        now = datetime.now(UTC)
+        with sync_factory() as session:
+            key = MCPAccessKey(
+                key_id="k-stat",
+                key_prefix="rr_mcp_x",
+                key_hash="h",
+                name="stats-key",
+                scopes=["read"],
+                is_active=True,
+                role="dev",
+                project_id=None,
+            )
+            session.add(key)
+            session.flush()
+            for idx in range(3):
+                session.add(
+                    MCPToolCall(
+                        access_key_id=key.id,
+                        tool_name="search_knowledge",
+                        request_id=f"req-{idx}",
+                        trace_id=f"trace-{idx}",
+                        arguments_json={},
+                        result_summary="ok",
+                        outcome="degraded" if idx == 2 else "success",
+                        duration_ms=100 + idx * 50,
+                        response_chars=500,
+                        returned_count=2,
+                        degraded_reason="rerank_fallback" if idx == 2 else None,
+                        detail={
+                            "search_timing_ms": {"hybrid_total": 80.0 + idx, "embed": 20.0},
+                            "candidates_total": 5,
+                            "returned": 2,
+                        },
+                        success=True,
+                        created_at=now - timedelta(minutes=5 - idx),
+                    )
+                )
+            session.add(
+                MCPToolCall(
+                    tool_name="propose_knowledge",
+                    request_id="req-old",
+                    outcome="error",
+                    duration_ms=10,
+                    success=False,
+                    error_code="BOOM",
+                    error_message="failed",
+                    project_id=None,
+                    detail={},
+                    created_at=now - timedelta(hours=2),
+                )
+            )
+            session.commit()
+
+        sampler = MetricsSampler()
+        overview = build_overview(sync_factory, sampler, "1h")
+        assert overview["current"]["total"] == 3
+        assert overview["current"]["degraded"] == 1
+        assert overview["current"]["error"] == 0
+        assert overview["by_tool"][0]["tool_name"] == "search_knowledge"
+        assert overview["by_tool"][0]["p95_ms"] is not None
+
+        perf = build_search_performance(sync_factory, "1h", slow_limit=2)
+        assert perf["current"]["overall"]["total"] == 3
+        assert perf["current"]["phases"]["hybrid_total"]["sample_count"] == 3
+        assert perf["current"]["phases"]["embed"]["p50_ms"] == 20.0
+        assert len(perf["slow_calls"]) == 2
+        assert perf["slow_calls"][0]["duration_ms"] == 200
+        assert perf["slow_calls"][0]["degraded_reason"] == "rerank_fallback"
+        assert perf["slow_calls"][0]["search_timing_ms"]["embed"] == 20.0
+
+        usage = build_key_usage(sync_factory)
+        assert usage["k-stat"]["call_count"] == 3
+        assert usage["k-stat"]["degraded_count"] == 1
+        assert usage["k-stat"]["last_call_at"] is not None
+
+    def test_metrics_sampler_series_from_snapshots(self, monkeypatch):
+        sampler = MetricsSampler(interval_seconds=60)
+        snapshots = [
+            {
+                "timestamp": "2026-12-23T00:00:00+00:00",
+                "gateway": {
+                    "tool_calls": {
+                        "total": 10,
+                        "by_tool": {"search_knowledge": 10},
+                        "by_outcome": {"success": 9, "degraded": 1, "error": 0},
+                    },
+                    "tool_duration_ms": {"overall": {"p50": 10, "p95": 20, "p99": 30}},
+                },
+                "knowledge": {},
+                "embedding": {},
+                "degraded_services": [],
+            },
+            {
+                "timestamp": "2026-12-23T00:01:00+00:00",
+                "gateway": {
+                    "tool_calls": {
+                        "total": 16,
+                        "by_tool": {"search_knowledge": 16},
+                        "by_outcome": {"success": 15, "degraded": 1, "error": 0},
+                    },
+                    "tool_duration_ms": {"overall": {"p50": 12, "p95": 22, "p99": 32}},
+                },
+                "knowledge": {},
+                "embedding": {},
+                "degraded_services": [],
+            },
+        ]
+        calls = iter(snapshots)
+
+        async def fake_collect():
+            return next(calls)
+
+        monkeypatch.setattr(
+            "services.integration.mcp_monitor.collect_metrics_snapshot", fake_collect
+        )
+        asyncio.run(sampler.sample_once())
+        asyncio.run(sampler.sample_once())
+        series = sampler.series("1h")
+        assert len(series) == 2
+        assert series[0]["calls"] == 0
+        assert series[1]["calls"] == 6
+        assert series[1]["success"] == 6
+        assert series[1]["p95_ms"] == 22
+
+
+class TestKeyRotation:
+    def test_rotate_key_keeps_permissions_and_revokes_old(self, runtime_pg):
+        km = KeyManager()
+        km.set_session_factory(runtime_pg["sync_factory"])
+        raw, old = km.generate_key(
+            "dev-key",
+            ["read", "write"],
+            user_id=USER_A,
+            project_id=PROJECT_A,
+            role="dev",
+        )
+        rotated = km.rotate_key(old.key_id)
+        assert rotated is not None
+        new_raw, new = rotated
+        assert new_raw != raw
+        assert new.key_id != old.key_id
+        assert new.role == "dev"
+        assert new.scopes == ["read", "write"]
+        assert new.project_id == PROJECT_A
+        assert km.verify_key(raw) is None
+        assert km.verify_key(new_raw) is not None

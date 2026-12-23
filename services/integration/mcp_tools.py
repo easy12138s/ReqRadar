@@ -1,29 +1,48 @@
 """MCP 工具定义 — 统一身份/scope/项目归属校验 + knowledge-service 内部 API。
 
-身份闭环（P3）：
-- 每个工具先 `require_tool_access(tool_name, project_id=...)` 校验当前 MCP Key 的
-  scope/角色/绑定项目；project_id 缺省取 Key 绑定项目，显式传入必须一致；
-- 传给 knowledge-service 的 PrincipalContext 由 Key 绑定身份构造（user_id/key_id/
-  role/project_scope/request_id），不接受工具参数伪造；
-- 运行时 Session/报告/证据工具先校验 Session 归属 Key 绑定项目；
-- 所有调用（成功/拒绝/失败）写审计，记录 key_id/request_id/耗时/结果摘要；
-- 工具列表由 FastMCP 中间件按 scope/role 裁剪（见 mcp_policy.py）。
+工具契约与权限元数据统一由 `mcp_registry.TOOL_SPECS` 定义；
+输出遵循 `mcp_format` 的 detail_level、响应预算与统一错误结构；
+每次调用记录 Trace/Audit 与 Metrics。
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
+from uuid import UUID
 
+from services.integration import mcp_project_data
+from services.integration.client import canonical_knowledge_types
+from services.integration.mcp_format import (
+    DEFAULT_CONTEXT_LIMIT,
+    DEFAULT_IMPACT_LIMIT,
+    DEFAULT_TOP_K,
+    MAX_CONTEXT_LIMIT,
+    MAX_IMPACT_LIMIT,
+    MAX_TOP_K,
+    clamp_limit,
+    clamp_top_k,
+    compact_batch,
+    compact_conflict_hint,
+    count_items,
+    enforce_budget,
+    error_payload,
+    json_size,
+    normalize_detail_level,
+    project_knowledge_item,
+)
 from services.integration.mcp_identity import (
     MCPIdentityError,
     build_principal_for_key,
     get_current_access_key,
     get_current_request_id,
+    get_current_trace_id,
     require_tool_access,
     resolve_project_id,
 )
+from services.integration.mcp_registry import get_tool_spec
 
 logger = logging.getLogger(__name__)
 
@@ -42,96 +61,621 @@ _LEGACY_BY_CANONICAL = {
     "Pitfall": "pitfall",
 }
 
+_PRESET_TYPES: dict[str, list[str]] = {
+    "requirements": ["Requirement"],
+    "dev_assets": [
+        "CodeSnippet",
+        "Solution",
+        "DesignIntent",
+        "Pitfall",
+        "Decision",
+        "Incident",
+        "Risk",
+    ],
+    "project_context": [
+        "ProjectProfile",
+        "ModuleProfile",
+        "Constraint",
+        "Decision",
+        "Glossary",
+    ],
+}
+_PRESETS = ("requirements", "dev_assets", "project_context", "all")
+_DEV_GUIDE = """ReqRadar MCP Dev Guide
 
-def _format_knowledge_items(result: dict) -> list[dict]:
-    items: list[dict] = []
-    for entry in result.get("fused") or []:
-        if not isinstance(entry, dict):
-            continue
-        node_type = str(entry.get("node_type") or "")
-        content = entry.get("content") or ""
-        title = entry.get("title") or ""
-        items.append(
-            {
-                "id": entry.get("node_id"),
-                "knowledge_id": entry.get("node_id"),
-                "knowledge_type": _LEGACY_BY_CANONICAL.get(node_type, node_type.lower()),
-                "node_type": node_type,
-                "topic": title,
-                "title": title,
-                "content": content,
-                "score": entry.get("score"),
-                "vector_score": entry.get("vector_score"),
-                "rank_score": entry.get("rank_score"),
-                "rank_score_kind": entry.get("rank_score_kind"),
-                "score_kind": entry.get("score_kind"),
-                "vector_ready": entry.get("vector_ready"),
-                "source": entry.get("source"),
-                "confidence_score": entry.get("confidence_score"),
-                "properties": entry.get("properties") or {},
-                "tags": entry.get("tags") or [],
-            }
-        )
-    return items
-
-
-def _format_node_list_item(node: dict) -> dict:
-    node_type = str(node.get("type") or "")
-    title = str(node.get("title") or "")
-    return {
-        "id": node.get("node_id"),
-        "knowledge_id": node.get("node_id"),
-        "knowledge_type": _LEGACY_BY_CANONICAL.get(node_type, node_type.lower()),
-        "node_type": node_type,
-        "topic": title,
-        "title": title,
-        "content": node.get("content") or "",
-        "status": node.get("status"),
-        "freshness": node.get("freshness"),
-        "confidence_score": node.get("confidence_score"),
-        "version": node.get("version"),
-        "source": node.get("source") or {},
-        "properties": node.get("properties") or {},
-        "tags": node.get("tags") or [],
-        "vector_ready": node.get("vector_ready"),
-        "created_at": node.get("created_at"),
-    }
+1. 先调用 get_project_info 了解项目画像、知识统计和索引状态。
+2. 用 search_knowledge 检索需求/知识：preset=requirements|dev_assets|project_context|all。
+   默认返回 summary 紧凑摘要；需要全文时使用 detail_level=full。
+3. 用 get_knowledge_context 查看中心节点与关联上下文；多个候选时会返回待消歧列表。
+4. 用 analyze_impact_scope 获取知识图、代码依赖与需求-代码关联的组合影响范围。
+5. 用 propose_knowledge 提交开发资产候选（operation_id 幂等，建议提供来源上下文）；
+   用 update_knowledge 提交已有节点更新候选（必须提供 expected_version）。
+6. 写入/更新默认进入审批，可用 get_submission / get_knowledge_batch 查询状态。
+7. 用 list_sessions / get_session_detail / get_evidence / read_report 查询分析结果。
+8. MCP Key 仅能访问绑定项目；PM/Admin 的审批、画像重建、向量重建和 Key 管理请使用 Web 页面。
+"""
 
 
-def _error_code(exc: Exception) -> str:
-    if isinstance(exc, MCPIdentityError):
-        return exc.code
-    return type(exc).__name__
+def _register_tool(mcp_server: Any, name: str) -> Any:
+    """按统一注册元数据注册工具；未声明元数据默认拒绝注册。"""
+    spec = get_tool_spec(name)
+    if spec is None:
+        raise RuntimeError(f"MCP 工具未在 mcp_registry 中声明: {name}")
+
+    def decorator(fn: Any) -> Any:
+        fn.__mcp_tool_name__ = name
+        return mcp_server.tool()(fn)
+
+    return decorator
 
 
-def _error_message(exc: Exception) -> str:
-    if isinstance(exc, MCPIdentityError):
-        return exc.message
-    return str(exc)
-
-
-def _audit_identity() -> dict[str, str]:
-    key = get_current_access_key()
+def _audit_key_fields(key: Any) -> dict[str, Any]:
     return {
         "key_id": key.key_id if key else "",
         "key_name": key.name if key else "",
         "request_id": get_current_request_id(),
+        "trace_id": get_current_trace_id(),
     }
 
 
-def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
+def _success(
+    audit_log: Any,
+    tool_name: str,
+    args: dict[str, Any],
+    started: float,
+    *,
+    result: Any,
+    key: Any,
+    project_id: str = "",
+    outcome: str = "success",
+    degraded_reason: str = "",
+    detail: dict[str, Any] | None = None,
+    response_chars: int | None = None,
+    returned_count: int | None = None,
+) -> Any:
+    duration_ms = int((time.monotonic() - started) * 1000)
+    chars = response_chars if response_chars is not None else json_size(result)
+    returned = returned_count if returned_count is not None else count_items(result)
+    summary = f"ok returned={returned} chars={chars}"
+    if outcome == "degraded":
+        summary = f"degraded returned={returned} chars={chars}"
+    audit_log.record(
+        tool_name=tool_name,
+        arguments=args,
+        result_summary=summary,
+        duration_ms=duration_ms,
+        success=outcome != "error",
+        outcome=outcome,
+        response_chars=chars,
+        returned_count=returned,
+        degraded_reason=degraded_reason,
+        detail=detail or {},
+        project_id=project_id,
+        **_audit_key_fields(key),
+    )
+    return result
+
+
+def _failure(
+    audit_log: Any,
+    tool_name: str,
+    args: dict[str, Any],
+    started: float,
+    exc: BaseException,
+    *,
+    key: Any = None,
+    project_id: str = "",
+) -> dict[str, Any]:
+    payload = error_payload(exc, request_id=get_current_request_id())
+    error = payload["error"]
+    duration_ms = int((time.monotonic() - started) * 1000)
+    audit_log.record(
+        tool_name=tool_name,
+        arguments=args,
+        result_summary=f"error {error['code']}",
+        duration_ms=duration_ms,
+        success=False,
+        outcome="error",
+        error=error["message"],
+        error_code=error["code"],
+        project_id=project_id,
+        **_audit_key_fields(key),
+    )
+    return payload
+
+
+def _access(tool_name: str, project_id: str | None) -> tuple[Any, str, Any]:
+    key = require_tool_access(tool_name, project_id=project_id)
+    effective_project = resolve_project_id(key, project_id)
+    principal = build_principal_for_key(key, project_id=effective_project)
+    return key, effective_project, principal
+
+
+def _canonical_types(values: str | list[str] | None) -> list[str] | None:
+    return canonical_knowledge_types(values)
+
+
+def _normalize_tags(values: str | list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    if isinstance(values, str):
+        tags = [t.strip() for t in values.split(",") if t.strip()]
+    else:
+        tags = [str(t).strip() for t in values if str(t).strip()]
+    return list(dict.fromkeys(tags)) or None
+
+
+def _format_node_item(item: dict[str, Any], detail_level: str) -> dict[str, Any]:
+    """统一 graph/list/search 条目的投影格式。"""
+    projected = project_knowledge_item(item, detail_level)
+    if item.get("edge_types") is not None:
+        projected["edge_types"] = list(item.get("edge_types") or [])
+    if item.get("depth") is not None:
+        projected["depth"] = item.get("depth")
+    return projected
+
+
+async def _search_impl(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    *,
+    query: str,
+    preset: str = "all",
+    node_types: str | list[str] | None = None,
+    tags: str | list[str] | None = None,
+    freshness: str | None = None,
+    include_history: bool = False,
+    min_score: float | None = None,
+    top_k: int | None = DEFAULT_TOP_K,
+    detail_level: str = "summary",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    preset_value = str(preset or "all").strip().lower()
+    if preset_value not in _PRESETS:
+        raise ValueError(f"preset 必须为 {list(_PRESETS)} 之一")
+    level = normalize_detail_level(detail_level)
+    k = clamp_top_k(top_k, default=DEFAULT_TOP_K, maximum=MAX_TOP_K)
+    requested = _canonical_types(node_types)
+    allowed = _PRESET_TYPES.get(preset_value)
+    types: list[str] | None
+    if allowed is not None:
+        if requested:
+            invalid = sorted(set(requested) - set(allowed))
+            if invalid:
+                raise ValueError(f"node_types 超出 preset={preset_value} 范围: {invalid}")
+            types = requested
+        else:
+            types = allowed
+    else:
+        types = requested
+
+    effective_freshness = freshness
+    if preset_value == "requirements" and effective_freshness is None and not include_history:
+        effective_freshness = "active"
+
+    result = await service_client.query_knowledge(
+        project_id,
+        query,
+        knowledge_types=types,
+        top_k=k,
+        principal=principal,
+        tags=_normalize_tags(tags),
+        freshness=effective_freshness,
+        min_score=min_score,
+    )
+    fused = result.get("fused") or []
+    items = [_format_node_item(entry, level) for entry in fused if isinstance(entry, dict)]
+    degraded = bool(result.get("degraded"))
+    degraded_reason = str(result.get("degraded_reason") or "")
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "preset": preset_value,
+        "query": query,
+        "items": items,
+        "total": len(items),
+        "top_k": k,
+        "candidates_total": result.get("candidates_total", len(items)),
+        "degraded": degraded,
+        "query_terms": result.get("query_terms") or [],
+        "detail_level": level,
+    }
+    if degraded_reason:
+        payload["degraded_reason"] = degraded_reason
+    if result.get("rerank_status"):
+        payload["rerank_status"] = result.get("rerank_status")
+    if result.get("truncated"):
+        payload["truncated"] = True
+    if effective_freshness:
+        payload["freshness"] = effective_freshness
+    payload = enforce_budget(payload)
+    detail = {
+        "preset": preset_value,
+        "search_timing_ms": result.get("timing_ms") or {},
+        "candidates_total": payload.get("candidates_total"),
+        "returned": len(payload.get("items") or []),
+        "rerank_status": result.get("rerank_status"),
+        "query_terms": (result.get("query_terms") or [])[:10],
+        "degraded": degraded,
+        "degraded_reason": degraded_reason,
+    }
+    outcome = "degraded" if degraded else "success"
+    return payload, {
+        "outcome": outcome,
+        "degraded_reason": degraded_reason,
+        "detail": detail,
+        "returned_count": len(payload.get("items") or []),
+    }
+
+
+def _seed_identifiers(node: dict[str, Any]) -> list[str]:
+    identifiers: list[str] = []
+    for value in (
+        node.get("node_id") or node.get("id"),
+        node.get("requirement_key"),
+        (node.get("properties") or {}).get("external_id"),
+        (node.get("source") or {}).get("release_id"),
+        (node.get("source") or {}).get("document_id"),
+        (node.get("source") or {}).get("source_ref"),
+    ):
+        if value not in (None, ""):
+            text = str(value).strip()
+            if text and text not in identifiers:
+                identifiers.append(text)
+    return identifiers
+
+
+def register_tools(
+    mcp_server: Any,
+    service_client: Any,
+    audit_log: Any,
+    key_manager: Any,
+    *,
+    db_session_factory: Any = None,
+) -> None:
     """在 FastMCP 实例上注册所有 MCP 工具。"""
 
-    async def _search_knowledge_impl(
-        tool_name: str,
-        project_id: str | None,
+    # ── 项目认知 ─────────────────────────────────────────────
+    @_register_tool(mcp_server, "get_project_info")
+    async def get_project_info(
+        project_id: str | None = None,
+        detail_level: str = "summary",
+    ) -> dict:
+        """获取项目初始化上下文摘要（画像、知识统计、索引状态与仓库版本）。"""
+        tool_name = "get_project_info"
+        started = time.monotonic()
+        args = {"project_id": project_id, "detail_level": detail_level}
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            warnings: list[str] = []
+            snapshot = None
+            if db_session_factory is not None:
+                snapshot = await asyncio.to_thread(
+                    mcp_project_data.read_project_snapshot, db_session_factory, effective
+                )
+            if snapshot is None:
+                raise MCPIdentityError(
+                    "PROJECT_NOT_FOUND",
+                    "项目不存在或无法读取项目上下文",
+                    status_code=404,
+                )
+            try:
+                stats = await service_client.get_knowledge_stats(principal, effective)
+            except Exception as exc:  # noqa: BLE001 - 知识统计失败降级
+                stats = {}
+                warnings.append(f"知识统计暂不可用: {type(exc).__name__}")
+            profile = snapshot.get("profile_data") or {}
+            tech_stack = profile.get("tech_stack") if isinstance(profile, dict) else {}
+            if isinstance(tech_stack, list):
+                tech_stack = {"items": tech_stack}
+            architecture = ""
+            if isinstance(profile, dict):
+                architecture = str(
+                    profile.get("architecture_style") or profile.get("architecture") or ""
+                )
+            modules_raw = profile.get("modules") if isinstance(profile, dict) else []
+            modules = []
+            if isinstance(modules_raw, list):
+                module_limit = 30 if level != "summary" else 10
+                for mod in modules_raw[:module_limit]:
+                    if not isinstance(mod, dict):
+                        continue
+                    modules.append(
+                        {
+                            "name": mod.get("name") or mod.get("module_name"),
+                            "path": mod.get("code_path") or mod.get("path"),
+                            "description": str(mod.get("description") or "")[:160],
+                        }
+                    )
+                if len(modules_raw) > module_limit:
+                    warnings.append(f"模块列表已截断，仅展示前 {module_limit} 个")
+            knowledge_summary = {
+                "total": int(stats.get("total", 0) or 0),
+                "approved": int(stats.get("approved", 0) or 0),
+                "archived": int(stats.get("archived", 0) or 0),
+                "by_type": stats.get("by_type") or {},
+                "by_freshness": stats.get("by_freshness") or {},
+            }
+            payload: dict[str, Any] = {
+                "project_id": snapshot["project_id"],
+                "name": snapshot["name"],
+                "description": snapshot["description"] or str(profile.get("description") or ""),
+                "tech_stack": tech_stack or {},
+                "architecture": architecture,
+                "modules": modules,
+                "profile_version": profile.get("version") if isinstance(profile, dict) else None,
+                "profile_updated_at": (
+                    profile.get("updated_at")
+                    if isinstance(profile, dict) and profile.get("updated_at")
+                    else snapshot.get("updated_at")
+                ),
+                "index_status": snapshot["index_status"],
+                "repository_revision": snapshot["repository_revision"],
+                "repository_revision_at": snapshot["repository_revision_at"],
+                "indexed_revision": snapshot["indexed_revision"],
+                "indexed_at": snapshot["indexed_at"],
+                "last_sync_at": snapshot["last_sync_at"],
+                "pending_index_tasks": 1 if snapshot["index_status"] == "indexing" else 0,
+                "stale_asset_count": snapshot["stale_asset_count"],
+                "asset_counts": snapshot["asset_counts"],
+                "knowledge_summary": knowledge_summary,
+                "detail_level": level,
+            }
+            if snapshot["index_errors"]:
+                payload["index_errors"] = snapshot["index_errors"][:5]
+            if warnings:
+                payload["warnings"] = warnings
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={
+                    "index_status": payload.get("index_status"),
+                    "repository_revision": payload.get("repository_revision"),
+                    "indexed_revision": payload.get("indexed_revision"),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # ── 检索 ─────────────────────────────────────────────────
+    @_register_tool(mcp_server, "search_knowledge")
+    async def search_knowledge(
         query: str,
-        knowledge_types: str | list[str] | None,
-        top_k: int,
-        *,
-        list_shape: bool = True,
-    ) -> Any:
-        start = time.monotonic()
+        project_id: str | None = None,
+        preset: str = "all",
+        node_types: list[str] | None = None,
+        tags: list[str] | None = None,
+        freshness: str | None = None,
+        include_history: bool = False,
+        min_score: float | None = None,
+        top_k: int = DEFAULT_TOP_K,
+        detail_level: str = "summary",
+    ) -> dict:
+        """统一检索项目知识/需求，支持 preset、紧凑输出与预算截断。"""
+        tool_name = "search_knowledge"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "query": query,
+            "preset": preset,
+            "node_types": node_types,
+            "tags": tags,
+            "freshness": freshness,
+            "include_history": include_history,
+            "min_score": min_score,
+            "top_k": top_k,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            payload, meta = await _search_impl(
+                service_client,
+                principal,
+                effective,
+                query=query,
+                preset=preset,
+                node_types=node_types,
+                tags=tags,
+                freshness=freshness,
+                include_history=include_history,
+                min_score=min_score,
+                top_k=top_k,
+                detail_level=detail_level,
+            )
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                outcome=meta["outcome"],
+                degraded_reason=meta["degraded_reason"],
+                detail=meta["detail"],
+                returned_count=meta["returned_count"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "list_knowledge")
+    async def list_knowledge(
+        project_id: str | None = None,
+        node_type: str | None = None,
+        tags: str | None = None,
+        external_id: str | None = None,
+        requirement_key: str | None = None,
+        status: str = "approved",
+        freshness: str | None = None,
+        confidence_min: float | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        detail_level: str = "summary",
+    ) -> dict:
+        """精确分页枚举项目知识节点。"""
+        tool_name = "list_knowledge"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "node_type": node_type,
+            "tags": tags,
+            "external_id": external_id,
+            "requirement_key": requirement_key,
+            "status": status,
+            "freshness": freshness,
+            "confidence_min": confidence_min,
+            "limit": limit,
+            "offset": offset,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            page_limit = clamp_limit(limit)
+            page_offset = max(0, int(offset or 0))
+            params: dict[str, Any] = {
+                "project_id": effective,
+                "status": status,
+                "limit": page_limit,
+                "offset": page_offset,
+            }
+            if node_type:
+                canonical = _canonical_types(node_type)
+                if canonical:
+                    params["node_type"] = canonical[0]
+            if tags:
+                normalized_tags = _normalize_tags(tags)
+                if normalized_tags:
+                    params["tags"] = normalized_tags
+            if external_id:
+                params["external_id"] = external_id
+            if requirement_key:
+                params["requirement_key"] = requirement_key
+            if freshness:
+                params["freshness"] = freshness
+            if confidence_min is not None:
+                params["confidence_min"] = confidence_min
+            result = await service_client.list_knowledge(principal, effective, params=params)
+            raw_items = result.get("items") or []
+            items = [_format_node_item(item, level) for item in raw_items if isinstance(item, dict)]
+            total = int(result.get("total", len(items)) or 0)
+            payload: dict[str, Any] = {
+                "project_id": effective,
+                "items": items,
+                "total": total,
+                "limit": int(result.get("limit", page_limit) or page_limit),
+                "offset": int(result.get("offset", page_offset) or page_offset),
+                "has_more": bool(result.get("has_more", page_offset + len(items) < total)),
+                "detail_level": level,
+            }
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                returned_count=len(payload.get("items") or []),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # 兼容检索别名 ─────────────────────────────────────────────
+    @_register_tool(mcp_server, "search_requirements")
+    async def search_requirements(
+        query: str = "",
+        project_id: str | None = None,
+        limit: int = 10,
+    ) -> dict:
+        """兼容入口：搜索项目需求（内部等价 search_knowledge preset=requirements）。"""
+        tool_name = "search_requirements"
+        started = time.monotonic()
+        args = {"project_id": project_id, "query": query, "limit": limit}
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            payload, meta = await _search_impl(
+                service_client,
+                principal,
+                effective,
+                query=query,
+                preset="requirements",
+                top_k=clamp_top_k(limit, default=5, maximum=MAX_TOP_K),
+                detail_level="summary",
+            )
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                outcome=meta["outcome"],
+                degraded_reason=meta["degraded_reason"],
+                detail=meta["detail"],
+                returned_count=meta["returned_count"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "search_project_knowledge")
+    async def search_project_knowledge(
+        query: str = "",
+        project_id: str | None = None,
+        knowledge_types: list[str] | None = None,
+        top_k: int = DEFAULT_TOP_K,
+    ) -> dict:
+        """兼容别名：等价 search_knowledge。"""
+        tool_name = "search_project_knowledge"
+        started = time.monotonic()
         args = {
             "project_id": project_id,
             "query": query,
@@ -139,292 +683,585 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
             "top_k": top_k,
         }
         key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name, project_id=project_id)
-            effective_project = resolve_project_id(key, project_id)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            result = await service_client.query_knowledge(
-                effective_project,
-                query,
-                knowledge_types=knowledge_types,
+            key, effective, principal = _access(tool_name, project_id)
+            payload, meta = await _search_impl(
+                service_client,
+                principal,
+                effective,
+                query=query,
+                preset="all",
+                node_types=knowledge_types,
                 top_k=top_k,
-                principal=principal,
+                detail_level="summary",
             )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            items = _format_knowledge_items(result)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments={**args, "project_id": effective_project},
-                result_summary=f"Found {len(items)} results",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                outcome=meta["outcome"],
+                degraded_reason=meta["degraded_reason"],
+                detail=meta["detail"],
+                returned_count=meta["returned_count"],
             )
-            if list_shape:
-                return items
-            return {
-                "project_id": effective_project,
-                "items": items,
-                "total": len(items),
-                "degraded": result.get("degraded", False),
-                "query_terms": result.get("query_terms") or [],
-            }
-        except Exception as exc:  # noqa: BLE001 - 工具错误回传并审计
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code = _error_code(exc)
-            msg = _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
             )
-            if list_shape:
-                return [{"error": msg, "code": code}]
-            return {"error": msg, "code": code}
 
-    @mcp_server.tool()
-    async def search_requirements(
-        project_id: str | None = None,
-        query: str = "",
-        limit: int = 10,
-    ) -> list[dict]:
-        """搜索项目需求（knowledge-service Requirement 投影）。"""
-        return await _search_knowledge_impl(
-            "search_requirements",
-            project_id,
-            query,
-            ["Requirement"],
-            limit,
-            list_shape=True,
-        )
-
-    @mcp_server.tool()
+    @_register_tool(mcp_server, "get_project_knowledge")
     async def get_project_knowledge(
         project_id: str | None = None,
         knowledge_types: str | None = None,
         topics: str | None = None,
-    ) -> dict | list:
-        """获取项目持久化知识库（术语/模块画像/约束/决策等）。"""
-        return await _search_knowledge_impl(
-            "get_project_knowledge",
-            project_id,
-            topics or "project knowledge",
-            knowledge_types,
-            20,
-            list_shape=False,
-        )
-
-    @mcp_server.tool()
-    async def search_knowledge(
-        project_id: str | None = None,
-        query: str = "",
-        knowledge_types: list[str] | None = None,
-        top_k: int = 10,
-    ) -> list[dict]:
-        """语义检索项目长期知识（支持类型过滤与 rank 字段）。"""
-        return await _search_knowledge_impl(
-            "search_knowledge", project_id, query, knowledge_types, top_k, list_shape=True
-        )
-
-    @mcp_server.tool()
-    async def search_project_knowledge(
-        project_id: str | None = None,
-        query: str = "",
-        knowledge_types: list[str] | None = None,
-        top_k: int = 10,
-    ) -> list[dict]:
-        """语义检索项目长期知识（search_knowledge 新名称，兼容别名）。"""
-        return await _search_knowledge_impl(
-            "search_project_knowledge",
-            project_id,
-            query,
-            knowledge_types,
-            top_k,
-            list_shape=True,
-        )
-
-    @mcp_server.tool()
-    async def list_knowledge(
-        project_id: str | None = None,
-        node_type: str | None = None,
-        tags: str | None = None,
-        external_id: str | None = None,
-        status: str = "approved",
-        freshness: str | None = None,
-        confidence_min: float | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> dict | list:
-        """精确分页枚举项目知识节点（按类型/标签/external_id/新鲜度过滤）。"""
-        tool_name = "list_knowledge"
-        start = time.monotonic()
+    ) -> dict:
+        """兼容入口：按类型/主题获取项目知识（等价 search_knowledge preset=all）。"""
+        tool_name = "get_project_knowledge"
+        started = time.monotonic()
         args = {
             "project_id": project_id,
-            "node_type": node_type,
-            "tags": tags,
-            "external_id": external_id,
-            "status": status,
-            "freshness": freshness,
-            "confidence_min": confidence_min,
-            "limit": limit,
-            "offset": offset,
+            "knowledge_types": knowledge_types,
+            "topics": topics,
         }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name, project_id=project_id)
-            effective_project = resolve_project_id(key, project_id)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            params: dict[str, Any] = {
-                "status": status,
-                "limit": max(1, min(int(limit), 200)),
-                "offset": max(0, int(offset)),
-            }
-            if node_type:
-                params["node_type"] = node_type
-            if tags:
-                params["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
-            if external_id:
-                params["external_id"] = external_id
-            if freshness:
-                params["freshness"] = freshness
-            if confidence_min is not None:
-                params["confidence_min"] = confidence_min
-            result = await service_client.list_knowledge(
-                principal, effective_project, params=params
+            key, effective, principal = _access(tool_name, project_id)
+            payload, meta = await _search_impl(
+                service_client,
+                principal,
+                effective,
+                query=topics or "project knowledge",
+                preset="all",
+                node_types=knowledge_types,
+                top_k=MAX_TOP_K,
+                detail_level="summary",
             )
-            items = [_format_node_list_item(n) for n in result.get("items") or []]
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments={**args, "project_id": effective_project},
-                result_summary=f"Found {len(items)} items",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                outcome=meta["outcome"],
+                degraded_reason=meta["degraded_reason"],
+                detail=meta["detail"],
+                returned_count=meta["returned_count"],
             )
-            return {
-                "project_id": effective_project,
-                "items": items,
-                "total": result.get("total", len(items)),
-                "limit": result.get("limit", params["limit"]),
-                "offset": result.get("offset", params["offset"]),
-                "has_more": result.get("has_more", False),
-            }
         except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
             )
-            return {"error": msg, "code": code}
 
-    @mcp_server.tool()
+    # ── 上下文 ───────────────────────────────────────────────
+    async def _traverse_context(
+        service_client: Any,
+        principal: Any,
+        project_id: str,
+        *,
+        node_id: str,
+        depth: int,
+        limit: int,
+        edge_types: list[str] | None,
+        node_types: list[str] | None,
+        detail_level: str,
+        center: dict[str, Any],
+    ) -> dict[str, Any]:
+        graph = await service_client.graph_traverse(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            depth=depth,
+            limit=limit,
+            edge_types=edge_types,
+            node_types=_canonical_types(node_types),
+        )
+        raw_items = graph.get("items") or []
+        items = [
+            _format_node_item(item, detail_level) for item in raw_items if isinstance(item, dict)
+        ]
+        groups: dict[str, int] = {}
+        for item in items:
+            key_type = str(item.get("node_type") or "Unknown")
+            groups[key_type] = groups.get(key_type, 0) + 1
+        payload: dict[str, Any] = {
+            "project_id": project_id,
+            "node_id": node_id,
+            "center": _format_node_item(center, detail_level),
+            "items": items,
+            "groups": groups,
+            "total": len(items),
+            "depth": depth,
+            "truncated": bool(graph.get("truncated")),
+            "detail_level": detail_level,
+        }
+        if graph.get("truncated"):
+            payload["omitted_count"] = max(0, int(graph.get("total", len(items))) - len(items))
+        return enforce_budget(payload)
+
+    @_register_tool(mcp_server, "get_knowledge_context")
     async def get_knowledge_context(
         project_id: str | None = None,
         node_id: str | None = None,
         query: str | None = None,
-        depth: int = 2,
-        limit: int = 20,
+        seed_policy: str = "disambiguate",
+        depth: int = 1,
+        limit: int = DEFAULT_CONTEXT_LIMIT,
+        edge_types: list[str] | None = None,
+        node_types: list[str] | None = None,
+        detail_level: str = "summary",
     ) -> dict:
-        """获取知识图谱上下文（节点邻居；无 node_id 时先按 query 检索种子节点）。"""
+        """获取知识节点及关联上下文；query 多候选时返回待消歧列表。"""
         tool_name = "get_knowledge_context"
-        start = time.monotonic()
+        started = time.monotonic()
         args = {
             "project_id": project_id,
             "node_id": node_id,
             "query": query,
+            "seed_policy": seed_policy,
             "depth": depth,
             "limit": limit,
+            "edge_types": edge_types,
+            "node_types": node_types,
+            "detail_level": detail_level,
         }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name, project_id=project_id)
-            effective_project = resolve_project_id(key, project_id)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            seed_id = node_id
-            if not seed_id:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            depth_value = max(1, min(3, int(depth or 1)))
+            limit_value = clamp_limit(
+                limit, default=DEFAULT_CONTEXT_LIMIT, maximum=MAX_CONTEXT_LIMIT
+            )
+            detail: dict[str, Any] = {"depth": depth_value}
+            target_id = node_id
+            if not target_id:
                 if not query:
-                    raise MCPIdentityError(
-                        "INVALID_ARGUMENTS", "node_id 与 query 至少提供一个", status_code=400
-                    )
+                    raise ValueError("node_id 与 query 至少提供一个")
                 search_result = await service_client.query_knowledge(
-                    effective_project,
+                    effective,
                     query,
+                    knowledge_types=None,
+                    top_k=5,
+                    principal=principal,
+                )
+                fused = [
+                    item for item in (search_result.get("fused") or []) if isinstance(item, dict)
+                ]
+                candidates = [_format_node_item(item, "summary") for item in fused[:5]]
+                if not candidates:
+                    empty: dict[str, Any] = {
+                        "project_id": effective,
+                        "node_id": None,
+                        "center": None,
+                        "items": [],
+                        "groups": {},
+                        "total": 0,
+                        "needs_disambiguation": False,
+                        "detail_level": level,
+                    }
+                    return _success(
+                        audit_log,
+                        tool_name,
+                        args,
+                        started,
+                        result=empty,
+                        key=key,
+                        project_id=effective,
+                        detail=detail,
+                    )
+                policy = str(seed_policy or "disambiguate").strip().lower()
+                if policy not in {"disambiguate", "top"}:
+                    raise ValueError("seed_policy 必须为 disambiguate 或 top")
+                if policy != "top" and len(candidates) > 1:
+                    ambiguous: dict[str, Any] = {
+                        "project_id": effective,
+                        "node_id": None,
+                        "center": None,
+                        "items": [],
+                        "groups": {},
+                        "total": 0,
+                        "needs_disambiguation": True,
+                        "candidates": candidates,
+                        "detail_level": level,
+                    }
+                    ambiguous = enforce_budget(ambiguous)
+                    detail["seed_selection"] = "needs_disambiguation"
+                    detail["candidate_count"] = len(candidates)
+                    return _success(
+                        audit_log,
+                        tool_name,
+                        args,
+                        started,
+                        result=ambiguous,
+                        key=key,
+                        project_id=effective,
+                        detail=detail,
+                        returned_count=len(candidates),
+                    )
+                target_id = str(candidates[0].get("id") or "")
+                detail["seed_selection"] = "unique_match" if len(candidates) == 1 else "top"
+                if not target_id:
+                    raise MCPIdentityError(
+                        "NODE_NOT_FOUND", "未找到可用的种子节点", status_code=404
+                    )
+
+            center = await service_client.get_knowledge_node(principal, target_id)
+            if str(center.get("project_id") or "") != effective:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "知识节点不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            payload = await _traverse_context(
+                service_client,
+                principal,
+                effective,
+                node_id=target_id,
+                depth=depth_value,
+                limit=limit_value,
+                edge_types=edge_types,
+                node_types=node_types,
+                detail_level=level,
+                center=center,
+            )
+            detail["returned"] = len(payload.get("items") or [])
+            detail["truncated"] = bool(payload.get("truncated"))
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail=detail,
+                returned_count=len(payload.get("items") or []),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # ── 影响面分析 ────────────────────────────────────────────
+    async def _resolve_impact_seed(
+        service_client: Any,
+        principal: Any,
+        project_id: str,
+        *,
+        requirement_id: str | None,
+        node_id: str | None,
+        module: str | None,
+        query: str | None,
+    ) -> tuple[dict[str, Any], str]:
+        def _safe_uuid(value: str | None) -> str | None:
+            if not value:
+                return None
+            try:
+                return str(UUID(str(value)))
+            except (ValueError, TypeError):
+                return None
+
+        candidate_id = _safe_uuid(node_id) or _safe_uuid(requirement_id)
+        if candidate_id:
+            node = await service_client.get_knowledge_node(principal, candidate_id)
+            return node, "id"
+        if requirement_id:
+            listed = await service_client.list_knowledge(
+                principal,
+                project_id,
+                params={
+                    "project_id": project_id,
+                    "node_type": "Requirement",
+                    "external_id": requirement_id,
+                    "limit": 5,
+                },
+            )
+            items = [i for i in (listed.get("items") or []) if isinstance(i, dict)]
+            if not items:
+                listed = await service_client.list_knowledge(
+                    principal,
+                    project_id,
+                    params={
+                        "project_id": project_id,
+                        "node_type": "Requirement",
+                        "requirement_key": requirement_id,
+                        "limit": 5,
+                    },
+                )
+                items = [i for i in (listed.get("items") or []) if isinstance(i, dict)]
+            if not items:
+                search = await service_client.query_knowledge(
+                    project_id,
+                    requirement_id,
+                    knowledge_types=["Requirement"],
                     top_k=1,
                     principal=principal,
                 )
-                fused = search_result.get("fused") or []
-                if not fused:
-                    empty_result: dict[str, Any] = {
-                        "project_id": effective_project,
-                        "node_id": None,
-                        "items": [],
-                    }
-                    audit_log.record(
-                        tool_name=tool_name,
-                        arguments=args,
-                        result_summary="No seed node",
-                        duration_ms=int((time.monotonic() - start) * 1000),
-                        **_audit_identity(),
-                    )
-                    return empty_result
-                seed_id = str(fused[0].get("node_id"))
-            context = await service_client.get_knowledge_context(
-                principal,
-                project_id=effective_project,
-                node_id=seed_id,
-                depth=max(1, min(int(depth), 5)),
-                limit=max(1, min(int(limit), 200)),
+                items = [i for i in (search.get("fused") or []) if isinstance(i, dict)]
+            if not items:
+                raise MCPIdentityError("NODE_NOT_FOUND", "未找到对应的需求节点", status_code=404)
+            seed_id = str(items[0].get("node_id") or items[0].get("id") or "")
+            return await service_client.get_knowledge_node(principal, seed_id), "requirement_lookup"
+        if module:
+            search = await service_client.query_knowledge(
+                project_id,
+                module,
+                knowledge_types=["ModuleProfile"],
+                top_k=1,
+                principal=principal,
             )
-            raw_items = context.get("items") or context.get("neighbors") or []
-            items = []
-            for item in raw_items:
-                node_type = str(item.get("type") or item.get("node_type") or "")
-                items.append(
-                    {
-                        "node_id": item.get("node_id") or item.get("id"),
-                        "title": item.get("title") or item.get("name"),
-                        "node_type": node_type,
-                        "knowledge_type": _LEGACY_BY_CANONICAL.get(node_type, node_type.lower()),
-                        "edge_types": item.get("edge_types") or [],
-                        "depth": item.get("depth"),
-                    }
-                )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments={**args, "project_id": effective_project, "node_id": seed_id},
-                result_summary=f"Found {len(items)} neighbors",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            fused = [i for i in (search.get("fused") or []) if isinstance(i, dict)]
+            if not fused:
+                raise MCPIdentityError("NODE_NOT_FOUND", "未找到对应模块节点", status_code=404)
+            return (
+                await service_client.get_knowledge_node(
+                    principal, str(fused[0].get("node_id") or "")
+                ),
+                "module_lookup",
             )
-            return {
-                "project_id": effective_project,
-                "node_id": seed_id,
-                "items": items,
-                "total": len(items),
-            }
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+        if query:
+            search = await service_client.query_knowledge(
+                project_id, query, knowledge_types=None, top_k=1, principal=principal
             )
-            return {"error": msg, "code": code}
+            fused = [i for i in (search.get("fused") or []) if isinstance(i, dict)]
+            if not fused:
+                raise MCPIdentityError("NODE_NOT_FOUND", "未找到匹配的起点节点", status_code=404)
+            return (
+                await service_client.get_knowledge_node(
+                    principal, str(fused[0].get("node_id") or "")
+                ),
+                "query_top1",
+            )
+        raise ValueError("requirement_id / node_id / module / query 至少提供一个")
 
-    @mcp_server.tool()
+    @_register_tool(mcp_server, "analyze_impact_scope")
+    async def analyze_impact_scope(
+        project_id: str | None = None,
+        requirement_id: str | None = None,
+        node_id: str | None = None,
+        module: str | None = None,
+        query: str | None = None,
+        depth: int = 1,
+        limit: int = DEFAULT_IMPACT_LIMIT,
+        detail_level: str = "summary",
+    ) -> dict:
+        """组合知识关系图、代码依赖图与需求-代码追踪关系分析影响范围。"""
+        tool_name = "analyze_impact_scope"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "requirement_id": requirement_id,
+            "node_id": node_id,
+            "module": module,
+            "query": query,
+            "depth": depth,
+            "limit": limit,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            depth_value = max(1, min(3, int(depth or 1)))
+            limit_value = clamp_limit(limit, default=DEFAULT_IMPACT_LIMIT, maximum=MAX_IMPACT_LIMIT)
+            seed, seed_source = await _resolve_impact_seed(
+                service_client,
+                principal,
+                effective,
+                requirement_id=requirement_id,
+                node_id=node_id,
+                module=module,
+                query=query,
+            )
+            if str(seed.get("project_id") or "") != effective:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "种子节点不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            seed_id = str(seed.get("node_id") or seed.get("id") or "")
+            warnings: list[str] = []
+            graph = await service_client.graph_traverse(
+                principal,
+                project_id=effective,
+                node_id=seed_id,
+                depth=depth_value,
+                limit=limit_value,
+            )
+            graph_items = [i for i in (graph.get("items") or []) if isinstance(i, dict)]
+            direct_requirements: list[dict[str, Any]] = []
+            related_knowledge: list[dict[str, Any]] = []
+            historical_issues: list[dict[str, Any]] = []
+            file_paths: list[str] = []
+            seen_ids = {seed_id}
+            for item in graph_items:
+                item_id = str(item.get("node_id") or item.get("id") or "")
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                node_type = str(item.get("node_type") or item.get("type") or "")
+                projected = _format_node_item(item, level)
+                projected["classification"] = "derived"
+                projected["source"] = "knowledge_graph"
+                projected["evidence"] = {
+                    "edge_types": item.get("edge_types") or [],
+                    "depth": item.get("depth"),
+                }
+                if node_type == "Requirement":
+                    direct_requirements.append(projected)
+                elif node_type in {"Pitfall", "Incident", "Risk"}:
+                    historical_issues.append(projected)
+                else:
+                    related_knowledge.append(projected)
+                if node_type == "CodeSnippet":
+                    props_raw = item.get("properties")
+                    props: dict[str, Any] = props_raw if isinstance(props_raw, dict) else {}
+                    file_path = str(props.get("file_path") or props.get("path") or "").strip()
+                    if file_path:
+                        file_paths.append(file_path)
+
+            identifiers = _seed_identifiers(seed)
+            code_impact: dict[str, Any] = {"direct": [], "indirect": [], "warnings": []}
+            if db_session_factory is not None:
+                code_impact = await asyncio.to_thread(
+                    mcp_project_data.read_code_impact,
+                    db_session_factory,
+                    effective,
+                    file_paths=file_paths,
+                    requirement_identifiers=identifiers,
+                    depth=depth_value,
+                    limit=limit_value,
+                )
+                warnings.extend(code_impact.get("warnings") or [])
+            else:
+                warnings.append("代码依赖/需求代码关联数据源不可用，仅返回知识关系图结果")
+
+            uncertain: list[dict[str, Any]] = []
+            if seed.get("title"):
+                try:
+                    related_search = await service_client.query_knowledge(
+                        effective,
+                        str(seed.get("title"))[:200],
+                        knowledge_types=None,
+                        top_k=5,
+                        principal=principal,
+                    )
+                    for item in related_search.get("fused") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        item_id = str(item.get("node_id") or item.get("id") or "")
+                        if not item_id or item_id in seen_ids:
+                            continue
+                        seen_ids.add(item_id)
+                        projected = _format_node_item(item, "summary")
+                        projected["classification"] = "potential"
+                        projected["source"] = "semantic_search"
+                        uncertain.append(projected)
+                except Exception as exc:  # noqa: BLE001 - 辅助候选失败不阻断
+                    warnings.append(f"语义候选检索失败: {type(exc).__name__}")
+
+            direct_code = code_impact.get("direct") or []
+            indirect_code = code_impact.get("indirect") or []
+            for entry in direct_code:
+                entry["classification"] = "confirmed"
+            for entry in indirect_code:
+                entry["classification"] = "derived"
+            truncated = bool(graph.get("truncated")) or bool(code_impact.get("truncated"))
+            payload: dict[str, Any] = {
+                "project_id": effective,
+                "seed": _format_node_item(seed, level),
+                "seed_source": seed_source,
+                "direct_requirements": direct_requirements,
+                "related_knowledge": related_knowledge,
+                "direct_code": direct_code,
+                "indirect_code": indirect_code,
+                "historical_issues": historical_issues,
+                "uncertain_candidates": uncertain,
+                "summary": {
+                    "direct_requirements": len(direct_requirements),
+                    "related_knowledge": len(related_knowledge),
+                    "direct_code": len(direct_code),
+                    "indirect_code": len(indirect_code),
+                    "historical_issues": len(historical_issues),
+                    "uncertain_candidates": len(uncertain),
+                },
+                "partial": bool(warnings or truncated),
+                "truncated": truncated,
+                "detail_level": level,
+            }
+            if warnings:
+                payload["warnings"] = warnings[:10]
+            payload = enforce_budget(payload)
+            detail = {
+                "seed_id": seed_id,
+                "seed_source": seed_source,
+                "direct_code": len(direct_code),
+                "indirect_code": len(indirect_code),
+                "knowledge_items": len(related_knowledge) + len(direct_requirements),
+                "partial": payload.get("partial"),
+            }
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail=detail,
+                returned_count=sum(
+                    len(payload.get(k) or [])
+                    for k in (
+                        "direct_requirements",
+                        "related_knowledge",
+                        "direct_code",
+                        "indirect_code",
+                        "historical_issues",
+                        "uncertain_candidates",
+                    )
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # ── 写入与更新 ────────────────────────────────────────────
+    @_register_tool(mcp_server, "propose_knowledge")
     async def propose_knowledge(
         operation_id: str,
         entity_type: str | None = None,
@@ -434,38 +1271,48 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
         tags: list[str] | None = None,
         items: list[dict] | None = None,
         project_id: str | None = None,
+        git_commit: str | None = None,
+        file_path: str | None = None,
+        line_range: str | None = None,
+        branch: str | None = None,
+        requirement_id: str | None = None,
     ) -> dict:
-        """提交单个/批量知识候选（operation_id 必填幂等；默认进入待审队列）。"""
+        """提交单个/批量开发资产或知识候选（operation_id 幂等，默认进入待审）。"""
         tool_name = "propose_knowledge"
-        start = time.monotonic()
+        started = time.monotonic()
         args = {
             "project_id": project_id,
             "operation_id": operation_id,
             "entity_type": entity_type,
             "title": title,
             "items": len(items or []),
+            "file_path": file_path,
         }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name, project_id=project_id)
-            effective_project = resolve_project_id(key, project_id)
-            principal = build_principal_for_key(key, project_id=effective_project)
+            key, effective, principal = _access(tool_name, project_id)
+            if not operation_id or not str(operation_id).strip():
+                raise ValueError("operation_id 必填")
+            source_extra: dict[str, Any] = {}
+            for name, value in (
+                ("git_commit", git_commit),
+                ("file_path", file_path),
+                ("line_range", line_range),
+                ("branch", branch),
+                ("requirement_id", requirement_id),
+            ):
+                if value not in (None, ""):
+                    source_extra[name] = str(value)
             raw_items: list[dict] = []
             if items:
                 for idx, raw in enumerate(items):
                     if not isinstance(raw, dict):
-                        raise MCPIdentityError(
-                            "INVALID_ARGUMENTS",
-                            f"items[{idx}] 必须为对象",
-                            status_code=400,
-                        )
+                        raise ValueError(f"items[{idx}] 必须为对象")
                     raw_items.append(raw)
             else:
                 if not entity_type or not title or content is None:
-                    raise MCPIdentityError(
-                        "INVALID_ARGUMENTS",
-                        "单条提交需提供 entity_type/title/content，或提供 items",
-                        status_code=400,
-                    )
+                    raise ValueError("单条提交需提供 entity_type/title/content，或提供 items")
                 raw_items.append(
                     {
                         "entity_type": entity_type,
@@ -477,6 +1324,12 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                 )
             knowledge_items = []
             for raw in raw_items:
+                source: dict[str, Any] = {
+                    "origin": "mcp",
+                    "agent_key_id": key.key_id,
+                    "request_id": get_current_request_id() or None,
+                }
+                source.update(source_extra)
                 knowledge_items.append(
                     {
                         "item_type": "node",
@@ -487,162 +1340,324 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                             "content": raw.get("content") or "",
                             "properties": raw.get("properties") or {},
                             "tags": raw.get("tags") or [],
-                            "source": {
-                                "origin": "mcp",
-                                "agent_key_id": key.key_id,
-                                "request_id": get_current_request_id() or None,
-                            },
+                            "source": source,
                         },
                     }
                 )
+            batch_type = "submit_dev_artifacts" if key.role == "dev" else "submit_knowledge"
             result = await service_client.submit_knowledge(
                 principal,
-                project_id=effective_project,
+                project_id=effective,
                 operation_id=operation_id,
                 items=knowledge_items,
+                batch_type=batch_type,
             )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments={**args, "project_id": effective_project},
-                result_summary=f"Submitted {len(knowledge_items)} items status={result.get('status')}",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return {
-                "project_id": effective_project,
+            created = result.get("created") or []
+            payload: dict[str, Any] = {
+                "project_id": effective,
                 "operation_id": operation_id,
                 "batch_id": result.get("batch_id"),
                 "status": result.get("status"),
                 "decision": result.get("decision"),
-                "conflict_hint": result.get("conflict_hint"),
-                "created": result.get("created") or [],
-                "items": result.get("items") or [],
+                "item_count": len(knowledge_items),
+                "created_count": len(created),
+                "created": created[:20],
             }
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            hint = compact_conflict_hint(result.get("conflict_hint"))
+            if hint:
+                payload["conflict_hint"] = hint
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={
+                    "batch_id": payload.get("batch_id"),
+                    "status": payload.get("status"),
+                    "decision": payload.get("decision"),
+                    "batch_type": batch_type,
+                    "conflict": bool(hint and hint.get("has_conflict")),
+                    "created_count": len(created),
+                },
+                returned_count=len(created),
             )
-            return {"error": msg, "code": code}
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
 
-    @mcp_server.tool()
-    async def get_knowledge_batch(batch_id: str) -> dict:
-        """查询知识审批批次状态/详情（仅限 Key 绑定项目）。"""
-        tool_name = "get_knowledge_batch"
-        start = time.monotonic()
-        args = {"batch_id": batch_id}
+    @_register_tool(mcp_server, "update_knowledge")
+    async def update_knowledge(
+        node_id: str,
+        operation_id: str,
+        expected_version: int | None = None,
+        title: str | None = None,
+        content: str | None = None,
+        properties_patch: dict | None = None,
+        tags_add: list[str] | None = None,
+        tags_remove: list[str] | None = None,
+        project_id: str | None = None,
+    ) -> dict:
+        """提交已有节点更新候选（版本检查 + 审批，不直接修改正式节点）。"""
+        tool_name = "update_knowledge"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "node_id": node_id,
+            "operation_id": operation_id,
+            "expected_version": expected_version,
+            "properties_patch": properties_patch,
+            "tags_add": tags_add,
+            "tags_remove": tags_remove,
+        }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name)
-            effective_project = resolve_project_id(key, None)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            batch = await service_client.get_knowledge_batch(principal, batch_id)
-            if str(batch.get("project_id")) != effective_project:
-                raise MCPIdentityError(
-                    "MCP_PROJECT_FORBIDDEN",
-                    "审批批次不属于当前 Key 绑定项目",
-                    status_code=403,
+            key, effective, principal = _access(tool_name, project_id)
+            if not operation_id or not str(operation_id).strip():
+                raise ValueError("operation_id 必填")
+            if not node_id:
+                raise ValueError("node_id 必填")
+            if expected_version is None:
+                raise ValueError("expected_version 必填，用于版本冲突检查")
+            if not any(
+                value is not None
+                for value in (title, content, properties_patch, tags_add, tags_remove)
+            ):
+                raise ValueError(
+                    "至少提供一个变更字段：title/content/properties_patch/tags_add/tags_remove"
                 )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary=f"batch status={batch.get('status')}",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return batch
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
-            )
-            return {"error": msg, "code": code}
-
-    @mcp_server.tool()
-    async def get_submission(submission_id: str) -> dict:
-        """查询批量知识提交（submission）下的所有审批批次。"""
-        tool_name = "get_submission"
-        start = time.monotonic()
-        args = {"submission_id": submission_id}
-        try:
-            key = require_tool_access(tool_name)
-            effective_project = resolve_project_id(key, None)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            result = await service_client.list_submission_batches(principal, submission_id)
-            batches = [
-                b
-                for b in (result.get("batches") or [])
-                if str(b.get("project_id")) == effective_project
-            ]
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary=f"Found {len(batches)} batches",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return {
-                "submission_id": submission_id,
-                "project_id": effective_project,
-                "batches": batches,
-                "total": len(batches),
-            }
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
-            )
-            return {"error": msg, "code": code}
-
-    @mcp_server.tool()
-    async def verify_knowledge_node(node_id: str, note: str | None = None) -> dict:
-        """人工验证知识节点（提升置信度/刷新 last_verified_at；仅限绑定项目）。"""
-        tool_name = "verify_knowledge_node"
-        start = time.monotonic()
-        args = {"node_id": node_id, "note": note}
-        try:
-            key = require_tool_access(tool_name)
-            effective_project = resolve_project_id(key, None)
-            principal = build_principal_for_key(key, project_id=effective_project)
-            node = await service_client.verify_knowledge_node(principal, node_id, note=note)
-            if str(node.get("project_id")) != effective_project:
+            node = await service_client.get_knowledge_node(principal, node_id)
+            if str(node.get("project_id") or "") != effective:
                 raise MCPIdentityError(
                     "MCP_PROJECT_FORBIDDEN",
                     "知识节点不属于当前 Key 绑定项目",
                     status_code=403,
                 )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary=f"verified confidence={node.get('confidence_score')}",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            if str(node.get("status") or "approved").lower() != "approved" or node.get(
+                "is_deleted"
+            ):
+                raise MCPIdentityError(
+                    "NODE_NOT_EDITABLE",
+                    "已归档/删除/非 approved 节点不允许提交更新",
+                    status_code=409,
+                )
+            current_version = node.get("version")
+            if current_version is not None and int(current_version) != int(expected_version):
+                raise MCPIdentityError(
+                    "VERSION_CONFLICT",
+                    f"节点版本冲突：期望 {expected_version}，当前 {current_version}，请重新读取后重试",
+                    status_code=409,
+                )
+            if properties_patch is not None and not isinstance(properties_patch, dict):
+                raise ValueError("properties_patch 必须为对象")
+            payload_update: dict[str, Any] = {
+                "node_id": str(node.get("node_id") or node_id),
+                "base_version": int(expected_version),
+            }
+            if title is not None:
+                payload_update["title"] = title
+            if content is not None:
+                payload_update["content"] = content
+            if properties_patch is not None:
+                payload_update["properties_patch"] = properties_patch
+            if tags_add:
+                payload_update["tags_add"] = list(tags_add)
+            if tags_remove:
+                payload_update["tags_remove"] = list(tags_remove)
+            entity_type = str(node.get("type") or node.get("node_type") or "")
+            if not entity_type:
+                raise MCPIdentityError("INVALID_NODE_TYPE", "节点缺少类型信息", status_code=400)
+            item = {
+                "item_type": "node",
+                "action": "update",
+                "entity_type": entity_type,
+                "payload": payload_update,
+            }
+            batch_type = "submit_dev_artifacts" if key.role == "dev" else "submit_knowledge"
+            result = await service_client.submit_knowledge(
+                principal,
+                project_id=effective,
+                operation_id=operation_id,
+                items=[item],
+                batch_type=batch_type,
             )
-            return {
+            payload: dict[str, Any] = {
+                "project_id": effective,
+                "node_id": payload_update["node_id"],
+                "operation_id": operation_id,
+                "base_version": int(expected_version),
+                "batch_id": result.get("batch_id"),
+                "status": result.get("status"),
+                "decision": result.get("decision"),
+            }
+            hint = compact_conflict_hint(result.get("conflict_hint"))
+            if hint:
+                payload["conflict_hint"] = hint
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={
+                    "batch_id": payload.get("batch_id"),
+                    "status": payload.get("status"),
+                    "node_id": payload["node_id"],
+                    "base_version": int(expected_version),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # ── 提交与审批查询 ────────────────────────────────────────
+    @_register_tool(mcp_server, "get_knowledge_batch")
+    async def get_knowledge_batch(
+        batch_id: str,
+        project_id: str | None = None,
+        detail_level: str = "summary",
+    ) -> dict:
+        """查询知识审批批次状态/详情（仅限 Key 绑定项目）。"""
+        tool_name = "get_knowledge_batch"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "batch_id": batch_id,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            batch = await service_client.get_knowledge_batch(principal, batch_id)
+            if str(batch.get("project_id")) != effective:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "审批批次不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            payload = compact_batch(batch, level)
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"batch_id": batch_id, "status": payload.get("status")},
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "get_submission")
+    async def get_submission(
+        submission_id: str,
+        project_id: str | None = None,
+        detail_level: str = "summary",
+    ) -> dict:
+        """查询批量知识提交（submission_id 分组）下的审批批次摘要。"""
+        tool_name = "get_submission"
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "submission_id": submission_id,
+            "detail_level": detail_level,
+        }
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            level = normalize_detail_level(detail_level)
+            result = await service_client.list_submission_batches(principal, submission_id)
+            batches = [
+                compact_batch(b, level)
+                for b in (result.get("batches") or [])
+                if isinstance(b, dict) and str(b.get("project_id")) == effective
+            ]
+            payload: dict[str, Any] = {
+                "submission_id": submission_id,
+                "project_id": effective,
+                "batches": batches,
+                "total": len(batches),
+                "detail_level": level,
+            }
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                returned_count=len(batches),
+                detail={"submission_id": submission_id, "batch_count": len(batches)},
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "verify_knowledge_node")
+    async def verify_knowledge_node(
+        node_id: str,
+        note: str | None = None,
+        project_id: str | None = None,
+    ) -> dict:
+        """人工验证知识节点（提升置信度/刷新 last_verified_at；仅限绑定项目）。"""
+        tool_name = "verify_knowledge_node"
+        started = time.monotonic()
+        args = {"project_id": project_id, "node_id": node_id, "note": note}
+        key = None
+        effective = ""
+        try:
+            key, effective, principal = _access(tool_name, project_id)
+            node = await service_client.verify_knowledge_node(principal, node_id, note=note)
+            if str(node.get("project_id")) != effective:
+                raise MCPIdentityError(
+                    "MCP_PROJECT_FORBIDDEN",
+                    "知识节点不属于当前 Key 绑定项目",
+                    status_code=403,
+                )
+            payload: dict[str, Any] = {
                 "node_id": node.get("node_id"),
                 "project_id": node.get("project_id"),
                 "freshness": node.get("freshness"),
@@ -650,124 +1665,230 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                 "version": node.get("version"),
                 "quality": node.get("quality") or {},
             }
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"node_id": node_id, "confidence_score": node.get("confidence_score")},
             )
-            return {"error": msg, "code": code}
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
 
-    @mcp_server.tool()
+    @_register_tool(mcp_server, "review_knowledge_batch")
     async def review_knowledge_batch(
         batch_id: str,
         action: str,
         review_comment: str | None = None,
+        project_id: str | None = None,
     ) -> dict:
         """审批知识候选批次（approve/reject；仅 admin 角色 + admin scope 可用）。"""
         tool_name = "review_knowledge_batch"
-        start = time.monotonic()
-        args = {"batch_id": batch_id, "action": action, "review_comment": review_comment}
+        started = time.monotonic()
+        args = {
+            "project_id": project_id,
+            "batch_id": batch_id,
+            "action": action,
+            "review_comment": review_comment,
+        }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name)
-            effective_project = resolve_project_id(key, None)
+            key, effective, principal = _access(tool_name, project_id)
             if action not in {"approve", "reject"}:
-                raise MCPIdentityError(
-                    "INVALID_ARGUMENTS", "action 必须为 approve 或 reject", status_code=400
-                )
+                raise ValueError("action 必须为 approve 或 reject")
             if action == "reject" and not (review_comment or "").strip():
-                raise MCPIdentityError(
-                    "INVALID_ARGUMENTS", "reject 必须提供 review_comment", status_code=400
-                )
-            principal = build_principal_for_key(key, project_id=effective_project)
+                raise ValueError("reject 必须提供 review_comment")
             batch = await service_client.review_knowledge_batch(
                 principal,
                 batch_id,
                 action=action,
                 review_comment=review_comment,
             )
-            if str(batch.get("project_id")) != effective_project:
+            if str(batch.get("project_id")) != effective:
                 raise MCPIdentityError(
                     "MCP_PROJECT_FORBIDDEN",
                     "审批批次不属于当前 Key 绑定项目",
                     status_code=403,
                 )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary=f"batch status={batch.get('status')}",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return {
+            payload: dict[str, Any] = {
                 "batch_id": batch.get("batch_id"),
                 "project_id": batch.get("project_id"),
                 "status": batch.get("status"),
                 "decision": batch.get("decision"),
-                "created": batch.get("created") or [],
-                "conflict_hint": batch.get("conflict_hint"),
+                "created": (batch.get("created") or [])[:20],
             }
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            hint = compact_conflict_hint(batch.get("conflict_hint"))
+            if hint:
+                payload["conflict_hint"] = hint
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"batch_id": batch_id, "action": action, "status": payload.get("status")},
             )
-            return {"error": msg, "code": code}
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
 
-    @mcp_server.tool()
-    async def get_session_detail(session_id: str) -> dict:
-        """获取分析 Session 详情（校验 Session 归属当前 Key 绑定项目）。"""
-        tool_name = "get_session_detail"
-        start = time.monotonic()
-        args = {"session_id": session_id}
+    # ── 分析运行时 ────────────────────────────────────────────
+    @_register_tool(mcp_server, "list_sessions")
+    async def list_sessions(
+        project_id: str | None = None,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> dict:
+        """列出当前 Key 绑定项目的分析 Session 摘要。"""
+        tool_name = "list_sessions"
+        started = time.monotonic()
+        args = {"project_id": project_id, "status": status, "limit": limit}
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name)
-            effective_project = resolve_project_id(key, None)
+            key, effective, principal = _access(tool_name, project_id)
+            limit_value = clamp_limit(limit, default=20, maximum=100)
+            result = await service_client.get_sessions(effective, status=status, limit=limit_value)
+            sessions = result.get("sessions", [])
+            items = []
+            for session in sessions[:limit_value]:
+                if not isinstance(session, dict):
+                    continue
+                report = session.get("report_data")
+                items.append(
+                    {
+                        "session_id": session.get("session_id"),
+                        "project_id": session.get("project_id"),
+                        "status": session.get("status"),
+                        "created_at": session.get("created_at"),
+                        "started_at": session.get("started_at"),
+                        "finished_at": session.get("finished_at"),
+                        "total_reasoning_steps": session.get("total_reasoning_steps", 0),
+                        "total_tool_calls": session.get("total_tool_calls", 0),
+                        "requirement_text": str(session.get("requirement_text") or "")[:200],
+                        "has_report": bool(report),
+                    }
+                )
+            payload: dict[str, Any] = {
+                "project_id": effective,
+                "items": items,
+                "total": len(items),
+                "limit": limit_value,
+                "truncated": len(sessions) > len(items),
+            }
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                returned_count=len(items),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    @_register_tool(mcp_server, "get_session_detail")
+    async def get_session_detail(
+        session_id: str,
+        detail_level: str = "summary",
+    ) -> dict:
+        """获取分析 Session 详情/状态摘要（校验 Session 归属当前 Key 绑定项目）。"""
+        tool_name = "get_session_detail"
+        started = time.monotonic()
+        args = {"session_id": session_id, "detail_level": detail_level}
+        key = None
+        effective = ""
+        try:
+            key, effective, _principal = _access(tool_name, None)
+            level = normalize_detail_level(detail_level)
             result = await service_client.get_session_detail(session_id)
-            if str(result.get("project_id")) != effective_project:
+            if str(result.get("project_id")) != effective:
                 raise MCPIdentityError(
                     "MCP_PROJECT_FORBIDDEN",
                     "Session 不属于当前 Key 绑定项目",
                     status_code=403,
                 )
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="Found" if result else "Not found",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            report = result.get("report_data")
+            payload: dict[str, Any] = {
+                "session_id": result.get("session_id", session_id),
+                "project_id": result.get("project_id"),
+                "status": result.get("status"),
+                "created_at": result.get("created_at"),
+                "started_at": result.get("started_at"),
+                "finished_at": result.get("finished_at"),
+                "total_reasoning_steps": result.get("total_reasoning_steps", 0),
+                "total_tool_calls": result.get("total_tool_calls", 0),
+                "last_checkpoint_version": result.get("last_checkpoint_version", 0),
+                "requirement_text": str(result.get("requirement_text") or "")[:1000],
+                "has_report": bool(report),
+                "error_message": result.get("error_message"),
+                "detail_level": level,
+            }
+            if level in {"standard", "full"}:
+                if isinstance(report, dict):
+                    payload["report_summary"] = {
+                        "keys": sorted(report.keys())[:20],
+                    }
+                payload["config"] = result.get("config") or {}
+            if level == "full":
+                if isinstance(report, dict):
+                    payload["report_data"] = report
+                payload["raw"] = result
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=effective,
+                detail={"session_id": session_id, "status": payload.get("status")},
             )
-            return result
         except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
             )
-            return {"error": msg, "code": code}
 
-    async def _assert_session_owned(key, session_id: str) -> None:
+    async def _assert_session_owned(service_client: Any, key: Any, session_id: str) -> None:
         detail = await service_client.get_session_detail(session_id)
         if str(detail.get("project_id")) != str(key.project_id):
             raise MCPIdentityError(
@@ -776,121 +1897,150 @@ def register_tools(mcp_server, service_client, audit_log, key_manager) -> None:
                 status_code=403,
             )
 
-    @mcp_server.tool()
-    async def read_report(session_id: str) -> dict:
-        """读取指定 Session 的最新分析报告（校验项目归属）。"""
-        tool_name = "read_report"
-        start = time.monotonic()
-        args = {"session_id": session_id}
-        try:
-            key = require_tool_access(tool_name)
-            resolve_project_id(key, None)
-            await _assert_session_owned(key, session_id)
-            result = await service_client.get_latest_report(session_id)
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="Found" if result.get("output_uri") else "No report",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return result
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
-            )
-            return {"error": msg, "code": code}
-
-    @mcp_server.tool()
-    async def list_sessions(
-        project_id: str | None = None,
-        status: str | None = None,
-        limit: int = 20,
-    ) -> list[dict]:
-        """列出当前 Key 绑定项目的分析 Session。"""
-        tool_name = "list_sessions"
-        start = time.monotonic()
-        args = {"project_id": project_id, "status": status, "limit": limit}
-        try:
-            key = require_tool_access(tool_name, project_id=project_id)
-            effective_project = resolve_project_id(key, project_id)
-            result = await service_client.get_sessions(
-                effective_project, status=status, limit=limit
-            )
-            sessions = result.get("sessions", [])
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments={**args, "project_id": effective_project},
-                result_summary=f"Found {len(sessions)} sessions",
-                duration_ms=duration_ms,
-                **_audit_identity(),
-            )
-            return sessions
-        except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
-            )
-            return [{"error": msg, "code": code}]
-
-    @mcp_server.tool()
+    @_register_tool(mcp_server, "get_evidence")
     async def get_evidence(
         session_id: str,
         evidence_type: str | None = None,
-        limit: int = 50,
-    ) -> list[dict]:
-        """获取分析 Session 证据列表（校验项目归属）。"""
+        limit: int = 20,
+        offset: int = 0,
+        detail_level: str = "summary",
+    ) -> dict:
+        """分页获取分析 Session 证据列表（校验项目归属）。"""
         tool_name = "get_evidence"
-        start = time.monotonic()
+        started = time.monotonic()
         args = {
             "session_id": session_id,
             "evidence_type": evidence_type,
             "limit": limit,
+            "offset": offset,
+            "detail_level": detail_level,
         }
+        key = None
+        effective = ""
         try:
-            key = require_tool_access(tool_name)
-            resolve_project_id(key, None)
-            await _assert_session_owned(key, session_id)
+            key, effective, _principal = _access(tool_name, None)
+            level = normalize_detail_level(detail_level)
+            page_limit = clamp_limit(limit, default=20, maximum=100)
+            page_offset = max(0, int(offset or 0))
+            await _assert_session_owned(service_client, key, session_id)
             result = await service_client.get_evidence(
-                session_id, evidence_type=evidence_type, limit=limit
+                session_id,
+                evidence_type=evidence_type,
+                limit=page_limit,
+                offset=page_offset,
             )
-            items = result.get("items", [])
-            duration_ms = int((time.monotonic() - start) * 1000)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary=f"Found {len(items)} evidence",
-                duration_ms=duration_ms,
-                **_audit_identity(),
+            page_items = [i for i in (result.get("items") or []) if isinstance(i, dict)]
+            items = []
+            for item in page_items:
+                evidence = {
+                    "id": item.get("id"),
+                    "type": item.get("type") or item.get("evidence_type"),
+                    "status": item.get("status"),
+                    "confidence": item.get("confidence") or item.get("confidence_score"),
+                    "source": item.get("source_uri") or item.get("source"),
+                }
+                if level == "summary":
+                    evidence["summary"] = str(item.get("content") or "")[:240]
+                else:
+                    evidence["content"] = str(item.get("content") or "")
+                    if level == "full":
+                        evidence.update({k: v for k, v in item.items() if k not in evidence})
+                items.append(evidence)
+            payload: dict[str, Any] = {
+                "session_id": session_id,
+                "items": items,
+                "total": int(result.get("total", page_offset + len(page_items)) or 0),
+                "limit": page_limit,
+                "offset": page_offset,
+                "has_more": len(page_items) >= page_limit,
+                "detail_level": level,
+            }
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=key.project_id,
+                returned_count=len(items),
             )
-            return items
         except Exception as exc:  # noqa: BLE001
-            duration_ms = int((time.monotonic() - start) * 1000)
-            code, msg = _error_code(exc), _error_message(exc)
-            audit_log.record(
-                tool_name=tool_name,
-                arguments=args,
-                result_summary="error",
-                duration_ms=duration_ms,
-                success=False,
-                error=f"{code}: {msg}",
-                **_audit_identity(),
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
             )
-            return [{"error": msg, "code": code}]
+
+    @_register_tool(mcp_server, "read_report")
+    async def read_report(
+        session_id: str,
+        detail_level: str = "summary",
+    ) -> dict:
+        """读取指定 Session 的最新分析报告（默认摘要/元信息，full 返回正文）。"""
+        tool_name = "read_report"
+        started = time.monotonic()
+        args = {"session_id": session_id, "detail_level": detail_level}
+        key = None
+        effective = ""
+        try:
+            key, effective, _principal = _access(tool_name, None)
+            level = normalize_detail_level(detail_level)
+            await _assert_session_owned(service_client, key, session_id)
+            result = await service_client.get_latest_report(session_id)
+            payload: dict[str, Any] = {
+                "session_id": session_id,
+                "task_id": result.get("task_id"),
+                "output_uri": result.get("output_uri"),
+                "format": result.get("format"),
+                "size_bytes": result.get("size_bytes"),
+                "generated_at": result.get("generated_at"),
+                "has_report": bool(result.get("output_uri") or result.get("task_id")),
+                "detail_level": level,
+            }
+            if (
+                level == "full"
+                and result.get("task_id")
+                and hasattr(service_client, "get_report_content")
+            ):
+                content_result = await service_client.get_report_content(str(result["task_id"]))
+                payload["content"] = str(content_result.get("content") or "")
+            elif level == "standard" and result.get("content"):
+                payload["content_preview"] = str(result.get("content") or "")[:1200]
+            payload = enforce_budget(payload)
+            return _success(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                result=payload,
+                key=key,
+                project_id=key.project_id,
+                detail={"session_id": session_id, "has_report": payload["has_report"]},
+            )
+        except Exception as exc:  # noqa: BLE001
+            return _failure(
+                audit_log,
+                tool_name,
+                args,
+                started,
+                exc,
+                key=key or get_current_access_key(),
+                project_id=effective or (key.project_id if key else ""),
+            )
+
+    # ── 轻量 Dev Guide Resource（客户端支持时）────────────────
+    if hasattr(mcp_server, "resource"):
+        try:
+
+            @mcp_server.resource("reqradar://dev-guide")
+            def dev_guide() -> str:
+                """ReqRadar MCP Dev 使用指南。"""
+                return _DEV_GUIDE
+        except Exception as exc:  # noqa: BLE001 - 资源能力随 FastMCP 版本差异可选
+            logger.warning("注册 MCP dev-guide resource 失败: %s", exc)

@@ -1387,7 +1387,8 @@ class TestMCPProxyRoutes:
         call_kwargs = mock_client.create_mcp_key.call_args.kwargs
         assert call_kwargs["project_id"] == "11111111-1111-1111-1111-111111111111"
         assert call_kwargs["user_id"] == "u-001"
-        assert call_kwargs["role"] == "pm"
+        assert call_kwargs["role"] == "dev"
+        assert call_kwargs["scopes"] == ["read"]
 
     def test_create_mcp_key_honors_requested_role_for_admin_user(
         self, mock_client: AsyncMock, client: TestClient
@@ -1477,6 +1478,99 @@ class TestMCPProxyRoutes:
         assert body["mcp_running"] is True
         assert body["mcp_port"] == 9000
         mock_client.get_mcp_config.assert_called_once()
+
+    def test_rotate_mcp_key_owner(self, mock_client: AsyncMock, client: TestClient):
+        mock_client.rotate_mcp_key.return_value = {
+            "key_id": "k-new",
+            "raw_key": "rr_mcp_new_secret",
+            "name": "test",
+            "role": "dev",
+            "scopes": ["read"],
+        }
+        resp = client.post("/api/v2/mcp/keys/k1/rotate", headers=AUTH_HEADER)
+        assert resp.status_code == 201
+        assert resp.json()["raw_key"] == "rr_mcp_new_secret"
+        mock_client.rotate_mcp_key.assert_awaited_once_with("k1", jwt=VALID_TOKEN)
+
+    def test_mcp_tools_catalog(self, mock_client: AsyncMock, admin_client: TestClient):
+        mock_client.get_mcp_tools.return_value = {
+            "tools": [{"name": "search_knowledge", "deprecated": False}],
+            "total": 1,
+        }
+        resp = admin_client.get("/api/v2/mcp/tools", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 1
+        mock_client.get_mcp_tools.assert_awaited_once()
+
+    def test_mcp_monitor_endpoints(self, mock_client: AsyncMock, admin_client: TestClient):
+        mock_client.get_mcp_monitor_overview.return_value = {"window": "6h", "current": {}}
+        mock_client.get_mcp_monitor_search_performance.return_value = {
+            "window": "6h",
+            "slow_calls": [],
+        }
+        mock_client.get_mcp_monitor_recent.return_value = {"calls": []}
+
+        resp = admin_client.get(
+            "/api/v2/mcp/monitor/overview", params={"window": "6h"}, headers=AUTH_HEADER
+        )
+        assert resp.status_code == 200
+        mock_client.get_mcp_monitor_overview.assert_awaited_once_with(window="6h", jwt=VALID_TOKEN)
+
+        resp = admin_client.get(
+            "/api/v2/mcp/monitor/search-performance",
+            params={"window": "6h", "slow_limit": 10},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        mock_client.get_mcp_monitor_search_performance.assert_awaited_once_with(
+            window="6h", slow_limit=10, jwt=VALID_TOKEN
+        )
+
+        resp = admin_client.get(
+            "/api/v2/mcp/monitor/recent", params={"limit": 15}, headers=AUTH_HEADER
+        )
+        assert resp.status_code == 200
+        mock_client.get_mcp_monitor_recent.assert_awaited_once_with(limit=15, jwt=VALID_TOKEN)
+
+    def test_mcp_monitor_rejects_invalid_window(
+        self, mock_client: AsyncMock, admin_client: TestClient
+    ):
+        resp = admin_client.get(
+            "/api/v2/mcp/monitor/overview", params={"window": "7d"}, headers=AUTH_HEADER
+        )
+        assert resp.status_code == 400
+        mock_client.get_mcp_monitor_overview.assert_not_called()
+
+    def test_get_mcp_audit_forwards_filters(self, mock_client: AsyncMock, admin_client: TestClient):
+        mock_client.get_mcp_audit.return_value = {
+            "entries": [],
+            "total": 0,
+            "limit": 20,
+            "offset": 20,
+            "has_more": False,
+        }
+        resp = admin_client.get(
+            "/api/v2/mcp/audit",
+            params={
+                "tool_name": "search_knowledge",
+                "key_id": "k1",
+                "outcome": "degraded",
+                "request_id": "req-1",
+                "q": "术语",
+                "limit": 20,
+                "offset": 20,
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 200
+        kwargs = mock_client.get_mcp_audit.call_args.kwargs
+        assert kwargs["tool_name"] == "search_knowledge"
+        assert kwargs["key_id"] == "k1"
+        assert kwargs["outcome"] == "degraded"
+        assert kwargs["request_id"] == "req-1"
+        assert kwargs["q"] == "术语"
+        assert kwargs["limit"] == 20
+        assert kwargs["offset"] == 20
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1842,6 +1936,13 @@ class TestSecurityAuthorization:
         assert client.get("/api/v2/mcp/keys", headers=AUTH_HEADER).status_code == 403
         assert client.get("/api/v2/mcp/audit", headers=AUTH_HEADER).status_code == 403
         assert client.get("/api/v2/mcp/config", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/api/v2/mcp/tools", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/api/v2/mcp/monitor/overview", headers=AUTH_HEADER).status_code == 403
+        assert (
+            client.get("/api/v2/mcp/monitor/search-performance", headers=AUTH_HEADER).status_code
+            == 403
+        )
+        assert client.get("/api/v2/mcp/monitor/recent", headers=AUTH_HEADER).status_code == 403
         assert client.post("/api/v2/mcp/restart", headers=AUTH_HEADER).status_code == 403
         mock_client.list_mcp_keys.assert_not_called()
 

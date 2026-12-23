@@ -863,15 +863,22 @@ async def get_events(
 
 
 @app.get("/internal/v2/sessions/{session_id}/evidence")
-async def get_evidence(session_id: str, type: str | None = None, limit: int = 50):
+async def get_evidence(
+    session_id: str,
+    type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+):
     """获取 Session 的证据列表 (I-01 §6.5)。"""
     try:
-        items = await _service.get_evidence(session_id, evidence_type=type, limit=limit)
+        items = await _service.get_evidence(
+            session_id, evidence_type=type, limit=limit, offset=offset
+        )
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
-    return {"session_id": session_id, "items": items, "total": len(items)}
+    return {"session_id": session_id, "items": items, "total": len(items), "offset": offset}
 
 
 @app.get("/internal/v2/sessions/{session_id}/dimensions")

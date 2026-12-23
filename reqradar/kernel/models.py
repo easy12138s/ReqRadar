@@ -100,6 +100,8 @@ class Project(Base):
     status: Mapped[str] = mapped_column(String(20), server_default="creating", nullable=False)
     profile_data: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    indexed_revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    index_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
@@ -570,18 +572,34 @@ class MCPToolCall(Base):
     access_key_id: Mapped[int | None] = mapped_column(
         ForeignKey("mcp_access_keys.id"), nullable=True
     )
+    project_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     tool_name: Mapped[str] = mapped_column(String(200), nullable=False)
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     arguments_json: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
     result_summary: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), server_default="success", nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    response_chars: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    returned_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    degraded_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
     success: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
 
     access_key: Mapped[MCPAccessKey | None] = relationship()
+
+    __table_args__ = (
+        Index("ix_mcp_tool_calls_created_at", "created_at"),
+        Index("ix_mcp_tool_calls_tool_created", "tool_name", "created_at"),
+        Index("ix_mcp_tool_calls_outcome_created", "outcome", "created_at"),
+    )
 
 
 # ---------------------------------------------------------------------------

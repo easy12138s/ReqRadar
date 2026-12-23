@@ -11,6 +11,7 @@ from reqradar.infrastructure.knowledge import (
     KnowledgeServiceClient,
     build_service_principal,
 )
+from reqradar.kernel.observability import get_request_id, get_trace_id
 from reqradar.knowledge_svc.application.principal import PrincipalContext
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,17 @@ class ServiceClient:
             await self._client.aclose()
         await self._knowledge.close()
 
+    @staticmethod
+    def _trace_headers() -> dict[str, str]:
+        headers: dict[str, str] = {}
+        request_id = get_request_id()
+        trace_id = get_trace_id()
+        if request_id:
+            headers["X-Request-Id"] = request_id
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
+        return headers
+
     # ── Cognitive-RT ──────────────────────────────────
     async def get_sessions(
         self, project_id: str, status: str | None = None, limit: int = 20
@@ -79,23 +91,38 @@ class ServiceClient:
         params: dict = {"project_id": project_id, "limit": limit}
         if status:
             params["status"] = status
-        resp = await client.get(f"{self._cognitive_rt_url}/internal/v2/sessions", params=params)
+        resp = await client.get(
+            f"{self._cognitive_rt_url}/internal/v2/sessions",
+            params=params,
+            headers=self._trace_headers(),
+        )
         return resp.json()
 
     async def get_session_detail(self, session_id: str) -> dict:
         client = await self._get_client()
-        resp = await client.get(f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}")
+        resp = await client.get(
+            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}",
+            headers=self._trace_headers(),
+        )
         return resp.json()
 
     async def get_evidence(
-        self, session_id: str, evidence_type: str | None = None, limit: int = 50
+        self,
+        session_id: str,
+        evidence_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> dict:
         client = await self._get_client()
         params: dict = {"limit": limit}
+        if offset:
+            params["offset"] = offset
         if evidence_type:
             params["type"] = evidence_type
         resp = await client.get(
-            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/evidence", params=params
+            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/evidence",
+            params=params,
+            headers=self._trace_headers(),
         )
         return resp.json()
 
@@ -108,6 +135,12 @@ class ServiceClient:
         top_k: int = 10,
         *,
         principal: PrincipalContext | None = None,
+        tags: list[str] | None = None,
+        freshness: str | None = None,
+        confidence_min: float | None = None,
+        min_score: float | None = None,
+        match_mode: str = "all",
+        fields: list[str] | None = None,
     ) -> dict:
         """调用 knowledge-service 混合检索（优先使用 MCP Key 绑定的 Principal）。"""
         effective_principal = principal or build_service_principal(
@@ -122,6 +155,41 @@ class ServiceClient:
             query,
             node_types=canonical_knowledge_types(knowledge_types),
             top_k=top_k,
+            tags=tags,
+            freshness=freshness,
+            confidence_min=confidence_min,
+            min_score=min_score,
+            match_mode=match_mode,
+            fields=fields,
+        )
+
+    async def get_knowledge_stats(self, principal: PrincipalContext, project_id: str) -> dict:
+        return await self._knowledge.stats(principal, project_id)
+
+    async def get_knowledge_node(self, principal: PrincipalContext, node_id: str) -> dict:
+        return await self._knowledge.get_node(principal, node_id)
+
+    async def graph_traverse(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_id: str,
+        node_id: str,
+        depth: int = 2,
+        limit: int = 100,
+        edge_types: list[str] | None = None,
+        node_types: list[str] | None = None,
+        barrier_node_types: list[str] | None = None,
+    ) -> dict:
+        return await self._knowledge.graph_traverse(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            edge_types=edge_types,
+            node_types=node_types,
+            depth=depth,
+            limit=limit,
+            barrier_node_types=barrier_node_types,
         )
 
     async def list_knowledge(
@@ -160,13 +228,14 @@ class ServiceClient:
         project_id: str,
         operation_id: str,
         items: list[dict],
+        batch_type: str = "submit_knowledge",
     ) -> dict:
         return await self._knowledge.submit(
             principal,
             project_id=project_id,
             operation_id=operation_id,
             items=items,
-            batch_type="submit_knowledge",
+            batch_type=batch_type,
         )
 
     async def get_knowledge_batch(self, principal: PrincipalContext, batch_id: str) -> dict:
@@ -207,5 +276,16 @@ class ServiceClient:
     # ── Output Service ────────────────────────────────
     async def get_latest_report(self, session_id: str) -> dict:
         client = await self._get_client()
-        resp = await client.get(f"{self._output_url}/internal/v2/reports/{session_id}/latest")
+        resp = await client.get(
+            f"{self._output_url}/internal/v2/reports/{session_id}/latest",
+            headers=self._trace_headers(),
+        )
+        return resp.json()
+
+    async def get_report_content(self, task_id: str) -> dict:
+        client = await self._get_client()
+        resp = await client.get(
+            f"{self._output_url}/internal/v2/reports/{task_id}/content",
+            headers=self._trace_headers(),
+        )
         return resp.json()

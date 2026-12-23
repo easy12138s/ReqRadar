@@ -74,6 +74,9 @@ class MCPAuthMiddleware:
             headers.get(b"x-request-id", b"").decode("utf-8", errors="ignore").strip()
             or uuid.uuid4().hex
         )
+        trace_id = (
+            headers.get(b"x-trace-id", b"").decode("utf-8", errors="ignore").strip() or request_id
+        )
 
         if not auth.startswith("Bearer "):
             if client_host:
@@ -120,11 +123,16 @@ class MCPAuthMiddleware:
             scope["state"] = {}
         scope["state"]["access_key"] = access_key
         scope["state"]["request_id"] = request_id
-        tokens = set_mcp_context(access_key, request_id)
+        scope["state"]["trace_id"] = trace_id
+        from reqradar.kernel.observability import reset_request_context, set_request_context
+
+        obs_tokens = set_request_context(request_id, trace_id, service="integration-service")
+        tokens = set_mcp_context(access_key, request_id, trace_id)
         try:
             return await self.app(scope, receive, send)
         finally:
             reset_mcp_context(tokens)
+            reset_request_context(obs_tokens)
 
     @staticmethod
     async def _send_error(send, status: int, code: str, message: str) -> None:
