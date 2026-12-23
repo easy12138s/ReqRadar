@@ -2057,7 +2057,7 @@ class TestProjectProfileRebuild:
             }
         }
 
-    def test_rebuild_profile_without_repo_uses_knowledge_profile(
+    def test_rebuild_profile_without_repo_returns_empty_scan_with_warning(
         self, mock_knowledge: AsyncMock, client: TestClient
     ):
         import uuid
@@ -2080,12 +2080,6 @@ class TestProjectProfileRebuild:
             yield fake_session
 
         mock_knowledge.get_profile.return_value = self._knowledge_profile()
-        mock_knowledge.stats.return_value = {
-            "project_id": PROJECT_ID,
-            "total": 5,
-            "approved": 5,
-            "by_freshness": {"active": 4, "stale": 1},
-        }
         app.dependency_overrides[get_db_session] = _override_db
         try:
             resp = client.post(
@@ -2096,24 +2090,18 @@ class TestProjectProfileRebuild:
 
         assert resp.status_code == 200
         body = resp.json()
-        profile = body["profile_data"]
-        assert profile["description"] == "医院消息推送服务"
-        assert profile["architecture_style"] == "Django REST Framework 分层架构"
-        assert "Python" in profile["tech_stack"]["languages"]
-        assert "Django 3.1" in profile["tech_stack"]["backend"]
-        assert "MySQL 5.7" in profile["tech_stack"]["database"]
-        assert profile["constraints"] == [
-            {"text": "接口变更需同步知识库", "source": "knowledge_profile"}
-        ]
-        assert profile["health"]["total"] == 5
-        assert profile["health"]["active"] == 4
-        assert profile["health"]["stale"] == 1
-        assert profile["llm_status"] == "skipped"
-        assert any("仓库路径不可用" in warning for warning in body["warnings"])
-        assert project.profile_data is not None
+        scan = body["scan"]
+        assert body["profile_data"] == scan
+        assert scan["schema_version"] == 2
+        assert scan["scan_meta"]["warnings"] == ["repo_path unavailable"]
+        assert "health" not in scan
+        assert "llm_analysis" not in scan
+        assert "llm_status" not in scan
+        assert body["warnings"] == ["repo_path unavailable"]
+        assert project.profile_data == scan
         fake_session.commit.assert_awaited_once()
 
-    def test_rebuild_knowledge_without_repo_uses_knowledge_profile(
+    def test_rebuild_knowledge_without_repo_persists_scan_only(
         self, mock_knowledge: AsyncMock, client: TestClient
     ):
         import uuid
@@ -2148,4 +2136,63 @@ class TestProjectProfileRebuild:
         assert resp.json()["batch_id"] == "b-001"
         mock_knowledge.submit.assert_awaited_once()
         assert project.profile_data is not None
+        assert "health" not in project.profile_data
+        assert "llm_analysis" not in project.profile_data
+        assert project.profile_data["scan_meta"]["warnings"] == ["repo_path unavailable"]
         fake_session.commit.assert_awaited_once()
+
+    def test_get_profile_composes_scan_and_derived(
+        self, mock_knowledge: AsyncMock, client: TestClient
+    ):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(
+            id=uuid.UUID(PROJECT_ID),
+            name="HIS 消息服务",
+            profile_data={
+                "schema_version": 2,
+                "name": "HIS 消息服务",
+                "modules": [{"name": "api", "knowledge_count": 2}],
+                "health": {"score": 99},
+                "llm_analysis": "legacy",
+                "llm_status": "ok",
+                "scan_meta": {"scanner": "repo_scan", "warnings": []},
+            },
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+
+        async def _override_db():
+            yield fake_session
+
+        mock_knowledge.get_profile.return_value = self._knowledge_profile()
+        mock_knowledge.stats.return_value = {
+            "project_id": PROJECT_ID,
+            "total": 5,
+            "approved": 5,
+            "by_freshness": {"active": 4, "stale": 1},
+        }
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.get(f"/api/v2/projects/{PROJECT_ID}/profile", headers=AUTH_HEADER)
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["scan"]["schema_version"] == 2
+        assert "health" not in body["scan"]
+        assert "llm_analysis" not in body["scan"]
+        assert "knowledge_count" not in body["scan"]["modules"][0]
+        assert body["profile_data"] == body["scan"]
+        assert body["knowledge_profile"]["properties"]["architecture"] == (
+            "Django REST Framework 分层架构"
+        )
+        assert body["derived"]["health"]["total"] == 5
+        assert body["derived"]["health"]["score"] == 80
+        assert body["scan_meta"] == {"scanner": "repo_scan", "warnings": []}
+        assert body["warnings"] == []
+        assert "llm_analysis" not in body

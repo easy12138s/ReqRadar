@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
-from services.api import authz, knowledge_proxy
+from services.api import authz, knowledge_proxy, project_profile
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -945,41 +945,20 @@ async def rebuild_project_knowledge(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
-    profile = dict(project.profile_data or {})
-    if not profile.get("modules") or not profile.get("constraints"):
-        repo_path = project.repo_path
-        path = Path(repo_path) if repo_path and Path(repo_path).is_dir() else None
-        if path is not None:
-            scanned = _scan_project_profile_data(path, project.name)
-            for k, v in scanned.items():
-                profile.setdefault(k, v)
-            if not profile.get("modules"):
-                profile["modules"] = scanned.get("modules", [])
-            if not profile.get("constraints"):
-                profile["constraints"] = scanned.get("constraints", [])
-            project.profile_data = profile
-            await session.commit()
-        else:
-            knowledge_profile: dict | None = None
-            try:
-                knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
-            except Exception as e:
-                logger.debug("读取知识画像失败: project=%s error=%s", project_id, e)
-            fallback = _knowledge_profile_to_project_profile(project, knowledge_profile)
-            for key, value in fallback.items():
-                if not profile.get(key):
-                    profile[key] = value
-            if not (
-                profile.get("modules")
-                or profile.get("constraints")
-                or profile.get("description")
-                or profile.get("tech_stack")
-            ):
-                raise HTTPException(
-                    status_code=400, detail="项目画像为空且仓库路径不可用，无法重建知识"
-                )
-            project.profile_data = profile
-            await session.commit()
+    raw_profile = project.profile_data if isinstance(project.profile_data, dict) else None
+    normalized = project_profile.normalize_scan_artifact(raw_profile)
+    needs_scan = (
+        raw_profile is None
+        or normalized is None
+        or not normalized.get("modules")
+        or project_profile.has_legacy_scan_keys(raw_profile)
+        or normalized.get("schema_version") != project_profile.SCAN_SCHEMA_VERSION
+    )
+    if needs_scan:
+        profile = project_profile.scan_repository(project)
+        await session.commit()
+    else:
+        profile = normalized
 
     return await knowledge_proxy.submit_profile_rebuild(
         user,
@@ -2300,7 +2279,7 @@ def _project_to_response(project) -> ProjectResponse:
         status=project.status,
         repo_path=project.repo_path,
         owner_id=str(project.owner_id) if project.owner_id else None,
-        profile_data=project.profile_data,
+        profile_data=project_profile.normalize_scan_artifact(project.profile_data),
         indexed_at=project.indexed_at.isoformat() if project.indexed_at else None,
         created_at=project.created_at.isoformat() if project.created_at else "",
         updated_at=project.updated_at.isoformat() if project.updated_at else "",
@@ -2724,393 +2703,44 @@ async def get_project_profile(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
 
-    knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
+    return await project_profile.compose_project_profile(session, user, project)
+
+
+async def _scan_and_persist_profile(session, user, project_id: str):
+    """扫描项目仓库并持久化扫描产物（profile_data 唯一写入路径）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import Project
+
+    authz.require_project_access(user, project_id, manage=True, action="扫描项目画像")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    stmt = select(Project).where(Project.id == pid)
+    project = (await session.execute(stmt)).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    scan = project_profile.scan_repository(project)
+    await session.commit()
+    warnings = list((scan.get("scan_meta") or {}).get("warnings") or [])
+    return project, scan, warnings
+
+
+@app.post("/api/v2/projects/{project_id}/profile/scan")
+async def scan_project_profile(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """扫描项目仓库生成画像基础数据（profile_data v2 契约）。"""
+    _, scan, warnings = await _scan_and_persist_profile(session, user, project_id)
     return {
         "project_id": project_id,
-        "profile_data": project.profile_data or {},
-        "knowledge_profile": knowledge_profile,
+        "scan": scan,
+        "scan_meta": scan.get("scan_meta"),
+        "warnings": warnings,
     }
-
-
-def _profile_dep_name(spec: str) -> str:
-    """从依赖声明中提取包名（去掉版本约束、extras）。"""
-    import re
-
-    token = re.split(r"[<>=!~;\[\s@]", spec.strip(), maxsplit=1)[0].strip()
-    return token
-
-
-def _profile_classify_dep(name: str) -> str:
-    """按依赖名称粗略归类到前端技术栈分组。"""
-    n = name.lower()
-    if any(
-        k in n
-        for k in (
-            "sql",
-            "psycopg",
-            "asyncpg",
-            "pgvector",
-            "alembic",
-            "redis",
-            "mongo",
-            "mysql",
-            "sqlite",
-        )
-    ):
-        return "database"
-    if any(
-        k in n
-        for k in (
-            "react",
-            "vue",
-            "antd",
-            "vite",
-            "next",
-            "tailwind",
-            "axios",
-            "redux",
-            "svelte",
-            "angular",
-        )
-    ):
-        return "frontend"
-    if any(
-        k in n
-        for k in (
-            "uvicorn",
-            "gunicorn",
-            "docker",
-            "celery",
-            "nginx",
-            "fastmcp",
-            "mcp",
-            "prometheus",
-            "structlog",
-            "markitdown",
-        )
-    ):
-        return "infra"
-    return "backend"
-
-
-def _profile_read_module_description(
-    module_dir: Path, file_count: int, lang_counts: dict[str, int]
-) -> str:
-    """优先读取模块 docstring / README 第一行，否则给出真实文件统计描述。"""
-    import ast
-
-    for init_name in ("__init__.py", "index.ts", "index.tsx"):
-        init_file = module_dir / init_name
-        if init_file.is_file():
-            try:
-                text = init_file.read_text(encoding="utf-8")[:4000]
-                if init_name.endswith(".py"):
-                    doc = ast.get_docstring(ast.parse(text))
-                    if doc:
-                        return doc.strip().splitlines()[0][:120]
-                else:
-                    for line in text.splitlines():
-                        line = line.strip().strip("/*").strip()
-                        if line and not line.startswith("//"):
-                            return line[:120]
-            except Exception:
-                pass
-    readme = module_dir / "README.md"
-    if readme.is_file():
-        try:
-            for line in readme.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    return line[:120]
-        except Exception:
-            pass
-    top_langs = ", ".join(
-        f"{k} {v}" for k, v in sorted(lang_counts.items(), key=lambda kv: -kv[1])[:3]
-    )
-    return f"{file_count} 个文件（{top_langs}）" if top_langs else f"{file_count} 个文件"
-
-
-def _profile_lang_of(suffix: str) -> str:
-    mapping = {
-        ".py": "Python",
-        ".ts": "TypeScript",
-        ".tsx": "TypeScript",
-        ".js": "JavaScript",
-        ".jsx": "JavaScript",
-        ".go": "Go",
-        ".rs": "Rust",
-        ".java": "Java",
-        ".vue": "Vue",
-        ".sh": "Shell",
-        ".sql": "SQL",
-        ".md": "Markdown",
-        ".yml": "YAML",
-        ".yaml": "YAML",
-    }
-    return mapping.get(suffix.lower(), "")
-
-
-def _scan_project_profile_data(path: Path, project_name: str) -> dict:
-    """基于真实仓库文件扫描生成画像基础数据（四张卡片契约）。"""
-    import json
-    import tomllib
-    from collections import Counter
-
-    profile: dict = {}
-    source_files = [f for f in path.rglob("*") if f.is_file()]
-    profile["file_count"] = len(source_files)
-    profile["python_file_count"] = sum(1 for f in source_files if f.suffix == ".py")
-    profile["directory_count"] = sum(1 for p in path.rglob("*") if p.is_dir())
-
-    ext_counts = Counter(f.suffix.lower() for f in source_files if f.suffix)
-    languages = []
-    for ext, count in ext_counts.most_common(8):
-        lang = _profile_lang_of(ext)
-        if lang and lang != "Markdown":
-            languages.append(f"{lang} ({count} files)")
-    if not languages:
-        languages = ["Unknown"]
-
-    deps: set[str] = set()
-    py_requires = ""
-    license_text = ""
-    description = ""
-    pyproject_path = path / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-            proj = data.get("project", {}) or {}
-            py_requires = str(proj.get("requires-python") or "")
-            lic = proj.get("license")
-            if isinstance(lic, dict):
-                license_text = str(lic.get("text") or lic.get("file") or "")
-            elif isinstance(lic, str):
-                license_text = lic
-            description = str(proj.get("description") or "")
-            for spec in proj.get("dependencies") or []:
-                name = _profile_dep_name(str(spec))
-                if name:
-                    deps.add(name)
-        except Exception:
-            pass
-    req_path = path / "requirements.txt"
-    if req_path.is_file():
-        try:
-            for raw in req_path.read_text(encoding="utf-8").splitlines():
-                line = raw.strip()
-                if not line or line.startswith(("#", "-", "--")):
-                    continue
-                name = _profile_dep_name(line)
-                if name:
-                    deps.add(name)
-        except Exception:
-            pass
-    pkg_path = path / "package.json"
-    if pkg_path.is_file():
-        try:
-            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-            for section in ("dependencies", "devDependencies"):
-                for name in (pkg.get(section) or {}).keys():
-                    deps.add(str(name))
-        except Exception:
-            pass
-
-    profile["dependencies"] = sorted(deps)
-    profile["dependency_files"] = [
-        name
-        for name in ("pyproject.toml", "requirements.txt", "package.json")
-        if (path / name).is_file()
-    ]
-
-    # tech_stack：对象形式 {languages/backend/frontend/database/infra: string[]}
-    groups: dict[str, list[str]] = {
-        "languages": languages,
-        "backend": [],
-        "frontend": [],
-        "database": [],
-        "infra": [],
-    }
-    for dep in sorted(deps):
-        groups[_profile_classify_dep(dep)].append(dep)
-    profile["tech_stack"] = {k: v for k, v in groups.items() if v}
-
-    # modules：真实目录扫描（优先 src/<package> 下的子模块目录）
-    excluded = {
-        "tests",
-        "test",
-        "docs",
-        "doc",
-        "deploy",
-        "scripts",
-        "alembic",
-        "assets",
-        "static",
-        "public",
-        "dist",
-        "build",
-        "node_modules",
-        "venv",
-        ".venv",
-        "migrations",
-        "__pycache__",
-    }
-    module_dirs: list[Path] = []
-    src_dir = path / "src"
-    if src_dir.is_dir():
-        src_children = [
-            p
-            for p in sorted(src_dir.iterdir())
-            if p.is_dir()
-            and not p.name.startswith(".")
-            and p.name not in {"node_modules", "__pycache__"}
-        ]
-        if len(src_children) == 1:
-            pkg_root = src_children[0]
-            sub_dirs = [
-                p
-                for p in sorted(pkg_root.iterdir())
-                if p.is_dir()
-                and not p.name.startswith(".")
-                and p.name not in excluded
-                and p.name != "__pycache__"
-            ]
-            module_dirs = sub_dirs if sub_dirs else [pkg_root]
-        else:
-            module_dirs = src_children
-    if not module_dirs:
-        module_dirs = [
-            p
-            for p in sorted(path.iterdir())
-            if p.is_dir()
-            and not p.name.startswith(".")
-            and p.name not in excluded
-            and p.name != "__pycache__"
-        ]
-
-    profile_modules: list[dict] = []
-    for mod_dir in module_dirs[:15]:
-        mod_files = [f for f in mod_dir.rglob("*") if f.is_file()]
-        if not mod_files:
-            continue
-        mod_langs: Counter = Counter()
-        for f in mod_files:
-            lang = _profile_lang_of(f.suffix)
-            if lang:
-                mod_langs[lang] += 1
-        rel = mod_dir.relative_to(path).as_posix()
-        profile_modules.append(
-            {
-                "name": mod_dir.name,
-                "status": "active",
-                "code_path": rel,
-                "description": _profile_read_module_description(
-                    mod_dir, len(mod_files), dict(mod_langs)
-                ),
-                "knowledge_count": 0,
-            }
-        )
-    profile["modules"] = profile_modules
-
-    # constraints：来自真实配置/目录特征
-    constraints: list[dict] = []
-    if py_requires:
-        constraints.append(
-            {"text": f"Python 运行时版本要求：{py_requires}", "source": "pyproject.toml"}
-        )
-    if license_text:
-        constraints.append({"text": f"许可证：{license_text}", "source": "pyproject.toml"})
-    if (path / "alembic").is_dir() or (path / "alembic.ini").is_file():
-        constraints.append(
-            {"text": "数据库结构使用 Alembic 迁移管理", "source": "alembic/ · alembic.ini"}
-        )
-    docker_files = sorted(
-        p.relative_to(path).as_posix()
-        for p in path.rglob("*")
-        if p.is_file() and (p.name.startswith("Dockerfile") or p.name.startswith("docker-compose"))
-    )
-    if docker_files:
-        constraints.append({"text": "使用 Docker 容器化构建与部署", "source": docker_files[0]})
-    if (path / "tests").is_dir():
-        constraints.append({"text": "包含自动化测试目录", "source": "tests/"})
-    if (path / ".github" / "workflows").is_dir():
-        constraints.append({"text": "配置 GitHub Actions 持续集成", "source": ".github/workflows"})
-    profile["constraints"] = constraints
-
-    # 项目描述与架构风格（规则兜底）
-    if not description:
-        readme = path / "README.md"
-        if readme.is_file():
-            with contextlib.suppress(Exception):
-                for line in readme.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if line and not line.startswith(("#", "!", "[", ">", "```")):
-                        description = line[:200]
-                        break
-    profile["name"] = project_name
-    profile["description"] = description
-    profile["architecture_style"] = (
-        f"模块化分层架构（{len(profile_modules)} 个代码模块）"
-        if len(profile_modules) > 1
-        else ("单体项目结构" if profile_modules else "未识别到代码模块")
-    )
-    return profile
-
-
-def _knowledge_profile_to_project_profile(project, knowledge_profile: dict | None) -> dict:
-    """无可用仓库时，基于已有画像与 knowledge ProjectProfile 节点构造画像基础数据。"""
-    profile = dict(project.profile_data or {})
-    profile.setdefault("name", project.name)
-    profile.setdefault("file_count", 0)
-    profile.setdefault("python_file_count", 0)
-    profile.setdefault("directory_count", 0)
-    profile.setdefault("dependencies", [])
-    profile.setdefault("dependency_files", [])
-    profile.setdefault("tech_stack", {})
-    profile.setdefault("modules", [])
-    profile.setdefault("constraints", [])
-    if not profile.get("description"):
-        profile["description"] = project.description or ""
-
-    props = (knowledge_profile or {}).get("properties") or {}
-    if isinstance(props, dict):
-        description = str(props.get("description") or "").strip()
-        if description:
-            profile["description"] = description
-        architecture = str(props.get("architecture") or "").strip()
-        if architecture:
-            profile["architecture_style"] = architecture
-        raw_stack = props.get("tech_stack")
-        stack_items: list[str] = []
-        if isinstance(raw_stack, list):
-            stack_items = [str(item).strip() for item in raw_stack if str(item).strip()]
-        elif isinstance(raw_stack, str) and raw_stack.strip():
-            stack_items = [part.strip() for part in raw_stack.split(",") if part.strip()]
-        if stack_items and not profile.get("tech_stack"):
-            groups: dict[str, list[str]] = {}
-            language_names = (
-                "python",
-                "typescript",
-                "javascript",
-                "go",
-                "rust",
-                "java",
-                "vue",
-                "shell",
-                "sql",
-            )
-            for item in stack_items:
-                lower = item.lower()
-                if any(lower == lang or lower.startswith(f"{lang} ") for lang in language_names):
-                    groups.setdefault("languages", []).append(item)
-                else:
-                    groups.setdefault(_profile_classify_dep(item), []).append(item)
-            profile["tech_stack"] = groups
-        conventions = str(props.get("conventions") or "").strip()
-        if conventions and not profile.get("constraints"):
-            profile["constraints"] = [{"text": conventions, "source": "knowledge_profile"}]
-    if not profile.get("architecture_style"):
-        profile["architecture_style"] = "未识别到代码模块"
-    return profile
 
 
 @app.post("/api/v2/projects/{project_id}/profile/rebuild")
@@ -3119,122 +2749,13 @@ async def rebuild_project_profile(
     session: DBSession,
     user: CurrentUser,
 ):
-    """重建项目画像 — 真实扫描仓库 + 知识健康统计 + LLM 增强（失败优雅降级）。"""
-    from uuid import UUID
-
-    from reqradar.kernel.models import Project
-
-    authz.require_project_access(user, project_id, manage=True, action="重建项目画像")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
-    stmt = select(Project).where(Project.id == pid)
-    result = await session.execute(stmt)
-    project = result.scalar_one_or_none()
-    if project is None:
-        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
-
-    repo_path = project.repo_path
-    profile: dict = {}
-    warnings: list[str] = []
-    internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-
-    path = Path(repo_path) if repo_path and Path(repo_path).is_dir() else None
-    knowledge_profile: dict | None = None
-    try:
-        knowledge_profile = await knowledge_proxy.get_knowledge_profile(user, project_id)
-    except Exception as e:
-        logger.debug("读取知识画像失败: project=%s error=%s", project_id, e)
-
-    if path is not None:
-        profile = _scan_project_profile_data(path, project.name)
-    else:
-        # 导入/知识型项目可能没有本地仓库，仍应允许基于已有知识画像重建
-        warnings.append(f"项目仓库路径不可用（{repo_path or '未配置'}），已基于已有知识画像重建")
-        profile = _knowledge_profile_to_project_profile(project, knowledge_profile)
-
-    # 知识健康度：来自 knowledge-service 统计（不直接查询旧 L3 表）
-    try:
-        kstats = await knowledge_proxy.project_knowledge_stats(user, project_id)
-    except HTTPException:
-        kstats = {}
-    total_knowledge = int(kstats.get("approved", kstats.get("total", 0)))
-    by_freshness = kstats.get("by_freshness") or {}
-    active = int(by_freshness.get("active", total_knowledge))
-    historical = int(by_freshness.get("superseded", 0)) + int(by_freshness.get("deprecated", 0))
-    stale = int(by_freshness.get("stale", 0))
-    conflicted = int(by_freshness.get("conflicted", 0))
-    score = round(active * 100 / total_knowledge) if total_knowledge else 0
-    profile["health"] = {
-        "total": total_knowledge,
-        "active": active,
-        "historical": historical,
-        "stale": stale,
-        "conflicted": conflicted,
-        "score": score,
-    }
-
-    # 模块知识计数：来自 knowledge-service ModuleProfile 节点
-    module_counts = await knowledge_proxy.module_knowledge_counts(user, project_id)
-    for mod in profile.get("modules", []):
-        mod["knowledge_count"] = module_counts.get(mod["name"], 0)
-
-    # LLM 增强：失败/超时不阻塞，规则扫描结果仍可用
-    py_files = sorted(path.rglob("*.py"))[:3] if path is not None else []
-    code_samples: list[str] = []
-    for py_file in py_files:
-        with contextlib.suppress(Exception):
-            code_samples.append(f"# {py_file.name}\n{py_file.read_text(encoding='utf-8')[:1200]}")
-    llm_status = "skipped"
-    if code_samples:
-        try:
-            llm_prompt = (
-                "用中文简要总结以下项目（200 字以内）：用途、架构风格、关键模块。\n"
-                f"项目名: {project.name}\n"
-                f"文件统计: {profile.get('file_count')} 个文件，Python {profile.get('python_file_count')} 个\n"
-                f"依赖: {', '.join(profile.get('dependencies', [])[:25])}\n"
-                f"模块: {', '.join(m['name'] for m in profile.get('modules', []))}\n"
-                + "\n\n".join(code_samples)
-            )
-            llm_url = os.environ.get("COGNITIVE_RT_URL", "http://localhost:8002")
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                llm_resp = await client.post(
-                    f"{llm_url}/internal/v2/llm/chat",
-                    json={
-                        "messages": [{"role": "user", "content": llm_prompt}],
-                        "max_tokens": 512,
-                        "temperature": 0.2,
-                    },
-                    headers={"X-Internal-API-Key": internal_key},
-                )
-                if llm_resp.status_code < 400:
-                    content = str(llm_resp.json().get("content") or "").strip()
-                    if content:
-                        profile["llm_analysis"] = content
-                        llm_status = "ok"
-                    else:
-                        profile["llm_analysis"] = None
-                        warnings.append("LLM 返回空内容，已使用规则扫描结果")
-                else:
-                    profile["llm_analysis"] = None
-                    warnings.append(
-                        f"LLM 增强失败（HTTP {llm_resp.status_code}），已使用规则扫描结果"
-                    )
-        except Exception as e:
-            profile["llm_analysis"] = None
-            warnings.append(f"LLM 增强不可用（{type(e).__name__}），已使用规则扫描结果")
-    else:
-        profile["llm_analysis"] = None
-    profile["llm_status"] = llm_status
-    profile["warnings"] = warnings
-
-    project.profile_data = profile
-    await session.commit()
-
+    """deprecated: 兼容旧调用，委托 /profile/scan 同一扫描路径。"""
+    _, scan, warnings = await _scan_and_persist_profile(session, user, project_id)
     return {
         "project_id": project_id,
-        "profile_data": profile,
+        "scan": scan,
+        "profile_data": scan,
+        "scan_meta": scan.get("scan_meta"),
         "warnings": warnings,
     }
 

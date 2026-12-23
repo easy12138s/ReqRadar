@@ -1151,6 +1151,14 @@ async def archive_project_knowledge(
 
 
 async def get_knowledge_profile(user: dict[str, Any], project_id: str) -> dict[str, Any] | None:
+    raw = await get_knowledge_profile_raw(user, project_id)
+    return node_to_entry(raw, project_id=project_id) if isinstance(raw, dict) else None
+
+
+async def get_knowledge_profile_raw(
+    user: dict[str, Any], project_id: str
+) -> dict[str, Any] | None:
+    """读取 ProjectProfile 原始节点（含 node_id/version/quality/source）。"""
     principal = user_principal(user, project_id=project_id)
     try:
         data = await knowledge_client.get_profile(principal, project_id)
@@ -1158,7 +1166,7 @@ async def get_knowledge_profile(user: dict[str, Any], project_id: str) -> dict[s
         logger.warning("knowledge profile unavailable: %s", exc)
         return None
     profile = data.get("profile")
-    return node_to_entry(profile, project_id=project_id) if isinstance(profile, dict) else None
+    return profile if isinstance(profile, dict) else None
 
 
 async def put_knowledge_profile(
