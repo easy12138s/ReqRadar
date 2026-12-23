@@ -205,6 +205,27 @@ export async function restoreNodeRevision(
   return data;
 }
 
+export async function submitNodeCreate(
+  projectId: string,
+  body: {
+    entity_type?: string;
+    operation_id?: string;
+    title: string;
+    content?: string;
+    properties: Record<string, unknown>;
+    tags?: string[];
+    source?: Record<string, unknown>;
+  },
+): Promise<{
+  project_id: string;
+  batch_id?: string;
+  status?: string;
+  decision?: string | null;
+}> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/nodes`, body);
+  return data;
+}
+
 export async function updateKnowledgeNode(
   projectId: string,
   nodeId: string,

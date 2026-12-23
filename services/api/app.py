@@ -140,6 +140,18 @@ class KnowledgeNodeUpdateRequest(BaseModel):
     source: dict | None = Field(default=None, description="来源信息")
 
 
+class KnowledgeNodeCreateRequest(BaseModel):
+    """节点创建候选请求（如业务 ModuleProfile）。"""
+
+    entity_type: str = Field(default="ModuleProfile", description="节点类型")
+    operation_id: str | None = Field(default=None, description="幂等操作标识")
+    title: str = Field(description="标题")
+    content: str | None = Field(default=None, description="正文")
+    properties: dict = Field(default_factory=dict, description="类型属性")
+    tags: list[str] = Field(default_factory=list, description="标签")
+    source: dict | None = Field(default=None, description="来源信息")
+
+
 class KnowledgeReindexRequest(BaseModel):
     """知识向量重建请求。"""
 
@@ -1231,6 +1243,22 @@ async def restore_knowledge_node(
     authz.require_project_access(user, project_id, manage=True, action="恢复知识版本")
     return await knowledge_proxy.restore_node_revision(
         user, project_id, node_id, version=req.version, operation_id=req.operation_id
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/nodes")
+async def create_knowledge_node(
+    project_id: str,
+    req: KnowledgeNodeCreateRequest,
+    user: CurrentUser,
+):
+    """提交新建知识节点候选（业务 ModuleProfile 等，dev 可提交）。"""
+    authz.require_project_access(user, project_id, write=True, action="创建知识节点")
+    return await knowledge_proxy.submit_node_create(
+        user,
+        project_id,
+        req.model_dump(exclude_none=True),
+        operation_id=req.operation_id,
     )
 
 

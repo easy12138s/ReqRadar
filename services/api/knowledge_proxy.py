@@ -397,6 +397,57 @@ async def restore_node_revision(
         raise _http_error(exc) from exc
 
 
+async def submit_node_create(
+    user: dict[str, Any],
+    project_id: str,
+    body: dict[str, Any],
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """提交新建节点候选（如业务 ModuleProfile），走 submit_knowledge 审批流。"""
+    principal = user_principal(user, project_id=project_id)
+    properties = body.get("properties") if isinstance(body.get("properties"), dict) else {}
+    title = str(body.get("title") or properties.get("module_name") or properties.get("name") or "").strip()
+    content = str(body.get("content") or properties.get("responsibility") or title)
+    if not title:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_INPUT", "message": "title 不能为空"}},
+        )
+    entity_type = str(body.get("entity_type") or "ModuleProfile")
+    items = [
+        {
+            "item_type": "node",
+            "action": "create",
+            "entity_type": entity_type,
+            "payload": {
+                "title": title,
+                "content": content,
+                "properties": properties,
+                "tags": body.get("tags") if isinstance(body.get("tags"), list) else [],
+                "source": body.get("source") if isinstance(body.get("source"), dict) else {},
+            },
+        }
+    ]
+    effective_operation_id = operation_id or f"api-create-node:{project_id}:{uuid.uuid4().hex}"
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=project_id,
+            operation_id=effective_operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "batch_id": result.get("batch_id"),
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+        "items": result.get("items") or [],
+    }
+
+
 async def submit_node_update(
     user: dict[str, Any],
     project_id: str,
