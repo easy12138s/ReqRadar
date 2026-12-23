@@ -180,6 +180,11 @@ async def lifespan(app: FastAPI):
     app.state.sync_db_session_factory = sync_sessionmaker(bind=sync_engine, expire_on_commit=False)
 
     app.state.llm_client = LiteLLMClient()
+    from reqradar.kernel.runtime_settings import read_llm_settings
+
+    await app.state.llm_client.apply_runtime_settings(
+        read_llm_settings(app.state.sync_db_session_factory)
+    )
 
     # 注入 EventBus（Redis Stream 模式，降级为内存模式）
     redis_url = os.environ.get("REDIS_URL", "")
@@ -291,6 +296,25 @@ _service = SessionService(
 async def health():
     """服务健康检查。"""
     return {"status": "ok", "service": "cognitive-rt"}
+
+
+@app.post("/internal/v2/runtime/llm-config")
+async def reload_runtime_llm_config(request: Request):
+    """重新加载 system_configs 中持久化的 LLM 配置并热更新当前客户端。"""
+    from reqradar.kernel.runtime_settings import read_llm_settings
+
+    client = getattr(request.app.state, "llm_client", None)
+    if client is None:
+        raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE"}})
+    stored = read_llm_settings(getattr(request.app.state, "sync_db_session_factory", None))
+    await client.apply_runtime_settings(stored)
+    return {
+        "reloaded": True,
+        "model": getattr(client, "_model", ""),
+        "base_url": getattr(client, "_base_url", ""),
+        "reasoning_effort": getattr(client, "_reasoning_effort", ""),
+        "max_tokens": getattr(client, "_default_max_tokens", 0),
+    }
 
 
 @app.post("/internal/v2/llm/chat")

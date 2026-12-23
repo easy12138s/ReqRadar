@@ -209,12 +209,40 @@ async def create_mcp_key(req: CreateKeyRequest):
                 "error": {"code": "INVALID_PROJECT_ID", "message": "project_id 必须为合法 UUID"}
             },
         ) from exc
+    from services.integration.mcp_keys import normalize_mcp_role
+
+    role = normalize_mcp_role(req.role)
+    scopes_raw = req.scopes if req.scopes is not None else ["read"]
+    scopes = list(dict.fromkeys(str(s).strip().lower() for s in scopes_raw if str(s).strip()))
+    if not scopes:
+        scopes = ["read"]
+    invalid_scopes = sorted(set(scopes) - {"read", "write", "admin"})
+    if invalid_scopes:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_SCOPES",
+                    "message": f"非法 scope: {invalid_scopes}（允许 read/write/admin）",
+                }
+            },
+        )
+    if "admin" in scopes and role != "admin":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_SCOPE_ROLE",
+                    "message": "admin scope 仅允许与 admin 角色同时使用",
+                }
+            },
+        )
     raw_key, ak = _key_manager.generate_key(
         req.name,
-        req.scopes,
+        scopes,
         user_id=req.user_id,
         project_id=req.project_id,
-        role=req.role,
+        role=role,
     )
     return CreateKeyResponse(
         key_id=ak.key_id,

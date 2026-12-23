@@ -445,3 +445,22 @@ class ServiceClient:
             headers=self._headers(jwt),
         )
         return resp.json()
+
+    async def reload_llm_config(self, jwt: str | None = None) -> dict:
+        """通知 cognitive-rt / output-service 从 system_configs 重新加载 LLM 配置。"""
+        client = await self._get_client()
+        results: dict[str, object] = {}
+        for name, base_url in (
+            ("cognitive-rt", self._cognitive_rt_url),
+            ("output-service", self._output_url),
+        ):
+            try:
+                resp = await client.post(
+                    f"{base_url}/internal/v2/runtime/llm-config",
+                    headers=self._headers(jwt),
+                )
+                results[name] = resp.json()
+            except Exception as exc:  # noqa: BLE001 - 单服务失败不阻断设置保存
+                logger.warning("LLM 配置热更新失败 (%s): %s", name, exc)
+                results[name] = {"reloaded": False, "error": str(exc)}
+        return results

@@ -202,6 +202,14 @@ def test_build_release_sync_payload_uses_release_external_id():
     assert props["version"] == "3"
     assert item["payload"]["source"]["release_id"] == "42"
     assert item["payload"]["source"]["origin"] == "import"
+    assert payload["requirement_sync"]["external_id"] == "42"
+    assert payload["requirement_sync"]["requirement_key"] == "REL-001:v3"
+    assert payload["items"][0]["payload"]["requirement_key"] == "REL-001:v3"
+    assert payload["requirement_sync"].get("supersedes_external_id") is None
+
+    payload_v2 = build_release_sync_payload(release, USER, supersedes_external_id="41")
+    assert payload_v2["requirement_sync"]["supersedes_external_id"] == "41"
+    assert payload_v2["items"][0]["payload"]["properties"]["supersedes_external_id"] == "41"
 
 
 @pytest.mark.asyncio

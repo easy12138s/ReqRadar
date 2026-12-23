@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -40,12 +40,32 @@ class _OutputLLMClient:
             self._default_max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "8192"))
         except ValueError:
             self._default_max_tokens = 8192
+        try:
+            self._default_temperature = float(os.environ.get("LLM_TEMPERATURE", "0.7"))
+        except ValueError:
+            self._default_temperature = 0.7
+
+    def apply_runtime_settings(self, stored: dict[str, str]) -> None:
+        if (stored.get("llm.model") or "").strip():
+            self._model = stored["llm.model"].strip()
+        if (stored.get("llm.base_url") or "").strip():
+            self._base_url = stored["llm.base_url"].strip().rstrip("/")
+        if stored.get("llm.temperature"):
+            try:
+                self._default_temperature = float(stored["llm.temperature"])
+            except ValueError:
+                pass
+        if stored.get("llm.max_tokens"):
+            try:
+                self._default_max_tokens = int(float(stored["llm.max_tokens"]))
+            except ValueError:
+                pass
 
     async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> str | None:
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
-            "temperature": kwargs.get("temperature", 0.7),
+            "temperature": kwargs.get("temperature", self._default_temperature),
             "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
         }
         if self._reasoning_effort:
@@ -506,6 +526,11 @@ async def lifespan(app: FastAPI):
     await _task_store.load_from_pg()
 
     llm_client = _OutputLLMClient()
+    from reqradar.kernel.runtime_settings import read_llm_settings
+
+    llm_client.apply_runtime_settings(read_llm_settings(sync_db_session_factory))
+    app.state.llm_client = llm_client
+    app.state.sync_db_session_factory = sync_db_session_factory
     _report_generator = ReportGenerator(
         template_dir=Path(__file__).parent / "templates",
         llm_client=llm_client,
@@ -564,6 +589,25 @@ async def _run_generation(task: ReportTask) -> None:
         logger.error("报告生成失败: %s", e)
     # 无论成功/失败，同步最终状态到 PG
     await _task_store.update(task)
+
+
+@app.post("/internal/v2/runtime/llm-config")
+async def reload_runtime_llm_config(request: Request):
+    """重新加载 system_configs 中持久化的 LLM 配置。"""
+    from reqradar.kernel.runtime_settings import read_llm_settings
+
+    llm_client = getattr(request.app.state, "llm_client", None)
+    if llm_client is None:
+        raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE"}})
+    stored = read_llm_settings(getattr(request.app.state, "sync_db_session_factory", None))
+    llm_client.apply_runtime_settings(stored)
+    return {
+        "reloaded": True,
+        "model": llm_client._model,
+        "base_url": llm_client._base_url,
+        "reasoning_effort": llm_client._reasoning_effort,
+        "max_tokens": llm_client._default_max_tokens,
+    }
 
 
 @app.get("/health")

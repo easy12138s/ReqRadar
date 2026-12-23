@@ -1873,6 +1873,19 @@ async def publish_release(
     if release.status == ReleaseStatus.PUBLISHED:
         raise HTTPException(status_code=409, detail="该版本已发布")
 
+    previous_result = await session.execute(
+        select(RequirementRelease)
+        .where(
+            RequirementRelease.project_id == release.project_id,
+            RequirementRelease.release_code == release.release_code,
+            RequirementRelease.version < release.version,
+            RequirementRelease.status == ReleaseStatus.PUBLISHED,
+        )
+        .order_by(RequirementRelease.version.desc())
+        .limit(1)
+    )
+    previous_release = previous_result.scalar_one_or_none()
+
     release.status = ReleaseStatus.PUBLISHED
     release.published_at = datetime.now(UTC)
     operation_id = f"req-sync:release:{release.id}:v{release.version}"
@@ -1882,7 +1895,11 @@ async def publish_release(
         session,
         project_id=release.project_id,
         operation_id=operation_id,
-        payload=knowledge_proxy.build_release_sync_payload(release, user),
+        payload=knowledge_proxy.build_release_sync_payload(
+            release,
+            user,
+            supersedes_external_id=str(previous_release.id) if previous_release else None,
+        ),
     )
     await session.commit()
     await session.refresh(release)
@@ -2533,18 +2550,49 @@ async def api_create_mcp_key(
             detail={"error": {"code": "PROJECT_ID_REQUIRED", "message": "project_id 必填"}},
         )
     is_admin = bool(user.get("is_superuser")) or str(user.get("role") or "").lower() == "admin"
-    role = "admin" if is_admin else str(body.get("role") or "pm").strip().lower()
+    role = str(body.get("role") or "pm").strip().lower()
     if role not in {"admin", "pm", "dev"}:
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": "INVALID_ROLE", "message": "role 必须为 admin/pm/dev"}},
         )
     if role == "admin" and not is_admin:
-        role = "pm"
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可创建 admin 角色 MCP Key"}},
+        )
+    scopes_raw = body.get("scopes")
+    scopes = (
+        [str(s).strip().lower() for s in scopes_raw] if isinstance(scopes_raw, list) else ["read"]
+    )
+    scopes = list(dict.fromkeys(s for s in scopes if s))
+    if not scopes:
+        scopes = ["read"]
+    invalid_scopes = sorted(set(scopes) - {"read", "write", "admin"})
+    if invalid_scopes:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_SCOPES",
+                    "message": f"非法 scope: {invalid_scopes}（允许 read/write/admin）",
+                }
+            },
+        )
+    if "admin" in scopes and role != "admin":
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "code": "INVALID_SCOPE_ROLE",
+                    "message": "admin scope 仅允许与 admin 角色同时使用",
+                }
+            },
+        )
     try:
         return await service_client.create_mcp_key(
             name=body.get("name", ""),
-            scopes=body.get("scopes", ["read"]),
+            scopes=scopes,
             jwt=jwt,
             project_id=project_id,
             user_id=str(user.get("user_id") or user.get("username") or ""),
@@ -2681,11 +2729,15 @@ _SETTINGS_META: dict[str, tuple[str, str]] = {
 
 
 def _settings_default(key: str) -> str:
-    """返回配置默认值（LLM 模型/地址默认取环境变量真实配置）。"""
+    """返回配置默认值（LLM 模型/地址/采样参数默认取环境变量真实配置）。"""
     if key == "llm.model":
         return os.environ.get("LLM_MODEL", "")
     if key == "llm.base_url":
         return os.environ.get("LLM_BASE_URL", "")
+    if key == "llm.temperature":
+        return os.environ.get("LLM_TEMPERATURE", "0.7")
+    if key == "llm.max_tokens":
+        return os.environ.get("LLM_MAX_TOKENS", "4096")
     return _SETTINGS_META.get(key, ("", ""))[0]
 
 
@@ -2838,6 +2890,9 @@ async def update_settings(
             row.updated_at = now
 
     await session.commit()
+    if req.llm is not None:
+        reload_result = await service_client.reload_llm_config(_extract_jwt(request))
+        logger.info("LLM 运行时配置热更新结果: %s", reload_result)
     return await _build_settings_response(session, _extract_jwt(request))
 
 

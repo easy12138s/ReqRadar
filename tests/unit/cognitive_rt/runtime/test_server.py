@@ -356,6 +356,24 @@ class TestOpenAINormalization:
         assert captured["reasoning_effort"] == "medium"
         assert captured["max_tokens"] == 8192
 
+    @pytest.mark.anyio
+    async def test_runtime_settings_apply_updates_model_base_url_and_limits(self):
+        from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
+
+        client = LiteLLMClient(api_key="test", base_url="http://env/v1", max_retries=1)
+        await client.apply_runtime_settings(
+            {
+                "llm.model": "DB-Model",
+                "llm.base_url": "http://db/v1",
+                "llm.temperature": "0.3",
+                "llm.max_tokens": "4096",
+            }
+        )
+        assert client._model == "DB-Model"
+        assert client._base_url == "http://db/v1"
+        assert client._default_max_tokens == 4096
+        assert client._default_temperature == 0.3
+
 
 class TestCompletedSessionReads:
     @pytest.mark.anyio

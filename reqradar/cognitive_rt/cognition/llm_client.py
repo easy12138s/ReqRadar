@@ -47,9 +47,45 @@ class LiteLLMClient:
             self._default_max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "8192"))
         except ValueError:
             self._default_max_tokens = 8192
+        try:
+            self._default_temperature = float(os.environ.get("LLM_TEMPERATURE", "0.7"))
+        except ValueError:
+            self._default_temperature = 0.7
 
         if not self._api_key:
             logger.warning("LLM_API_KEY 未配置，LLM 调用将失败")
+
+    async def apply_runtime_settings(self, stored: dict[str, str]) -> None:
+        """应用 system_configs 中已持久化的 LLM 配置（未持久化的项保持环境变量值）。"""
+        model = (stored.get("llm.model") or "").strip()
+        base_url = (stored.get("llm.base_url") or "").strip().rstrip("/")
+        changed_endpoint = False
+        if model:
+            self._model = model
+        if base_url and base_url != self._base_url:
+            self._base_url = base_url
+            changed_endpoint = True
+        if stored.get("llm.temperature"):
+            try:
+                self._default_temperature = float(stored["llm.temperature"])
+            except ValueError:
+                pass
+        if stored.get("llm.max_tokens"):
+            try:
+                self._default_max_tokens = int(float(stored["llm.max_tokens"]))
+            except ValueError:
+                pass
+        if changed_endpoint:
+            await self.close()
+            self._client = None
+        self._supports_tools = None
+        if stored:
+            logger.info(
+                "LLM 运行时配置已刷新: model=%s base_url=%s max_tokens=%d",
+                self._model,
+                self._base_url,
+                self._default_max_tokens,
+            )
 
     def _apply_reasoning_options(self, payload: dict[str, Any]) -> dict[str, Any]:
         """按环境变量注入思考深度参数（OpenAI 兼容 reasoning_effort）。"""
@@ -136,7 +172,7 @@ class LiteLLMClient:
             {
                 "model": self._model,
                 "messages": messages,
-                "temperature": kwargs.get("temperature", 0.7),
+                "temperature": kwargs.get("temperature", self._default_temperature),
                 "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
             }
         )
@@ -192,7 +228,7 @@ class LiteLLMClient:
                 "messages": messages,
                 "tools": tools,
                 "tool_choice": kwargs.get("tool_choice", "auto"),
-                "temperature": kwargs.get("temperature", 0.1),
+                "temperature": kwargs.get("temperature", min(self._default_temperature, 0.1)),
                 "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
             }
         )

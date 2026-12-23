@@ -207,18 +207,23 @@ async def deliver_item(
     batch_type = payload.get("batch_type") or "submit_knowledge"
 
     try:
-        if not items:
-            raise KnowledgeServiceError(
-                "outbox payload 缺少 items", status_code=400, code="INVALID_OUTBOX_PAYLOAD"
+        if batch_type == "sync_requirement":
+            result = await _deliver_requirement_sync(client, principal, item, payload, items)
+        else:
+            if not items:
+                raise KnowledgeServiceError(
+                    "outbox payload 缺少 items",
+                    status_code=400,
+                    code="INVALID_OUTBOX_PAYLOAD",
+                )
+            result = await client.submit(
+                principal,
+                project_id=str(item.project_id),
+                operation_id=item.operation_id,
+                items=items,
+                batch_type=batch_type,
+                submission_id=payload.get("submission_id"),
             )
-        result = await client.submit(
-            principal,
-            project_id=str(item.project_id),
-            operation_id=item.operation_id,
-            items=items,
-            batch_type=batch_type,
-            submission_id=payload.get("submission_id"),
-        )
     except KnowledgeServiceError as exc:
         error_message = f"{exc.code}: {exc.message}"[:2000]
         permanent = exc.status_code in (400, 401, 403, 404, 422)
@@ -310,6 +315,83 @@ async def deliver_item(
         "status": "delivered",
         "result": result,
     }
+
+
+async def _deliver_requirement_sync(
+    client: KnowledgeServiceClient,
+    principal: Any,
+    item: KnowledgeOutbox,
+    payload: dict[str, Any],
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Requirement 投影同步：走 knowledge-service `/requirements/sync` 幂等 upsert。
+
+    复用 outbox 的可靠投递与 operation_id 幂等键，但不再走通用 submit 批次，
+    以确保同一 external_id 的更新/归档与 supersedes/version_of 关系按同步规则处理。
+    """
+    sync_data = payload.get("requirement_sync")
+    if isinstance(sync_data, dict) and sync_data.get("external_id"):
+        external_id = str(sync_data["external_id"])
+        requirement = {
+            key: value
+            for key, value in sync_data.items()
+            if key not in {"external_id", "archived"} and value is not None
+        }
+        archived = bool(sync_data.get("archived"))
+    else:
+        if not items or not isinstance(items[0], dict):
+            raise KnowledgeServiceError(
+                "sync_requirement outbox payload 缺少 items/requirement_sync",
+                status_code=400,
+                code="INVALID_OUTBOX_PAYLOAD",
+            )
+        raw_item = items[0]
+        raw_payload_obj = raw_item.get("payload")
+        raw_payload: dict[str, Any] = raw_payload_obj if isinstance(raw_payload_obj, dict) else {}
+        props_obj = raw_payload.get("properties")
+        props: dict[str, Any] = props_obj if isinstance(props_obj, dict) else {}
+        source_obj = raw_payload.get("source")
+        source: dict[str, Any] = source_obj if isinstance(source_obj, dict) else {}
+        external_id = str(
+            props.get("external_id")
+            or source.get("release_id")
+            or source.get("document_id")
+            or raw_payload.get("external_id")
+            or ""
+        ).strip()
+        if not external_id:
+            raise KnowledgeServiceError(
+                "sync_requirement payload 缺少 external_id",
+                status_code=400,
+                code="INVALID_OUTBOX_PAYLOAD",
+            )
+        archived = bool(payload.get("archived"))
+        requirement = {
+            "title": raw_payload.get("title"),
+            "content": raw_payload.get("content"),
+            "priority": props.get("priority"),
+            "module": props.get("module"),
+            "acceptance_criteria": props.get("acceptance_criteria"),
+            "source_doc": props.get("source_doc"),
+            "version": props.get("version"),
+            "tags": raw_payload.get("tags") or [],
+            "release_id": source.get("release_id"),
+            "document_id": source.get("document_id"),
+            "requirement_key": raw_payload.get("requirement_key") or source.get("requirement_key"),
+            "supersedes_external_id": source.get("supersedes_external_id")
+            or props.get("supersedes_external_id"),
+            "version_of_external_id": source.get("version_of_external_id")
+            or props.get("version_of_external_id"),
+        }
+        requirement = {key: value for key, value in requirement.items() if value is not None}
+    return await client.sync_requirement(
+        principal,
+        project_id=str(item.project_id),
+        operation_id=item.operation_id,
+        external_id=external_id,
+        requirement=requirement,
+        archived=archived,
+    )
 
 
 async def process_outbox_batch(

@@ -141,6 +141,31 @@ async def sync_requirement(
     if requirement.get("requirement_key"):
         source["requirement_key"] = str(requirement["requirement_key"])
 
+    requirement_key = requirement.get("requirement_key")
+    if requirement_key and existing is None:
+        key_stmt = (
+            select(KnowledgeNode)
+            .where(
+                KnowledgeNode.type == "Requirement",
+                KnowledgeNode.project_id == project_id,
+                KnowledgeNode.requirement_key == str(requirement_key),
+                KnowledgeNode.is_deleted.is_(False),
+            )
+            .limit(1)
+        )
+        occupied = (await session.execute(key_stmt)).scalar_one_or_none()
+        if occupied is not None:
+            occupied_ext = (occupied.properties or {}).get("external_id")
+            if str(occupied_ext) != str(external_id):
+                raise ConflictError(
+                    f"requirement_key 已被其他需求投影占用: {requirement_key}",
+                    code="REQUIREMENT_KEY_CONFLICT",
+                    details={
+                        "requirement_key": str(requirement_key),
+                        "existing_external_id": occupied_ext,
+                    },
+                )
+
     items: list[dict[str, Any]] = []
     if existing is not None:
         items.append(
@@ -171,7 +196,7 @@ async def sync_requirement(
                     "properties": properties,
                     "tags": list(requirement.get("tags") or []),
                     "source": source,
-                    "requirement_key": requirement.get("requirement_key"),
+                    "requirement_key": requirement_key,
                 },
             }
         )

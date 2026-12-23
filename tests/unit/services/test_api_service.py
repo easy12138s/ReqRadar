@@ -1092,6 +1092,42 @@ class TestMCPProxyRoutes:
         assert call_kwargs["user_id"] == "u-001"
         assert call_kwargs["role"] == "pm"
 
+    def test_create_mcp_key_honors_requested_role_for_admin_user(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        admin_user = dict(VALID_USER, role="admin", is_superuser=True)
+        mock_client.verify_token.return_value = {"valid": True, "user": admin_user}
+        resp = client.post(
+            "/api/v2/mcp/keys",
+            json={
+                "name": "ci-pm-key",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "role": "pm",
+                "scopes": ["read"],
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 201, resp.text
+        call_kwargs = mock_client.create_mcp_key.call_args.kwargs
+        assert call_kwargs["role"] == "pm"
+        assert call_kwargs["scopes"] == ["read"]
+
+    def test_create_mcp_key_rejects_admin_scope_with_non_admin_role(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        resp = client.post(
+            "/api/v2/mcp/keys",
+            json={
+                "name": "bad-scope",
+                "project_id": "11111111-1111-1111-1111-111111111111",
+                "role": "pm",
+                "scopes": ["read", "admin"],
+            },
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 400
+        mock_client.create_mcp_key.assert_not_called()
+
     def test_create_mcp_key_requires_project_id(self, mock_client: AsyncMock, client: TestClient):
         resp = client.post(
             "/api/v2/mcp/keys",

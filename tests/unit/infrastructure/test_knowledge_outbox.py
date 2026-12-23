@@ -24,6 +24,31 @@ class FakeSubmitClient:
     def __init__(self, *, error=None):
         self.error = error
         self.calls: list[dict] = []
+        self.sync_calls: list[dict] = []
+
+    async def sync_requirement(
+        self,
+        principal,
+        *,
+        project_id,
+        operation_id,
+        external_id,
+        requirement=None,
+        archived=False,
+    ):
+        self.sync_calls.append(
+            {
+                "principal": principal,
+                "project_id": project_id,
+                "operation_id": operation_id,
+                "external_id": external_id,
+                "requirement": requirement,
+                "archived": archived,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        return {"batch_id": f"req-{external_id}", "status": "pending_review"}
 
     async def submit(
         self,
@@ -95,6 +120,41 @@ async def test_enqueue_idempotent_and_claim_cas(runtime_pg, seed_project):
     assert item1.status == "processing"
     # 已被认领，第二次认领不到
     assert await claim_pending_item(factory) is None
+
+
+@pytest.mark.asyncio
+async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    payload = {
+        "batch_type": "sync_requirement",
+        "requirement_sync": {
+            "external_id": "42",
+            "title": "发布 v2",
+            "content": "需求正文",
+            "priority": "P2",
+            "module": "general",
+            "version": "2",
+            "release_id": "42",
+            "supersedes_external_id": "41",
+        },
+        "items": [],
+    }
+    async with factory() as session:
+        await enqueue_outbox(session, project_id=pid, operation_id="req-sync:42", payload=payload)
+        await session.commit()
+
+    client = FakeSubmitClient()
+    item = await claim_pending_item(factory)
+    result = await deliver_item(factory, item, client)
+    assert result["status"] == "delivered"
+    assert client.calls == []
+    assert len(client.sync_calls) == 1
+    call = client.sync_calls[0]
+    assert call["external_id"] == "42"
+    assert call["operation_id"] == "req-sync:42"
+    assert call["requirement"]["supersedes_external_id"] == "41"
+    assert call["requirement"]["release_id"] == "42"
 
 
 @pytest.mark.asyncio
