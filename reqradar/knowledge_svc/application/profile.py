@@ -21,7 +21,10 @@ from reqradar.knowledge_svc.errors import UserInputError
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.registry import ALLOWED_FIELDS
-from reqradar.knowledge_svc.knowledge.repository import get_node_ids_with_vectors
+from reqradar.knowledge_svc.knowledge.repository import (
+    get_node_ids_with_vectors,
+    get_project_profiles_by_ids,
+)
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 _PROFILE_FIELDS = ALLOWED_FIELDS["ProjectProfile"]
@@ -55,6 +58,34 @@ async def get_profile(
         "project_id": str(project_id),
         "profile": node_to_dict(node, vector_ready=node.id in ready_ids),
     }
+
+
+async def get_profiles_batch(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    project_ids: list[uuid.UUID],
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """批量读取项目 ProjectProfile 摘要（仅返回当前主体可见项目）。"""
+    accessible = [pid for pid in dict.fromkeys(project_ids) if policy.can_view(principal, pid)]
+    items: dict[str, dict[str, Any] | None] = {str(pid): None for pid in project_ids}
+    if not accessible:
+        return {"items": items}
+    nodes = await get_project_profiles_by_ids(session, project_ids=accessible)
+    for node in nodes:
+        key = str(node.project_id)
+        if items.get(key) is not None:
+            continue
+        items[key] = {
+            "node_id": str(node.id),
+            "version": node.version,
+            "title": node.title,
+            "updated_at": (
+                node.created_at.isoformat() if getattr(node, "created_at", None) else None
+            ),
+        }
+    return {"items": items}
 
 
 async def put_profile(

@@ -1087,6 +1087,21 @@ async def projects_knowledge_stats(
     return data.get("stats") or {}
 
 
+async def get_profiles_batch(
+    user: dict[str, Any], project_ids: list[str]
+) -> dict[str, dict[str, Any] | None]:
+    if not project_ids:
+        return {}
+    principal = user_principal(user, project_scope=set(project_ids))
+    try:
+        data = await knowledge_client.get_profiles_batch(principal, project_ids)
+    except KnowledgeServiceError as exc:
+        logger.warning("batch knowledge profiles degraded: %s", exc)
+        return {}
+    items = data.get("items") if isinstance(data, dict) else {}
+    return items if isinstance(items, dict) else {}
+
+
 async def graph_neighbors(
     user: dict[str, Any],
     project_id: str,

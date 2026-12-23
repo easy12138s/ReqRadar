@@ -1,0 +1,215 @@
+"""T2.1 认知读模型与 Portfolio 单元测试。"""
+
+from __future__ import annotations
+
+import pytest
+
+from services.api import cognition_view, knowledge_proxy
+
+
+def _user():
+    return {"user_id": "u-1", "username": "tester", "role": "user"}
+
+
+def test_compute_dimension_status_rules():
+    assert cognition_view.compute_dimension_status(0, 0, 0, 0, False) == "empty"
+    assert cognition_view.compute_dimension_status(0, 0, 0, 0, True) == "partial"
+    assert cognition_view.compute_dimension_status(2, 0, 0, 0, False) == "ready"
+    assert cognition_view.compute_dimension_status(2, 1, 0, 0, False) == "stale"
+    assert cognition_view.compute_dimension_status(2, 1, 1, 0, False) == "conflict"
+    assert cognition_view.compute_dimension_status(0, 0, 0, 0, True) == "partial"
+
+
+@pytest.mark.asyncio
+async def test_build_cognition_view_empty_project(runtime_pg, seed_project, monkeypatch):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+
+    async def _empty_stats(*_args, **_kwargs):
+        return {"total": 0, "approved": 0, "by_type": {}, "by_freshness": {}}
+
+    async def _none(*_args, **_kwargs):
+        return None
+
+    async def _empty_items(*_args, **_kwargs):
+        return {"items": [], "total": 0}
+
+    async def _empty_pending(*_args, **_kwargs):
+        return {"batches": [], "total": 0, "summary": {"pending_total": 0}}
+
+    async def _empty_changelog(*_args, **_kwargs):
+        return {"items": [], "total": 0}
+
+    monkeypatch.setattr(knowledge_proxy, "project_knowledge_stats", _empty_stats)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_profile", _none)
+    monkeypatch.setattr(knowledge_proxy, "list_project_knowledge", _empty_items)
+    monkeypatch.setattr(knowledge_proxy, "list_pending_batches", _empty_pending)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_changelog", _empty_changelog)
+
+    async with factory() as session:
+        view = await cognition_view.build_cognition_view(session, _user(), pid)
+
+    assert view["project"]["id"] == pid
+    assert view["scan"] is None
+    assert view["profile"] is None
+    assert [d["key"] for d in view["dimensions"]] == [
+        "identity",
+        "domain",
+        "architecture",
+        "technology",
+        "data_integration",
+        "governance",
+        "runtime_evolution",
+    ]
+    assert all(d["status"] == "empty" for d in view["dimensions"])
+    data_dim = next(d for d in view["dimensions"] if d["key"] == "data_integration")
+    assert "unknown" in data_dim["signals"]
+    assert view["sources"][0]["source_id"] == f"repo:{pid}"
+    assert any(a["kind"] == "profile_missing" for a in view["attention"])
+    assert view["recent_activity"] == []
+    assert view["generated_at"]
+
+
+@pytest.mark.asyncio
+async def test_build_cognition_view_degrades_when_knowledge_unavailable(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("knowledge down")
+
+    monkeypatch.setattr(knowledge_proxy, "project_knowledge_stats", _boom)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_profile", _boom)
+    monkeypatch.setattr(knowledge_proxy, "list_project_knowledge", _boom)
+    monkeypatch.setattr(knowledge_proxy, "list_pending_batches", _boom)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_changelog", _boom)
+
+    async with factory() as session:
+        view = await cognition_view.build_cognition_view(session, _user(), pid)
+
+    assert view["profile"] is None
+    assert len(view["dimensions"]) == 7
+    assert view["warnings"]
+    assert any("knowledge_stats unavailable" in w for w in view["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_build_cognition_view_with_stats_and_items(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+
+    async def _stats(*_args, **_kwargs):
+        return {
+            "total": 4,
+            "approved": 4,
+            "by_type": {"ProjectProfile": 1, "Glossary": 2, "Requirement": 1},
+            "by_freshness": {"active": 3, "stale": 1},
+        }
+
+    async def _profile(*_args, **_kwargs):
+        return {"knowledge_id": "p1", "node_type": "ProjectProfile", "version": 1}
+
+    async def _items(*_args, **_kwargs):
+        return {
+            "items": [
+                {
+                    "node_id": "g1",
+                    "node_type": "Glossary",
+                    "freshness": "stale",
+                    "tags": ["data"],
+                    "properties": {},
+                    "source": {},
+                }
+            ],
+            "total": 1,
+        }
+
+    async def _pending(*_args, **_kwargs):
+        return {"summary": {"pending_total": 2}}
+
+    async def _changelog(*_args, **_kwargs):
+        return {
+            "items": [
+                {
+                    "action": "update",
+                    "actor": "u1",
+                    "created_at": "2026-12-23T00:00:00+00:00",
+                    "detail": {"node_type": "Glossary"},
+                }
+            ]
+        }
+
+    monkeypatch.setattr(knowledge_proxy, "project_knowledge_stats", _stats)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_profile", _profile)
+    monkeypatch.setattr(knowledge_proxy, "list_project_knowledge", _items)
+    monkeypatch.setattr(knowledge_proxy, "list_pending_batches", _pending)
+    monkeypatch.setattr(knowledge_proxy, "get_knowledge_changelog", _changelog)
+
+    async with factory() as session:
+        view = await cognition_view.build_cognition_view(session, _user(), pid)
+
+    dims = {d["key"]: d for d in view["dimensions"]}
+    assert dims["identity"]["item_count"] == 4
+    assert dims["identity"]["status"] == "stale"
+    assert dims["governance"]["status"] == "empty"
+    assert dims["data_integration"]["item_count"] == 1
+    assert dims["data_integration"]["status"] == "ready"
+    assert any(a["kind"] == "pending_reviews" for a in view["attention"])
+    assert any(a["kind"] == "stale_knowledge" for a in view["attention"])
+    assert view["recent_activity"][0]["kind"] == "knowledge_update"
+
+
+@pytest.mark.asyncio
+async def test_build_portfolio_combines_batch_data(runtime_pg, seed_project, monkeypatch):
+    factory = runtime_pg["async_factory"]
+    pid1 = await seed_project(factory, name="Ready Project")
+    pid2 = await seed_project(factory, name="Empty Project")
+
+    async def _stats_batch(_user, project_ids):
+        return {
+            pid1: {
+                "approved": 3,
+                "total": 3,
+                "by_type": {"ProjectProfile": 1, "Glossary": 1, "Requirement": 1},
+                "by_freshness": {"active": 3},
+            },
+            pid2: {"approved": 0, "total": 0, "by_type": {}, "by_freshness": {}},
+        }
+
+    async def _profiles(_user, project_ids):
+        return {pid1: {"node_id": "p1", "version": 1, "title": "profile"}, pid2: None}
+
+    async def _pending(_user, _pid, limit=1):
+        return {"summary": {"pending_total": 0}}
+
+    monkeypatch.setattr(knowledge_proxy, "projects_knowledge_stats", _stats_batch)
+    monkeypatch.setattr(knowledge_proxy, "get_profiles_batch", _profiles)
+    monkeypatch.setattr(knowledge_proxy, "list_pending_batches", _pending)
+
+    scoped_user = {
+        **_user(),
+        "project_roles": {pid1: "pm", pid2: "pm"},
+        "project_scope": [pid1, pid2],
+    }
+    async with factory() as session:
+        portfolio = await cognition_view.build_portfolio(session, scoped_user)
+
+    assert portfolio["total"] == 2
+    assert set(portfolio["summary"]) == {
+        "total",
+        "ready",
+        "attention_required",
+        "indexing",
+        "no_cognition",
+    }
+    by_id = {item["id"]: item for item in portfolio["items"]}
+    assert by_id[pid1]["cognition"]["profile_present"] is True
+    assert by_id[pid1]["cognition"]["knowledge_total"] == 3
+    assert by_id[pid1]["cognition"]["dimensions_ready"] >= 3
+    assert by_id[pid2]["cognition"]["profile_present"] is False
+    assert by_id[pid2]["cognition"]["status"] == "no_cognition"
+    assert portfolio["summary"]["no_cognition"] == 1

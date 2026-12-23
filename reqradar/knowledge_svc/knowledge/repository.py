@@ -1060,8 +1060,14 @@ async def get_project_profiles_by_ids(
     """
     if not project_ids:
         return []
-    stmt = select(KnowledgeNode).where(
-        KnowledgeNode.type == "ProjectProfile",
-        KnowledgeNode.project_id.in_(project_ids),
+    stmt = (
+        select(KnowledgeNode)
+        .where(
+            KnowledgeNode.type == "ProjectProfile",
+            KnowledgeNode.project_id.in_(project_ids),
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+        .order_by(KnowledgeNode.created_at.desc())
     )
     return list((await session.execute(stmt)).scalars().all())

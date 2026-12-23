@@ -2261,6 +2261,38 @@ class TestProjectProfileRebuild:
         assert body["warnings"]
 
 
+class TestCognitionRoutes:
+    """T2.1 认知读模型与 Portfolio 路由。"""
+
+    def test_get_project_cognition(self, client: TestClient):
+        with patch(
+            "services.api.app.cognition_view.build_cognition_view",
+            new=AsyncMock(return_value={"project": {"id": PROJECT_ID}, "dimensions": []}),
+        ) as mocked:
+            resp = client.get(
+                f"/api/v2/projects/{PROJECT_ID}/cognition", headers=AUTH_HEADER
+            )
+        assert resp.status_code == 200
+        assert resp.json()["project"]["id"] == PROJECT_ID
+        mocked.assert_awaited_once()
+
+    def test_get_projects_portfolio(self, client: TestClient):
+        payload = {
+            "items": [{"id": PROJECT_ID, "cognition": {"status": "ready"}}],
+            "total": 1,
+            "summary": {"total": 1, "ready": 1},
+        }
+        with patch(
+            "services.api.app.cognition_view.build_portfolio",
+            new=AsyncMock(return_value=payload),
+        ) as mocked:
+            resp = client.get("/api/v2/projects/portfolio?limit=10", headers=AUTH_HEADER)
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 1
+        kwargs = mocked.call_args.kwargs
+        assert kwargs["limit"] == 10 and kwargs["offset"] == 0
+
+
 class TestIndexReconcileFreshness:
     """T1.6：索引成功 best-effort 调用 freshness reconcile，失败不影响索引返回。"""
 

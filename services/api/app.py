@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
-from services.api import authz, code_links, knowledge_proxy, project_profile
+from services.api import authz, code_links, cognition_view, knowledge_proxy, project_profile
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -2236,6 +2236,30 @@ async def list_projects(
         total=total,
         stats=stats_map,
     )
+
+
+@app.get("/api/v2/projects/portfolio")
+async def get_projects_portfolio(
+    session: DBSession,
+    user: CurrentUser,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """项目组合视图（Portfolio）：项目列表 + 认知摘要指标。"""
+    return await cognition_view.build_portfolio(
+        session, user, limit=limit, offset=offset
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/cognition")
+async def get_project_cognition(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """项目认知读模型（七维度状态/attention/活动/数据源）。"""
+    authz.require_project_access(user, project_id, action="查看项目认知")
+    return await cognition_view.build_cognition_view(session, user, project_id)
 
 
 @app.get("/api/v2/projects/{project_id}")

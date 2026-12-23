@@ -42,6 +42,7 @@ from services.knowledge.schemas import (
     FreshnessReconcileRequest,
     GraphTraverseRequest,
     ProfilePutRequest,
+    ProfilesBatchRequest,
     ReindexRequest,
     RejectRequest,
     RequirementSyncRequest,
@@ -863,6 +864,18 @@ async def put_profile(
         vector_searcher=vector_searcher,
         policy=policy,
         session_factory=request.app.state.session_factory,
+    )
+
+
+@router.post("/profiles/batch")
+async def get_profiles_batch(
+    body: ProfilesBatchRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await profile_app.get_profiles_batch(
+        session, principal, body.project_ids, policy=policy
     )
 
 
