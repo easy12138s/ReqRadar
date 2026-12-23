@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from reqradar.knowledge_svc.application.cognition import normalize_source
 from reqradar.knowledge_svc.application.principal import (
     DEFAULT_POLICY,
     AuthorizationPolicy,
@@ -84,7 +85,7 @@ async def put_profile(
     title = str(payload.get("title") or f"项目知识画像: {properties['name']}")
     content = str(payload.get("content") or properties["description"])
     tags = list(payload.get("tags") or [])
-    source = payload.get("source") if isinstance(payload.get("source"), dict) else {}
+    source = normalize_source(payload.get("source") if isinstance(payload.get("source"), dict) else {})
 
     existing = (
         await session.execute(

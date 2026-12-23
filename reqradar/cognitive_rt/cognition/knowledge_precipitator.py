@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from reqradar.infrastructure.knowledge import (
@@ -73,6 +74,29 @@ def _short_title(text: str, limit: int = 80) -> str:
     if not cleaned:
         return "分析候选知识"
     return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
+
+
+def _evidence_entry(ev: dict[str, Any], session_id: str, observed_at: str) -> dict[str, Any]:
+    """构造长期证据摘要条目（附录 A.4 白名单字段）。"""
+    source_uri = str(ev.get("source_uri") or ev.get("source") or "")
+    display_name = str(
+        ev.get("source_display_name")
+        or ev.get("display_name")
+        or (source_uri.rsplit("/", 1)[-1] if source_uri else "")
+    )
+    evidence_id = ev.get("id") if ev.get("id") is not None else ev.get("evidence_id")
+    return {
+        "evidence_id": evidence_id,
+        "kind": str(ev.get("kind") or "session_evidence"),
+        "type": str(ev.get("type") or ""),
+        "source_uri": source_uri,
+        "source_display_name": display_name,
+        "excerpt": str(ev.get("content") or "")[:500],
+        "observed_at": observed_at,
+        "session_id": session_id,
+        "source_revision": ev.get("source_revision"),
+        "confidence": _confidence_float(ev.get("confidence")),
+    }
 
 
 def build_candidate_outbox_entries(
@@ -257,6 +281,7 @@ class KnowledgePrecipitator:
         """从 Agent 快照/最终报告中提取本体合规的候选节点。"""
         evidence_list = agent_data.get("evidence_list") or []
         report = agent_data.get("final_report_data") or agent_data.get("report_data") or {}
+        observed_at = datetime.now(UTC).isoformat()
         candidates: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str]] = set()
 
@@ -314,6 +339,7 @@ class KnowledgePrecipitator:
                 "evidence_id": ev.get("id"),
                 "source_ref": f"evidence:{ev.get('id')}" if ev.get("id") else None,
                 "confidence": _confidence_float(ev.get("confidence")),
+                "evidence": [_evidence_entry(ev, session_id, observed_at)],
             }
             if ev_type == "term":
                 term = ""
@@ -405,6 +431,7 @@ class KnowledgePrecipitator:
                         "evidence_id": ev.get("id"),
                         "source_ref": f"evidence:{ev.get('id')}",
                         "confidence": _confidence_float(ev.get("confidence")),
+                        "evidence": [_evidence_entry(ev, session_id, observed_at)],
                     },
                 )
                 count += 1
@@ -412,7 +439,29 @@ class KnowledgePrecipitator:
                     break
 
         # 3) Final report: risks / constraints / modules / decisions
-        report_source = {"source_ref": f"report:{session_id}" if session_id else "report:analysis"}
+        report_source: dict[str, Any] = {
+            "source_ref": f"report:{session_id}" if session_id else "report:analysis"
+        }
+        report_excerpt = ""
+        if report:
+            if isinstance(report, str):
+                report_excerpt = report
+            else:
+                try:
+                    report_excerpt = json.dumps(report, ensure_ascii=False, default=str)
+                except (TypeError, ValueError):
+                    report_excerpt = str(report)
+            report_excerpt = report_excerpt[:500]
+        if report_excerpt:
+            report_source["evidence"] = [
+                {
+                    "kind": "report",
+                    "source_uri": f"report:{session_id or 'analysis'}",
+                    "excerpt": report_excerpt,
+                    "observed_at": observed_at,
+                    "session_id": session_id,
+                }
+            ]
         for r in report.get("risks") or []:
             if isinstance(r, str):
                 desc, severity, mitigation = r, "medium", None

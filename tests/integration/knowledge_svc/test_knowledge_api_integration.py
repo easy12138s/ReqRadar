@@ -1942,3 +1942,71 @@ def test_profile_rebuild_update_reuses_node_and_protects_human_verified(
     finally:
         monkeypatch.delenv("LAX_MODE_ENABLED", raising=False)
         get_settings.cache_clear()
+
+
+def test_source_evidence_snapshot_persists_with_node(client, settings, project_id):
+    """T0.5：提交带 source.evidence 的节点后，长期证据摘要保留且不依赖会话表。"""
+    pm = _principal(project_id)
+    op_id = f"op-evidence-{uuid.uuid4()}"
+    evidence = [
+        {
+            "evidence_id": "ev-001",
+            "kind": "session_evidence",
+            "type": "code",
+            "source_uri": "src/auth.py",
+            "source_display_name": "auth.py",
+            "excerpt": "长内容" * 600,
+            "observed_at": "2026-12-23T00:00:00+00:00",
+            "session_id": "session-deleted-later",
+            "confidence": 0.8,
+            "unexpected": "dropped",
+        },
+        {"evidence_id": "", "excerpt": ""},
+        "invalid",
+    ]
+    resp = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": op_id,
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "Glossary",
+                    "payload": {
+                        "title": f"证据术语-{uuid.uuid4().hex[:6]}",
+                        "content": "定义",
+                        "properties": {"term": "证据术语", "definition": "定义"},
+                        "tags": ["evidence"],
+                        "source": {
+                            "origin": "analysis",
+                            "evidence_id": "ev-001",
+                            "source_ref": "evidence:ev-001",
+                            "evidence": evidence,
+                        },
+                    },
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    approved = _approve(client, settings, pm, resp.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm)
+    assert detail.status_code == 200, detail.text
+    source = detail.json()["source"]
+    assert source["evidence_id"] == "ev-001"
+    assert source["source_ref"] == "evidence:ev-001"
+    assert len(source["evidence"]) == 1
+    entry = source["evidence"][0]
+    assert entry["evidence_id"] == "ev-001"
+    assert entry["session_id"] == "session-deleted-later"
+    assert len(entry["excerpt"]) == 500
+    assert "unexpected" not in entry

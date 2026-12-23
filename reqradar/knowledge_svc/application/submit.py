@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from reqradar.knowledge_svc.application.cognition import normalize_source
 from reqradar.knowledge_svc.application.governance import (
     build_initial_quality,
     initial_confidence_for_source,
@@ -118,6 +119,7 @@ def _prepare_items(
                 source.setdefault("agent_key_id", principal.key_id)
             if principal.request_id:
                 source.setdefault("request_id", principal.request_id)
+            source = normalize_source(source)
             payload["source"] = source
             # 初始置信度/质量规则：按来源确定性赋值（调用方显式值需在 0~1 内）
             if payload.get("confidence_score") is None:
@@ -141,7 +143,7 @@ def _prepare_items(
             source["origin"] = forced_origin
             source.setdefault("project_id", str(project_id))
             source.setdefault("created_by", principal.actor_id)
-            payload["source"] = source
+            payload["source"] = normalize_source(source)
         elif item_type == "edge" and action == "create":
             props = dict(payload.get("properties") or {})
             props.setdefault("project_id", str(project_id))

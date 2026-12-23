@@ -124,6 +124,29 @@ def test_extract_candidates_covers_new_types_and_provenance():
     assert glossary["properties"]["term"] == "限流"
     assert "definition" in glossary["properties"]
     assert glossary["source"]["evidence_id"] == "ev-001"
+    ev = glossary["source"]["evidence"][0]
+    assert ev["evidence_id"] == "ev-001"
+    assert ev["source_uri"] == "llm_extract:限流"
+    assert ev["excerpt"] == "限流: 限制单位时间内的请求数量"
+    assert ev["observed_at"]
+    assert ev["session_id"] == "s1"
+    assert ev["kind"] == "session_evidence"
+    assert ev["confidence"] == 0.9
+
+    # 风险维度候选同样带长期证据摘要
+    risk_dim = next(
+        r
+        for r in by_type["Risk"]
+        if r["properties"].get("risk_type") == "dimension_risk"
+    )
+    assert risk_dim["source"]["evidence"][0]["evidence_id"] in {"ev-002", "ev-003"}
+    assert risk_dim["source"]["evidence"][0]["session_id"] == "s1"
+    # report 来源候选带 report 摘要证据
+    constraint = by_type["Constraint"][0]
+    report_ev = constraint["source"]["evidence"][0]
+    assert report_ev["kind"] == "report"
+    assert report_ev["source_uri"] == "report:s1"
+    assert report_ev["excerpt"][:1] == "{"
     assert all(c["properties"].get("module_name") != "docs" for c in by_type["ModuleProfile"])
     assert len(by_type["Decision"]) == 2
     assert by_type["Decision"][0]["properties"]["stage"] == "analysis"
@@ -132,6 +155,28 @@ def test_extract_candidates_covers_new_types_and_provenance():
         c["properties"]["severity"] in {"low", "medium", "high", "critical"}
         for c in by_type["Risk"]
     )
+
+
+def test_evidence_excerpt_truncated_to_500():
+    from reqradar.cognitive_rt.cognition.knowledge_precipitator import _evidence_entry
+
+    entry = _evidence_entry(
+        {"id": "ev-long", "content": "y" * 800, "source_uri": "src/long.py"},
+        "s-1",
+        "2026-12-23T00:00:00+00:00",
+    )
+    assert len(entry["excerpt"]) == 500
+    assert entry["evidence_id"] == "ev-long"
+    assert entry["source_display_name"] == "long.py"
+
+
+def test_evidence_entry_without_id_still_generated():
+    from reqradar.cognitive_rt.cognition.knowledge_precipitator import _evidence_entry
+
+    entry = _evidence_entry({"content": "hello", "source": "src/a.py"}, "s-1", "t")
+    assert entry["evidence_id"] is None
+    assert entry["source_uri"] == "src/a.py"
+    assert entry["excerpt"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -146,6 +191,7 @@ async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg,
     assert all(c["batch_type"] == "submit_knowledge" for c in client.calls)
     assert all(c["principal"].role == "service" for c in client.calls)
     assert all(c["items"][0]["payload"]["source"]["origin"] == "analysis" for c in client.calls)
+    assert all(c["items"][0]["payload"]["source"]["evidence"] for c in client.calls)
 
     async with factory() as session:
         rows = (await session.execute(select(KnowledgeOutbox))).scalars().all()
