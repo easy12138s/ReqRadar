@@ -132,6 +132,19 @@ export interface KnowledgeGraphResponse {
   edge_count: number;
 }
 
+export interface KnowledgeGraphExplorerResponse {
+  project_id: string;
+  nodes: KnowledgeEntry[];
+  edges: KnowledgeGraphEdge[];
+  total: number;
+  returned: number;
+  limit: number;
+  max_nodes: number;
+  truncated: boolean;
+  node_count: number;
+  edge_count: number;
+}
+
 export interface KnowledgeTreeResponse {
   project_id: string;
   requirements: KnowledgeEntry[];

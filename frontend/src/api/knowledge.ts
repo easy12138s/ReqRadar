@@ -3,6 +3,7 @@ import type {
   KnowledgeAuditItem,
   KnowledgeAuditResponse,
   KnowledgeEntry,
+  KnowledgeGraphExplorerResponse,
   KnowledgeGraphResponse,
   KnowledgeOutboxItem,
   KnowledgeOutboxStats,
@@ -140,6 +141,15 @@ export async function getKnowledgeGraph(
   if (params?.offset != null) search.set('offset', String(params.offset));
   const query = search.toString();
   const { data } = await client.get(`/projects/${projectId}/graph${query ? `?${query}` : ''}`);
+  return data;
+}
+
+/** Knowledge Graph Explorer 全量轻量图快照（节点 + 全部真实关系边） */
+export async function getKnowledgeGraphExplorer(
+  projectId: string,
+  params?: { status?: string; limit?: number },
+): Promise<KnowledgeGraphExplorerResponse> {
+  const { data } = await client.get(`/projects/${projectId}/graph/explorer`, { params });
   return data;
 }
 
