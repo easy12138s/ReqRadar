@@ -4,6 +4,9 @@
 - ReqRadar `requirement_documents` / `requirement_releases` 是需求正文/版本/状态唯一主数据；
 - knowledge-service `Requirement` 节点只是只读投影，以 `(project_id, properties.external_id)`
   为幂等锚点（external_id 建议为 ReqRadar release/document ID）；
+- **需求身份约定**：稳定需求身份 = `source.document_id`（= release_code，同一需求跨版本共享）；
+  版本身份 = `requirement_key`（`{release_code}:v{version}`，同项目内唯一）；
+  业务模块 `ModuleProfile.properties.related_requirements` 使用稳定身份 release_code 列表；
 - 新版本可同时提交 `supersedes` / `version_of` 关系边（指向旧投影节点）；
 - 废弃/删除 -> 投影节点归档（status=archived, is_deleted=true，保留审计，不物理删除）；
 - 同步操作幂等键 `operation_id` 由调用方/outbox 生成，重复提交返回同一批次/同一投影节点。
@@ -145,8 +148,11 @@ async def sync_requirement(
     }
     if requirement.get("release_id"):
         source["release_id"] = str(requirement["release_id"])
-    if requirement.get("document_id"):
-        source["document_id"] = str(requirement["document_id"])
+    # 稳定需求身份：同一 release_code 的所有版本共享 source.document_id；
+    # 版本身份由 requirement_key = "{release_code}:v{version}" 区分。
+    document_id = str(requirement.get("document_id") or "").strip()
+    if document_id:
+        source["document_id"] = document_id
     if requirement.get("requirement_key"):
         source["requirement_key"] = str(requirement["requirement_key"])
 

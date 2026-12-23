@@ -1377,11 +1377,14 @@ def build_release_sync_payload(
     """构造 Requirement 投影同步的 outbox payload（由 outbox 走 /requirements/sync）。"""
     user_id = str((user or {}).get("user_id") or "system")
     external_id = str(release.id)
-    release_code = str(getattr(release, "release_code", "") or "")
+    release_code = str(getattr(release, "release_code", "") or "").strip()
     version = str(getattr(release, "version", 1))
-    # requirement_key 在项目内唯一；不同版本的 Requirement 投影必须使用按版本区分的 key，
-    # 否则审批写入时触发 uq_node_project_requirement_key（同一 release_code 多版本冲突）。
-    requirement_key = f"{release_code}:v{version}" if release_code else f"release:{external_id}"
+    # 稳定需求身份 = source.document_id（release_code，跨版本共享）；
+    # requirement_key = "{release_code}:v{version}" 作为版本身份且项目内唯一。
+    document_id = release_code or f"release:{external_id}"
+    requirement_key = (
+        f"{release_code}:v{version}" if release_code else f"release:{external_id}:v{version}"
+    )
     title = str(getattr(release, "title", "") or release_code or f"需求 {external_id}")
     content = str(getattr(release, "content", "") or getattr(release, "title", "") or release_code)
     properties: dict[str, Any] = {
@@ -1394,7 +1397,7 @@ def build_release_sync_payload(
     source: dict[str, Any] = {
         "origin": "import",
         "release_id": external_id,
-        "document_id": release_code,
+        "document_id": document_id,
         "source_ref": f"reqradar://releases/{external_id}",
         "created_by": user_id,
     }
@@ -1411,7 +1414,7 @@ def build_release_sync_payload(
         "version": version,
         "tags": ["requirement", "release"],
         "release_id": external_id,
-        "document_id": release_code,
+        "document_id": document_id,
         "source_ref": f"reqradar://releases/{external_id}",
         "requirement_key": requirement_key,
     }

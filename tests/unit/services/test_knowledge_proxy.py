@@ -405,6 +405,8 @@ def test_build_release_sync_payload_uses_release_external_id():
     assert props["version"] == "3"
     assert item["payload"]["source"]["release_id"] == "42"
     assert item["payload"]["source"]["origin"] == "import"
+    assert item["payload"]["source"]["document_id"] == "REL-001"
+    assert payload["requirement_sync"]["document_id"] == "REL-001"
     assert payload["requirement_sync"]["external_id"] == "42"
     assert payload["requirement_sync"]["requirement_key"] == "REL-001:v3"
     assert payload["requirement_sync"]["source_ref"] == "reqradar://releases/42"
@@ -414,6 +416,21 @@ def test_build_release_sync_payload_uses_release_external_id():
     payload_v2 = build_release_sync_payload(release, USER, supersedes_external_id="41")
     assert payload_v2["requirement_sync"]["supersedes_external_id"] == "41"
     assert payload_v2["items"][0]["payload"]["properties"]["supersedes_external_id"] == "41"
+
+    # release_code 缺失时 document_id 仍需非空回退
+    release_no_code = SimpleNamespace(
+        id=43,
+        project_id=pid,
+        release_code="",
+        version=1,
+        title="无编码需求",
+        content="正文",
+    )
+    payload_fallback = build_release_sync_payload(release_no_code, USER)
+    fallback_doc = payload_fallback["items"][0]["payload"]["source"]["document_id"]
+    assert fallback_doc
+    assert payload_fallback["requirement_sync"]["document_id"] == fallback_doc
+    assert payload_fallback["requirement_sync"]["requirement_key"] == "release:43:v1"
 
 
 @pytest.mark.asyncio
