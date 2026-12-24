@@ -134,13 +134,15 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
         title={effectiveProjectId ? '项目分析' : '分析中心'}
         subtitle={effectiveProjectId ? '查看当前项目的分析会话与结果' : '跨项目查看与管理需求评估会话'}
         actions={
-          <Button
-            variant="accent"
-            size="small"
-            onClick={() => navigate(effectiveProjectId ? `/analysis/new?projectId=${effectiveProjectId}` : '/analysis/new')}
-          >
-            新建分析
-          </Button>
+          effectiveProjectId ? (
+            <Button
+              variant="accent"
+              size="small"
+              onClick={() => navigate(`/analysis/new?projectId=${effectiveProjectId}`)}
+            >
+              新建分析
+            </Button>
+          ) : undefined
         }
       />
 
