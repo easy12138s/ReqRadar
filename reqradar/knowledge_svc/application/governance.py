@@ -14,7 +14,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import DateTime, func, select
+from sqlalchemy import DateTime, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.application.principal import (
@@ -272,12 +272,24 @@ def _match_source_revision(
         raw_context_id = ref.get("raw_context_id")
         if raw_context_id in (None, ""):
             continue
-        source_id = f"doc:{raw_context_id}"
-        current = _current(source_id)
+        candidates: list[str] = []
+        for key in ("source_id", "document_id"):
+            value = ref.get(key)
+            if isinstance(value, str) and value.strip():
+                token = value.strip()
+                candidates.append(token if token.startswith("doc:") else f"doc:{token}")
+        # 兼容旧节点：仅有 raw_context_id 时沿用 doc:<raw_context_id>。
+        candidates.append(f"doc:{raw_context_id}")
+        candidates = list(dict.fromkeys(candidates))
         recorded = ref.get("content_hash")
-        if current and recorded not in (None, "") and str(recorded).strip():
+        for source_id in candidates:
+            current = _current(source_id)
+            if not (current and recorded not in (None, "") and str(recorded).strip()):
+                continue
             if str(recorded) != current:
                 return (source_id, str(recorded), current)
+            # 稳定身份命中且版本一致，本 ref 无需再匹配 legacy 别名。
+            break
 
     source_id = source.get("source_id")
     current = _current(source_id)
@@ -299,38 +311,62 @@ async def reconcile_source_freshness(
 ) -> dict[str, Any]:
     """按数据源版本差异把引用旧版本的 active approved 节点标记为 stale。
 
+    使用 (created_at, id) 游标分批遍历全部 active approved 节点，`limit` 作为每批大小；
+    避免只检查前 limit 条导致大项目后续节点永远无法被判 stale。
     不修改 status/confidence_score/quality；不删除节点；不 commit（由调用方控制事务）。
     """
-    effective_limit = max(1, min(int(limit), 2000))
-    rows = list(
-        (
-            await session.execute(
-                select(KnowledgeNode)
-                .where(
-                    KnowledgeNode.project_id == project_id,
-                    KnowledgeNode.status == "approved",
-                    KnowledgeNode.is_deleted.is_(False),
-                    KnowledgeNode.freshness == "active",
-                )
-                .order_by(KnowledgeNode.created_at.asc(), KnowledgeNode.id.asc())
-                .limit(effective_limit)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    effective_batch = max(1, min(int(limit), 2000))
     hits: list[tuple[KnowledgeNode, str, str, str]] = []
-    for node in rows:
-        matched = _match_source_revision(node, source_revisions)
-        if matched is not None:
-            hits.append((node, matched[0], matched[1], matched[2]))
+    checked = 0
+    cursor_created: Any = None
+    cursor_id: Any = None
+    while True:
+        clauses = [
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+            KnowledgeNode.freshness == "active",
+        ]
+        if cursor_created is not None and cursor_id is not None:
+            clauses.append(
+                or_(
+                    KnowledgeNode.created_at > cursor_created,
+                    (KnowledgeNode.created_at == cursor_created)
+                    & (KnowledgeNode.id > cursor_id),
+                )
+            )
+        rows = list(
+            (
+                await session.execute(
+                    select(KnowledgeNode)
+                    .where(*clauses)
+                    .order_by(KnowledgeNode.created_at.asc(), KnowledgeNode.id.asc())
+                    .limit(effective_batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            break
+        checked += len(rows)
+        for node in rows:
+            matched = _match_source_revision(node, source_revisions)
+            if matched is not None:
+                hits.append((node, matched[0], matched[1], matched[2]))
+        last = rows[-1]
+        cursor_created = getattr(last, "created_at", None)
+        cursor_id = getattr(last, "id", None)
+        if len(rows) < effective_batch or cursor_created is None or cursor_id is None:
+            break
     node_ids = [str(node.id) for node, *_ in hits]
     result: dict[str, Any] = {
         "project_id": str(project_id),
-        "checked": len(rows),
+        "checked": checked,
         "marked": len(hits),
         "node_ids": node_ids,
         "dry_run": bool(dry_run),
+        "has_more": False,
     }
     try:
         from reqradar.knowledge_svc.observability.metrics import COGNITION_RECONCILE_MARKED

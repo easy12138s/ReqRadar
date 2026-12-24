@@ -244,6 +244,202 @@ def test_watermark_create_list_diff_and_profile_trigger(client, settings, projec
     assert forbidden.status_code == 403, forbidden.text
 
 
+def _submit_node(client, settings, pm, project_id, *, entity_type, title, content, properties, source=None, tags=None):
+    resp = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"p3-node-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": entity_type,
+                    "payload": {
+                        "title": title,
+                        "content": content,
+                        "properties": properties,
+                        "tags": tags or [],
+                        "source": source or {"origin": "user"},
+                    },
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_project_stats_exposes_exact_extended_metrics(client, settings, project_id):
+    pm = _principal(project_id)
+    # 业务模块 1：带 code_ref（稍后被 reconcile 标 stale）
+    mod_code = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="ModuleProfile",
+        title="auth",
+        content="认证模块",
+        properties={
+            "module_name": "auth",
+            "responsibility": "认证模块",
+            "module_kind": "business",
+        },
+        source={
+            "origin": "user",
+            "code_ref": {
+                "source_id": f"repo:{project_id}",
+                "repo_revision": "rev-old",
+                "file_path": "auth.py",
+                "symbol_kind": "file",
+            },
+        },
+    )
+    _approve(client, settings, pm, mod_code["batch_id"])
+    # 业务模块 2：无 code_ref
+    mod_noref = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="ModuleProfile",
+        title="billing",
+        content="计费模块",
+        properties={
+            "module_name": "billing",
+            "responsibility": "计费模块",
+            "module_kind": "business",
+        },
+    )
+    _approve(client, settings, pm, mod_noref["batch_id"])
+    # 代码目录型模块不计入 business_count
+    code_dir = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="ModuleProfile",
+        title="src",
+        content="代码目录",
+        properties={
+            "module_name": "src",
+            "responsibility": "代码目录",
+            "module_kind": "code_directory",
+        },
+    )
+    _approve(client, settings, pm, code_dir["batch_id"])
+    # Glossary 带 data tag -> data_integration_count
+    glossary = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="数据术语",
+        content="数据集成术语",
+        properties={"term": "数据术语", "definition": "数据集成术语"},
+        tags=["data"],
+    )
+    _approve(client, settings, pm, glossary["batch_id"])
+
+    reconcile = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/freshness/reconcile",
+        pm,
+        payload={"source_revisions": {f"repo:{project_id}": "rev-new"}},
+    )
+    assert reconcile.status_code == 200, reconcile.text
+    assert reconcile.json()["marked"] == 1
+
+    # 留 1 个待审批批次
+    _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="待审术语",
+        content="待审",
+        properties={"term": "待审术语", "definition": "待审"},
+    )
+
+    stats_resp = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/stats",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert stats_resp.status_code == 200, stats_resp.text
+    stats = stats_resp.json()
+    assert stats["by_type"]["ModuleProfile"] == 3
+    assert stats["stale_by_type"]["ModuleProfile"] == 1
+    assert stats["module_stats"]["total"] == 3
+    assert stats["module_stats"]["business_count"] == 2
+    assert stats["module_stats"]["code_directory_count"] == 1
+    assert stats["module_stats"]["business_without_code_ref"] == 1
+    assert stats["module_stats"]["business_with_code_ref"] == 1
+    assert stats["module_stats"]["business_stale_count"] == 1
+    assert stats["data_integration_count"] == 1
+    assert stats["pending_reviews"] == 1
+
+
+def test_reconcile_cursor_scans_all_pages_with_limit_one(client, settings, project_id):
+    pm = _principal(project_id)
+    source = {
+        "origin": "user",
+        "code_ref": {
+            "source_id": f"repo:{project_id}",
+            "repo_revision": "rev-old",
+            "file_path": "a.py",
+            "symbol_kind": "file",
+        },
+    }
+    node_ids = []
+    for idx in range(3):
+        submitted = _submit_glossary(
+            client,
+            settings,
+            pm,
+            project_id,
+            title=f"分页术语 {idx}",
+            content="分页",
+            source=source,
+        )
+        approved = _approve(client, settings, pm, submitted["batch_id"])
+        node_ids.append(approved["created"][0]["node_id"])
+
+    reconcile = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/projects/{project_id}/freshness/reconcile",
+        pm,
+        payload={
+            "source_revisions": {f"repo:{project_id}": "rev-new"},
+            "limit": 1,
+        },
+    )
+    assert reconcile.status_code == 200, reconcile.text
+    body = reconcile.json()
+    assert body["marked"] == 3
+    assert body["checked"] == 3
+    assert body["has_more"] is False
+    assert set(body["node_ids"]) == set(node_ids)
+    for node_id in node_ids:
+        detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+        assert detail["freshness"] == "stale"
+
+
 def test_doc_ref_revision_reconcile_marks_stale(client, settings, project_id):
     pm = _principal(project_id)
     submitted = _submit_glossary(

@@ -7,7 +7,17 @@ import uuid
 from sqlalchemy import select
 
 from reqradar.kernel.models import Chunk, CodeModule, RawContext, RequirementCodeLink
-from services.ingestion.app import _link_requirement_code
+from services.ingestion.app import _link_requirement_code, build_document_identity
+
+
+def test_build_document_identity_is_stable_by_project_and_filename():
+    first = build_document_identity("p-1", "req.md")
+    second = build_document_identity("p-1", "req.md")
+    other_project = build_document_identity("p-2", "req.md")
+    other_file = build_document_identity("p-1", "spec.md")
+    assert first == second == ("p-1:req.md", "doc:p-1:req.md")
+    assert first != other_project
+    assert first != other_file
 
 
 async def test_link_requirement_code_creates_traceable_links(runtime_pg, seed_project):

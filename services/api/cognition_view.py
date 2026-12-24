@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -200,7 +199,9 @@ def _build_dimensions(
     *,
     type_counts: dict[str, int],
     by_freshness: dict[str, Any],
-    stale_by_type: dict[str, int],
+    stale_by_type: dict[str, int] | None,
+    conflicted_by_type: dict[str, int] | None,
+    module_stats: dict[str, Any] | None,
     scan: dict[str, Any] | None,
     business_module_count: int,
     data_integration_count: int,
@@ -223,25 +224,58 @@ def _build_dimensions(
 
     stale_total = int(by_freshness.get("stale", 0) or 0)
     conflicted_total = int(by_freshness.get("conflicted", 0) or 0)
+    stale_breakdown_available = isinstance(stale_by_type, dict)
+    conflicted_breakdown_available = isinstance(conflicted_by_type, dict)
+    stale_map = stale_by_type if isinstance(stale_by_type, dict) else {}
+    conflicted_map = conflicted_by_type if isinstance(conflicted_by_type, dict) else {}
 
     def _type_stale(types: tuple[str, ...]) -> int:
-        if stale_by_type:
-            return sum(int(stale_by_type.get(t, 0) or 0) for t in types)
-        if not types:
+        if not stale_breakdown_available or not types:
             return 0
-        count = sum(int(type_counts.get(t, 0) or 0) for t in types)
-        return min(count, stale_total) if count > 0 else 0
+        return sum(int(stale_map.get(t, 0) or 0) for t in types)
 
     def _type_conflicted(types: tuple[str, ...]) -> int:
-        if conflicted_total <= 0 or not types:
+        if not conflicted_breakdown_available or not types:
             return 0
-        count = sum(int(type_counts.get(t, 0) or 0) for t in types)
-        return min(count, conflicted_total) if count > 0 else 0
+        return sum(int(conflicted_map.get(t, 0) or 0) for t in types)
+
+    def _module_breakdown(field: str, breakdown: dict[str, int], available: bool) -> int:
+        if isinstance(module_stats, dict) and field in module_stats:
+            return int(module_stats.get(field, 0) or 0)
+        if not available:
+            return 0
+        return min(business_module_count, int(breakdown.get("ModuleProfile", 0) or 0))
+
+    module_business_stale = _module_breakdown(
+        "business_stale_count", stale_map, stale_breakdown_available
+    )
+    module_business_conflicted = _module_breakdown(
+        "business_conflicted_count", conflicted_map, conflicted_breakdown_available
+    )
 
     def _dim_status(
-        item_count: int, stale: int, conflicted: int, has_scan_flag: bool = False
+        item_count: int,
+        stale: int,
+        conflicted: int,
+        *,
+        has_scan_flag: bool = False,
+        types: tuple[str, ...] = (),
     ) -> str:
-        return compute_dimension_status(item_count, stale, conflicted, 0, has_scan_flag)
+        """维度状态；缺少分类型明细时只给出 stale/conflict 状态，不编造计数。"""
+        if conflicted > 0:
+            return "conflict"
+        if stale > 0:
+            return "stale"
+        if (
+            item_count > 0
+            and types
+            and not conflicted_breakdown_available
+            and conflicted_total > 0
+        ):
+            return "conflict"
+        if item_count > 0 and types and not stale_breakdown_available and stale_total > 0:
+            return "stale"
+        return compute_dimension_status(item_count, 0, 0, 0, has_scan_flag)
 
     dimensions: list[dict[str, Any]] = []
     for dim in DIMENSIONS:
@@ -256,7 +290,13 @@ def _build_dimensions(
             )
             stale = _type_stale(types)
             conflicted = _type_conflicted(types)
-            status = _dim_status(item_count, stale, conflicted, has_scan_flag=has_scan)
+            status = _dim_status(
+                item_count,
+                stale,
+                conflicted,
+                has_scan_flag=has_scan,
+                types=types,
+            )
             signals = _dimension_signals(
                 key,
                 type_counts,
@@ -274,13 +314,17 @@ def _build_dimensions(
                 + int(type_counts.get("Constraint", 0) or 0)
                 + int(type_counts.get("Requirement", 0) or 0)
             )
-            stale = _type_stale(("Glossary", "Constraint", "Requirement")) + (
-                min(business_module_count, int(stale_by_type.get("ModuleProfile", 0) or 0))
-                if stale_by_type
-                else min(business_module_count, stale_total)
+            stale = _type_stale(("Glossary", "Constraint", "Requirement")) + module_business_stale
+            conflicted = (
+                _type_conflicted(("Glossary", "Constraint", "Requirement"))
+                + module_business_conflicted
             )
-            conflicted = _type_conflicted(types)
-            status = _dim_status(item_count, stale, conflicted)
+            status = _dim_status(
+                item_count,
+                stale,
+                conflicted,
+                types=("Glossary", "ModuleProfile", "Constraint", "Requirement"),
+            )
             signals = _dimension_signals(
                 key,
                 type_counts,
@@ -292,14 +336,19 @@ def _build_dimensions(
                 by_freshness=by_freshness,
             )
         elif key == "architecture":
-            item_count = business_module_count + int(type_counts.get("Decision", 0) or 0) + code_dependency_count
-            stale = _type_stale(("Decision",)) + (
-                min(business_module_count, int(stale_by_type.get("ModuleProfile", 0) or 0))
-                if stale_by_type
-                else 0
+            item_count = (
+                business_module_count
+                + int(type_counts.get("Decision", 0) or 0)
+                + code_dependency_count
             )
-            conflicted = _type_conflicted(("Decision",))
-            status = _dim_status(item_count, stale, conflicted)
+            stale = _type_stale(("Decision",)) + module_business_stale
+            conflicted = _type_conflicted(("Decision",)) + module_business_conflicted
+            status = _dim_status(
+                item_count,
+                stale,
+                conflicted,
+                types=("ModuleProfile", "Decision"),
+            )
             signals = _dimension_signals(
                 key,
                 type_counts,
@@ -352,7 +401,7 @@ def _build_dimensions(
             )
             stale = _type_stale(types)
             conflicted = _type_conflicted(types)
-            status = _dim_status(item_count, stale, conflicted)
+            status = _dim_status(item_count, stale, conflicted, types=types)
             signals = _dimension_signals(
                 key,
                 type_counts,
@@ -538,25 +587,39 @@ async def build_cognition_view(
     except Exception:  # noqa: BLE001
         warnings.append("knowledge_stats unavailable")
 
-    items: list[dict[str, Any]] = []
+    key_items: list[dict[str, Any]] = []
     try:
-        payload = await knowledge_proxy.list_project_knowledge(user, project_id, limit=200)
+        payload = await knowledge_proxy.list_project_knowledge(user, project_id, limit=12)
         if isinstance(payload, dict) and isinstance(payload.get("items"), list):
-            items = [it for it in payload["items"] if isinstance(it, dict)]
+            for item in payload["items"]:
+                if not isinstance(item, dict):
+                    continue
+                key_items.append(
+                    {
+                        "node_id": str(item.get("node_id") or item.get("knowledge_id") or ""),
+                        "node_type": str(item.get("node_type") or item.get("knowledge_type") or ""),
+                        "title": str(item.get("title") or item.get("topic") or ""),
+                        "freshness": item.get("freshness") or "active",
+                    }
+                )
+            key_items = key_items[:12]
     except Exception:  # noqa: BLE001
         warnings.append("knowledge_items unavailable")
 
-    pending_total = 0
-    try:
-        pending_payload = await knowledge_proxy.list_pending_batches(user, project_id, limit=1)
-        if isinstance(pending_payload, dict):
-            summary = pending_payload.get("summary")
-            if isinstance(summary, dict):
-                pending_total = int(summary.get("pending_total", 0) or 0)
-            if pending_total == 0:
-                pending_total = int(pending_payload.get("total", 0) or 0)
-    except Exception:  # noqa: BLE001
-        pass
+    if "pending_reviews" in stats:
+        pending_total = int(stats.get("pending_reviews", 0) or 0)
+    else:
+        pending_total = 0
+        try:
+            pending_payload = await knowledge_proxy.list_pending_batches(user, project_id, limit=1)
+            if isinstance(pending_payload, dict):
+                summary = pending_payload.get("summary")
+                if isinstance(summary, dict):
+                    pending_total = int(summary.get("pending_total", 0) or 0)
+                if pending_total == 0:
+                    pending_total = int(pending_payload.get("total", 0) or 0)
+        except Exception:  # noqa: BLE001
+            pass
 
     recent_activity: list[dict[str, Any]] = []
     try:
@@ -590,31 +653,25 @@ async def build_cognition_view(
     stale_total = int(by_freshness.get("stale", 0) or 0)
     conflicted_total = int(by_freshness.get("conflicted", 0) or 0)
 
-    stale_by_type: dict[str, int] = {}
-    business_module_count = 0
-    business_modules_without_code_ref = 0
-    data_integration_count = 0
-    for item in items:
-        node_type = str(item.get("node_type") or item.get("knowledge_type") or "")
-        if item.get("freshness") == "stale" and node_type:
-            stale_by_type[node_type] = stale_by_type.get(node_type, 0) + 1
-        props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-        if node_type == "ModuleProfile":
-            if props.get("module_kind") != "code_directory":
-                business_module_count += 1
-                source = item.get("source") if isinstance(item.get("source"), dict) else {}
-                has_refs = bool(source.get("code_ref")) or bool(source.get("code_refs"))
-                if not has_refs:
-                    business_modules_without_code_ref += 1
-        if node_type in {"Glossary", "Decision"}:
-            tags = item.get("tags") if isinstance(item.get("tags"), list) else []
-            if any(
-                any(token in str(tag).lower() for token in ("data", "api", "integration"))
-                for tag in tags
-            ):
-                data_integration_count += 1
-    if not items:
+    stale_by_type = (
+        stats.get("stale_by_type") if isinstance(stats.get("stale_by_type"), dict) else None
+    )
+    conflicted_by_type = (
+        stats.get("conflicted_by_type")
+        if isinstance(stats.get("conflicted_by_type"), dict)
+        else None
+    )
+    module_stats = stats.get("module_stats") if isinstance(stats.get("module_stats"), dict) else None
+    if module_stats is not None:
+        business_module_count = int(module_stats.get("business_count", 0) or 0)
+        business_modules_without_code_ref = int(
+            module_stats.get("business_without_code_ref", 0) or 0
+        )
+    else:
+        # 兼容旧知识服务：不把 code_directory 混入业务模块数量。
         business_module_count = int(type_counts.get("ModuleProfile", 0) or 0)
+        business_modules_without_code_ref = 0
+    data_integration_count = int(stats.get("data_integration_count", 0) or 0)
 
     code_module_count = await _safe_count(
         session, CodeModule, CodeModule.project_id == pid, CodeModule.is_stale.is_(False)
@@ -632,6 +689,8 @@ async def build_cognition_view(
         type_counts=type_counts,
         by_freshness=by_freshness,
         stale_by_type=stale_by_type,
+        conflicted_by_type=conflicted_by_type,
+        module_stats=module_stats,
         scan=scan,
         business_module_count=business_module_count,
         data_integration_count=data_integration_count,
@@ -668,7 +727,12 @@ async def build_cognition_view(
             "last_sync_at": _iso(project.last_sync_at),
         }
     ]
+    source_revisions: dict[str, str] = {}
+    if revision:
+        source_revisions[f"repo:{project_id}"] = str(revision)
+    dimensions_ready = sum(1 for dim in dimensions if dim.get("status") == "ready")
     result: dict[str, Any] = {
+        "project_id": project_id,
         "project": {
             "id": str(project.id),
             "name": project.name,
@@ -678,9 +742,19 @@ async def build_cognition_view(
         },
         "scan": scan,
         "profile": profile,
+        "profile_status": "present" if profile else "missing",
+        "index_status": index_status,
+        "source_revisions": source_revisions,
+        "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
+        "pending_reviews": pending_total,
+        "by_type": type_counts,
+        "by_freshness": by_freshness,
         "sources": sources,
         "dimensions": dimensions,
+        "dimensions_ready": dimensions_ready,
         "attention": attention,
+        "attention_count": len(attention),
+        "key_items": key_items,
         "recent_activity": recent_activity,
         "generated_at": datetime.now(UTC).isoformat(),
     }
@@ -689,17 +763,14 @@ async def build_cognition_view(
     return result
 
 
-async def _pending_for_project(user: dict[str, Any], project_id: str) -> int:
-    try:
-        payload = await knowledge_proxy.list_pending_batches(user, project_id, limit=1)
-        if isinstance(payload, dict):
-            summary = payload.get("summary")
-            if isinstance(summary, dict):
-                return int(summary.get("pending_total", 0) or 0)
-            return int(payload.get("total", 0) or 0)
-    except Exception:  # noqa: BLE001
-        pass
-    return 0
+def _empty_portfolio_summary() -> dict[str, int]:
+    return {
+        "total": 0,
+        "ready": 0,
+        "attention_required": 0,
+        "indexing": 0,
+        "no_cognition": 0,
+    }
 
 
 async def build_portfolio(
@@ -715,17 +786,7 @@ async def build_portfolio(
     allowed = authz.allowed_project_ids(user)
     if allowed is not None:
         if not allowed:
-            return {
-                "items": [],
-                "total": 0,
-                "summary": {
-                    "total": 0,
-                    "ready": 0,
-                    "attention_required": 0,
-                    "indexing": 0,
-                    "no_cognition": 0,
-                },
-            }
+            return {"items": [], "total": 0, "summary": _empty_portfolio_summary()}
         allowed_uuids: list[uuid.UUID] = []
         for raw_id in allowed:
             try:
@@ -733,50 +794,24 @@ async def build_portfolio(
             except (ValueError, TypeError):
                 continue
         if not allowed_uuids:
-            return {
-                "items": [],
-                "total": 0,
-                "summary": {
-                    "total": 0,
-                    "ready": 0,
-                    "attention_required": 0,
-                    "indexing": 0,
-                    "no_cognition": 0,
-                },
-            }
+            return {"items": [], "total": 0, "summary": _empty_portfolio_summary()}
         stmt = stmt.where(Project.id.in_(allowed_uuids))
-    total = int(
-        (
-            await session.execute(select(func.count()).select_from(stmt.subquery()))
-        ).scalar()
-        or 0
-    )
+
+    # 全量项目用于计算全局 summary；items 仅返回当前分页，避免 summary 与 total 口径不一致。
     projects = list(
-        (
-            await session.execute(
-                stmt.order_by(Project.created_at.desc()).limit(effective_limit).offset(effective_offset)
-            )
-        )
-        .scalars()
-        .all()
+        (await session.execute(stmt.order_by(Project.created_at.desc()))).scalars().all()
     )
+    total = len(projects)
     project_ids = [str(p.id) for p in projects]
     stats_map = await knowledge_proxy.projects_knowledge_stats(user, project_ids)
     profiles_map = await knowledge_proxy.get_profiles_batch(user, project_ids)
-    pending_values = await asyncio.gather(
-        *[_pending_for_project(user, pid) for pid in project_ids]
-    )
-    pending_map = dict(zip(project_ids, pending_values, strict=False))
 
     items: list[dict[str, Any]] = []
-    summary_counts = {
-        "total": total,
-        "ready": 0,
-        "attention_required": 0,
-        "indexing": 0,
-        "no_cognition": 0,
-    }
-    for project, pid in zip(projects, project_ids, strict=False):
+    summary_counts = _empty_portfolio_summary()
+    summary_counts["total"] = total
+    page_end = effective_offset + effective_limit
+    for index, project in enumerate(projects):
+        pid = str(project.id)
         scan = project_profile.normalize_scan_artifact(project.profile_data)
         stats = stats_map.get(pid) if isinstance(stats_map.get(pid), dict) else {}
         type_counts = {
@@ -796,21 +831,45 @@ async def build_portfolio(
         knowledge_total = int(stats.get("approved", stats.get("total", 0)) or 0)
         stale_total = int(by_freshness.get("stale", 0) or 0)
         conflicted_total = int(by_freshness.get("conflicted", 0) or 0)
+        stale_by_type = (
+            stats.get("stale_by_type") if isinstance(stats.get("stale_by_type"), dict) else None
+        )
+        conflicted_by_type = (
+            stats.get("conflicted_by_type")
+            if isinstance(stats.get("conflicted_by_type"), dict)
+            else None
+        )
+        module_stats = (
+            stats.get("module_stats") if isinstance(stats.get("module_stats"), dict) else None
+        )
         profile_present = isinstance(profiles_map.get(pid), dict)
         index_status = _index_status(project, scan)
-        pending_reviews = int(pending_map.get(pid, 0) or 0)
+        pending_reviews = int(stats.get("pending_reviews", 0) or 0)
+        business_module_count = (
+            int(module_stats.get("business_count", 0) or 0)
+            if module_stats is not None
+            else int(type_counts.get("ModuleProfile", 0) or 0)
+        )
+        module_without_code_ref = (
+            int(module_stats.get("business_without_code_ref", 0) or 0)
+            if module_stats is not None
+            else 0
+        )
+        data_integration_count = int(stats.get("data_integration_count", 0) or 0)
         dimensions = _build_dimensions(
             type_counts=type_counts,
             by_freshness=by_freshness,
-            stale_by_type={},
+            stale_by_type=stale_by_type,
+            conflicted_by_type=conflicted_by_type,
+            module_stats=module_stats,
             scan=scan,
-            business_module_count=int(type_counts.get("ModuleProfile", 0) or 0),
-            data_integration_count=0,
+            business_module_count=business_module_count,
+            data_integration_count=data_integration_count,
             code_module_count=0,
             code_dependency_count=0,
             git_commit_count=0,
             has_index_metadata=bool(project.index_metadata),
-            module_without_code_ref=0,
+            module_without_code_ref=module_without_code_ref,
         )
         attention = _build_attention(
             project_id=pid,
@@ -819,7 +878,7 @@ async def build_portfolio(
             pending_total=pending_reviews,
             stale_total=stale_total,
             conflicted_total=conflicted_total,
-            module_without_code_ref=0,
+            module_without_code_ref=module_without_code_ref,
             scan=scan,
             project=project,
         )
@@ -840,6 +899,8 @@ async def build_portfolio(
             summary_counts["no_cognition"] += 1
         if cognition_status == "ready":
             summary_counts["ready"] += 1
+        if not (effective_offset <= index < page_end):
+            continue
         dimensions_ready = sum(1 for d in dimensions if d["status"] == "ready")
         latest_change_at = max(
             [
@@ -872,7 +933,9 @@ async def build_portfolio(
                 "source_type": project.source_type,
                 "repo_path": project.repo_path,
                 "tech_stack": (
-                    scan.get("tech_stack") if isinstance(scan, dict) and scan.get("tech_stack") else {}
+                    scan.get("tech_stack")
+                    if isinstance(scan, dict) and scan.get("tech_stack")
+                    else {}
                 ),
                 "index_status": index_status,
                 "indexed_at": _iso(project.indexed_at),
@@ -881,7 +944,7 @@ async def build_portfolio(
                 "profile_present": profile_present,
                 "profile_status": "present" if profile_present else "missing",
                 "knowledge_total": knowledge_total,
-                "module_count": int(type_counts.get("ModuleProfile", 0) or 0),
+                "module_count": business_module_count,
                 "requirement_count": int(type_counts.get("Requirement", 0) or 0),
                 "pending_reviews": pending_reviews,
                 "dimensions": dimensions,

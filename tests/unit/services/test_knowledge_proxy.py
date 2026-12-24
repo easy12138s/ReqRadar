@@ -75,6 +75,12 @@ def test_node_to_entry_both_canonical_and_legacy_fields():
         "freshness": "active",
         "confidence_score": 0.8,
         "version": 2,
+        "quality": {
+            "human_verified": True,
+            "verification_count": 1,
+            "last_verified_at": "2026-12-02T00:00:00+00:00",
+            "last_verified_by": "pm-1",
+        },
         "created_at": "2026-12-01T00:00:00+00:00",
         "vector_ready": True,
     }
@@ -85,6 +91,8 @@ def test_node_to_entry_both_canonical_and_legacy_fields():
     assert entry["topic"] == "令牌泄露风险"
     assert entry["confidence"] == 0.8
     assert entry["evidence_ids"] == ["ev-1"]
+    assert entry["quality"]["human_verified"] is True
+    assert entry["quality"]["last_verified_by"] == "pm-1"
     assert entry["vector_ready"] is True
 
 

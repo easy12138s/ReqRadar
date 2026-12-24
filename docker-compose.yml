@@ -397,6 +397,7 @@ services:
       INDEX_SERVICE_URL: http://index-service:8003
       OUTPUT_SERVICE_URL: http://output-service:8004
       KNOWLEDGE_SERVICE_URL: http://knowledge-service:8006
+      API_SERVICE_URL: http://api-service:8000
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
       KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       MCP_HOST: "0.0.0.0"

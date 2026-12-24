@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import ipaddress
 import logging
 import os
@@ -2336,6 +2337,30 @@ async def list_projects(
     )
 
 
+@app.get("/api/v2/me/project-roles")
+async def get_my_project_roles(user: CurrentUser):
+    """返回当前用户真实项目角色（前端能力门控数据源）。
+
+    frontend 的 /api/v2/auth/verify 直接由 auth-service 返回基础用户信息，
+    不包含项目成员关系；由 API service 统一从 project_members/owner 加载后提供。
+    """
+    is_admin = authz.is_admin_user(user)
+    if is_admin:
+        return {
+            "user_id": str(user.get("user_id") or ""),
+            "is_admin": True,
+            "project_roles": None,
+            "project_scope": None,
+        }
+    roles = authz.user_project_roles(user)
+    return {
+        "user_id": str(user.get("user_id") or ""),
+        "is_admin": False,
+        "project_roles": roles,
+        "project_scope": sorted(roles.keys()),
+    }
+
+
 @app.get("/api/v2/projects/portfolio")
 async def get_projects_portfolio(
     session: DBSession,
@@ -2356,6 +2381,42 @@ async def get_project_cognition(
     user: CurrentUser,
 ):
     """项目认知读模型（七维度状态/attention/活动/数据源）。"""
+    authz.require_project_access(user, project_id, action="查看项目认知")
+    return await cognition_view.build_cognition_view(session, user, project_id)
+
+
+@app.get("/internal/v2/projects/{project_id}/cognition")
+async def internal_get_project_cognition(
+    project_id: str,
+    request: Request,
+    session: DBSession,
+):
+    """内部认知读模型：供 integration-service MCP 复用同一 Web 读模型实现。"""
+    expected_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    provided_key = request.headers.get("X-Internal-API-Key", "")
+    if not provided_key or not hmac.compare_digest(provided_key, expected_key):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": "UNAUTHORIZED", "message": "Inner API Key 无效"}},
+        )
+    role = str(request.headers.get("X-User-Role") or "dev").strip().lower()
+    if role not in {"admin", "pm", "dev", "viewer"}:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_ROLE", "message": f"非法角色: {role}"}},
+        )
+    actor_id = str(request.headers.get("X-User-Id") or "system:mcp").strip() or "system:mcp"
+    display_name = str(request.headers.get("X-User-Name") or "").strip() or actor_id
+    is_admin = role == "admin"
+    user = {
+        "user_id": actor_id,
+        "username": display_name,
+        "role": "admin" if is_admin else "user",
+        "is_active": True,
+        "is_superuser": is_admin,
+        "project_roles": {project_id: role},
+        "project_scope": [project_id],
+    }
     authz.require_project_access(user, project_id, action="查看项目认知")
     return await cognition_view.build_cognition_view(session, user, project_id)
 
@@ -2993,10 +3054,37 @@ async def ingest_document_to_project(
             data = resp.json()
             raw_context_id = str(data.get("raw_context_id") or "")
             content_hash = str(data.get("content_hash") or "")
-            if raw_context_id and content_hash:
+            if content_hash:
+                document_id = str(data.get("document_id") or f"{project_id}:{safe_filename}")
+                stable_source_id = str(data.get("source_id") or f"doc:{document_id}")
+                source_revisions: dict[str, str] = {stable_source_id: content_hash}
+                if raw_context_id:
+                    source_revisions[f"doc:{raw_context_id}"] = content_hash
+                # 同一项目同名历史文档的 raw_context_id 作为 legacy 别名一并映射，
+                # 使旧节点（仅记录旧 raw_context_id）也能正确判 stale。
+                try:
+                    from reqradar.kernel.models import RawContext
+
+                    rows = (
+                        await session.execute(
+                            select(RawContext.id).where(
+                                RawContext.project_id == pid,
+                                RawContext.type == "document",
+                                RawContext.original_filename == safe_filename,
+                            )
+                        )
+                    ).scalars().all()
+                    for row_id in rows:
+                        source_revisions[f"doc:{row_id}"] = content_hash
+                except Exception as lookup_exc:  # noqa: BLE001 - 别名查询失败不阻断上传
+                    logger.warning(
+                        "document ingest legacy raw_context lookup failed: project=%s error=%s",
+                        project_id,
+                        lookup_exc,
+                    )
                 try:
                     await knowledge_proxy.reconcile_source_freshness(
-                        user, project_id, {f"doc:{raw_context_id}": content_hash}
+                        user, project_id, source_revisions
                     )
                 except Exception as reconcile_exc:  # noqa: BLE001 - best-effort
                     logger.warning(

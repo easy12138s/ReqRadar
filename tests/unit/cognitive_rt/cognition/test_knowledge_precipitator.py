@@ -190,6 +190,7 @@ def test_document_evidence_generates_doc_refs_without_fabrication():
             "content": "存在风险：文档中的接口说明缺少限流约定",
             "confidence": "high",
             "raw_context_id": "rc-1",
+            "source_id": "doc:p1:req.md",
             "content_hash": "sha256-abc",
             "section_path": "2.1 接口约定",
             "page_number": 2,
@@ -202,6 +203,7 @@ def test_document_evidence_generates_doc_refs_without_fabrication():
     )
     assert doc_risk["source"]["doc_refs"][0] == {
         "raw_context_id": "rc-1",
+        "source_id": "doc:p1:req.md",
         "content_hash": "sha256-abc",
         "section_path": "2.1 接口约定",
         "page_number": 2,

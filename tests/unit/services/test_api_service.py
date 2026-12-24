@@ -2261,8 +2261,56 @@ class TestProjectProfileRebuild:
         assert body["warnings"]
 
 
+class TestProjectRolesRoute:
+    """前端能力门控数据源：真实项目角色由 API service 提供。"""
+
+    def test_me_project_roles_returns_member_roles(self, client: TestClient):
+        resp = client.get("/api/v2/me/project-roles", headers=AUTH_HEADER)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["is_admin"] is False
+        assert body["project_roles"] == {pid: "pm" for pid in _TEST_PROJECT_IDS}
+        assert body["project_scope"] == sorted(_TEST_PROJECT_IDS)
+
+    def test_me_project_roles_marks_admin(self, admin_client: TestClient):
+        resp = admin_client.get("/api/v2/me/project-roles", headers=AUTH_HEADER)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["is_admin"] is True
+        assert body["project_roles"] is None
+        assert body["project_scope"] is None
+
+
 class TestCognitionRoutes:
     """T2.1 认知读模型与 Portfolio 路由。"""
+
+    def test_internal_cognition_requires_internal_key(self, client: TestClient):
+        resp = client.get(f"/internal/v2/projects/{PROJECT_ID}/cognition")
+        assert resp.status_code == 401
+
+    def test_internal_cognition_reuses_web_cognition_view(self, client: TestClient):
+        with patch(
+            "services.api.app.cognition_view.build_cognition_view",
+            new=AsyncMock(return_value={"project_id": PROJECT_ID, "dimensions": []}),
+        ) as mocked:
+            resp = client.get(
+                f"/internal/v2/projects/{PROJECT_ID}/cognition",
+                headers={
+                    "X-Internal-API-Key": "dev-internal-key",
+                    "X-User-Id": "mcp-user-1",
+                    "X-User-Role": "dev",
+                    "X-User-Name": "mcp-tester",
+                },
+            )
+        assert resp.status_code == 200, resp.text
+        mocked.assert_awaited_once()
+        call_args = mocked.call_args.args
+        assert call_args[2] == PROJECT_ID
+        principal_user = call_args[1]
+        assert principal_user["user_id"] == "mcp-user-1"
+        assert principal_user["is_superuser"] is False
+        assert principal_user["project_roles"] == {PROJECT_ID: "dev"}
+        assert principal_user["project_scope"] == [PROJECT_ID]
 
     def test_get_project_cognition(self, client: TestClient):
         with patch(
@@ -2386,6 +2434,81 @@ class TestIndexReconcileFreshness:
         assert args[0]["user_id"] == VALID_USER["user_id"]
         assert args[1] == PROJECT_ID
         assert args[2] == {f"repo:{PROJECT_ID}": "rev-abc"}
+
+
+class TestDocumentIngestFreshness:
+    """文档重新上传 freshness：稳定文档身份 + legacy raw_context 别名。"""
+
+    def test_upload_reconcile_includes_stable_and_legacy_doc_ids(
+        self, client: TestClient, monkeypatch
+    ):
+        import uuid
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from services.api import knowledge_proxy
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(id=uuid.UUID(PROJECT_ID), name="p")
+        old_raw_id = uuid.uuid4()
+        new_raw_id = str(uuid.uuid4())
+        project_result = SimpleNamespace(scalar_one_or_none=lambda: project)
+        raw_result = SimpleNamespace(
+            scalars=lambda: SimpleNamespace(all=lambda: [old_raw_id])
+        )
+        fake_session = AsyncMock()
+        fake_session.execute.side_effect = [project_result, raw_result]
+
+        async def _override_db():
+            yield fake_session
+
+        fake_response = SimpleNamespace(
+            status_code=200,
+            text="ok",
+            json=lambda: {
+                "raw_context_id": new_raw_id,
+                "items_count": 1,
+                "embedding_ids": [],
+                "content_hash": "hash-v2",
+                "document_id": f"{PROJECT_ID}:req.md",
+                "source_id": f"doc:{PROJECT_ID}:req.md",
+            },
+        )
+
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return fake_response
+
+        reconcile = AsyncMock(return_value={"degraded": False})
+        app.dependency_overrides[get_db_session] = _override_db
+        with (
+            patch("services.api.app.httpx.AsyncClient", _FakeAsyncClient),
+            patch.object(knowledge_proxy, "reconcile_source_freshness", reconcile),
+        ):
+            try:
+                resp = client.post(
+                    f"/api/v2/projects/{PROJECT_ID}/ingest",
+                    headers=AUTH_HEADER,
+                    files={"file": ("req.md", b"updated content", "text/markdown")},
+                )
+            finally:
+                app.dependency_overrides.pop(get_db_session, None)
+
+        assert resp.status_code == 200, resp.text
+        reconcile.assert_awaited_once()
+        source_revisions = reconcile.call_args.args[2]
+        assert source_revisions[f"doc:{PROJECT_ID}:req.md"] == "hash-v2"
+        assert source_revisions[f"doc:{new_raw_id}"] == "hash-v2"
+        assert source_revisions[f"doc:{old_raw_id}"] == "hash-v2"
 
 
 class TestKnowledgeNodeUpdateRoute:

@@ -5,8 +5,13 @@ import { createProject, createProjectUpload, indexProject, scanProjectProfile } 
 import { putKnowledgeProfile } from '@/api/knowledge';
 import Button from '@/components/ui/Button';
 import PageHeader from '@/components/ui/PageHeader';
+import { useAuth } from '@/context/AuthContext';
 
-type SourceType = 'empty' | 'local' | 'git' | 'upload';
+export type SourceType = 'empty' | 'local' | 'git' | 'upload';
+
+export function availableSourceTypes(isAdmin: boolean): SourceType[] {
+  return isAdmin ? ['empty', 'upload', 'local', 'git'] : ['empty'];
+}
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
@@ -20,6 +25,9 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 
 export default function ProjectOnboardingPage() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_superuser) || String(user?.role ?? '').toLowerCase() === 'admin';
+  const sourceTypes = availableSourceTypes(isAdmin);
   const [step, setStep] = useState(1);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -40,6 +48,10 @@ export default function ProjectOnboardingPage() {
   const createAndContinue = async () => {
     if (!name.trim()) {
       message.warning('请填写项目名称');
+      return;
+    }
+    if (!sourceTypes.includes(sourceType)) {
+      message.warning('当前账号仅支持创建非代码项目');
       return;
     }
     if (sourceType === 'upload' && !file) {
@@ -168,12 +180,14 @@ export default function ProjectOnboardingPage() {
                 value={sourceType}
                 onChange={(value) => setSourceType(value as SourceType)}
                 style={{ width: '100%' }}
-                options={[
-                  { value: 'empty', label: '非代码 / 文档 / 人工项目（可跳过接入资料）' },
-                  { value: 'upload', label: '压缩包上传' },
-                  { value: 'local', label: '本地目录（管理员）' },
-                  { value: 'git', label: 'Git 仓库（管理员）' },
-                ]}
+                options={sourceTypes.map((value) => {
+                  if (value === 'empty') {
+                    return { value, label: '非代码 / 文档 / 人工项目（可跳过接入资料）' };
+                  }
+                  if (value === 'upload') return { value, label: '压缩包上传（管理员）' };
+                  if (value === 'local') return { value, label: '本地目录（管理员）' };
+                  return { value, label: 'Git 仓库（管理员）' };
+                })}
               />
             </label>
             <div>

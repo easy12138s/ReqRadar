@@ -8,6 +8,8 @@ import type { KnowledgeEntry } from '@/types/knowledge';
 import Button from '@/components/ui/Button';
 import { useAuth } from '@/context/AuthContext';
 import { getProjectCapabilities } from '@/utils/projectCapabilities';
+import { buildModuleSource, moduleCodeRefsOf } from '@/utils/moduleCodeRefs';
+import type { ModuleCodeRefDraft } from '@/utils/moduleCodeRefs';
 
 type ViewMode = 'business' | 'code_directory' | 'dependencies';
 
@@ -19,7 +21,7 @@ interface ModuleFormState {
   inputs: string;
   outputs: string;
   related_requirements: string;
-  code_refs: { file_path: string; symbol_kind: string }[];
+  code_refs: ModuleCodeRefDraft[];
 }
 
 const EMPTY_FORM: ModuleFormState = {
@@ -37,16 +39,8 @@ function nodeIdOf(entry: KnowledgeEntry): string {
   return entry.knowledge_id ?? entry.id ?? '';
 }
 
-function refsOf(entry: KnowledgeEntry): { file_path: string; symbol_kind: string }[] {
-  const source = (entry.source ?? {}) as Record<string, unknown>;
-  const raw = [
-    ...(Array.isArray(source.code_refs) ? source.code_refs : []),
-    ...(source.code_ref ? [source.code_ref] : []),
-  ].filter((r): r is Record<string, unknown> => !!r && typeof r === 'object');
-  return raw.map((r) => ({
-    file_path: String(r.file_path ?? ''),
-    symbol_kind: String(r.symbol_kind ?? 'file'),
-  }));
+function refsOf(entry: KnowledgeEntry): ModuleCodeRefDraft[] {
+  return moduleCodeRefsOf(entry);
 }
 
 function ModuleDependencyRow({ projectId, entry }: { projectId: string; entry: KnowledgeEntry }) {
@@ -110,18 +104,7 @@ export default function ProjectModulesPage() {
           .map((s) => s.trim())
           .filter(Boolean),
       };
-      const refSource = form.code_refs
-        .filter((r) => r.file_path.trim())
-        .map((r) => ({
-          source_id: `repo:${projectId}`,
-          file_path: r.file_path.trim(),
-          symbol_kind: r.symbol_kind || 'file',
-        }));
-      const source = {
-        ...((editing?.source as Record<string, unknown> | undefined) ?? {}),
-        origin: 'user',
-        ...(refSource.length > 0 ? { code_refs: refSource } : {}),
-      };
+      const source = buildModuleSource(projectId!, editing, form.code_refs);
       if (editing) {
         return updateKnowledgeNode(projectId!, nodeIdOf(editing), {
           base_version: Number(editing.version ?? 1),

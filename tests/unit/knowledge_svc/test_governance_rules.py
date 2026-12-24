@@ -118,6 +118,28 @@ def test_match_source_revision_rules():
         _stale_candidate_node(source_id="src:1", source_revision="v1"),
         {"src:1": "v2"},
     ) == ("src:1", "v1", "v2")
+    stable_doc = _stale_candidate_node(
+        doc_ref={
+            "raw_context_id": "rc-new",
+            "source_id": "doc:p1:req.md",
+            "content_hash": "h1",
+        }
+    )
+    assert _match_source_revision(stable_doc, {"doc:p1:req.md": "h2"}) == (
+        "doc:p1:req.md",
+        "h1",
+        "h2",
+    )
+    assert _match_source_revision(stable_doc, {"doc:p1:req.md": "h1"}) is None
+    assert _match_source_revision(stable_doc, {"doc:rc-old": "h2"}) is None
+    legacy_doc = _stale_candidate_node(
+        doc_ref={"raw_context_id": "rc-old", "content_hash": "h1"}
+    )
+    assert _match_source_revision(legacy_doc, {"doc:rc-old": "h2"}) == (
+        "doc:rc-old",
+        "h1",
+        "h2",
+    )
     assert _match_source_revision(_stale_candidate_node(), {"other": "x"}) is None
     assert _match_source_revision(
         _stale_candidate_node(code_ref={"source_id": "repo:p1"}),
@@ -189,6 +211,55 @@ async def test_reconcile_source_freshness_marks_stale_with_revision_and_audit(mo
         "recorded_revision": "old",
         "current_revision": "rev-new",
     }
+
+
+class _PagedReconcileSession:
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.execute_calls = 0
+        self.flushed = 0
+
+    async def execute(self, stmt):
+        self.execute_calls += 1
+        rows = self.pages.pop(0) if self.pages else []
+        return _ScalarsResult(rows)
+
+    async def flush(self):
+        self.flushed += 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_source_freshness_scans_all_pages_beyond_limit(monkeypatch):
+    from datetime import UTC, datetime
+
+    first = _stale_candidate_node(
+        code_ref={"source_id": "repo:p1", "repo_revision": "rev-new"}
+    )
+    second = _stale_candidate_node(
+        code_ref={"source_id": "repo:p1", "repo_revision": "rev-new"}
+    )
+    stale_last = _stale_candidate_node(
+        code_ref={"source_id": "repo:p1", "repo_revision": "rev-old"}
+    )
+    for idx, node in enumerate((first, second, stale_last), start=1):
+        node.created_at = datetime(2026, 1, 1, 0, 0, idx, tzinfo=UTC)
+    session = _PagedReconcileSession([[first, second], [stale_last], []])
+    monkeypatch.setattr(governance_module, "record_revisions_bulk", AsyncMock())
+    monkeypatch.setattr(governance_module, "write_audit_log", AsyncMock())
+
+    result = await reconcile_source_freshness(
+        session,
+        project_id=first.project_id,
+        source_revisions={"repo:p1": "rev-new"},
+        limit=2,
+    )
+    assert session.execute_calls == 2
+    assert result["checked"] == 3
+    assert result["marked"] == 1
+    assert result["node_ids"] == [str(stale_last.id)]
+    assert result["has_more"] is False
+    assert stale_last.freshness == "stale"
+    assert first.freshness == "active" and second.freshness == "active"
 
 
 @pytest.mark.asyncio

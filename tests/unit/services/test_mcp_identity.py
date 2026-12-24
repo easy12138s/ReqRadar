@@ -346,6 +346,62 @@ class FakeServiceClient:
             "by_freshness": {"active": 2},
         }
 
+    async def get_project_cognition(
+        self, principal, project_id, *, level="summary", dimension=None
+    ):
+        self.calls.append(("cognition", project_id, principal, level, dimension))
+        dimensions = [
+            {
+                "key": "identity",
+                "label": "Identity & Business Context",
+                "status": "ready",
+                "item_count": 2,
+                "stale_count": 0,
+                "pending_count": 0,
+                "signals": ["glossary", "requirement"],
+            },
+            {
+                "key": "governance",
+                "label": "Engineering Governance",
+                "status": "ready",
+                "item_count": 1,
+                "stale_count": 0,
+                "pending_count": 0,
+                "signals": ["constraint"],
+            },
+            {
+                "key": "technology",
+                "label": "Technology & Code",
+                "status": "empty",
+                "item_count": 0,
+                "stale_count": 0,
+                "pending_count": 0,
+                "signals": [],
+            },
+        ]
+        return {
+            "project_id": project_id,
+            "profile_status": "present",
+            "index_status": "unknown",
+            "source_revisions": {},
+            "knowledge_total": 2,
+            "pending_reviews": 0,
+            "by_type": {"Glossary": 1, "Requirement": 1, "Constraint": 1},
+            "by_freshness": {"active": 3},
+            "dimensions": dimensions,
+            "dimensions_ready": 2,
+            "attention": [],
+            "attention_count": 0,
+            "key_items": [
+                {
+                    "node_id": "n-1",
+                    "node_type": "Glossary",
+                    "title": "术语",
+                    "freshness": "active",
+                }
+            ],
+        }
+
     async def get_knowledge_node(self, principal, node_id):
         self.calls.append(("node", node_id, principal))
         if node_id == "missing":

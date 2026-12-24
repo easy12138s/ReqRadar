@@ -90,6 +90,16 @@ class IngestResponse(BaseModel):
     items_count: int = Field(description="摄取条目数")
     embedding_ids: list[str] | None = Field(default=None, description="Chunk/Module ID 列表")
     content_hash: str | None = Field(default=None, description="文档内容哈希（版本绑定）")
+    document_id: str | None = Field(
+        default=None, description="稳定文档身份（project_id:original_filename，跨上传稳定）"
+    )
+    source_id: str | None = Field(default=None, description="文档 freshness 稳定 source_id")
+
+
+def build_document_identity(project_id: str, filename: str) -> tuple[str, str]:
+    """按 (project_id, original_filename) 生成稳定文档身份与 freshness source_id。"""
+    document_id = f"{project_id}:{filename}"
+    return document_id, f"doc:{document_id}"
 
 
 # ── 应用生命周期 ────────────────────────────────────────────────────────
@@ -355,6 +365,9 @@ async def ingest_document(
     raw_file.write_bytes(content)
 
     # 2. 注册 raw_context 元数据
+    # 文档版本身份使用 (project_id, original_filename) 稳定派生，raw_context_id 仅作定位字段；
+    # 重新上传同名文档时 content_hash 变化可被 freshness reconcile 命中。
+    document_id, document_source_id = build_document_identity(project_id, filename)
     raw_id = uuid4()
     raw_context = RawContext(
         id=raw_id,
@@ -365,6 +378,7 @@ async def ingest_document(
         size_bytes=len(content),
         content_hash=content_hash,
         source="upload",
+        metadata_={"document_id": document_id, "source_id": document_source_id},
     )
     session.add(raw_context)
 
@@ -441,6 +455,8 @@ async def ingest_document(
         items_count=len(chunk_datas),
         embedding_ids=chunk_ids,
         content_hash=content_hash,
+        document_id=document_id,
+        source_id=document_source_id,
     )
 
 

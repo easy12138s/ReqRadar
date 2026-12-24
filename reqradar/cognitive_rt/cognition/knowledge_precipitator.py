@@ -166,6 +166,10 @@ def _doc_refs_from_evidence(ev: dict[str, Any]) -> list[dict[str, Any]]:
             "raw_context_id": raw_context_id.strip(),
             "content_hash": content_hash.strip(),
         }
+        for key in ("source_id", "document_id"):
+            value = ev.get(key)
+            if isinstance(value, str) and value.strip():
+                ref[key] = value.strip()
         if isinstance(ev.get("chunk_id"), str) and ev.get("chunk_id").strip():
             ref["chunk_id"] = ev["chunk_id"].strip()
         if isinstance(ev.get("section_path"), str) and ev.get("section_path").strip():
@@ -179,6 +183,8 @@ def _doc_refs_from_evidence(ev: dict[str, Any]) -> list[dict[str, Any]]:
     for ref in refs:
         key = (
             ref.get("raw_context_id"),
+            ref.get("source_id"),
+            ref.get("document_id"),
             ref.get("chunk_id"),
             ref.get("section_path"),
             ref.get("content_hash"),

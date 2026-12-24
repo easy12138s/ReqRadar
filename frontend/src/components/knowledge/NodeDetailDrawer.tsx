@@ -250,6 +250,15 @@ export default function NodeDetailDrawer({
     ? knowledgeTypeConfig[detail.knowledge_type] ?? { color: '#6B7280', label: detail.node_type ?? detail.knowledge_type }
     : null;
   const freshCfg = detail ? freshnessConfig[detail.freshness] ?? freshnessConfig.active : null;
+  const quality = detail?.quality ?? {};
+  const lastVerifiedAt =
+    typeof quality.last_verified_at === 'string' && quality.last_verified_at
+      ? formatDateTime(quality.last_verified_at)
+      : null;
+  const lastVerifiedBy =
+    typeof quality.last_verified_by === 'string' && quality.last_verified_by
+      ? quality.last_verified_by
+      : null;
   const canVerify =
     detail && capabilities.canReview && (detail.freshness === 'active' || detail.freshness === 'stale');
   const canDeprecate =
@@ -379,6 +388,19 @@ export default function NodeDetailDrawer({
                     v{detail.version}
                   </span>
                 )}
+                {quality.human_verified === true && (
+                  <span
+                    style={{
+                      fontSize: 'var(--text-xs)',
+                      color: 'var(--state-success)',
+                      border: '1px solid var(--state-success)',
+                      borderRadius: 9999,
+                      padding: '1px 8px',
+                    }}
+                  >
+                    已人工确认
+                  </span>
+                )}
                 <span
                   title={detail.vector_ready ? '向量已就绪' : '向量未生成/待补全'}
                   style={{
@@ -427,6 +449,13 @@ export default function NodeDetailDrawer({
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }} className="mono">
                   <Hash size={11} />
                   {detail.requirement_key}
+                </span>
+              )}
+              {lastVerifiedAt && (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <CheckCircle2 size={12} />
+                  人工确认 {lastVerifiedAt}
+                  {lastVerifiedBy ? ` · ${lastVerifiedBy}` : ''}
                 </span>
               )}
             </div>

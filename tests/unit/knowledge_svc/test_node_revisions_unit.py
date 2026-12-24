@@ -215,8 +215,16 @@ async def test_restore_node_increments_version_and_keeps_status(monkeypatch):
     monkeypatch.setattr(revisions_app, "update_node", _update)
     monkeypatch.setattr(revisions_app, "write_audit_log", _audit)
     monkeypatch.setattr(revisions_app, "get_node_ids_with_vectors", _ready)
+    delete_mock = AsyncMock()
+    monkeypatch.setattr(revisions_app, "delete_node_embeddings", delete_mock)
+    from reqradar.knowledge_svc.indexing import background_tasks
+
+    enqueue_mock = AsyncMock()
+    monkeypatch.setattr(background_tasks, "start_embed_nodes_task", enqueue_mock)
 
     session = AsyncMock()
+    fake_factory = object()
+    fake_embedding = SimpleNamespace()
     out = await revisions_app.restore_node_revision(
         session,
         _principal(node.project_id),
@@ -224,7 +232,8 @@ async def test_restore_node_increments_version_and_keeps_status(monkeypatch):
         1,
         "op-restore",
         SimpleNamespace(),
-        SimpleNamespace(),
+        fake_embedding,
+        session_factory=fake_factory,
     )
 
     assert captured["revision_action"] == "restore"
@@ -246,6 +255,12 @@ async def test_restore_node_increments_version_and_keeps_status(monkeypatch):
     assert out["freshness"] == "stale"
     assert out["quality"]["human_verified"] is True
     session.commit.assert_awaited_once()
+    delete_mock.assert_awaited_once()
+    assert delete_mock.call_args.kwargs["node_ids"] == [node.id]
+    enqueue_mock.assert_awaited_once()
+    assert enqueue_mock.call_args.args == (node.project_id, [node.id])
+    assert enqueue_mock.call_args.kwargs["session_factory"] is fake_factory
+    assert enqueue_mock.call_args.kwargs["embedding_client"] is fake_embedding
 
 
 def test_revision_migration_contains_backfill_and_schema():

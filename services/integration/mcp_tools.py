@@ -728,174 +728,49 @@ def register_tools(
             if dimension is not None and str(dimension).strip() not in valid_dimensions:
                 raise ValueError(f"dimension 非法: {dimension}")
             dim_filter = str(dimension).strip() if dimension is not None else None
-            cognition: dict[str, Any] = {}
-            getter = getattr(service_client, "get_project_cognition", None)
-            if callable(getter):
-                try:
-                    raw = await getter(
-                        principal, effective, level=level_value, dimension=dim_filter
-                    )
-                except TypeError:
-                    raw = await getter(principal, effective)
-                if isinstance(raw, dict):
-                    cognition = raw
+            raw = await service_client.get_project_cognition(principal, effective)
+            cognition: dict[str, Any] = raw if isinstance(raw, dict) else {}
             if not cognition:
-                stats = await service_client.get_knowledge_stats(principal, effective)
-                type_counts = (
-                    stats.get("by_type") if isinstance(stats.get("by_type"), dict) else {}
-                )
-                freshness_counts = (
-                    stats.get("by_freshness")
-                    if isinstance(stats.get("by_freshness"), dict)
-                    else {}
-                )
-                fallback_stale = int(freshness_counts.get("stale", 0) or 0)
-                fallback_conflict = int(freshness_counts.get("conflicted", 0) or 0)
-
-                def _fallback_dim(
-                    key: str, label: str, count: int, stale_count: int = 0, conflict: int = 0
-                ) -> dict[str, Any]:
-                    if conflict > 0:
-                        st = "conflict"
-                    elif stale_count > 0:
-                        st = "stale"
-                    elif count <= 0:
-                        st = "empty"
-                    else:
-                        st = "ready"
-                    return {
-                        "key": key,
-                        "label": label,
-                        "status": st,
-                        "item_count": count,
-                        "stale_count": stale_count,
-                        "pending_count": 0,
-                    }
-
-                identity_count = (
-                    int(type_counts.get("ProjectProfile", 0) or 0)
-                    + int(type_counts.get("Glossary", 0) or 0)
-                    + int(type_counts.get("Requirement", 0) or 0)
-                )
-                domain_count = (
-                    identity_count
-                    + int(type_counts.get("ModuleProfile", 0) or 0)
-                    + int(type_counts.get("Constraint", 0) or 0)
-                )
-                governance_count = (
-                    int(type_counts.get("Constraint", 0) or 0)
-                    + int(type_counts.get("Decision", 0) or 0)
-                    + int(type_counts.get("Risk", 0) or 0)
-                )
-                fallback_dimensions = [
-                    _fallback_dim(
-                        "identity",
-                        "Identity & Business Context",
-                        identity_count,
-                        min(identity_count, fallback_stale),
-                    ),
-                    _fallback_dim(
-                        "domain",
-                        "Business Domain",
-                        domain_count,
-                        min(domain_count, fallback_stale),
-                    ),
-                    _fallback_dim(
-                        "architecture",
-                        "Architecture",
-                        int(type_counts.get("ModuleProfile", 0) or 0)
-                        + int(type_counts.get("Decision", 0) or 0),
-                    ),
-                    _fallback_dim(
-                        "technology",
-                        "Technology & Code",
-                        int(type_counts.get("CodeSnippet", 0) or 0),
-                    ),
-                    _fallback_dim("data_integration", "Data & Integration", 0),
-                    _fallback_dim(
-                        "governance",
-                        "Engineering Governance",
-                        governance_count,
-                        min(governance_count, fallback_stale),
-                        min(governance_count, fallback_conflict),
-                    ),
-                    _fallback_dim(
-                        "runtime_evolution",
-                        "Runtime & Evolution",
-                        sum(int(v or 0) for v in freshness_counts.values()),
-                        fallback_stale,
-                    ),
-                ]
-                fallback_attention: list[dict[str, Any]] = []
-                if int(type_counts.get("ProjectProfile", 0) or 0) <= 0:
-                    fallback_attention.append(
-                        {"kind": "profile_missing", "count": 1, "message": "尚未建立项目知识画像"}
-                    )
-                if fallback_stale > 0:
-                    fallback_attention.append(
-                        {
-                            "kind": "stale_knowledge",
-                            "count": fallback_stale,
-                            "message": f"{fallback_stale} 条知识已过期",
-                        }
-                    )
-                cognition = {
-                    "profile_status": "present"
-                    if int(type_counts.get("ProjectProfile", 0) or 0) > 0
-                    else "missing",
-                    "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
-                    "dimensions": fallback_dimensions,
-                    "dimensions_ready": sum(
-                        1 for d in fallback_dimensions if d.get("status") == "ready"
-                    ),
-                    "attention": fallback_attention,
-                    "attention_count": len(fallback_attention),
-                    "source_revisions": {},
-                    "index_status": "unknown",
-                }
-            snapshot = {}
-            if db_session_factory is not None:
-                snap = await asyncio.to_thread(
-                    mcp_project_data.read_project_snapshot, db_session_factory, effective
-                )
-                if isinstance(snap, dict):
-                    snapshot = snap
-            scan_meta: dict[str, Any] = {}
-            profile_data = snapshot.get("profile_data")
-            if isinstance(profile_data, dict) and isinstance(profile_data.get("scan_meta"), dict):
-                scan_meta = profile_data["scan_meta"]
+                raise RuntimeError("项目认知读模型不可用")
             source_revisions = (
                 dict(cognition.get("source_revisions") or {})
                 if isinstance(cognition.get("source_revisions"), dict)
                 else {}
             )
-            revision = scan_meta.get("source_revision") or snapshot.get("indexed_revision")
-            if revision:
-                source_revisions.setdefault(f"repo:{effective}", str(revision))
-            dimensions = [
+            all_dimensions = [
                 d for d in (cognition.get("dimensions") or []) if isinstance(d, dict)
             ]
-            if dim_filter:
-                dimensions = [d for d in dimensions if d.get("key") == dim_filter]
+            dimensions = (
+                [d for d in all_dimensions if d.get("key") == dim_filter]
+                if dim_filter
+                else all_dimensions
+            )
             attention = [
                 a for a in (cognition.get("attention") or []) if isinstance(a, dict)
             ]
+            dimensions_ready_raw = cognition.get("dimensions_ready")
+            dimensions_ready = (
+                int(dimensions_ready_raw)
+                if dimensions_ready_raw is not None
+                else sum(1 for d in all_dimensions if d.get("status") == "ready")
+            )
+            attention_count_raw = cognition.get("attention_count")
+            attention_count = (
+                int(attention_count_raw)
+                if attention_count_raw is not None
+                else len(attention)
+            )
             base = {
                 "project_id": effective,
                 "level": level_value,
                 "dimension": dim_filter,
                 "profile_status": cognition.get("profile_status") or "missing",
-                "index_status": snapshot.get("index_status")
-                or cognition.get("index_status")
-                or "unknown",
+                "index_status": cognition.get("index_status") or "unknown",
                 "source_revisions": source_revisions,
                 "knowledge_total": int(cognition.get("knowledge_total") or 0),
                 "pending_reviews": int(cognition.get("pending_reviews") or 0),
-                "dimensions_ready": int(
-                    cognition.get("dimensions_ready")
-                    or sum(1 for d in dimensions if d.get("status") == "ready")
-                ),
-                "attention_count": len(attention),
+                "dimensions_ready": dimensions_ready,
+                "attention_count": attention_count,
             }
             if level_value == "summary":
                 payload: dict[str, Any] = {
@@ -1026,28 +901,28 @@ def register_tools(
             warnings: list[str] = []
 
             cognition_summary: dict[str, Any] = {}
-            getter = getattr(service_client, "get_project_cognition", None)
-            if callable(getter):
-                try:
-                    raw_cog = await getter(principal, effective, level="summary")
-                    if isinstance(raw_cog, dict):
-                        cognition_summary = {
-                            "profile_status": raw_cog.get("profile_status") or "missing",
-                            "knowledge_total": int(raw_cog.get("knowledge_total") or 0),
-                            "attention_count": int(raw_cog.get("attention_count") or 0),
-                            "dimensions_ready": int(raw_cog.get("dimensions_ready") or 0),
-                            "source_revisions": raw_cog.get("source_revisions") or {},
-                            "attention": (raw_cog.get("attention") or [])[:3],
-                        }
-                except TypeError:
-                    raw_cog = await getter(principal, effective)
-                    if isinstance(raw_cog, dict):
-                        cognition_summary = raw_cog
+            try:
+                raw_cog = await service_client.get_project_cognition(principal, effective)
+                if isinstance(raw_cog, dict):
+                    cognition_summary = {
+                        "profile_status": raw_cog.get("profile_status") or "missing",
+                        "knowledge_total": int(raw_cog.get("knowledge_total") or 0),
+                        "attention_count": int(raw_cog.get("attention_count") or 0),
+                        "dimensions_ready": int(raw_cog.get("dimensions_ready") or 0),
+                        "source_revisions": raw_cog.get("source_revisions") or {},
+                        "attention": (raw_cog.get("attention") or [])[:3],
+                    }
+            except Exception as exc:  # noqa: BLE001 - 认知摘要失败降级不阻断任务上下文
+                warnings.append(f"认知摘要暂不可用: {type(exc).__name__}")
             if not cognition_summary:
-                stats = await service_client.get_knowledge_stats(principal, effective)
+                try:
+                    stats = await service_client.get_knowledge_stats(principal, effective)
+                    knowledge_total = int(stats.get("approved", stats.get("total", 0)) or 0)
+                except Exception:  # noqa: BLE001
+                    knowledge_total = 0
                 cognition_summary = {
                     "profile_status": "missing",
-                    "knowledge_total": int(stats.get("approved", stats.get("total", 0)) or 0),
+                    "knowledge_total": knowledge_total,
                     "attention_count": 0,
                     "dimensions_ready": 0,
                     "source_revisions": {},

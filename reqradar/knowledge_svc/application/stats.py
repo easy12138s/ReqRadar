@@ -22,6 +22,28 @@ from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.repository import list_embedded_node_ids
 
 
+def _empty_module_stats() -> dict[str, int]:
+    return {
+        "total": 0,
+        "business_count": 0,
+        "business_without_code_ref": 0,
+        "business_with_code_ref": 0,
+        "business_stale_count": 0,
+        "business_conflicted_count": 0,
+        "code_directory_count": 0,
+    }
+
+
+def _empty_extended_metrics() -> dict[str, Any]:
+    return {
+        "stale_by_type": {},
+        "conflicted_by_type": {},
+        "module_stats": _empty_module_stats(),
+        "data_integration_count": 0,
+        "pending_reviews": 0,
+    }
+
+
 def _empty_stats() -> dict[str, Any]:
     return {
         "total": 0,
@@ -29,7 +51,116 @@ def _empty_stats() -> dict[str, Any]:
         "archived": 0,
         "by_type": {},
         "by_freshness": {},
+        **_empty_extended_metrics(),
     }
+
+
+def _is_data_integration_tags(tags: Any) -> bool:
+    if not isinstance(tags, list):
+        return False
+    for tag in tags:
+        lowered = str(tag).lower()
+        if any(token in lowered for token in ("data", "api", "integration")):
+            return True
+    return False
+
+
+async def _load_extended_metrics(
+    session: AsyncSession, project_ids: list[uuid.UUID]
+) -> dict[str, dict[str, Any]]:
+    """精确计算 stale/conflict 分类型计数、业务模块统计、数据集成与待审计数。
+
+    只做按类型/项目过滤后的聚合查询，不依赖前 N 条知识列表，避免大项目指标失真。
+    """
+    result: dict[str, dict[str, Any]] = {
+        str(pid): _empty_extended_metrics() for pid in project_ids
+    }
+    if not project_ids:
+        return result
+
+    freshness_type_rows = await session.execute(
+        select(
+            KnowledgeNode.project_id,
+            KnowledgeNode.type,
+            KnowledgeNode.freshness,
+            func.count(),
+        )
+        .where(
+            KnowledgeNode.project_id.in_(project_ids),
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+            KnowledgeNode.freshness.in_(["stale", "conflicted"]),
+        )
+        .group_by(KnowledgeNode.project_id, KnowledgeNode.type, KnowledgeNode.freshness)
+    )
+    for pid, node_type, freshness, count in freshness_type_rows.all():
+        entry = result.get(str(pid))
+        if entry is None:
+            continue
+        key = "stale_by_type" if freshness == "stale" else "conflicted_by_type"
+        entry[key][str(node_type)] = int(count)
+
+    module_rows = await session.execute(
+        select(
+            KnowledgeNode.project_id,
+            KnowledgeNode.properties,
+            KnowledgeNode.source,
+            KnowledgeNode.freshness,
+        ).where(
+            KnowledgeNode.project_id.in_(project_ids),
+            KnowledgeNode.type == "ModuleProfile",
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+    )
+    for pid, properties, source, freshness in module_rows.all():
+        entry = result.get(str(pid))
+        if entry is None:
+            continue
+        module_stats = entry["module_stats"]
+        module_stats["total"] += 1
+        props = properties if isinstance(properties, dict) else {}
+        if props.get("module_kind") == "code_directory":
+            module_stats["code_directory_count"] += 1
+            continue
+        module_stats["business_count"] += 1
+        src = source if isinstance(source, dict) else {}
+        has_refs = bool(src.get("code_ref")) or bool(src.get("code_refs"))
+        if has_refs:
+            module_stats["business_with_code_ref"] += 1
+        else:
+            module_stats["business_without_code_ref"] += 1
+        if freshness == "stale":
+            module_stats["business_stale_count"] += 1
+        elif freshness == "conflicted":
+            module_stats["business_conflicted_count"] += 1
+
+    tag_rows = await session.execute(
+        select(KnowledgeNode.project_id, KnowledgeNode.tags).where(
+            KnowledgeNode.project_id.in_(project_ids),
+            KnowledgeNode.type.in_(["Glossary", "Decision"]),
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+    )
+    for pid, tags in tag_rows.all():
+        entry = result.get(str(pid))
+        if entry is not None and _is_data_integration_tags(tags):
+            entry["data_integration_count"] += 1
+
+    pending_rows = await session.execute(
+        select(ApprovalBatch.project_id, func.count())
+        .where(
+            ApprovalBatch.project_id.in_(project_ids),
+            ApprovalBatch.status == "pending_review",
+        )
+        .group_by(ApprovalBatch.project_id)
+    )
+    for pid, count in pending_rows.all():
+        entry = result.get(str(pid))
+        if entry is not None:
+            entry["pending_reviews"] = int(count)
+    return result
 
 
 async def get_project_stats(
@@ -74,6 +205,9 @@ async def get_project_stats(
             )
         ).scalar_one()
     )
+    extended = (await _load_extended_metrics(session, [project_id])).get(
+        str(project_id), _empty_extended_metrics()
+    )
     stats.update(
         {
             "project_id": str(project_id),
@@ -82,6 +216,7 @@ async def get_project_stats(
             "archived": archived,
             "by_type": by_type,
             "by_freshness": by_freshness,
+            **extended,
         }
     )
     return stats
@@ -136,6 +271,7 @@ async def get_projects_stats(
     for pid, freshness, count in freshness_rows.all():
         by_project_freshness.setdefault(pid, {})[str(freshness)] = int(count)
     archived_map = {pid: int(count) for pid, count in archived_rows.all()}
+    extended_map = await _load_extended_metrics(session, accessible)
     for pid in accessible:
         by_type = by_project_type.get(pid, {})
         approved = sum(by_type.values())
@@ -146,6 +282,7 @@ async def get_projects_stats(
             "archived": archived_map.get(pid, 0),
             "by_type": by_type,
             "by_freshness": by_project_freshness.get(pid, {}),
+            **extended_map.get(str(pid), _empty_extended_metrics()),
         }
     return {"stats": result_map}
 

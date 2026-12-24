@@ -11,6 +11,7 @@ from services.integration.mcp_identity import reset_mcp_context, set_mcp_context
 from services.integration.mcp_keys import KeyManager
 from tests.unit.services.test_mcp_identity import (
     PROJECT_A,
+    USER_A,
     FakeServiceClient,
     _key,
 )
@@ -54,6 +55,7 @@ async def test_get_project_cognition_summary_and_dimension_filter():
         assert "dimensions" not in summary
         assert "attention" in summary
         assert "attention_count" in summary
+        assert summary["dimensions_ready"] == 2
 
         overview = await tools["get_project_cognition"](
             level="overview", dimension="governance"
@@ -61,7 +63,10 @@ async def test_get_project_cognition_summary_and_dimension_filter():
         assert overview["level"] == "overview"
         assert len(overview["dimensions"]) == 1
         assert overview["dimensions"][0]["key"] == "governance"
+        # 维度过滤后 dimensions_ready 仍为全局值，不按过滤后的单维度重新计数
+        assert overview["dimensions_ready"] == 2
         assert "key_items" in overview
+        assert any(call[0] == "cognition" for call in client.calls)
 
         bad = await tools["get_project_cognition"](level="bad")
         assert bad["error"]["code"] == "INVALID_ARGUMENTS"
@@ -207,6 +212,56 @@ async def test_get_knowledge_context_center_includes_evidence_and_code_refs():
         assert center["code_refs"][0]["symbol_kind"] == "function"
     finally:
         reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_integration_client_calls_api_internal_cognition(monkeypatch):
+    import httpx
+
+    from services.integration.client import ServiceClient
+    from services.integration.mcp_identity import build_principal_for_key
+
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        return httpx.Response(
+            200,
+            json={
+                "project_id": PROJECT_A,
+                "profile_status": "present",
+                "index_status": "ready",
+                "dimensions": [
+                    {"key": "technology", "label": "Technology & Code", "status": "ready"}
+                ],
+                "dimensions_ready": 1,
+                "attention": [],
+                "attention_count": 0,
+            },
+        )
+
+    client = ServiceClient()
+    client._api_service_url = "http://api.test"
+    client._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        headers={"X-Internal-API-Key": client._internal_key},
+    )
+    key = _key(scopes=["read"], role="pm", project_id=PROJECT_A)
+    principal = build_principal_for_key(key, project_id=PROJECT_A, request_id="req-cog")
+    try:
+        out = await client.get_project_cognition(principal, PROJECT_A)
+    finally:
+        await client.close()
+    assert out["dimensions"][0]["key"] == "technology"
+    assert captured["url"] == (
+        f"http://api.test/internal/v2/projects/{PROJECT_A}/cognition"
+    )
+    headers = captured["headers"]
+    assert isinstance(headers, dict)
+    assert headers["x-user-id"] == USER_A
+    assert headers["x-user-role"] == "pm"
+    assert headers["x-internal-api-key"] == client._internal_key
 
 
 @pytest.mark.asyncio

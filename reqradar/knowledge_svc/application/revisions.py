@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -21,6 +22,7 @@ from reqradar.knowledge_svc.knowledge.models import KnowledgeNodeRevision
 from reqradar.knowledge_svc.knowledge.repository import (
     NodeNotFoundError,
     VersionConflictError,
+    delete_node_embeddings,
     get_node,
     get_node_ids_with_vectors,
     update_node,
@@ -33,6 +35,7 @@ from reqradar.knowledge_svc.knowledge.revisions import (
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 REVISION_CONTENT_PREVIEW_CHARS = 2000
+logger = logging.getLogger(__name__)
 
 
 def revision_to_dict(
@@ -131,8 +134,12 @@ async def restore_node_revision(
     policy: AuthorizationPolicy = DEFAULT_POLICY,
     session_factory: Any | None = None,
 ) -> dict[str, Any]:
-    """把节点内容恢复到指定历史版本（生成新版本，不改变 status/freshness/quality）。"""
-    del vector_search, session_factory  # 恢复不自动改状态，预留依赖签名兼容
+    """把节点内容恢复到指定历史版本（生成新版本，不改变 status/freshness/quality）。
+
+    恢复会改变向量检索内容：先删除旧 facet 向量（避免旧语义继续召回），提交后
+    best-effort 入队异步重嵌入任务；入队失败仅降级记录日志，可用 /reindex 手动补建。
+    """
+    del vector_search  # 预留依赖签名兼容
     try:
         node = await get_node(session, node_id, include_deleted=True, for_update=True)
     except NodeNotFoundError as exc:
@@ -144,6 +151,9 @@ async def restore_node_revision(
     if revision is None:
         raise NotFoundError("历史版本不存在", code="REVISION_NOT_FOUND")
 
+    before_title = node.title
+    before_content = node.content
+    before_properties = dict(node.properties or {})
     from_version = int(node.version)
     merged_source = dict(node.source or {})
     merged_source["restored_from_version"] = int(version)
@@ -168,6 +178,14 @@ async def restore_node_revision(
         await session.rollback()
         raise ConflictError(str(exc), code="VERSION_CONFLICT") from exc
 
+    vector_dirty = (
+        updated.title != before_title
+        or updated.content != before_content
+        or (updated.properties or {}) != before_properties
+    )
+    if vector_dirty:
+        await delete_node_embeddings(session, node_ids=[updated.id])
+
     await write_audit_log(
         session,
         actor=principal.actor_id,
@@ -184,5 +202,23 @@ async def restore_node_revision(
         },
     )
     await session.commit()
+    if vector_dirty and session_factory is not None:
+        try:
+            from reqradar.knowledge_svc.indexing.background_tasks import start_embed_nodes_task
+
+            await start_embed_nodes_task(
+                updated.project_id,
+                [updated.id],
+                actor=principal.actor_id,
+                session_factory=session_factory,
+                embedding_client=embedding_client,
+            )
+        except Exception as exc:  # noqa: BLE001 - 入队失败不阻断恢复结果
+            logger.warning(
+                "restore enqueue embed task failed (project=%s node=%s): %s",
+                updated.project_id,
+                updated.id,
+                exc,
+            )
     ready_ids = await get_node_ids_with_vectors(session, [updated.id])
     return node_to_dict(updated, vector_ready=updated.id in ready_ids)

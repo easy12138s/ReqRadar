@@ -175,6 +175,7 @@ def node_to_entry(node: dict[str, Any], *, project_id: str | None = None) -> dic
         "source": source,
         "properties": node.get("properties") or {},
         "tags": node.get("tags") or [],
+        "quality": node.get("quality") or {},
         "created_at": created_at,
         "updated_at": created_at,
         "vector_ready": node.get("vector_ready"),
@@ -1172,12 +1173,16 @@ async def projects_knowledge_stats(
     if not project_ids:
         return {}
     principal = user_principal(user, project_scope=set(project_ids))
+    merged: dict[str, dict[str, Any]] = {}
     try:
-        data = await knowledge_client.stats_batch(principal, project_ids)
+        for start in range(0, len(project_ids), 200):
+            chunk = project_ids[start : start + 200]
+            data = await knowledge_client.stats_batch(principal, chunk)
+            merged.update(data.get("stats") or {})
     except KnowledgeServiceError as exc:
         logger.warning("batch knowledge stats degraded: %s", exc)
         return {}
-    return data.get("stats") or {}
+    return merged
 
 
 async def get_profiles_batch(
@@ -1186,13 +1191,18 @@ async def get_profiles_batch(
     if not project_ids:
         return {}
     principal = user_principal(user, project_scope=set(project_ids))
+    merged: dict[str, dict[str, Any] | None] = {}
     try:
-        data = await knowledge_client.get_profiles_batch(principal, project_ids)
+        for start in range(0, len(project_ids), 200):
+            chunk = project_ids[start : start + 200]
+            data = await knowledge_client.get_profiles_batch(principal, chunk)
+            items = data.get("items") if isinstance(data, dict) else {}
+            if isinstance(items, dict):
+                merged.update(items)
     except KnowledgeServiceError as exc:
         logger.warning("batch knowledge profiles degraded: %s", exc)
         return {}
-    items = data.get("items") if isinstance(data, dict) else {}
-    return items if isinstance(items, dict) else {}
+    return merged
 
 
 async def graph_neighbors(
@@ -1323,7 +1333,6 @@ async def verify_knowledge(
     if str(node.get("project_id")) != str(project_id):
         raise HTTPException(status_code=404, detail="知识不存在")
     entry = node_to_entry(node, project_id=project_id)
-    entry["quality"] = node.get("quality") or {}
     return entry
 
 

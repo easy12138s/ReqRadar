@@ -13,7 +13,7 @@ CODE_REFS_MAX_ITEMS = 50
 CODE_REF_SYMBOL_KINDS = frozenset({"file", "directory", "module", "class", "function", "method"})
 _CODE_REF_OPTIONAL_STR_KEYS = ("repo_revision", "qualified_name", "code_module_id")
 DOC_REFS_MAX_ITEMS = 50
-_DOC_REF_OPTIONAL_STR_KEYS = ("chunk_id", "section_path")
+_DOC_REF_OPTIONAL_STR_KEYS = ("source_id", "document_id", "chunk_id", "section_path")
 
 EVIDENCE_WHITELIST: tuple[str, ...] = (
     "evidence_id",
@@ -148,7 +148,11 @@ def _normalize_code_refs_list(value: Any) -> list[dict[str, Any]]:
 
 
 def normalize_doc_ref(ref: dict[str, Any]) -> dict[str, Any]:
-    """校验并规范化 source.doc_ref（稳定身份 source_id = doc:<raw_context_id>）。"""
+    """校验并规范化 source.doc_ref。
+
+    raw_context_id 是本次上传的定位字段；source_id/document_id 是跨上传稳定身份。
+    旧数据仅含 raw_context_id 时仍兼容（fallback source_id = doc:<raw_context_id>）。
+    """
     if not isinstance(ref, dict):
         raise UserInputError("doc_ref 必须为对象")
     raw_context_id = ref.get("raw_context_id")
@@ -188,6 +192,8 @@ def _normalize_doc_refs_list(value: Any) -> list[dict[str, Any]]:
         ref = normalize_doc_ref(item)
         key = (
             ref["raw_context_id"],
+            ref.get("source_id"),
+            ref.get("document_id"),
             ref.get("chunk_id"),
             ref.get("section_path"),
             ref["content_hash"],

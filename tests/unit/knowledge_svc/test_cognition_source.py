@@ -171,18 +171,28 @@ def test_normalize_source_code_ref_and_code_refs_dedupe_and_cap():
 def test_normalize_doc_ref_valid_and_invalid():
     ref = {
         "raw_context_id": "rc-1",
+        "source_id": "doc:p1:req.md",
+        "document_id": "p1:req.md",
         "chunk_id": "c-1",
         "content_hash": "hash-1",
         "section_path": "1.2 架构",
         "page_number": 3,
         "unknown": "drop",
     }
-    assert normalize_doc_ref(ref) == {
+    normalized = normalize_doc_ref(ref)
+    assert normalized == {
         "raw_context_id": "rc-1",
+        "source_id": "doc:p1:req.md",
+        "document_id": "p1:req.md",
         "chunk_id": "c-1",
         "content_hash": "hash-1",
         "section_path": "1.2 架构",
         "page_number": 3,
+    }
+    # 兼容旧数据：仅 raw_context_id + content_hash 仍合法
+    assert normalize_doc_ref({"raw_context_id": "rc-old", "content_hash": "h"}) == {
+        "raw_context_id": "rc-old",
+        "content_hash": "h",
     }
     for bad in (
         "not-dict",
