@@ -2409,6 +2409,114 @@ async def list_projects(
     )
 
 
+@app.get("/api/v2/search")
+async def global_search(
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+    q: str = Query(default="", description="全局搜索关键词"),
+    limit: int = Query(default=20, ge=1, le=100, description="每类返回条数上限"),
+    knowledge_types: str | None = Query(default=None, description="知识类型过滤（逗号分隔）"),
+):
+    """全局搜索：项目、分析会话与跨项目知识。
+
+    知识部分按用户真实可访问项目逐个调用 knowledge-service /search 聚合；
+    项目与会话由 BFF 从当前用户可访问范围读取，避免返回无权资源。
+    """
+    keyword = (q or "").strip()
+    from reqradar.kernel.models import Project
+
+    from uuid import UUID as _UUID
+
+    if not keyword:
+        return {
+            "query": "",
+            "projects": [],
+            "sessions": [],
+            "knowledge": [],
+            "counts": {"projects": 0, "sessions": 0, "knowledge": 0},
+        }
+
+    project_ids = await _accessible_active_project_ids(session, user)
+    project_uuid_ids: list[_UUID] = []
+    for pid in project_ids:
+        try:
+            project_uuid_ids.append(_UUID(pid))
+        except (ValueError, TypeError):
+            continue
+
+    project_rows = []
+    if project_uuid_ids:
+        project_rows = (
+            await session.execute(
+                select(Project)
+                .where(Project.id.in_(project_uuid_ids), Project.is_active == True)  # noqa: E712
+                .order_by(Project.updated_at.desc())
+            )
+        ).scalars().all()
+
+    project_map = {str(project.id): project.name for project in project_rows}
+    needle = keyword.lower()
+    matched_projects = [
+        {
+            "id": str(project.id),
+            "name": project.name,
+            "description": project.description,
+            "source_type": project.source_type,
+            "status": project.status,
+            "updated_at": project.updated_at.isoformat() if project.updated_at else None,
+        }
+        for project in project_rows
+        if needle in f"{project.id} {project.name} {project.description or ''}".lower()
+    ][:limit]
+
+    allowed = authz.allowed_project_ids(user)
+    project_ids_filter = None if allowed is None else sorted(allowed)
+    try:
+        sessions_data = await service_client.list_sessions(
+            status=None,
+            limit=200,
+            project_id=None,
+            jwt=_extract_jwt(request),
+            project_ids=project_ids_filter,
+        )
+        session_items = sessions_data.get("sessions") or []
+    except httpx.HTTPError as exc:
+        logger.warning("global search sessions degraded: %s", exc)
+        session_items = []
+
+    matched_sessions = []
+    for item in session_items:
+        haystack = f"{item.get('session_id', '')} {item.get('requirement_text') or ''}".lower()
+        if needle in haystack:
+            matched_sessions.append(item)
+    matched_sessions = matched_sessions[:limit]
+
+    knowledge = await knowledge_proxy.search_global_knowledge(
+        user,
+        keyword,
+        project_ids,
+        node_types=knowledge_types,
+        top_k_per_project=max(3, min(10, limit)),
+        limit=limit,
+        project_names=project_map,
+    )
+
+    return {
+        "query": keyword,
+        "projects": matched_projects,
+        "sessions": matched_sessions,
+        "knowledge": knowledge.get("items", []),
+        "counts": {
+            "projects": len(matched_projects),
+            "sessions": len(matched_sessions),
+            "knowledge": len(knowledge.get("items", [])),
+        },
+        "degraded": bool(knowledge.get("degraded")),
+        "degraded_reason": knowledge.get("degraded_reason"),
+    }
+
+
 @app.get("/api/v2/me/project-roles")
 async def get_my_project_roles(user: CurrentUser):
     """返回当前用户真实项目角色（前端能力门控数据源）。

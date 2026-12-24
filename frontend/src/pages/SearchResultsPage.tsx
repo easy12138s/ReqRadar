@@ -2,43 +2,31 @@ import type { ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Spin, Empty } from 'antd';
-import { Activity, FolderKanban, ArrowRight } from 'lucide-react';
-import { listSessions } from '@/api/sessions';
-import { listProjects } from '@/api/projects';
+import { Activity, FolderKanban, BookOpen, ArrowRight } from 'lucide-react';
+import { globalSearch } from '@/api/search';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types';
 import { formatTimeAgo } from '@/utils/format';
+import { getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
 import PageHeader from '@/components/ui/PageHeader';
 import StatusTag from '@/components/ui/StatusTag';
 
-/** 全局搜索结果页：按关键词过滤会话与项目并展示 */
+/** 全局搜索结果页：从 BFF /search 获取项目、会话与跨项目知识。 */
 export default function SearchResultsPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const keyword = (searchParams.get('q') ?? '').trim();
-  const kw = keyword.toLowerCase();
 
-  const { data: sessionsData, isLoading: sessionsLoading } = useQuery({
-    queryKey: ['search-sessions'],
-    queryFn: () => listSessions({ limit: 200 }),
-    enabled: !!kw,
-  });
-  const { data: projectsData, isLoading: projectsLoading } = useQuery({
-    queryKey: ['search-projects'],
-    queryFn: () => listProjects({ limit: 200 }),
-    enabled: !!kw,
+  const { data, isLoading } = useQuery({
+    queryKey: ['global-search-page', keyword],
+    queryFn: () => globalSearch({ q: keyword, limit: 50 }),
+    enabled: !!keyword,
   });
 
-  const matchedSessions = (sessionsData?.sessions ?? []).filter((s) => {
-    const haystack = `${s.session_id} ${s.requirement_text ?? ''}`.toLowerCase();
-    return haystack.includes(kw);
-  });
-  const matchedProjects = (projectsData?.items ?? []).filter((p) => {
-    const haystack = `${p.id} ${p.name} ${p.description ?? ''}`.toLowerCase();
-    return haystack.includes(kw);
-  });
-
-  const isLoading = sessionsLoading || projectsLoading;
+  const matchedSessions = data?.sessions ?? [];
+  const matchedProjects = data?.projects ?? [];
+  const matchedKnowledge = data?.knowledge ?? [];
+  const isEmpty = matchedSessions.length === 0 && matchedProjects.length === 0 && matchedKnowledge.length === 0;
 
   return (
     <div>
@@ -47,27 +35,53 @@ export default function SearchResultsPage() {
         subtitle={keyword ? `关键词：${keyword}` : '请输入搜索关键词'}
       />
 
-      {!kw ? (
+      {!keyword ? (
         <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 8, padding: '48px 0' }}>
-          <Empty description="请在顶部搜索框输入会话、需求或项目关键词" />
+          <Empty description="请在顶部搜索框输入项目、会话、需求或知识关键词" />
         </div>
       ) : isLoading ? (
         <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '300px' }}>
           <Spin size="large" />
         </div>
-      ) : matchedSessions.length === 0 && matchedProjects.length === 0 ? (
+      ) : isEmpty ? (
         <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 8, padding: '48px 0' }}>
-          <Empty description={`未找到与“${keyword}”匹配的会话或项目`} />
+          <Empty description={`未找到与“${keyword}”匹配的项目、会话或知识`} />
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <ResultSection
+            title="项目"
+            icon={<FolderKanban size={16} />}
+            count={matchedProjects.length}
+          >
+            {matchedProjects.length === 0 ? (
+              <EmptyRow text="无匹配项目" />
+            ) : (
+              matchedProjects.map((project) => (
+                <div
+                  key={project.id}
+                  onClick={() => navigate(`/projects/${project.id}`)}
+                  style={resultRowStyle}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>{project.name}</div>
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {project.description || '暂无描述'}
+                    </div>
+                  </div>
+                  <ArrowRight size={14} style={{ color: 'var(--color-text-tertiary)' }} />
+                </div>
+              ))
+            )}
+          </ResultSection>
+
           <ResultSection
             title="分析会话"
             icon={<Activity size={16} />}
             count={matchedSessions.length}
           >
             {matchedSessions.length === 0 ? (
-              <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)' }}>无匹配会话</div>
+              <EmptyRow text="无匹配会话" />
             ) : (
               matchedSessions.map((session) => {
                 const cfg = sessionStatusConfig[session.status as SessionStatus];
@@ -85,7 +99,7 @@ export default function SearchResultsPage() {
                         {formatTimeAgo(session.created_at)}
                       </div>
                     </div>
-                    <StatusTag color={cfg.color} bg={cfg.bg} label={cfg.label} size="small" />
+                    <StatusTag color={cfg?.color ?? '#6B7280'} bg={cfg?.bg ?? 'rgba(107,114,128,0.1)'} label={cfg?.label ?? session.status} size="small" />
                     <ArrowRight size={14} style={{ color: 'var(--color-text-tertiary)' }} />
                   </div>
                 );
@@ -94,23 +108,32 @@ export default function SearchResultsPage() {
           </ResultSection>
 
           <ResultSection
-            title="项目"
-            icon={<FolderKanban size={16} />}
-            count={matchedProjects.length}
+            title="知识资产"
+            icon={<BookOpen size={16} />}
+            count={matchedKnowledge.length}
           >
-            {matchedProjects.length === 0 ? (
-              <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)' }}>无匹配项目</div>
+            {matchedKnowledge.length === 0 ? (
+              <EmptyRow text="无匹配知识（跨项目知识检索需要知识库服务可用）" />
             ) : (
-              matchedProjects.map((project) => (
+              matchedKnowledge.map((item) => (
                 <div
-                  key={project.id}
-                  onClick={() => navigate(`/projects/${project.id}`)}
+                  key={`${item.project_id}-${item.knowledge_id}`}
+                  onClick={() =>
+                    navigate(
+                      item.project_id
+                        ? `/projects/${item.project_id}/knowledge/assets?node=${item.knowledge_id}`
+                        : '/knowledge',
+                    )
+                  }
                   style={resultRowStyle}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>{project.name}</div>
+                    <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {item.title || item.topic}
+                    </div>
                     <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {project.description || project.repo_path || '暂无描述'}
+                      {getKnowledgeTypeLabel(item.knowledge_type)} · {item.project_name || item.project_id}
+                      {item.content_preview ? ` · ${item.content_preview}` : ''}
                     </div>
                   </div>
                   <ArrowRight size={14} style={{ color: 'var(--color-text-tertiary)' }} />
@@ -122,6 +145,10 @@ export default function SearchResultsPage() {
       )}
     </div>
   );
+}
+
+function EmptyRow({ text }: { text: string }) {
+  return <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)' }}>{text}</div>;
 }
 
 function ResultSection({ title, icon, count, children }: {

@@ -315,6 +315,78 @@ async def search_project_knowledge(
     }
 
 
+async def search_global_knowledge(
+    user: dict[str, Any],
+    query: str,
+    project_ids: list[str],
+    *,
+    node_types: str | list[str] | None = None,
+    freshness: str | None = None,
+    top_k_per_project: int = 5,
+    limit: int = 50,
+    project_names: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """跨可访问项目检索知识。
+
+    knowledge-service 的 /search 仍是项目级接口；BFF 仅按用户真实可访问项目逐个
+    调用并聚合，不扩大 project_scope。项目数较多时限制扫描上限，避免一次搜索
+    放大成无界请求。
+    """
+    text = str(query or "").strip()
+    if not text:
+        return {"items": [], "total": 0, "projects_searched": 0, "degraded": False}
+
+    types = canonical_types(node_types)
+    names = project_names or {}
+    items: list[dict[str, Any]] = []
+    searched = 0
+    degraded_reasons: list[str] = []
+    for project_id in project_ids[:100]:
+        principal = user_principal(user, project_id=project_id)
+        try:
+            data = await knowledge_client.search(
+                principal,
+                project_id,
+                text,
+                node_types=types,
+                freshness=freshness or None,
+                top_k=max(1, min(int(top_k_per_project), 20)),
+            )
+        except KnowledgeServiceError as exc:
+            degraded_reasons.append(f"{project_id}:{exc.code}")
+            logger.warning("global knowledge search project degraded: %s: %s", project_id, exc)
+            continue
+        searched += 1
+        if data.get("degraded"):
+            degraded_reasons.append(f"{project_id}:degraded")
+        for item in data.get("fused") or []:
+            if not isinstance(item, dict):
+                continue
+            entry = search_item_to_entry(item, project_id=project_id)
+            entry["project_name"] = names.get(project_id)
+            items.append(entry)
+
+    def _score(item: dict[str, Any]) -> float:
+        value = item.get("rank_score")
+        if value is None:
+            value = item.get("score")
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    items.sort(key=_score, reverse=True)
+    capped = items[: max(1, min(int(limit), 100))]
+    return {
+        "items": capped,
+        "total": len(capped),
+        "candidates_total": len(items),
+        "projects_searched": searched,
+        "degraded": bool(degraded_reasons),
+        "degraded_reason": "；".join(degraded_reasons[:3]) or None,
+    }
+
+
 async def get_knowledge_detail(
     user: dict[str, Any], project_id: str, knowledge_id: str
 ) -> dict[str, Any]:

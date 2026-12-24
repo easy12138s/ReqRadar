@@ -179,6 +179,47 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
 
 
 @pytest.mark.asyncio
+async def test_search_global_knowledge_aggregates_accessible_projects(mock_k):
+    p1 = str(uuid.uuid4())
+    p2 = str(uuid.uuid4())
+    user = {
+        **USER,
+        "project_scope": [p1, p2],
+        "project_roles": {p1: "pm", p2: "dev"},
+    }
+
+    async def fake_search(principal, project_id, query, **kwargs):
+        return {
+            "fused": [
+                {
+                    "node_id": f"n-{project_id[:4]}",
+                    "node_type": "Requirement",
+                    "title": f"{project_id} 登录需求",
+                    "content": "OAuth 登录",
+                    "score": 0.5 if project_id == p1 else 0.8,
+                    "rank_score": 0.1 if project_id == p1 else 0.9,
+                    "confidence_score": 0.9,
+                }
+            ],
+            "degraded": False,
+        }
+
+    mock_k.search.side_effect = fake_search
+    out = await knowledge_proxy.search_global_knowledge(
+        user,
+        "登录",
+        [p1, p2],
+        top_k_per_project=3,
+        project_names={p1: "项目一", p2: "项目二"},
+    )
+    assert out["projects_searched"] == 2
+    assert out["total"] == 2
+    assert out["items"][0]["project_id"] == p2
+    assert out["items"][0]["project_name"] == "项目二"
+    assert mock_k.search.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
     pid = str(uuid.uuid4())
     mock_k.get_profile.return_value = {"profile": None}

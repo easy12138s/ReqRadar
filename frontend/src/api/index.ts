@@ -9,3 +9,4 @@ export * as projectsApi from './projects';
 export * as mcpApi from './mcp';
 export * as releasesApi from './releases';
 export * as settingsApi from './settings';
+export * as searchApi from './search';

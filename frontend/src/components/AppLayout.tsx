@@ -15,7 +15,8 @@ import {
 import type { ReactNode } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { getSession, listSessions } from '@/api/sessions';
-import { getProject, listProjects } from '@/api/projects';
+import { getProject } from '@/api/projects';
+import { globalSearch } from '@/api/search';
 import { formatTimeAgo } from '@/utils/format';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types/session';
@@ -475,35 +476,29 @@ function SearchBox() {
     return () => clearTimeout(timer);
   }, [query]);
 
-  const kw = debounced.toLowerCase();
-  const { data: sessionsData, isFetching: sessionsFetching } = useQuery({
-    queryKey: ['global-search', 'sessions'],
-    queryFn: () => listSessions({ limit: 200 }),
-    enabled: kw.length > 0,
-    staleTime: 10_000,
-  });
-  const { data: projectsData } = useQuery({
-    queryKey: ['global-search', 'projects'],
-    queryFn: () => listProjects({ limit: 200 }),
+  const kw = debounced.trim();
+  const { data: searchData, isFetching: searchFetching } = useQuery({
+    queryKey: ['global-search', 'topbar', kw],
+    queryFn: () => globalSearch({ q: kw, limit: 6 }),
     enabled: kw.length > 0,
     staleTime: 10_000,
   });
 
-  const sessionHits = useMemo(() => {
-    if (!kw) return [];
-    return (sessionsData?.sessions ?? [])
-      .filter((s) => `${s.session_id} ${s.requirement_text ?? ''}`.toLowerCase().includes(kw))
-      .slice(0, 5);
-  }, [sessionsData, kw]);
-  const projectHits = useMemo(() => {
-    if (!kw) return [];
-    return (projectsData?.items ?? [])
-      .filter((p) => `${p.id} ${p.name} ${p.description ?? ''}`.toLowerCase().includes(kw))
-      .slice(0, 5);
-  }, [projectsData, kw]);
+  const sessionHits = useMemo(
+    () => (kw ? (searchData?.sessions ?? []).slice(0, 3) : []),
+    [searchData, kw],
+  );
+  const projectHits = useMemo(
+    () => (kw ? (searchData?.projects ?? []).slice(0, 3) : []),
+    [searchData, kw],
+  );
+  const knowledgeHits = useMemo(
+    () => (kw ? (searchData?.knowledge ?? []).slice(0, 3) : []),
+    [searchData, kw],
+  );
 
   const showDropdown = focused && query.trim().length > 0;
-  const hasHits = sessionHits.length > 0 || projectHits.length > 0;
+  const hasHits = sessionHits.length > 0 || projectHits.length > 0 || knowledgeHits.length > 0;
 
   const submit = (value?: string) => {
     const q = (value ?? query).trim();
@@ -527,7 +522,7 @@ function SearchBox() {
       />
       <input
         type="text"
-        placeholder="搜索会话、需求、项目..."
+        placeholder="搜索项目、会话、需求、知识..."
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onFocus={() => setFocused(true)}
@@ -569,12 +564,29 @@ function SearchBox() {
             padding: '4px 0',
           }}
         >
-          {sessionsFetching && !hasHits ? (
+          {searchFetching && !hasHits ? (
             <div style={{ ...searchItemStyle, color: '#888888' }}>搜索中...</div>
           ) : !hasHits ? (
             <div style={{ ...searchItemStyle, color: '#888888' }}>无匹配结果，回车查看全局搜索</div>
           ) : (
             <>
+              {projectHits.length > 0 && (
+                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>项目</div>
+              )}
+              {projectHits.map((p) => (
+                <div
+                  key={p.id}
+                  style={searchItemStyle}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setFocused(false);
+                    navigate(`/projects/${p.id}`);
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                  <span style={{ color: '#999999', flexShrink: 0 }}>项目</span>
+                </div>
+              ))}
               {sessionHits.length > 0 && (
                 <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>会话</div>
               )}
@@ -594,21 +606,27 @@ function SearchBox() {
                   <span style={{ color: '#999999', flexShrink: 0 }}>{formatTimeAgo(s.created_at)}</span>
                 </div>
               ))}
-              {projectHits.length > 0 && (
-                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>项目</div>
+              {knowledgeHits.length > 0 && (
+                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>知识</div>
               )}
-              {projectHits.map((p) => (
+              {knowledgeHits.map((item) => (
                 <div
-                  key={p.id}
+                  key={`${item.project_id}-${item.knowledge_id}`}
                   style={searchItemStyle}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     setFocused(false);
-                    navigate(`/projects/${p.id}`);
+                    navigate(
+                      item.project_id
+                        ? `/projects/${item.project_id}/knowledge/assets?node=${item.knowledge_id}`
+                        : '/knowledge',
+                    );
                   }}
                 >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
-                  <span style={{ color: '#999999', flexShrink: 0 }}>项目</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {item.title || item.topic}
+                  </span>
+                  <span style={{ color: '#999999', flexShrink: 0 }}>{item.project_name || '知识'}</span>
                 </div>
               ))}
             </>
