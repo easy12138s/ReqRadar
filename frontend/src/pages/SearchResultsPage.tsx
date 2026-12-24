@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Spin, Empty } from 'antd';
-import { Activity, FolderKanban, BookOpen, ArrowRight } from 'lucide-react';
+import { Activity, FolderKanban, BookOpen, ArrowRight, AlertTriangle } from 'lucide-react';
 import { globalSearch } from '@/api/search';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types';
@@ -34,6 +34,13 @@ export default function SearchResultsPage() {
         title="全局搜索"
         subtitle={keyword ? `关键词：${keyword}` : '请输入搜索关键词'}
       />
+
+      {data?.degraded && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', marginBottom: 16, border: '1px solid var(--state-warning)', borderRadius: 8, background: 'var(--state-warning-bg)', color: 'var(--state-warning)', fontSize: 13 }}>
+          <AlertTriangle size={15} />
+          部分项目的知识检索未完成{data.degraded_reason ? `：${data.degraded_reason}` : ''}，当前结果可能不完整。
+        </div>
+      )}
 
       {!keyword ? (
         <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 8, padding: '48px 0' }}>

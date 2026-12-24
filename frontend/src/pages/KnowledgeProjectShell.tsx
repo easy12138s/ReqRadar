@@ -104,7 +104,7 @@ export default function KnowledgeProjectShell() {
         title="项目知识"
         subtitle={`${projectQuery.data?.name ?? '当前项目'} · 知识资产与治理`}
         back
-        backTo="/knowledge"
+        backTo={`/projects/${projectId}`}
         actions={
           <>
             <Button

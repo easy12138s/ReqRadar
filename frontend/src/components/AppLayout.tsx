@@ -176,7 +176,7 @@ function useBreadcrumb(): string {
                     ? '认知演进'
                     : '认知概览'
             : sub === 'knowledge'
-              ? '知识'
+              ? (KNOWLEDGE_SUBPAGE_MAP[segments[3] ?? ''] ?? '知识总览')
               : sub === 'analysis'
                 ? '分析'
                 : sub === 'activity'

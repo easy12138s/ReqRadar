@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Clock3, Loader2 } from 'lucide-react';
 import TaskStatusBadge from '@/components/ui/TaskStatusBadge';
-import { getTaskFamilyLabel, normalizeTaskStatus, type TaskFamily } from '@/utils/taskFeedback';
+import { getTaskFamilyLabel, getTaskStatusPresentation, type TaskFamily } from '@/utils/taskFeedback';
 
 export interface TaskFeedbackProps {
   family: TaskFamily;
@@ -26,16 +26,17 @@ export default function TaskFeedback({
   finishedAt,
   action,
 }: TaskFeedbackProps) {
-  const visual = normalizeTaskStatus(family, status);
+  const presentation = getTaskStatusPresentation(family, status);
+  const visual = presentation.status;
   const icon =
     visual === 'success' ? (
       <CheckCircle2 size={16} style={{ color: 'var(--state-success)' }} />
     ) : visual === 'error' ? (
       <AlertCircle size={16} style={{ color: 'var(--state-error)' }} />
     ) : visual === 'running' ? (
-      <Loader2 size={16} style={{ color: 'var(--rr-accent)' }} />
+      <Loader2 size={16} style={{ color: presentation.color }} />
     ) : (
-      <Clock3 size={16} style={{ color: 'var(--color-text-tertiary)' }} />
+      <Clock3 size={16} style={{ color: presentation.color }} />
     );
 
   return (

@@ -230,6 +230,13 @@ export default function DashboardPage() {
     () => new Map(projects.map((project) => [project.id, project.name])),
     [projects],
   );
+  const recentProjects = useMemo(
+    () =>
+      [...projects].sort(
+        (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime(),
+      ),
+    [projects],
+  );
 
   const sessionsSorted = useMemo(
     () =>
@@ -286,13 +293,11 @@ export default function DashboardPage() {
     () => portfolioItems.reduce((sum, item) => sum + (item.pending_reviews ?? 0), 0),
     [portfolioItems],
   );
-  const attentionItems = useMemo(
-    () =>
-      portfolioItems
-        .flatMap((item) => (item.attention ?? []).map((attention) => ({ item, attention })))
-        .slice(0, 6),
+  const attentionAll = useMemo(
+    () => portfolioItems.flatMap((item) => (item.attention ?? []).map((attention) => ({ item, attention }))),
     [portfolioItems],
   );
+  const attentionItems = useMemo(() => attentionAll.slice(0, 6), [attentionAll]);
   const pendingReviewProjects = useMemo(
     () => portfolioItems.filter((item) => (item.pending_reviews ?? 0) > 0).slice(0, 6),
     [portfolioItems],
@@ -596,10 +601,10 @@ export default function DashboardPage() {
         />
         <StatCard
           label="需要关注的认知"
-          value={portfolioQuery.isError ? '—' : attentionItems.length}
+          value={portfolioQuery.isError ? '—' : attentionAll.length}
           hint={portfolioQuery.isError ? '认知数据加载失败' : '认知缺口、冲突或数据源异常'}
           icon={<ShieldCheck size={15} />}
-          tone={attentionItems.length > 0 ? 'warning' : 'neutral'}
+          tone={attentionAll.length > 0 ? 'warning' : 'neutral'}
           loading={portfolioQuery.isLoading}
           onClick={() => navigate('/projects')}
         />
@@ -648,8 +653,8 @@ export default function DashboardPage() {
             )}
           </div>
           <div>
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>需要关注的认知 · {attentionItems.length}</div>
-            {attentionItems.length === 0 ? (
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>需要关注的认知 · {attentionAll.length}</div>
+            {attentionAll.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无需要关注的问题</div>
             ) : (
               attentionItems.map(({ item, attention }) => (
@@ -681,7 +686,7 @@ export default function DashboardPage() {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '0 16px 16px' }}>
-            {projects.slice(0, 6).map((project) => (
+            {recentProjects.slice(0, 6).map((project) => (
               <button
                 key={project.id}
                 type="button"

@@ -19,7 +19,15 @@ describe('taskFeedback normalization', () => {
     expect(normalizeTaskStatus('outbox', 'processing')).toBe('running');
     expect(normalizeTaskStatus('outbox', 'delivered')).toBe('success');
     expect(normalizeTaskStatus('outbox', 'dead_letter')).toBe('error');
-    expect(getTaskStatusPresentation('outbox', 'dead_letter').label).toBe('失败');
+    expect(getTaskStatusPresentation('outbox', 'dead_letter').label).toBe('死信');
+  });
+
+  it('preserves analysis domain labels and warning mapping', () => {
+    expect(getTaskStatusPresentation('analysis', 'CHECKPOINTING').label).toBe('检查点中');
+    expect(getTaskStatusPresentation('analysis', 'CANCELLING').label).toBe('取消中');
+    expect(getTaskStatusPresentation('analysis', 'WAITING_INPUT').label).toBe('等待输入');
+    expect(getTaskStatusPresentation('analysis', 'TIMEOUT').label).toBe('超时');
+    expect(getTaskStatusPresentation('profile_scan', 'warning').label).toBe('需关注');
   });
 
   it('maps report and unknown states with stable labels', () => {

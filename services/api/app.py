@@ -2424,7 +2424,7 @@ async def global_search(
     项目与会话由 BFF 从当前用户可访问范围读取，避免返回无权资源。
     """
     keyword = (q or "").strip()
-    from reqradar.kernel.models import Project
+    from reqradar.kernel.models import CognitiveSession, Project
 
     from uuid import UUID as _UUID
 
@@ -2470,27 +2470,38 @@ async def global_search(
         if needle in f"{project.id} {project.name} {project.description or ''}".lower()
     ][:limit]
 
-    allowed = authz.allowed_project_ids(user)
-    project_ids_filter = None if allowed is None else sorted(allowed)
-    try:
-        sessions_data = await service_client.list_sessions(
-            status=None,
-            limit=200,
-            project_id=None,
-            jwt=_extract_jwt(request),
-            project_ids=project_ids_filter,
-        )
-        session_items = sessions_data.get("sessions") or []
-    except httpx.HTTPError as exc:
-        logger.warning("global search sessions degraded: %s", exc)
-        session_items = []
+    # 会话关键词搜索直接查当前数据库，避免 cognitive-rt list_sessions 的
+    # “最近 N 条”截断导致较早的匹配会话永远搜不到。
+    session_rows = []
+    if project_uuid_ids:
+        session_rows = (
+            await session.execute(
+                select(CognitiveSession)
+                .where(CognitiveSession.project_id.in_(project_uuid_ids))
+                .order_by(CognitiveSession.created_at.desc())
+            )
+        ).scalars().all()
 
     matched_sessions = []
-    for item in session_items:
-        haystack = f"{item.get('session_id', '')} {item.get('requirement_text') or ''}".lower()
-        if needle in haystack:
-            matched_sessions.append(item)
-    matched_sessions = matched_sessions[:limit]
+    for row in session_rows:
+        config = row.config if isinstance(row.config, dict) else {}
+        requirement_text = str(config.get("requirement_text") or "")
+        session_id = str(row.session_id)
+        if needle not in f"{session_id} {requirement_text}".lower():
+            continue
+        matched_sessions.append(
+            {
+                "session_id": session_id,
+                "project_id": str(row.project_id) if row.project_id else "",
+                "requirement_text": requirement_text,
+                "status": row.status,
+                "total_reasoning_steps": row.total_reasoning_steps,
+                "last_checkpoint_version": row.last_checkpoint_version,
+                "created_at": row.created_at.isoformat() if row.created_at else "",
+            }
+        )
+        if len(matched_sessions) >= limit:
+            break
 
     knowledge = await knowledge_proxy.search_global_knowledge(
         user,

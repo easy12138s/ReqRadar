@@ -27,31 +27,24 @@ async def test_global_search_returns_grouped_projects_sessions_knowledge(monkeyp
         status="ready",
         updated_at=None,
     )
-    result = MagicMock()
-    result.scalars.return_value.all.return_value = [project]
-    session = SimpleNamespace(execute=AsyncMock(return_value=result))
+    project_result = MagicMock()
+    project_result.scalars.return_value.all.return_value = [project]
+    session_row = SimpleNamespace(
+        session_id="s-1",
+        project_id=pid,
+        requirement_text="统一支付登录改造",
+        status="COMPLETED",
+        config={"requirement_text": "统一支付登录改造"},
+        total_reasoning_steps=3,
+        last_checkpoint_version=1,
+        created_at=None,
+    )
+    session_result = MagicMock()
+    session_result.scalars.return_value.all.return_value = [session_row]
+    session = SimpleNamespace(execute=AsyncMock(side_effect=[project_result, session_result]))
 
     monkeypatch.setattr(
         api_app, "_accessible_active_project_ids", AsyncMock(return_value=[pid])
-    )
-    monkeypatch.setattr(
-        api_app,
-        "service_client",
-        SimpleNamespace(
-            list_sessions=AsyncMock(
-                return_value={
-                    "sessions": [
-                        {
-                            "session_id": "s-1",
-                            "project_id": pid,
-                            "requirement_text": "统一支付登录改造",
-                            "status": "COMPLETED",
-                            "created_at": "2026-12-24T00:00:00Z",
-                        }
-                    ]
-                }
-            )
-        ),
     )
     monkeypatch.setattr(
         api_app.knowledge_proxy,

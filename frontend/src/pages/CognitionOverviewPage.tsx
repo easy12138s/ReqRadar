@@ -50,6 +50,21 @@ export default function CognitionOverviewPage() {
     queryFn: () => getProjectKnowledge(projectId, { limit: 200 }),
     enabled: !!projectId,
   });
+  const { data: entityGroups } = useQuery({
+    queryKey: ['project-cognition-entities', projectId],
+    queryFn: async () => {
+      const types = ['Requirement', 'ModuleProfile', 'Decision', 'Constraint', 'Risk'];
+      const results = await Promise.all(
+        types.map(async (type) => ({
+          type,
+          items: (await getProjectKnowledge(projectId, { types: type, limit: 20 })).items,
+        })),
+      );
+      return Object.fromEntries(results.map((result) => [result.type, result.items])) as Record<string, KnowledgeEntry[]>;
+    },
+    enabled: !!projectId,
+    staleTime: 30_000,
+  });
 
   if (isLoading) {
     return <div style={{ display: 'flex', justifyContent: 'center', padding: 40 }}><Spin /></div>;
@@ -63,6 +78,7 @@ export default function CognitionOverviewPage() {
   }
 
   const entries = knowledge?.items ?? [];
+  const knowledgeTotal = knowledge?.total ?? entries.length;
   const profile = cognition.profile ?? {};
   const props = (profile.properties as Record<string, unknown> | undefined) ?? {};
   const scan = cognition.scan ?? {};
@@ -104,7 +120,7 @@ export default function CognitionOverviewPage() {
           </div>
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 10, marginTop: 16 }}>
-          <Metric label="认知节点" value={String(entries.length)} />
+          <Metric label="认知节点" value={String(knowledgeTotal)} />
           <Metric label="认知维度就绪" value={`${readyDimensions}/${dimensions.length || 7}`} />
           <Metric label="待确认认知" value={String(pendingCount)} tone={pendingCount > 0 ? 'warning' : 'default'} />
           <Metric label="过期认知" value={String(staleCount)} tone={staleCount > 0 ? 'warning' : 'default'} />
@@ -135,7 +151,11 @@ export default function CognitionOverviewPage() {
           <h3 style={sectionTitleStyle}>核心认知实体</h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {ENTITY_GROUPS.map((group) => {
-              const items = entries.filter((entry) => entityType(entry) === group.type && (entry.properties?.module_kind ?? 'business') !== 'code_directory');
+              const rawItems = entityGroups?.[group.type]
+                ?? entries.filter((entry) => entityType(entry) === group.type);
+              const items = rawItems.filter(
+                (entry) => group.type !== 'ModuleProfile' || (entry.properties?.module_kind ?? 'business') !== 'code_directory',
+              );
               if (items.length === 0) return null;
               return (
                 <div key={group.type}>

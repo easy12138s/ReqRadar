@@ -25,7 +25,8 @@ export default function ProjectSourcesPage() {
   const { user } = useAuth();
   const capabilities = getProjectCapabilities(user, projectId);
   const [taskFeedback, setTaskFeedback] = useState<SourcesTaskFeedback | null>(null);
-  const startedAtRef = useRef<string>('');
+  const scanStartedAtRef = useRef<string>('');
+  const indexStartedAtRef = useRef<string>('');
 
   const { data, isLoading } = useQuery({
     queryKey: ['project-cognition', projectId],
@@ -38,8 +39,8 @@ export default function ProjectSourcesPage() {
   const scanMutation = useMutation({
     mutationFn: () => scanProjectProfile(projectId!),
     onMutate: () => {
-      startedAtRef.current = now();
-      setTaskFeedback({ family: 'profile_scan', status: 'running', title: '扫描项目画像', startedAt: startedAtRef.current });
+      scanStartedAtRef.current = now();
+      setTaskFeedback({ family: 'profile_scan', status: 'running', title: '扫描项目画像', startedAt: scanStartedAtRef.current });
     },
     onSuccess: (res) => {
       setTaskFeedback({
@@ -47,14 +48,14 @@ export default function ProjectSourcesPage() {
         status: res.warnings?.length ? 'warning' : 'success',
         title: '扫描项目画像',
         message: res.warnings?.length ? `扫描完成，提示：${res.warnings.join('；')}` : '扫描完成',
-        startedAt: startedAtRef.current,
+        startedAt: scanStartedAtRef.current,
         finishedAt: now(),
       });
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
     },
     onError: () => {
-      setTaskFeedback({ family: 'profile_scan', status: 'error', title: '扫描项目画像', message: '扫描项目画像失败', startedAt: startedAtRef.current, finishedAt: now() });
+      setTaskFeedback({ family: 'profile_scan', status: 'error', title: '扫描项目画像', message: '扫描项目画像失败', startedAt: scanStartedAtRef.current, finishedAt: now() });
       message.error('扫描项目画像失败');
     },
   });
@@ -62,8 +63,8 @@ export default function ProjectSourcesPage() {
   const indexMutation = useMutation({
     mutationFn: () => indexProject(projectId!),
     onMutate: () => {
-      startedAtRef.current = now();
-      setTaskFeedback({ family: 'index', status: 'running', title: '代码索引', startedAt: startedAtRef.current });
+      indexStartedAtRef.current = now();
+      setTaskFeedback({ family: 'index', status: 'running', title: '代码索引', startedAt: indexStartedAtRef.current });
     },
     onSuccess: (res) => {
       setTaskFeedback({
@@ -71,13 +72,13 @@ export default function ProjectSourcesPage() {
         status: res.status,
         title: '代码索引',
         message: res.errors?.length ? `索引${res.status === 'ready' ? '完成' : res.status}：${res.errors[0]}` : `索引${res.status === 'ready' ? '完成' : res.status}`,
-        startedAt: startedAtRef.current,
+        startedAt: indexStartedAtRef.current,
         finishedAt: now(),
       });
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
     },
     onError: () => {
-      setTaskFeedback({ family: 'index', status: 'error', title: '代码索引', message: '触发索引失败', startedAt: startedAtRef.current, finishedAt: now() });
+      setTaskFeedback({ family: 'index', status: 'error', title: '代码索引', message: '触发索引失败', startedAt: indexStartedAtRef.current, finishedAt: now() });
       message.error('触发索引失败');
     },
   });
@@ -93,7 +94,7 @@ export default function ProjectSourcesPage() {
             <Button
               variant="ghost"
               size="small"
-              disabled={scanMutation.isPending}
+              disabled={scanMutation.isPending || indexMutation.isPending}
               onClick={() => scanMutation.mutate()}
             >
               {scanMutation.isPending ? '扫描中...' : '重新扫描画像'}
@@ -102,7 +103,7 @@ export default function ProjectSourcesPage() {
               <Button
                 variant="accent"
                 size="small"
-                disabled={indexMutation.isPending}
+                disabled={indexMutation.isPending || scanMutation.isPending}
                 onClick={() => indexMutation.mutate()}
               >
                 {indexMutation.isPending ? '索引中...' : '触发代码索引'}

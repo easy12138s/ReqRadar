@@ -45,32 +45,33 @@ describe('CognitionOverviewPage', () => {
       recent_activity: [{ kind: 'update', title: '更新业务领域', at: '2026-12-20', actor: 'pm' }],
       generated_at: '2026-12-20T00:00:00Z',
     });
-    getProjectKnowledgeMock.mockResolvedValue({
-      items: [
-        {
-          knowledge_id: 'k-1',
-          project_id: 'p-1',
-          knowledge_type: 'Requirement',
-          node_type: 'Requirement',
-          topic: '登录需求',
-          title: '登录需求',
-          content: '支持登录',
-          confidence: 0.8,
-          freshness: 'active',
-          status: 'approved',
-          evidence_ids: [],
-          created_at: '2026-12-20T00:00:00Z',
-          updated_at: '2026-12-20T00:00:00Z',
-          properties: {},
-        },
-      ],
-      total: 1,
+    const entry = {
+      knowledge_id: 'k-1',
+      project_id: 'p-1',
+      knowledge_type: 'Requirement',
+      node_type: 'Requirement',
+      topic: '登录需求',
+      title: '登录需求',
+      content: '支持登录',
+      confidence: 0.8,
+      freshness: 'active',
+      status: 'approved',
+      evidence_ids: [],
+      created_at: '2026-12-20T00:00:00Z',
+      updated_at: '2026-12-20T00:00:00Z',
+      properties: {},
+    };
+    getProjectKnowledgeMock.mockImplementation((_projectId: string, params?: { types?: string }) => {
+      if (params?.types === 'Requirement') return Promise.resolve({ items: [entry], total: 1 });
+      if (params?.types) return Promise.resolve({ items: [], total: 0 });
+      return Promise.resolve({ items: [entry], total: 250 });
     });
   });
 
   it('renders cognition summary, dimensions and core entities', async () => {
     renderPage();
     expect(await screen.findByText('认知概览')).toBeInTheDocument();
+    expect(screen.getByText('250')).toBeInTheDocument();
     expect(screen.getByText(/支付结算/)).toBeInTheDocument();
     expect(screen.getByText('重要需求')).toBeInTheDocument();
     expect(screen.getByText('登录需求')).toBeInTheDocument();

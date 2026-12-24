@@ -16,6 +16,22 @@ const STATUS_COLOR: Record<string, string> = {
   conflict: 'red',
 };
 
+const PROJECT_STATUS_LABEL: Record<string, string> = {
+  ready: '就绪',
+  creating: '创建中',
+  indexing: '索引中',
+  archived: '已归档',
+  error: '异常',
+};
+
+const INDEX_STATUS_LABEL: Record<string, string> = {
+  ready: '已就绪',
+  indexing: '索引中',
+  stale: '已过期',
+  missing: '未建立',
+  unknown: '未知',
+};
+
 export default function ProjectOverviewPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
@@ -55,7 +71,7 @@ export default function ProjectOverviewPage() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-        <SummaryCard label="项目状态" value={project.status || '—'} hint={`来源：${project.source_type || '—'}`} />
+        <SummaryCard label="项目状态" value={PROJECT_STATUS_LABEL[project.status] ?? project.status ?? '—'} hint={`来源：${project.source_type || '—'}`} />
         <SummaryCard label="认知覆盖" value={`${readyDimensions}/${dimensions.length || 7}`} hint="认知维度已就绪" />
         <SummaryCard label="知识资产" value={String(overview?.nodes.total ?? 0)} hint={`待审批 ${overview?.pending.batches ?? 0} 批次`} />
         <SummaryCard label="需要关注" value={String(attention.length)} hint="认知缺口、冲突或数据源异常" tone={attention.length > 0 ? 'warning' : 'default'} />
@@ -69,7 +85,7 @@ export default function ProjectOverviewPage() {
           </div>
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
             <span>最新数据源版本：{latestSource?.revision ?? '—'}</span>
-            <span>索引状态：{latestSource?.index_status ?? '—'}</span>
+            <span>索引状态：{latestSource?.index_status ? (INDEX_STATUS_LABEL[latestSource.index_status] ?? latestSource.index_status) : '—'}</span>
             <span>最近更新：{latestSource?.indexed_at ? new Date(latestSource.indexed_at).toLocaleString('zh-CN') : '—'}</span>
           </div>
           {attention.length === 0 ? (

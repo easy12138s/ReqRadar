@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -340,25 +341,38 @@ async def search_global_knowledge(
     names = project_names or {}
     items: list[dict[str, Any]] = []
     searched = 0
-    degraded_reasons: list[str] = []
-    for project_id in project_ids[:100]:
+    degraded_projects = 0
+    targets = project_ids[:100]
+    semaphore = asyncio.Semaphore(6)
+
+    async def search_one(project_id: str) -> tuple[str, dict[str, Any] | None, bool]:
         principal = user_principal(user, project_id=project_id)
         try:
-            data = await knowledge_client.search(
-                principal,
-                project_id,
-                text,
-                node_types=types,
-                freshness=freshness or None,
-                top_k=max(1, min(int(top_k_per_project), 20)),
-            )
-        except KnowledgeServiceError as exc:
-            degraded_reasons.append(f"{project_id}:{exc.code}")
+            async with semaphore:
+                data = await asyncio.wait_for(
+                    knowledge_client.search(
+                        principal,
+                        project_id,
+                        text,
+                        node_types=types,
+                        freshness=freshness or None,
+                        top_k=max(1, min(int(top_k_per_project), 20)),
+                    ),
+                    timeout=8.0,
+                )
+            return project_id, data, bool(data.get("degraded"))
+        except (KnowledgeServiceError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
             logger.warning("global knowledge search project degraded: %s: %s", project_id, exc)
+            return project_id, None, True
+
+    results = await asyncio.gather(*(search_one(project_id) for project_id in targets))
+    for project_id, data, degraded in results:
+        if data is None:
+            degraded_projects += 1
             continue
         searched += 1
-        if data.get("degraded"):
-            degraded_reasons.append(f"{project_id}:degraded")
+        if degraded:
+            degraded_projects += 1
         for item in data.get("fused") or []:
             if not isinstance(item, dict):
                 continue
@@ -382,8 +396,8 @@ async def search_global_knowledge(
         "total": len(capped),
         "candidates_total": len(items),
         "projects_searched": searched,
-        "degraded": bool(degraded_reasons),
-        "degraded_reason": "；".join(degraded_reasons[:3]) or None,
+        "degraded": degraded_projects > 0,
+        "degraded_reason": f"{degraded_projects} 个项目检索失败或降级" if degraded_projects else None,
     }
 
 

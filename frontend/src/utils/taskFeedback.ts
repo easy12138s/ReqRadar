@@ -92,6 +92,9 @@ function normalizeIndex(raw: string): TaskVisualStatus {
     case 'indexing':
     case 'scanning':
       return 'running';
+    case 'warning':
+    case 'warnings':
+      return 'warning';
     case 'ready':
     case 'done':
     case 'completed':
@@ -181,11 +184,42 @@ export function normalizeTaskStatus(family: TaskFamily, status: string | null | 
   }
 }
 
+/** 分析 / Outbox 保留原领域文案，避免统一组件吞掉关键业务状态差异。 */
+const ANALYSIS_STATUS_OVERRIDES: Record<string, TaskStatusPresentation> = {
+  CREATED: { status: 'pending', label: '已创建', color: '#94A3B8', bg: 'rgba(148,163,184,0.1)' },
+  READY: { status: 'pending', label: '就绪', color: '#3B82F6', bg: 'rgba(59,130,246,0.1)' },
+  RUNNING: { status: 'running', label: '进行中', color: '#7C3AED', bg: 'rgba(124,58,237,0.1)' },
+  CHECKPOINTING: { status: 'warning', label: '检查点中', color: '#F59E0B', bg: 'rgba(245,158,11,0.1)' },
+  COMPLETED: { status: 'success', label: '已完成', color: '#16A34A', bg: 'rgba(22,163,74,0.1)' },
+  FAILED: { status: 'error', label: '失败', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+  CANCELLING: { status: 'warning', label: '取消中', color: '#F97316', bg: 'rgba(249,115,22,0.1)' },
+  CANCELLED: { status: 'cancelled', label: '已取消', color: '#94A3B8', bg: 'rgba(148,163,184,0.1)' },
+  TIMEOUT: { status: 'error', label: '超时', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+  ABORTED: { status: 'error', label: '已终止', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+  WAITING_INPUT: { status: 'warning', label: '等待输入', color: '#CA8A04', bg: 'rgba(202,138,4,0.1)' },
+};
+
+const OUTBOX_STATUS_OVERRIDES: Record<string, TaskStatusPresentation> = {
+  pending: { status: 'pending', label: '待投递', color: '#CA8A04', bg: 'rgba(202,138,4,0.1)' },
+  processing: { status: 'running', label: '投递中', color: '#2563EB', bg: 'rgba(37,99,235,0.1)' },
+  delivered: { status: 'success', label: '已送达', color: '#16A34A', bg: 'rgba(22,163,74,0.1)' },
+  dead_letter: { status: 'error', label: '死信', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+};
+
 /** 统一任务状态展示对象（label / color / bg）。 */
 export function getTaskStatusPresentation(
   family: TaskFamily,
   status: string | null | undefined,
 ): TaskStatusPresentation {
+  const raw = normalizeRaw(String(status ?? ''));
+  if (family === 'analysis') {
+    const override = ANALYSIS_STATUS_OVERRIDES[raw.toUpperCase()];
+    if (override) return override;
+  }
+  if (family === 'outbox') {
+    const override = OUTBOX_STATUS_OVERRIDES[raw];
+    if (override) return override;
+  }
   return PRESENTATION[normalizeTaskStatus(family, status)];
 }
 

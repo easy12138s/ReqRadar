@@ -12,7 +12,7 @@ describe('unified task feedback components', () => {
     expect(screen.getByText('已完成')).toBeInTheDocument();
 
     rerender(<TaskStatusBadge family="outbox" status="dead_letter" />);
-    expect(screen.getByText('失败')).toBeInTheDocument();
+    expect(screen.getByText('死信')).toBeInTheDocument();
   });
 
   it('renders task feedback with title, status and result message', () => {
