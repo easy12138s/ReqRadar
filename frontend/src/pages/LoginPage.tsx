@@ -1,10 +1,12 @@
-import { useState, useEffect, type FormEvent, type CSSProperties } from 'react';
+import { useState, useEffect, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { isAxiosError } from 'axios';
 import { message } from 'antd';
-import { Eye, EyeOff, ShieldCheck, Brain, Plug } from 'lucide-react';
+import { Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import Button from '@/components/ui/Button';
+import CognitionNebula from '@/components/login/CognitionNebula';
+import '@/components/login/login.css';
 import type { ApiError } from '@/types';
 
 export default function LoginPage() {
@@ -15,7 +17,6 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [focusedField, setFocusedField] = useState<'username' | 'password' | null>(null);
 
   // 加载时回填已记住的用户名
   useEffect(() => {
@@ -62,75 +63,63 @@ export default function LoginPage() {
   };
 
   return (
-    <div style={{ display: 'flex', minHeight: '100vh' }}>
-      {/* 左面板：品牌展示 */}
-      <BrandPanel />
+    <div className="rr-login-page">
+      {/* 左面板：项目认知星云 */}
+      <CognitionNebula />
 
       {/* 右面板：登录表单 */}
-      <div style={{
-        flex: '45',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        background: '#FAFAFA',
-        padding: '40px',
-      }}>
-        <div style={{ width: '100%', maxWidth: '400px' }}>
-          <h1 style={{ fontSize: 'var(--text-2xl)', fontWeight: 600, color: 'var(--color-text-primary)', margin: '0 0 8px 0' }}>
-            登录
-          </h1>
-          <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)', margin: '0 0 32px 0' }}>
-            登录以开始使用 ReqRadar
-          </p>
+      <section className="rr-login-panel" aria-label="登录">
+        <div className="rr-login-shell">
+          <div className="rr-login-mobile-brand" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <circle cx="16" cy="16" r="12.5" stroke="#7C9DFF" strokeWidth="1.4" opacity="0.7" />
+              <circle cx="16" cy="16" r="8" stroke="#2BB8AE" strokeWidth="1.2" opacity="0.5" />
+              <circle cx="16" cy="16" r="2.2" fill="#1E293B" />
+              <circle cx="24.6" cy="9.8" r="1.4" fill="#20B6AC" />
+            </svg>
+            <span>ReqRadar</span>
+          </div>
 
-          <form onSubmit={handleSubmit}>
+          <h1 className="rr-login-heading">登录</h1>
+
+          <form onSubmit={handleSubmit} noValidate>
             {/* 用户名 */}
-            <div style={{ marginBottom: '20px' }}>
-              <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)', marginBottom: '8px' }}>
+            <div className="rr-login-field">
+              <label className="rr-login-label" htmlFor="login-username">
                 用户名
               </label>
               <input
+                id="login-username"
                 type="text"
+                autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                onFocus={() => setFocusedField('username')}
-                onBlur={() => setFocusedField(null)}
                 placeholder="输入用户名"
-                style={inputStyle(focusedField === 'username')}
+                className="rr-login-input"
               />
             </div>
 
             {/* 密码 */}
-            <div style={{ marginBottom: '20px' }}>
-              <label style={{ display: 'block', fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--color-text-primary)', marginBottom: '8px' }}>
+            <div className="rr-login-field">
+              <label className="rr-login-label" htmlFor="login-password">
                 密码
               </label>
-              <div style={{ position: 'relative' }}>
+              <div className="rr-password-wrap">
                 <input
+                  id="login-password"
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  onFocus={() => setFocusedField('password')}
-                  onBlur={() => setFocusedField(null)}
                   placeholder="输入密码"
-                  style={{ ...inputStyle(focusedField === 'password'), paddingRight: '40px' }}
+                  className="rr-login-input"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  style={{
-                    position: 'absolute',
-                    right: '10px',
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    border: 'none',
-                    background: 'transparent',
-                    cursor: 'pointer',
-                    color: 'var(--color-text-tertiary)',
-                    padding: '4px',
-                    display: 'flex',
-                    alignItems: 'center',
-                  }}
+                  className="rr-eye-btn"
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  title={showPassword ? '隐藏密码' : '显示密码'}
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
@@ -138,29 +127,29 @@ export default function LoginPage() {
             </div>
 
             {/* 记住我 */}
-            <div style={{ marginBottom: '24px' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
-                <input
-                  type="checkbox"
-                  checked={rememberMe}
-                  onChange={(e) => setRememberMe(e.target.checked)}
-                  style={{ cursor: 'pointer' }}
-                />
-                记住我
-              </label>
-            </div>
+            <label className="rr-remember">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+              />
+              记住我
+            </label>
 
             {/* 登录按钮 */}
-            <Button variant="primary" htmlType="submit" disabled={loading} style={{ width: '100%', height: '40px' }}>
+            <Button
+              variant="primary"
+              htmlType="submit"
+              disabled={loading}
+              style={{ width: '100%', height: '45px', borderRadius: '9px', fontSize: '13.5px', letterSpacing: '0.04em' }}
+            >
               {loading ? '登录中...' : '登录'}
             </Button>
           </form>
 
-          <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', textAlign: 'center', marginTop: '24px' }}>
-            ReqRadar v2.0 — AI 驱动的需求分析平台
-          </p>
+          <p className="rr-login-footer">ReqRadar v2.0 · 项目认知运行时</p>
         </div>
-      </div>
+      </section>
     </div>
   );
 }
@@ -196,91 +185,4 @@ function getLoginErrorMessage(err: unknown): string {
     return err.message;
   }
   return '登录失败，请检查用户名和密码';
-}
-
-/** 登录输入框样式：聚焦时以 AI 主色高亮并附带柔光环。 */
-function inputStyle(focused: boolean): CSSProperties {
-  return {
-    width: '100%',
-    height: '40px',
-    padding: '0 12px',
-    fontSize: 'var(--text-sm)',
-    fontFamily: 'inherit',
-    background: 'var(--color-surface)',
-    border: '1px solid',
-    borderColor: focused ? '#7C3AED' : 'var(--color-border)',
-    borderRadius: 'var(--radius-sm)',
-    outline: 'none',
-    color: 'var(--color-text-primary)',
-    boxSizing: 'border-box',
-    transition: 'border-color var(--transition-fast), box-shadow var(--transition-fast)',
-    boxShadow: focused ? '0 0 0 3px rgba(124, 58, 237, 0.08)' : 'none',
-  };
-}
-
-/** 左侧品牌展示面板：暗底 + Logo + 标语 + 特性列表。 */
-function BrandPanel() {
-  const features = [
-    { icon: <Brain size={20} />, title: '结构化需求分析', desc: 'AI 自动拆解需求，提取术语、匹配代码、识别风险' },
-    { icon: <ShieldCheck size={20} />, title: '项目记忆系统', desc: '持续积累项目知识，为每次分析提供上下文' },
-    { icon: <Plug size={20} />, title: 'MCP 无缝集成', desc: '对接 Trae、Cursor 等 AI 编码工具，提供精准上下文' },
-  ];
-
-  return (
-    <div style={{
-      flex: '55',
-      background: '#111111',
-      display: 'flex',
-      flexDirection: 'column',
-      justifyContent: 'center',
-      padding: '60px',
-      position: 'relative',
-    }}>
-      {/* Logo */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '48px' }}>
-        <span style={{ color: '#FFFFFF', fontWeight: 600, fontSize: '1.5rem' }}>ReqRadar</span>
-        <span style={{
-          display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-          background: '#7C3AED', color: '#FFFFFF', fontSize: '10px', fontWeight: 600,
-          padding: '2px 6px', borderRadius: '9999px', lineHeight: 1,
-        }}>AI</span>
-      </div>
-
-      {/* 标语 */}
-      <h2 style={{ color: '#FFFFFF', fontSize: '2rem', fontWeight: 600, margin: '0 0 16px 0', lineHeight: 1.3 }}>
-        需求透镜
-      </h2>
-      <p style={{ color: '#AAAAAA', fontSize: 'var(--text-base)', lineHeight: 1.625, margin: '0 0 48px 0', maxWidth: '400px' }}>
-        AI 驱动的项目需求分析中间层，统一团队对需求的理解口径，为 AI 编码助手提供一致的项目上下文。
-      </p>
-
-      {/* 特性列表 */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-        {features.map((f, i) => (
-          <div key={i} style={{ display: 'flex', alignItems: 'flex-start', gap: '16px' }}>
-            <div style={{
-              width: '40px', height: '40px', minWidth: '40px',
-              borderRadius: 'var(--radius-md)',
-              background: '#1E1E1E',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              color: '#7C3AED',
-            }}>
-              {f.icon}
-            </div>
-            <div>
-              <div style={{ color: '#FFFFFF', fontSize: 'var(--text-base)', fontWeight: 500, marginBottom: '4px' }}>
-                {f.title}
-              </div>
-              <div style={{ color: '#888888', fontSize: 'var(--text-sm)', lineHeight: 1.5 }}>
-                {f.desc}
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* 底部装饰线 */}
-      <div style={{ position: 'absolute', bottom: '40px', left: '60px', width: '200px', height: '1px', background: '#2A2A2A' }} />
-    </div>
-  );
 }

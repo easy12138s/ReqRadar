@@ -1,0 +1,407 @@
+/* ReqRadar 登录页样式（左侧认知星云 + 右侧真实登录表单） */
+
+.rr-login-page {
+  display: grid;
+  grid-template-columns: minmax(0, 60fr) minmax(0, 40fr);
+  height: 100vh;
+  min-height: 640px;
+  font-family: var(--font-body, "Inter", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif);
+}
+
+.rr-login-page .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── 左侧品牌与星云面板 ── */
+
+.rr-brand-panel {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse 58% 46% at 46% 56%, rgba(48, 68, 168, 0.2), transparent 70%),
+    radial-gradient(ellipse 36% 34% at 72% 34%, rgba(96, 56, 168, 0.14), transparent 70%),
+    linear-gradient(152deg, #050a1a 0%, #070d22 45%, #040714 100%);
+  color: #fff;
+  box-shadow: inset -1px 0 0 rgba(130, 160, 255, 0.08);
+}
+
+.rr-brand-header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 6;
+  padding: 30px 38px;
+  pointer-events: none;
+}
+
+.rr-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.rr-brand-logo {
+  width: 30px;
+  height: 30px;
+  display: block;
+  filter: drop-shadow(0 0 14px rgba(120, 156, 255, 0.45));
+}
+
+.rr-brand-name {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #f5f7ff;
+}
+
+.rr-intro {
+  position: absolute;
+  z-index: 5;
+  top: 106px;
+  left: 40px;
+  max-width: 430px;
+  pointer-events: none;
+}
+
+.rr-intro-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  font-family: "JetBrains Mono", "SF Mono", Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  color: #8ea9ff;
+  text-transform: uppercase;
+}
+
+.rr-intro-eyebrow::before {
+  content: "";
+  width: 16px;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(120, 160, 255, 0), rgba(142, 169, 255, 0.85));
+}
+
+.rr-intro-title {
+  margin: 0;
+  font-size: clamp(1.9rem, 2.55vw, 2.45rem);
+  line-height: 1.24;
+  letter-spacing: 0.01em;
+  font-weight: 600;
+  color: #f4f7ff;
+  text-shadow: 0 2px 30px rgba(70, 100, 220, 0.22);
+}
+
+.rr-intro-accent {
+  background: linear-gradient(94deg, #a9c4ff 0%, #c2b0ff 48%, #86e8dc 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.rr-nebula-stage {
+  position: absolute;
+  inset: 0;
+  outline: none;
+}
+
+.rr-nebula-stage:focus-visible {
+  box-shadow: inset 0 0 0 1.5px rgba(138, 168, 255, 0.45);
+}
+
+.rr-nebula-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.rr-nebula-info-card {
+  position: absolute;
+  z-index: 9;
+  right: 26px;
+  bottom: 26px;
+  width: 272px;
+  padding: 18px 19px 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(148, 176, 255, 0.16);
+  background: linear-gradient(160deg, rgba(15, 23, 50, 0.84) 0%, rgba(7, 11, 28, 0.88) 100%);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.45),
+    0 0 0 1px rgba(255, 255, 255, 0.02) inset,
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  color: #e8eeff;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rr-nebula-info-card.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.rr-ic-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  font-family: "JetBrains Mono", "SF Mono", Consolas, monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  color: var(--type-color, #9fb2e6);
+}
+
+.rr-ic-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--type-color, #9fb2e6);
+  box-shadow: 0 0 8px var(--type-color, #9fb2e6);
+}
+
+.rr-ic-title {
+  margin: 0 0 8px;
+  font-size: 16.5px;
+  line-height: 1.35;
+  font-weight: 600;
+  color: #f2f5ff;
+  letter-spacing: 0.01em;
+}
+
+.rr-ic-desc {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgba(178, 193, 228, 0.86);
+}
+
+.rr-ic-meta {
+  padding-top: 10px;
+  border-top: 1px solid rgba(145, 170, 255, 0.11);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: rgba(136, 156, 205, 0.78);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 右侧登录表单面板 ── */
+
+.rr-login-panel {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 44px;
+  background: #fafbfc;
+  min-width: 0;
+}
+
+.rr-login-shell {
+  width: min(100%, 360px);
+}
+
+.rr-login-mobile-brand {
+  display: none;
+}
+
+.rr-login-heading {
+  margin: 0 0 32px;
+  font-size: 1.78rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: #10131a;
+}
+
+.rr-login-field {
+  margin-bottom: 19px;
+}
+
+.rr-login-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #2b303c;
+}
+
+.rr-login-input {
+  width: 100%;
+  height: 45px;
+  padding: 0 14px;
+  border: 1px solid #e4e6ec;
+  border-radius: 9px;
+  outline: none;
+  background: #fff;
+  color: #111;
+  font-size: 13.5px;
+  font-family: inherit;
+  box-sizing: border-box;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.rr-login-input::placeholder {
+  color: #b0b5c0;
+}
+
+.rr-login-input:focus {
+  border-color: #5b76e8;
+  box-shadow: 0 0 0 3.5px rgba(91, 118, 232, 0.1);
+}
+
+.rr-password-wrap {
+  position: relative;
+}
+
+.rr-password-wrap .rr-login-input {
+  padding-right: 44px;
+}
+
+.rr-eye-btn {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #969ca8;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.rr-eye-btn:hover {
+  background: #f2f3f6;
+  color: #2b303c;
+}
+
+.rr-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  margin: 2px 0 25px;
+  font-size: 12.5px;
+  color: #6b7280;
+  cursor: pointer;
+  user-select: none;
+}
+
+.rr-remember input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #111827;
+  cursor: pointer;
+}
+
+.rr-login-footer {
+  margin: 30px 0 0;
+  text-align: center;
+  font-size: 11px;
+  color: #a0a6b2;
+  letter-spacing: 0.03em;
+}
+
+/* ── 响应式 ── */
+
+@media (max-width: 900px) {
+  .rr-login-page {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .rr-brand-panel {
+    flex: none;
+    height: 56vh;
+    min-height: 440px;
+    max-height: 600px;
+  }
+
+  .rr-brand-header { padding: 20px 22px; }
+  .rr-brand-name { font-size: 16px; }
+  .rr-brand-logo { width: 24px; height: 24px; }
+
+  .rr-intro { top: 68px; left: 22px; right: 22px; max-width: none; }
+  .rr-intro-eyebrow { font-size: 9px; margin-bottom: 10px; }
+  .rr-intro-title { font-size: 1.56rem; }
+
+  .rr-nebula-info-card {
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    width: auto;
+    padding: 12px 14px;
+    border-radius: 13px;
+  }
+
+  .rr-ic-top { margin-bottom: 5px; }
+  .rr-ic-title { font-size: 14px; margin-bottom: 4px; }
+  .rr-ic-desc {
+    margin-bottom: 7px;
+    font-size: 11px;
+    line-height: 1.55;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .rr-ic-meta { padding-top: 6px; font-size: 9.5px; }
+
+  .rr-login-panel {
+    flex: 1;
+    align-items: flex-start;
+    padding: 32px 24px 44px;
+  }
+
+  .rr-login-shell { width: min(100%, 390px); margin: 0 auto; }
+
+  .rr-login-mobile-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 24px;
+    font-weight: 600;
+    font-size: 16px;
+    color: #111;
+  }
+
+  .rr-login-mobile-brand svg {
+    width: 24px;
+    height: 24px;
+  }
+
+  .rr-login-heading { margin-bottom: 26px; font-size: 1.55rem; }
+  .rr-login-footer { margin-top: 24px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rr-nebula-info-card {
+    transition: none;
+  }
+}
