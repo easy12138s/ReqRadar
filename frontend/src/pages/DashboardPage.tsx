@@ -537,14 +537,6 @@ export default function DashboardPage() {
             追踪需求分析进度，查看分析结果，沉淀项目知识资产
           </p>
         </div>
-        <Button
-          variant="accent"
-          className="dash-new-btn"
-          icon={<Plus size={16} />}
-          onClick={() => navigate('/analysis/new')}
-        >
-          新建分析
-        </Button>
       </div>
 
       <div className="dash-stats-grid">
