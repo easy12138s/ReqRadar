@@ -12,6 +12,7 @@ and individual rank learning methods》。k=60 是论文在 TREC 数据集上扫
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from collections import defaultdict
@@ -295,6 +296,16 @@ async def _apply_rerank(
             replace(rerank_candidate[i], rank_score=scores[i], rank_score_kind="rerank")
             for i in order
         ]
+        # 最高精排分极低说明查询与全部候选均不相关（如无意义关键字），直接返回空结果，
+        # 避免低向量相似度候选和尾部 RRF 候选冒充命中。
+        if reranked:
+            try:
+                min_top = float(os.environ.get("KNOWLEDGE_SEARCH_MIN_RERANK_TOP", "0.005"))
+            except (TypeError, ValueError):
+                min_top = 0.005
+            best_score = reranked[0].rank_score
+            if best_score is not None and best_score < min_top:
+                return []
         return (reranked + fused[settings.RERANK_TOP_K :])[:top_n]
     finally:
         _observe_phase(timing, "rerank_stage", time.perf_counter() - t_stage)

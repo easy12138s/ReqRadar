@@ -14,7 +14,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -75,6 +75,7 @@ class KnowledgeSearchRequest(BaseModel):
     knowledge_types: list[str] | None = Field(default=None, description="限制检索的知识类型")
     freshness: str | None = Field(default=None, description="新鲜度过滤")
     min_confidence: float | None = Field(default=None, description="最低置信度")
+    min_score: float | None = Field(default=None, ge=0.0, le=1.0, description="最低相似度阈值")
     top_k: int | None = Field(default=None, description="返回条数")
 
 
@@ -1248,18 +1249,61 @@ async def restore_knowledge_node(
     )
 
 
+async def _enrich_code_ref_revisions(
+    session: AsyncSession, project_id: str, body: dict
+) -> None:
+    """为缺少 repo_revision 的 code_ref 注入项目当前索引 revision，闭环 freshness。"""
+    try:
+        source = body.get("source")
+        if not isinstance(source, dict):
+            return
+        refs: list[Any] = []
+        if isinstance(source.get("code_ref"), dict):
+            refs.append(source["code_ref"])
+        if isinstance(source.get("code_refs"), list):
+            refs.extend(ref for ref in source["code_refs"] if isinstance(ref, dict))
+        if not refs:
+            return
+        from uuid import UUID
+
+        from reqradar.kernel.models import Project
+
+        pid = UUID(project_id)
+        project = (
+            await session.execute(select(Project).where(Project.id == pid))
+        ).scalar_one_or_none()
+        revision = getattr(project, "indexed_revision", None) if project is not None else None
+        if not revision and project is not None and isinstance(project.profile_data, dict):
+            scan_meta = project.profile_data.get("scan_meta")
+            if isinstance(scan_meta, dict):
+                revision = scan_meta.get("source_revision")
+        if not revision:
+            return
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            ref.setdefault("source_id", f"repo:{project_id}")
+            if not ref.get("repo_revision"):
+                ref["repo_revision"] = str(revision)
+    except Exception as exc:  # noqa: BLE001 - 补全失败降级，不阻断候选提交
+        logger.debug("enrich code_ref revision skipped: project=%s error=%s", project_id, exc)
+
+
 @app.post("/api/v2/projects/{project_id}/knowledge/nodes")
 async def create_knowledge_node(
     project_id: str,
     req: KnowledgeNodeCreateRequest,
+    session: DBSession,
     user: CurrentUser,
 ):
     """提交新建知识节点候选（业务 ModuleProfile 等，dev 可提交）。"""
     authz.require_project_access(user, project_id, write=True, action="创建知识节点")
+    body = req.model_dump(exclude_none=True)
+    await _enrich_code_ref_revisions(session, project_id, body)
     return await knowledge_proxy.submit_node_create(
         user,
         project_id,
-        req.model_dump(exclude_none=True),
+        body,
         operation_id=req.operation_id,
     )
 
@@ -1338,12 +1382,14 @@ async def update_knowledge_node(
     project_id: str,
     node_id: str,
     req: KnowledgeNodeUpdateRequest,
+    session: DBSession,
     user: CurrentUser,
 ):
     """提交知识节点更新候选（ModuleProfile 等，dev 可提交，需审批/版本保护）。"""
     authz.require_project_access(user, project_id, write=True, action="更新知识节点")
     patch = req.model_dump(exclude_none=True)
     operation_id = patch.pop("operation_id", None)
+    await _enrich_code_ref_revisions(session, project_id, patch)
     return await knowledge_proxy.submit_node_update(
         user, project_id, node_id, patch, operation_id=operation_id
     )
@@ -1426,11 +1472,14 @@ async def list_knowledge_outbox(
     session: DBSession,
     user: CurrentUser,
     status: str | None = Query(default=None, description="按状态过滤"),
+    project_id: str | None = Query(default=None, description="按项目过滤"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
     """知识沉淀 outbox 列表（仅管理员；用于 dead_letter 人工重投定位）。"""
     _require_admin_user(user)
+    from uuid import UUID
+
     from reqradar.kernel.models import KnowledgeOutbox
 
     allowed = {"pending", "processing", "delivered", "dead_letter"}
@@ -1439,6 +1488,11 @@ async def list_knowledge_outbox(
     clauses = []
     if status:
         clauses.append(KnowledgeOutbox.status == status)
+    if project_id:
+        try:
+            clauses.append(KnowledgeOutbox.project_id == UUID(project_id))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
     total = int(
         (
             await session.execute(select(func.count()).select_from(KnowledgeOutbox).where(*clauses))
@@ -1481,12 +1535,21 @@ async def list_knowledge_outbox(
 async def get_knowledge_outbox_stats(
     session: DBSession,
     user: CurrentUser,
+    project_id: str | None = Query(default=None, description="按项目过滤"),
 ):
     """知识沉淀 outbox 状态统计（dead_letter 告警运维用）。"""
     _require_admin_user(user)
+    from uuid import UUID
+
     from reqradar.infrastructure.knowledge_outbox import outbox_stats
 
-    return {"stats": await outbox_stats(session)}
+    pid = None
+    if project_id:
+        try:
+            pid = UUID(project_id)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    return {"stats": await outbox_stats(session, project_id=pid)}
 
 
 @app.post("/api/v2/knowledge/outbox/{outbox_id}/requeue")
@@ -2065,6 +2128,15 @@ async def _create_from_git(data_dir: Path, source_config: dict) -> str:
     except subprocess.TimeoutExpired as exc:
         shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"git clone 超时（>{timeout:.0f}s）") from exc
+    except FileNotFoundError as exc:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise HTTPException(
+            status_code=503,
+            detail="服务器缺少 git 可执行文件，无法克隆仓库，请联系管理员",
+        ) from exc
+    except OSError as exc:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"执行 git clone 失败: {exc}") from exc
     if process.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(
@@ -2921,7 +2993,9 @@ async def index_project(
     await session.commit()
 
     indexing_errors: list[str] = []
-    attempted_revision = _git_head_revision(project.repo_path)
+    attempted_revision = _git_head_revision(project.repo_path) or project_profile.repo_content_revision(
+        project.repo_path
+    )
 
     # 调 ingestion 代码摄取
     try:

@@ -103,7 +103,7 @@ export default function ProjectOnboardingPage() {
       const res = await scanProjectProfile(projectId);
       setScanMessage(
         res.warnings && res.warnings.length > 0
-          ? `扫描完成：${res.warnings.join('；')}`
+          ? `扫描完成，提示：${res.warnings.join('；')}`
           : '扫描完成',
       );
     } catch (err) {

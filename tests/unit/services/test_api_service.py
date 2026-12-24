@@ -2121,11 +2121,11 @@ class TestProjectProfileRebuild:
         scan = body["scan"]
         assert body["profile_data"] == scan
         assert scan["schema_version"] == 2
-        assert scan["scan_meta"]["warnings"] == ["repo_path unavailable"]
+        assert scan["scan_meta"]["warnings"] == ["未配置代码仓库，已跳过仓库扫描"]
         assert "health" not in scan
         assert "llm_analysis" not in scan
         assert "llm_status" not in scan
-        assert body["warnings"] == ["repo_path unavailable"]
+        assert body["warnings"] == ["未配置代码仓库，已跳过仓库扫描"]
         assert project.profile_data == scan
         fake_session.commit.assert_awaited_once()
 
@@ -2166,7 +2166,7 @@ class TestProjectProfileRebuild:
         assert project.profile_data is not None
         assert "health" not in project.profile_data
         assert "llm_analysis" not in project.profile_data
-        assert project.profile_data["scan_meta"]["warnings"] == ["repo_path unavailable"]
+        assert project.profile_data["scan_meta"]["warnings"] == ["未配置代码仓库，已跳过仓库扫描"]
         fake_session.commit.assert_awaited_once()
 
     def test_get_profile_composes_scan_and_derived(
@@ -2436,11 +2436,32 @@ class TestIndexReconcileFreshness:
         assert args[2] == {f"repo:{PROJECT_ID}": "rev-abc"}
 
 
+@pytest.mark.asyncio
+async def test_create_from_git_missing_binary_returns_clear_503(tmp_path):
+    from fastapi import HTTPException
+
+    import services.api.app as app_module
+
+    with (
+        patch.object(app_module, "_validate_remote_url", new=AsyncMock()),
+        patch.object(
+            app_module.subprocess, "run", side_effect=FileNotFoundError("git")
+        ),
+        pytest.raises(HTTPException) as exc,
+    ):
+        await app_module._create_from_git(
+            tmp_path / "data",
+            {"git_url": "https://example.com/repo.git"},
+        )
+    assert exc.value.status_code == 503
+    assert "git" in str(exc.value.detail)
+
+
 class TestDocumentIngestFreshness:
     """文档重新上传 freshness：稳定文档身份 + legacy raw_context 别名。"""
 
     def test_upload_reconcile_includes_stable_and_legacy_doc_ids(
-        self, client: TestClient, monkeypatch
+        self, client: TestClient
     ):
         import uuid
         from types import SimpleNamespace

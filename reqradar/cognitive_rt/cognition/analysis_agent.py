@@ -46,6 +46,7 @@ class AnalysisAgent:
         self.visited_files: list[str] = []
         self.tool_call_history: list[dict] = []
         self.project_memory_text: str = ""
+        self.project_documents_text: str = ""
         self.user_memory_text: str = ""
         self.historical_context: str = ""
         self.final_report_data: dict | None = None

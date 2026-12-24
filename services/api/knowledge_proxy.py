@@ -995,7 +995,8 @@ async def submit_profile_rebuild(
 ) -> dict[str, Any]:
     """把项目画像重建结果作为知识候选批次提交 knowledge-service（不再直写 L3）。
 
-    - 仅生成 1 条 ProjectProfile 候选；已存在画像时走 update + base_version；
+    - ProjectProfile 候选：已存在画像时走 update + base_version；
+    - 扫描发现的代码模块生成 code_directory 型 ModuleProfile 候选（已存在同名模块跳过）；
     - 批次类型为 profile_rebuild（knowledge-service 强制 origin=scan 并保护人工确认节点）。
     """
     principal = user_principal(user, project_id=project_id)
@@ -1039,6 +1040,7 @@ async def submit_profile_rebuild(
         "source": source,
     }
 
+    profile_item: dict[str, Any] | None
     if existing is not None:
         existing_props = existing.get("properties")
         if (
@@ -1047,34 +1049,114 @@ async def submit_profile_rebuild(
             and isinstance(existing_props, dict)
             and existing_props == properties
         ):
-            return {
-                "project_id": project_id,
-                "created": 0,
-                "considered": 0,
-                "total": 0,
-                "pending": 0,
-                "batch_id": None,
-                "status": "noop",
-                "decision": None,
+            profile_item = None
+        else:
+            profile_item = {
+                "item_type": "node",
+                "action": "update",
+                "entity_type": "ProjectProfile",
+                "payload": {
+                    **base_payload,
+                    "node_id": str(existing.get("node_id")),
+                    "base_version": int(existing.get("version") or 1),
+                },
             }
-        action = "update"
-        payload = {
-            **base_payload,
-            "node_id": str(existing.get("node_id")),
-            "base_version": int(existing.get("version") or 1),
-        }
     else:
-        action = "create"
-        payload = base_payload
-
-    items = [
-        {
+        profile_item = {
             "item_type": "node",
-            "action": action,
+            "action": "create",
             "entity_type": "ProjectProfile",
-            "payload": payload,
+            "payload": base_payload,
         }
-    ]
+
+    # 扫描目录 -> code_directory ModuleProfile 候选（跳过已存在同名模块，避免重建重复）
+    existing_module_names: set[str] = set()
+    try:
+        existing_modules = await knowledge_client.list_nodes(
+            principal,
+            params={
+                "project_id": project_id,
+                "node_type": "ModuleProfile",
+                "status": "approved",
+                "limit": 200,
+            },
+        )
+        if isinstance(existing_modules, dict):
+            for node in existing_modules.get("items") or []:
+                if not isinstance(node, dict):
+                    continue
+                props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                module_name = str(props.get("module_name") or node.get("title") or "").strip()
+                if module_name:
+                    existing_module_names.add(module_name)
+    except Exception:  # noqa: BLE001 - 旧数据查询失败不阻断画像候选生成
+        existing_module_names = set()
+
+    revision = scan_meta.get("source_revision")
+    module_items: list[dict[str, Any]] = []
+    raw_modules = profile.get("modules") if isinstance(profile.get("modules"), list) else []
+    for raw_module in raw_modules:
+        if not isinstance(raw_module, dict):
+            continue
+        module_name = str(
+            raw_module.get("name") or raw_module.get("module_name") or ""
+        ).strip()
+        if not module_name or module_name in existing_module_names:
+            continue
+        existing_module_names.add(module_name)
+        code_path = str(raw_module.get("code_path") or raw_module.get("path") or "").strip()
+        responsibility = str(
+            raw_module.get("description") or f"代码目录模块 {module_name}"
+        ).strip()
+        module_props: dict[str, Any] = {
+            "module_name": module_name,
+            "responsibility": responsibility,
+            "module_kind": "code_directory",
+        }
+        if code_path:
+            module_props["paths"] = [code_path]
+        module_source: dict[str, Any] = {
+            "source_ref": "profile:rebuild",
+            "generated_by": scan_meta.get("scanner_version"),
+        }
+        if revision:
+            module_source["repo_revision"] = revision
+        if code_path:
+            code_ref: dict[str, Any] = {
+                "source_id": f"repo:{project_id}",
+                "file_path": code_path,
+                "symbol_kind": "directory",
+            }
+            if revision:
+                code_ref["repo_revision"] = revision
+            module_source["code_refs"] = [code_ref]
+        module_items.append(
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "ModuleProfile",
+                "payload": {
+                    "title": module_name,
+                    "content": responsibility,
+                    "properties": module_props,
+                    "tags": ["module", "code_directory"],
+                    "source": module_source,
+                },
+            }
+        )
+
+    items = ([profile_item] if profile_item is not None else []) + module_items
+    if not items:
+        return {
+            "project_id": project_id,
+            "created": 0,
+            "considered": 0,
+            "total": 0,
+            "pending": 0,
+            "batch_id": None,
+            "status": "noop",
+            "decision": None,
+        }
     digest = hashlib.sha256(
         json.dumps(items, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
@@ -1095,6 +1177,7 @@ async def submit_profile_rebuild(
         "considered": len(items),
         "total": len(items),
         "pending": len(items) if result.get("status") == "pending_review" else 0,
+        "module_candidates": len(module_items),
         "batch_id": result.get("batch_id"),
         "status": result.get("status"),
         "decision": result.get("decision"),

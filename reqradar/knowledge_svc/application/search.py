@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import uuid
 from typing import Any
@@ -31,6 +32,14 @@ from reqradar.knowledge_svc.search.tag_expansion import expand_tags_for_project
 logger = logging.getLogger("reqradar.knowledge_svc.application.search")
 
 _LEXEME_RE = re.compile(r"'([^']+)'")
+
+
+def _default_min_score() -> float:
+    """纯向量命中的默认最低相似度阈值，过滤明显不相关的 0 分噪声。"""
+    try:
+        return max(0.0, min(1.0, float(os.environ.get("KNOWLEDGE_SEARCH_MIN_SCORE", "0.2"))))
+    except (TypeError, ValueError):
+        return 0.2
 
 
 def build_fulltext_query(query: str, match_mode: str = "all") -> str:
@@ -114,6 +123,7 @@ async def search_knowledge(
         tags_op=tags_op,
     )
     engine_top_k = min(max(top_k, 50), 500)
+    effective_min_score = _default_min_score() if min_score is None else float(min_score)
     query_plan = build_query_plan(query, build_fulltext_query(query, match_mode))
     result = await hybrid_search(
         query=query,
@@ -125,7 +135,7 @@ async def search_knowledge(
         graph_node_id=graph_node_id,
         graph_depth=graph_depth,
         fulltext_query=query_plan.keyword_query,
-        min_score=min_score,
+        min_score=effective_min_score,
         exact_terms=query_plan.exact_terms if "CodeSnippet" in node_types else (),
         session_factory=session_factory,
     )

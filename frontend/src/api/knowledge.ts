@@ -230,14 +230,17 @@ export async function createKnowledgeReindex(
 }
 
 /** 知识 outbox 状态统计 */
-export async function getKnowledgeOutboxStats(): Promise<{ stats: KnowledgeOutboxStats }> {
-  const { data } = await client.get(`/knowledge/outbox/stats`);
+export async function getKnowledgeOutboxStats(projectId?: string): Promise<{ stats: KnowledgeOutboxStats }> {
+  const { data } = await client.get(`/knowledge/outbox/stats`, {
+    params: projectId ? { project_id: projectId } : undefined,
+  });
   return data;
 }
 
 /** 知识 outbox 列表（管理员） */
 export async function listKnowledgeOutbox(params?: {
   status?: string;
+  project_id?: string;
   limit?: number;
   offset?: number;
 }): Promise<{ items: KnowledgeOutboxItem[]; total: number; limit: number; offset: number }> {

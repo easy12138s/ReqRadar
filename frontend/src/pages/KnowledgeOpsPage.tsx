@@ -141,16 +141,21 @@ export default function KnowledgeOpsPage() {
   });
 
   const outboxStatsQuery = useQuery({
-    queryKey: ['knowledge-outbox', 'stats'],
-    queryFn: getKnowledgeOutboxStats,
-    enabled: isAdmin,
+    queryKey: ['knowledge-outbox', 'stats', projectId],
+    queryFn: () => getKnowledgeOutboxStats(projectId),
+    enabled: isAdmin && !!projectId,
     refetchInterval: 15_000,
   });
 
   const outboxListQuery = useQuery({
-    queryKey: ['knowledge-outbox', 'list', outboxStatus],
-    queryFn: () => listKnowledgeOutbox({ status: outboxStatus || undefined, limit: 20 }),
-    enabled: isAdmin,
+    queryKey: ['knowledge-outbox', 'list', projectId, outboxStatus],
+    queryFn: () =>
+      listKnowledgeOutbox({
+        project_id: projectId,
+        status: outboxStatus || undefined,
+        limit: 20,
+      }),
+    enabled: isAdmin && !!projectId,
     refetchInterval: 15_000,
   });
 

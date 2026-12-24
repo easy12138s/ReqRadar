@@ -541,10 +541,13 @@ async def cleanup_expired_outbox(
     }
 
 
-async def outbox_stats(session: AsyncSession) -> dict[str, int]:
-    result = await session.execute(
-        select(KnowledgeOutbox.status, func.count()).group_by(KnowledgeOutbox.status)
-    )
+async def outbox_stats(
+    session: AsyncSession, *, project_id: uuid.UUID | None = None
+) -> dict[str, int]:
+    stmt = select(KnowledgeOutbox.status, func.count()).group_by(KnowledgeOutbox.status)
+    if project_id is not None:
+        stmt = stmt.where(KnowledgeOutbox.project_id == project_id)
+    result = await session.execute(stmt)
     stats = {status: int(count) for status, count in result.all()}
     for key in ("pending", "processing", "delivered", "dead_letter"):
         stats.setdefault(key, 0)

@@ -7,6 +7,7 @@ import contextlib
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from reqradar.cognitive_rt.runtime.checkpoint import CheckpointManager, StateSummary
@@ -1633,6 +1634,78 @@ class SessionService:
         except Exception as e:
             logger.debug("查询 Project.repo_path 失败: %s", e)
             return None
+
+    async def get_project_documents(self, project_id: str) -> list[dict[str, Any]]:
+        """查询项目已摄取文档（RawContext + Chunks），供非代码分析读取。"""
+        if not self._sync_db_session_factory or not project_id:
+            return []
+        try:
+            return await asyncio.to_thread(self._query_project_documents_sync, project_id)
+        except Exception as e:
+            logger.debug("查询项目文档失败: %s", e)
+            return []
+
+    def _query_project_documents_sync(self, project_id: str) -> list[dict[str, Any]]:
+        try:
+            from sqlalchemy import select
+
+            from reqradar.kernel.models import Chunk, RawContext
+
+            project_uuid = _safe_uuid(project_id)
+            if project_uuid is None:
+                return []
+            with self._sync_db_session_factory() as db_session:
+                raw_rows = db_session.execute(
+                    select(
+                        RawContext.id,
+                        RawContext.original_filename,
+                        RawContext.content_hash,
+                    )
+                    .where(
+                        RawContext.project_id == project_uuid,
+                        RawContext.type == "document",
+                    )
+                    .order_by(RawContext.ingested_at.desc())
+                ).all()
+                if not raw_rows:
+                    return []
+                raw_ids = [row[0] for row in raw_rows]
+                chunk_rows = db_session.execute(
+                    select(
+                        Chunk.raw_context_id,
+                        Chunk.content,
+                        Chunk.section_path,
+                        Chunk.page_number,
+                        Chunk.position,
+                    )
+                    .where(
+                        Chunk.project_id == project_uuid,
+                        Chunk.raw_context_id.in_(raw_ids),
+                    )
+                    .order_by(Chunk.raw_context_id, Chunk.position)
+                ).all()
+                chunks_by_raw: dict[Any, list[dict[str, Any]]] = {}
+                for raw_id, content, section_path, page_number, position in chunk_rows:
+                    chunks_by_raw.setdefault(raw_id, []).append(
+                        {
+                            "content": content or "",
+                            "section_path": section_path,
+                            "page_number": page_number,
+                            "position": position,
+                        }
+                    )
+                return [
+                    {
+                        "raw_context_id": str(row[0]),
+                        "filename": row[1] or "document",
+                        "content_hash": row[2] or "",
+                        "chunks": chunks_by_raw.get(row[0], []),
+                    }
+                    for row in raw_rows
+                ]
+        except Exception as e:
+            logger.debug("PG 查询项目文档失败: %s", e)
+            return []
 
     def _query_project_repo_path_sync(self, project_id: str) -> str | None:
         """同步查询 Project.repo_path（由 asyncio.to_thread 调度）。"""

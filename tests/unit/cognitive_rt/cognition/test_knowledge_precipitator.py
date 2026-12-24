@@ -249,15 +249,26 @@ async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg,
     p = KnowledgePrecipitator(client=client, session_factory=factory)
     ok = await p.precipitate(pid, "session-1", _agent_data(), user_id="user-1")
     assert ok is True
-    assert len(client.calls) >= 4
-    assert all(c["batch_type"] == "submit_knowledge" for c in client.calls)
-    assert all(c["principal"].role == "service" for c in client.calls)
-    assert all(c["items"][0]["payload"]["source"]["origin"] == "analysis" for c in client.calls)
-    assert all(c["items"][0]["payload"]["source"]["evidence"] for c in client.calls)
+    # 一次分析聚合为一个审批批次/一条 outbox
+    assert len(client.calls) == 1
+    call = client.calls[0]
+    assert call["batch_type"] == "submit_knowledge"
+    assert call["principal"].role == "service"
+    node_items = [item for item in call["items"] if item["item_type"] == "node"]
+    edge_items = [item for item in call["items"] if item["item_type"] == "edge"]
+    assert len(node_items) >= 6
+    assert len(edge_items) == len(node_items) - 1
+    assert all(item["action"] == "create" for item in call["items"])
+    assert all(item["entity_type"] == "relates_to" for item in edge_items)
+    assert all(
+        item["payload"]["source"]["origin"] == "analysis" for item in node_items
+    )
+    assert all(item["payload"]["source"]["evidence"] for item in node_items)
 
     async with factory() as session:
         rows = (await session.execute(select(KnowledgeOutbox))).scalars().all()
-        assert len(rows) == len(client.calls)
+        assert len(rows) == 1
+        assert len(rows[0].payload["items"]) == len(call["items"])
         assert all(r.status == "delivered" for r in rows)
 
     # 重复沉淀相同数据 -> operation_id 幂等，不新增 outbox、不重复投递
@@ -266,7 +277,7 @@ async def test_precipitate_persists_outbox_idempotently_and_delivers(runtime_pg,
     assert ok2 is True
     assert len(client.calls) == calls_before
     async with factory() as session:
-        assert len((await session.execute(select(KnowledgeOutbox))).scalars().all()) == len(rows)
+        assert len((await session.execute(select(KnowledgeOutbox))).scalars().all()) == 1
 
 
 @pytest.mark.asyncio

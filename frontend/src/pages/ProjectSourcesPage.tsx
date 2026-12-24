@@ -24,7 +24,7 @@ export default function ProjectSourcesPage() {
   const scanMutation = useMutation({
     mutationFn: () => scanProjectProfile(projectId!),
     onSuccess: (res) => {
-      setMessageText(res.warnings?.length ? `扫描完成：${res.warnings.join('；')}` : '扫描完成');
+      setMessageText(res.warnings?.length ? `扫描完成，提示：${res.warnings.join('；')}` : '扫描完成');
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
     },

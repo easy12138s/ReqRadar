@@ -41,11 +41,21 @@ export default function ProjectModuleDetailPage() {
     ? props.related_requirements.map(String)
     : [];
   const entries = allKnowledge?.items ?? [];
-  const requirementNodes = entries.filter(
-    (entry) =>
-      (entry.node_type ?? entry.knowledge_type) === 'Requirement' &&
-      relatedRequirements.includes(String((entry.source as Record<string, unknown> | undefined)?.document_id ?? '')),
-  );
+  const requirementNodes = entries.filter((entry) => {
+    if ((entry.node_type ?? entry.knowledge_type) !== 'Requirement') return false;
+    const source = (entry.source ?? {}) as Record<string, unknown>;
+    const props = entry.properties ?? {};
+    const keys = [
+      source.document_id,
+      entry.requirement_key,
+      props.external_id,
+      props.source_doc,
+      entry.title,
+    ]
+      .filter((v) => v !== undefined && v !== null && String(v).trim())
+      .map(String);
+    return keys.some((key) => relatedRequirements.includes(key));
+  });
   const codePathById = new Map((allCode?.items ?? []).map((m) => [m.id, m]));
   for (const m of code?.items ?? []) codePathById.set(m.id, m);
   const moduleName = String(props.module_name ?? node.title ?? '');

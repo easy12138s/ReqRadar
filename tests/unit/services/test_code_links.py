@@ -187,6 +187,46 @@ async def test_module_code_view_falls_back_to_legacy_paths(runtime_pg, seed_proj
 
 
 @pytest.mark.asyncio
+async def test_module_code_view_matches_legacy_absolute_file_paths(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    module_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                id=module_id,
+                project_id=uuid.UUID(pid),
+                module_type="class",
+                qualified_name="services.order.order_service.OrderService",
+                short_name="OrderService",
+                file_path=(
+                    f"/app/data/projects/{pid}/source/services/order/order_service.py"
+                ),
+                line_start=1,
+                line_end=30,
+                is_stale=False,
+            )
+        )
+        await session.commit()
+    module_node = {
+        "node_id": "n-abs",
+        "source": {
+            "code_refs": [
+                {
+                    "source_id": f"repo:{pid}",
+                    "file_path": "services/order/order_service.py",
+                    "symbol_kind": "file",
+                }
+            ]
+        },
+        "properties": {},
+    }
+    async with factory() as session:
+        view = await code_links.module_code_view(session, pid, module_node)
+    assert [item["id"] for item in view["items"]] == [str(module_id)]
+
+
+@pytest.mark.asyncio
 async def test_module_code_view_without_refs_returns_empty(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory)

@@ -203,3 +203,58 @@ class TestSavedReportRendering:
         assert "邮箱登录需求分析" in content
         assert "邮箱登录" in content
         generator._llm_client.complete.assert_not_called()
+
+
+class TestReportFieldNormalization:
+    def test_saved_report_fills_missing_meta_and_evidence_fields(self, client: TestClient, monkeypatch):
+        import services.output.app as output_module
+        from reqradar.output_svc.report import _INLINE_FALLBACK_TEMPLATE, ReportRenderer
+
+        report_data = {
+            "requirement_title": "FAQ 分析",
+            "risk_level": "high",
+            "priority": "high",
+            "impact_domains": [{"domain": "客服"}],
+            "impact_modules": [{"path": "services/faq.py"}],
+            # LLM 回到旧字段名时也应归一化展示
+            "evidence_items": [
+                {
+                    "type": "report",
+                    "content": " 7 天内无理由退货",
+                    "confidence": "high",
+                }
+            ],
+        }
+        renderer = ReportRenderer(render_template_str=_INLINE_FALLBACK_TEMPLATE)
+        content = renderer.render_from_data(report_data)
+        assert "| 报告概况 |" in content or "## 报告概况" in content
+        assert "用户需求描述" in content
+        assert "客服、services/faq.py" in content
+        assert "| 高 |" in content or "| 高 " in content
+        assert "7 天内无理由退货" in content
+        assert "| report | 未知来源 |" in content
+
+        generator = output_module._report_generator
+        assert generator is not None
+
+        async def fake_fetch_session_data(session_id: str):
+            return (
+                {
+                    "session_id": session_id,
+                    "status": "COMPLETED",
+                    "started_at": "2026-12-24T01:00:00+00:00",
+                    "requirement_text": "请基于 FAQ 梳理退换货流程",
+                    "report_data": report_data,
+                },
+                [],
+                [],
+            )
+
+        monkeypatch.setattr(generator, "_fetch_session_data", fake_fetch_session_data)
+        data = _generate(client, "normalized-report-session")
+        task_id = data["task_id"]
+        status = client.get(f"/internal/v2/reports/{task_id}/status").json()
+        assert status["status"] == TaskStatus.COMPLETED.value
+        content = client.get(f"/internal/v2/reports/{task_id}/content").json()["content"]
+        assert "2026-12-24T01:00:00+00:00" in content
+        assert "请基于 FAQ 梳理退换货流程" in content

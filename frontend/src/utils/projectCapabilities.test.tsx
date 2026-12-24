@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getProjectCapabilities } from '@/utils/projectCapabilities';
@@ -16,8 +16,10 @@ vi.mock('@/api/knowledge', () => ({
   getKnowledgeDetail: vi.fn(),
 }));
 const getModuleCodeMock = vi.fn();
+const listCodeModulesMock = vi.fn();
 vi.mock('@/api/cognition', () => ({
   getModuleCode: (...args: unknown[]) => getModuleCodeMock(...args),
+  listCodeModules: (...args: unknown[]) => listCodeModulesMock(...args),
   submitNodeCreate: vi.fn(),
   updateKnowledgeNode: vi.fn(),
 }));
@@ -83,7 +85,9 @@ describe('project role capabilities', () => {
   beforeEach(() => {
     getProjectKnowledgeMock.mockReset();
     getModuleCodeMock.mockReset();
+    listCodeModulesMock.mockReset();
     getProjectKnowledgeMock.mockResolvedValue({ items: [], total: 0 });
+    listCodeModulesMock.mockResolvedValue({ items: [], total: 0 });
   });
 
   it('hides write actions for viewer and shows for dev', async () => {
@@ -96,5 +100,28 @@ describe('project role capabilities', () => {
     authUser.current = user('dev');
     renderModules();
     expect(await screen.findByText('新建业务模块')).toBeInTheDocument();
+  });
+
+  it('shows parsed code modules as fallback in code directory view', async () => {
+    authUser.current = user('viewer');
+    listCodeModulesMock.mockResolvedValue({
+      items: [
+        {
+          id: 'cm-1',
+          module_type: 'class',
+          qualified_name: 'services.order.OrderService',
+          short_name: 'OrderService',
+          file_path: 'services/order/order_service.py',
+          line_start: 1,
+          line_end: 20,
+          signature: null,
+        },
+      ],
+      total: 1,
+    });
+    renderModules();
+    fireEvent.click(await screen.findByText('代码目录'));
+    expect(await screen.findByText('services.order.OrderService')).toBeInTheDocument();
+    expect(screen.getByText(/services\/order\/order_service.py/)).toBeInTheDocument();
   });
 });

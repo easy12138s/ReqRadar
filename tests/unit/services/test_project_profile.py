@@ -63,7 +63,24 @@ def test_scan_repository_unavailable_path_returns_warning_scan(tmp_path: Path):
 
     assert scan["schema_version"] == 2
     assert scan["scan_meta"]["source_revision"] is None
-    assert scan["scan_meta"]["warnings"] == ["repo_path unavailable"]
+    assert scan["scan_meta"]["warnings"] == ["未配置代码仓库，已跳过仓库扫描"]
+
+
+def test_scan_repository_falls_back_to_content_revision_without_git(tmp_path: Path, monkeypatch):
+    repo = tmp_path / "repo"
+    _write_repo(repo)
+    project = _make_project(tmp_path, repo)
+    monkeypatch.setattr(project_profile, "_git_head_revision", lambda _path: None)
+
+    first = project_profile.scan_repository(project)
+    rev1 = first["scan_meta"]["source_revision"]
+    assert rev1 and rev1.startswith("tree:")
+
+    (repo / "src" / "api" / "extra.py").write_text("print('new')\n", encoding="utf-8")
+    second = project_profile.scan_repository(project)
+    rev2 = second["scan_meta"]["source_revision"]
+    assert rev2 and rev2.startswith("tree:")
+    assert rev2 != rev1
 
 
 def test_normalize_scan_artifact_strips_legacy_keys_and_keeps_input():

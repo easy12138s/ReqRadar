@@ -222,8 +222,15 @@ def _evidence_entry(ev: dict[str, Any], session_id: str, observed_at: str) -> di
 def build_candidate_outbox_entries(
     candidates: list[dict[str, Any]], *, session_id: str
 ) -> list[tuple[str, dict[str, Any]]]:
-    """把候选知识确定性映射为 (operation_id, outbox payload)。"""
-    entries: list[tuple[str, dict[str, Any]]] = []
+    """把一次分析会话提取的候选知识聚合为单条确定性 outbox（单审批批次）。
+
+    同一 session 的所有节点候选合并提交，避免每条候选生成一个待审批次；
+    operation_id 由候选集合指纹生成，重复沉淀幂等。
+    """
+    if not candidates:
+        return []
+    items: list[dict[str, Any]] = []
+    fingerprints: list[str] = []
     for candidate in candidates:
         fingerprint = hashlib.sha256(
             json.dumps(
@@ -237,26 +244,53 @@ def build_candidate_outbox_entries(
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()[:16]
-        operation_id = f"analysis:{session_id}:{fingerprint}"
-        payload = {
-            "batch_type": "submit_knowledge",
-            "items": [
+        fingerprints.append(fingerprint)
+        items.append(
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": candidate["entity_type"],
+                "payload": {
+                    "ref": f"cand-{len(items)}",
+                    "title": candidate["title"],
+                    "content": candidate["content"],
+                    "properties": candidate["properties"],
+                    "tags": candidate["tags"],
+                    "source": candidate["source"],
+                },
+            }
+        )
+    # 同一分析会话提取的候选通过 relates_to 形成可追溯关系（真实边，不伪造跨会话关系）
+    if len(candidates) > 1:
+        hub_index = next(
+            (
+                idx
+                for idx, candidate in enumerate(candidates)
+                if candidate.get("entity_type") in {"Decision", "ModuleProfile"}
+            ),
+            0,
+        )
+        for idx, candidate in enumerate(candidates):
+            if idx == hub_index:
+                continue
+            items.append(
                 {
-                    "item_type": "node",
+                    "item_type": "edge",
                     "action": "create",
-                    "entity_type": candidate["entity_type"],
+                    "entity_type": "relates_to",
                     "payload": {
-                        "title": candidate["title"],
-                        "content": candidate["content"],
-                        "properties": candidate["properties"],
-                        "tags": candidate["tags"],
-                        "source": candidate["source"],
+                        "from_ref": f"cand-{idx}",
+                        "to_ref": f"cand-{hub_index}",
+                        "properties": {
+                            "relation_basis": "same_analysis_session",
+                            "source_entity_type": candidate.get("entity_type"),
+                        },
                     },
                 }
-            ],
-        }
-        entries.append((operation_id, payload))
-    return entries
+            )
+    combined = hashlib.sha256(":".join(sorted(fingerprints)).encode("utf-8")).hexdigest()[:16]
+    operation_id = f"analysis:{session_id}:{combined}"
+    return [(operation_id, {"batch_type": "submit_knowledge", "items": items})]
 
 
 async def enqueue_candidate_outbox(

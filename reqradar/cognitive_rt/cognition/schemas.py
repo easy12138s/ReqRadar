@@ -231,6 +231,9 @@ REPORT_DATA_SCHEMA = {
     "type": "object",
     "properties": {
         "requirement_title": {"type": "string"},
+        "requirement_path": {"type": "string"},
+        "timestamp": {"type": "string"},
+        "impact_scope": {"type": "string"},
         "requirement_understanding": {"type": "string"},
         "executive_summary": {"type": "string"},
         "technical_summary": {"type": "string"},
@@ -243,7 +246,19 @@ REPORT_DATA_SCHEMA = {
         "change_assessment": {"type": "array"},
         "risks": {"type": "array"},
         "decision_summary": {"type": "object"},
-        "evidence_items": {"type": "array"},
+        "evidence_items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "source": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "confidence": {"type": "string"},
+                },
+                "required": ["kind", "source", "summary"],
+            },
+        },
         "verification_points": {"type": "array", "items": {"type": "string"}},
         "implementation_suggestion": {"type": "string"},
         "priority": {"type": "string"},

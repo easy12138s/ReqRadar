@@ -124,6 +124,27 @@ async def test_enqueue_idempotent_and_claim_cas(runtime_pg, seed_project):
 
 
 @pytest.mark.asyncio
+async def test_outbox_stats_filters_by_project(runtime_pg, seed_project):
+    import uuid
+
+    factory = runtime_pg["async_factory"]
+    pid1 = await seed_project(factory)
+    pid2 = await seed_project(factory)
+    async with factory() as session:
+        await enqueue_outbox(
+            session, project_id=pid1, operation_id="stats-op-1", payload=_item_payload()
+        )
+        await enqueue_outbox(
+            session, project_id=pid2, operation_id="stats-op-2", payload=_item_payload()
+        )
+        await session.commit()
+        stats1 = await outbox_stats(session, project_id=uuid.UUID(pid1))
+        stats_all = await outbox_stats(session)
+    assert stats1["pending"] == 1
+    assert stats_all["pending"] == 2
+
+
+@pytest.mark.asyncio
 async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory)

@@ -41,6 +41,7 @@ from reqradar.cognitive_rt.cognition.tools import ToolRegistry
 logger = logging.getLogger("reqradar.cognitive_rt.cognition.runner")
 
 _RESULT_TRUNCATE_LENGTH = 4000
+_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 
 def create_pipeline(
@@ -536,6 +537,52 @@ def _publish_dimension_changed(event_publisher, session_id: str, agent) -> None:
         logger.warning("DIMENSION_CHANGED 事件发布失败: %s", e)
 
 
+async def _await_with_heartbeat(
+    coro,
+    *,
+    event_publisher,
+    session_id: str,
+    step: int,
+    phase: str,
+):
+    """等待长耗时 LLM 调用时定期发布阶段心跳，避免界面长时间无事件。"""
+    if event_publisher is None or not session_id or _HEARTBEAT_INTERVAL_SECONDS <= 0:
+        return await coro
+
+    task = asyncio.create_task(coro)
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_HEARTBEAT_INTERVAL_SECONDS)
+            if done:
+                return task.result()
+            waited = int(time.monotonic() - started)
+            try:
+                from reqradar.kernel.enums import EventLevel, EventType
+
+                event_publisher.publish(
+                    session_id=session_id,
+                    event_type=EventType.CONTEXT_COLLECTED,
+                    event_level=EventLevel.REASONING,
+                    producer="analysis_runner",
+                    payload={
+                        "summary": f"{phase}（第 {step} 步，已等待 {waited} 秒）",
+                        "message": f"{phase}（第 {step} 步，已等待 {waited} 秒）",
+                        "step": step,
+                        "phase": phase,
+                        "waited_seconds": waited,
+                        "heartbeat": True,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001 - 心跳失败不影响主流程
+                logger.warning("分析心跳事件发布失败: %s", exc)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 async def _execute_tool_calls(
     tool_calls: list[dict],
     tool_registry: ToolRegistry,
@@ -942,6 +989,7 @@ async def run_react_analysis(
                 template_sections=section_descriptions,
                 pending_actions=agent._pending_actions,
                 pipeline_context=pipeline_context,
+                project_documents=getattr(agent, "project_documents_text", ""),
             )
             if tool_schemas:
                 # 工具调用路径不会走 complete_structured 的 schema 注入，需显式约定 JSON 输出格式
@@ -965,7 +1013,13 @@ async def run_react_analysis(
                 messages = messages[:1] + recent + messages[1:]
 
             if not tool_schemas:
-                result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
+                result = await _await_with_heartbeat(
+                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    event_publisher=event_publisher,
+                    session_id=effective_session_id,
+                    step=agent.step_count,
+                    phase="正在等待模型推理",
+                )
                 if result:
                     update_agent_from_step_result(agent, result)
                     _publish_new_evidence(
@@ -985,7 +1039,13 @@ async def run_react_analysis(
 
             supported = await llm_client.supports_tool_calling()
             if not supported:
-                result = await _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA)
+                result = await _await_with_heartbeat(
+                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    event_publisher=event_publisher,
+                    session_id=effective_session_id,
+                    step=agent.step_count,
+                    phase="正在等待模型推理",
+                )
                 if result:
                     update_agent_from_step_result(agent, result)
                     _publish_new_evidence(
@@ -1003,7 +1063,13 @@ async def run_react_analysis(
                 await asyncio.sleep(0)
                 continue
 
-            response = await _complete_with_tools(llm_client, messages, tool_schemas)
+            response = await _await_with_heartbeat(
+                _complete_with_tools(llm_client, messages, tool_schemas),
+                event_publisher=event_publisher,
+                session_id=effective_session_id,
+                step=agent.step_count,
+                phase="正在等待模型决策",
+            )
 
             if response is None:
                 agent._consecutive_failures += 1
@@ -1091,9 +1157,14 @@ async def run_react_analysis(
             user_memory=agent.user_memory_text,
             historical_context=agent.historical_context,
             template_sections=section_descriptions,
+            project_documents=getattr(agent, "project_documents_text", ""),
         )
-        report_data = await generate_report(
-            agent, llm_client, final_system_prompt, section_descriptions
+        report_data = await _await_with_heartbeat(
+            generate_report(agent, llm_client, final_system_prompt, section_descriptions),
+            event_publisher=event_publisher,
+            session_id=effective_session_id,
+            step=agent.step_count,
+            phase="正在生成分析报告",
         )
 
         report_elapsed = round((time.monotonic() - report_start) * 1000)

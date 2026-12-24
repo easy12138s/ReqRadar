@@ -20,6 +20,7 @@ export default function KnowledgeManagePage() {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('');
   const [freshFilter, setFreshFilter] = useState<string>('');
+  const [page, setPage] = useState(1);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
   const { data, isLoading, isError, refetch } = useQuery({
@@ -214,14 +215,20 @@ export default function KnowledgeManagePage() {
               type="text"
               placeholder="搜索主题或内容..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               className="knowledge-input"
               style={{ width: '100%', paddingLeft: 32 }}
             />
           </div>
           <select
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
+            onChange={(e) => {
+              setTypeFilter(e.target.value);
+              setPage(1);
+            }}
             className="knowledge-select"
             aria-label="知识类型"
           >
@@ -234,7 +241,10 @@ export default function KnowledgeManagePage() {
           </select>
           <select
             value={freshFilter}
-            onChange={(e) => setFreshFilter(e.target.value)}
+            onChange={(e) => {
+              setFreshFilter(e.target.value);
+              setPage(1);
+            }}
             className="knowledge-select"
             aria-label="新鲜度"
           >
@@ -254,6 +264,7 @@ export default function KnowledgeManagePage() {
                 setSearch('');
                 setTypeFilter('');
                 setFreshFilter('');
+                setPage(1);
               }}
             >
               清除筛选
@@ -284,7 +295,13 @@ export default function KnowledgeManagePage() {
             columns={columns}
             rowKey="knowledge_id"
             size="small"
-            pagination={{ pageSize: 15, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }}
+            pagination={{
+              pageSize: 15,
+              current: page,
+              showSizeChanger: false,
+              onChange: (nextPage) => setPage(nextPage),
+              showTotal: (total) => `共 ${total} 条`,
+            }}
           />
         </div>
       )}

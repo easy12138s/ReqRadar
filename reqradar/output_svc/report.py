@@ -3,9 +3,79 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger("reqradar.report")
+
+_PRIORITY_LABELS = {
+    "critical": "极高",
+    "p0": "极高",
+    "high": "高",
+    "p1": "高",
+    "medium": "中",
+    "p2": "中",
+    "low": "低",
+    "p3": "低",
+    "unknown": "未知",
+}
+
+
+def _normalize_priority(value: object) -> str:
+    raw = str(value or "unknown").strip()
+    return _PRIORITY_LABELS.get(raw.lower(), raw)
+
+
+def _normalize_evidence_items(items: object) -> list[dict[str, object]]:
+    if not isinstance(items, list):
+        return []
+    normalized: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind") or item.get("type") or item.get("evidence_type") or "证据"
+        source = item.get("source") or item.get("source_uri") or item.get("uri") or "未知来源"
+        summary = (
+            item.get("summary")
+            or item.get("content")
+            or item.get("excerpt")
+            or item.get("description")
+            or ""
+        )
+        normalized.append(
+            {
+                **item,
+                "kind": str(kind),
+                "source": str(source),
+                "summary": str(summary),
+                "confidence": item.get("confidence") or item.get("confidence_level") or "medium",
+            }
+        )
+    return normalized
+
+
+def _impact_scope_from_data(data: dict) -> str:
+    existing = str(data.get("impact_scope") or "").strip()
+    if existing:
+        return existing
+    parts: list[str] = []
+    for item in data.get("impact_domains") or []:
+        if isinstance(item, dict):
+            value = item.get("domain") or item.get("module") or item.get("name")
+        else:
+            value = item
+        text = str(value or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    for item in data.get("impact_modules") or []:
+        if isinstance(item, dict):
+            value = item.get("path") or item.get("module") or item.get("file_path")
+        else:
+            value = item
+        text = str(value or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return "、".join(parts[:8]) if parts else "待确认"
 
 DEFAULT_TEMPLATE_PATH = Path(__file__).parent.parent / "templates" / "report.md.j2"
 
@@ -53,9 +123,17 @@ class ReportRenderer:
         template_data.setdefault("evidence_support", "low")
         template_data.setdefault("content_confidence", "medium")
         template_data.setdefault("process_completion", "full")
-        template_data.setdefault("priority", "unknown")
+        template_data["priority"] = _normalize_priority(template_data.get("priority"))
         template_data.setdefault("priority_reason", "")
         template_data.setdefault("warnings", [])
+        if not str(template_data.get("timestamp") or "").strip():
+            template_data["timestamp"] = datetime.now(UTC).isoformat()
+        if not str(template_data.get("requirement_path") or "").strip():
+            template_data["requirement_path"] = "用户需求描述"
+        template_data["impact_scope"] = _impact_scope_from_data(template_data)
+        template_data["evidence_items"] = _normalize_evidence_items(
+            template_data.get("evidence_items")
+        )
         return self.template.render(**template_data)
 
     def save(self, content: str, output_path: Path):

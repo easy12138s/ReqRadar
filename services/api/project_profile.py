@@ -49,6 +49,62 @@ def _git_head_revision(repo_path: Path) -> str | None:
     return revision or None
 
 
+_PROFILE_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "env",
+        "dist",
+        "build",
+        "coverage",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".next",
+        ".idea",
+        ".vscode",
+    }
+)
+
+
+def repo_content_revision(repo_path: Path | str | None) -> str | None:
+    """为无 Git 的上传/本地项目生成内容指纹 revision（文件路径 + 内容哈希）。"""
+    if not repo_path:
+        return None
+    root = Path(str(repo_path))
+    if not root.is_dir():
+        return None
+    import hashlib
+
+    digest = hashlib.sha256()
+    file_count = 0
+    for path in sorted(root.rglob("*")):
+        if len(list(Path(path).relative_to(root).parts)) and any(
+            part in _PROFILE_SKIP_DIRS for part in Path(path).relative_to(root).parts
+        ):
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(data).digest())
+        digest.update(b"\n")
+        file_count += 1
+    if file_count == 0:
+        return None
+    return f"tree:{digest.hexdigest()[:32]}"
+
+
 def _profile_dep_name(spec: str) -> str:
     """从依赖声明中提取包名（去掉版本约束、extras）。"""
     token = re.split(r"[<>=!~;\[\s@]", spec.strip(), maxsplit=1)[0].strip()
@@ -376,7 +432,7 @@ def scan_repository(project: Any) -> dict:
     source_revision: str | None = None
 
     if repo_path is None or not repo_path.is_dir():
-        warnings.append("repo_path unavailable")
+        warnings.append("未配置代码仓库，已跳过仓库扫描")
         scan: dict = {
             "schema_version": SCAN_SCHEMA_VERSION,
             "scan_meta": {
@@ -392,7 +448,7 @@ def scan_repository(project: Any) -> dict:
         project.profile_data = scan
         return scan
 
-    source_revision = _git_head_revision(repo_path)
+    source_revision = _git_head_revision(repo_path) or repo_content_revision(repo_path)
     scan = _scan_repository_files(repo_path, str(getattr(project, "name", "") or ""))
     scan["schema_version"] = SCAN_SCHEMA_VERSION
     scan["scan_meta"] = {

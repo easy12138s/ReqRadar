@@ -17,6 +17,8 @@ import { useAuth } from '@/context/AuthContext';
 import { getSession, listSessions } from '@/api/sessions';
 import { getProject, listProjects } from '@/api/projects';
 import { formatTimeAgo } from '@/utils/format';
+import { sessionStatusConfig } from '@/constants/statusMappings';
+import type { SessionStatus } from '@/types/session';
 
 /** 侧边栏导航项定义 */
 interface NavItemDef {
@@ -704,7 +706,7 @@ function TopbarIcons({ onSettingsClick }: { onSettingsClick: () => void }) {
                       {n.text}
                     </div>
                     <div style={{ color: '#999999', marginTop: 4 }}>
-                      {n.status} · {new Date(n.time).toLocaleString('zh-CN')}
+                      {sessionStatusConfig[n.status as SessionStatus]?.label ?? n.status} · {new Date(n.time).toLocaleString('zh-CN')}
                     </div>
                   </div>
                 ))}

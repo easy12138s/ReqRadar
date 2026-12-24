@@ -315,6 +315,37 @@ class TestRuntimeWikiService:
             await service.get_entry(entry_id, session_id=other_session, project_id=project_id)
         assert getattr(exc_info.value, "code", "") == "WIKI_NOT_FOUND"
 
+    def test_promotion_completes_missing_required_properties(self):
+        entry = {
+            "id": "entry-1",
+            "content": "接口失败后需要指数退避重试",
+            "tags": ["constraint"],
+            "source_refs": [],
+        }
+        _, constraint_items = build_wiki_promotion_item(
+            entry=entry,
+            session_id="s-1",
+            wiki_revision=1,
+            entity_type="Constraint",
+            title="重试约束",
+            properties={},
+        )
+        props = constraint_items[0]["payload"]["properties"]
+        assert props["constraint_type"] == "business_rule"
+        assert props["description"] == "接口失败后需要指数退避重试"
+
+        _, risk_items = build_wiki_promotion_item(
+            entry=entry,
+            session_id="s-1",
+            wiki_revision=1,
+            entity_type="Risk",
+            title="重试风险",
+            properties={},
+        )
+        risk_props = risk_items[0]["payload"]["properties"]
+        assert risk_props["severity"] == "medium"
+        assert risk_props["risk_description"] == "接口失败后需要指数退避重试"
+
     async def test_promotion_item_operation_id_and_source(self, wiki_env):
         service = wiki_env["service"]
         session_id = wiki_env["session_id"]

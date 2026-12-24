@@ -403,8 +403,9 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
     else:
         requirement_text = getattr(info, "requirement_text", "") or ""
 
-    # 查询项目源码路径，注入到 ReAct 工具（ReadFileTool / SearchCodeTool）
+    # 查询项目源码路径与已摄取文档，注入到 ReAct 工具与系统上下文
     repo_path = await _service.get_project_repo_path(str(project_id))
+    project_documents = await _service.get_project_documents(str(project_id))
 
     agent, llm_client, tool_registry = create_runner_components(
         session_id=session_id,
@@ -416,7 +417,11 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
         llm_client=getattr(request.app.state, "llm_client", None),
         wiki_service=_service.get_wiki_service(),
         knowledge_client=getattr(request.app.state, "knowledge_client", None),
+        project_documents=project_documents,
     )
+    from reqradar.cognitive_rt.cognition.project_documents import format_documents_for_prompt
+
+    agent.project_documents_text = format_documents_for_prompt(project_documents)
 
     # 从检查点恢复后再启动时，把检查点快照注入新的 Agent，保证恢复真正生效
     try:

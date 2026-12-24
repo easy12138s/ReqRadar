@@ -326,12 +326,15 @@ export default function ProjectProfilePage() {
   const profileProps = (knowledgeProfile?.properties as Record<string, unknown> | undefined) ?? {};
   const scan = profile ?? {};
   const scanMeta = (profileData?.scan_meta as Record<string, unknown> | undefined) ?? {};
-  const techStack = scan.tech_stack;
-  const techList = Array.isArray(techStack)
-    ? techStack.map(String)
-    : techStack && typeof techStack === 'object'
-      ? Object.values(techStack as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []))
-      : [];
+  const flattenStack = (raw: unknown): string[] =>
+    Array.isArray(raw)
+      ? raw.map(String)
+      : raw && typeof raw === 'object'
+        ? Object.values(raw as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []))
+        : [];
+  const profileTechStack = flattenStack(profileProps.tech_stack);
+  const techList = profileTechStack.length > 0 ? profileTechStack : flattenStack(scan.tech_stack);
+  const architecture = String(profileProps.architecture ?? scan.architecture_style ?? '—');
 
   const openEditProfile = () => {
     setProfileForm({
@@ -425,7 +428,7 @@ export default function ProjectProfilePage() {
               {section.key === 'technology' && (
                 <div style={{ fontSize: '13px', marginBottom: '8px' }}>
                   <div>技术栈：{techList.join(', ') || '—'}</div>
-                  <div>架构风格：{String(scan.architecture_style ?? '—')}</div>
+                  <div>架构风格：{architecture}</div>
                   <div>健康度：{health ? `${health.total} 条 · stale ${health.stale} · 评分 ${health.score}` : '—'}</div>
                 </div>
               )}

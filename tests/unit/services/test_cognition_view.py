@@ -460,6 +460,56 @@ async def test_build_portfolio_combines_batch_data(runtime_pg, seed_project, mon
 
 
 @pytest.mark.asyncio
+async def test_portfolio_marks_sparse_profile_as_attention(runtime_pg, seed_project, monkeypatch):
+    """仅 2/7 维度就绪的非代码项目不应判为 ready。"""
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="只有画像的客服项目")
+
+    async def _stats_batch(_user, project_ids):
+        return {
+            pid: {
+                "approved": 1,
+                "total": 1,
+                "by_type": {"ProjectProfile": 1},
+                "by_freshness": {"active": 1},
+                "stale_by_type": {},
+                "conflicted_by_type": {},
+                "module_stats": {
+                    "total": 0,
+                    "business_count": 0,
+                    "business_without_code_ref": 0,
+                    "business_with_code_ref": 0,
+                    "business_stale_count": 0,
+                    "business_conflicted_count": 0,
+                    "code_directory_count": 0,
+                },
+                "data_integration_count": 0,
+                "pending_reviews": 0,
+            }
+        }
+
+    async def _profiles(_user, project_ids):
+        return {pid: {"node_id": "p1", "version": 1, "title": "profile"}}
+
+    monkeypatch.setattr(knowledge_proxy, "projects_knowledge_stats", _stats_batch)
+    monkeypatch.setattr(knowledge_proxy, "get_profiles_batch", _profiles)
+    scoped_user = {
+        **_user(),
+        "project_roles": {pid: "pm"},
+        "project_scope": [pid],
+    }
+    async with factory() as session:
+        portfolio = await cognition_view.build_portfolio(session, scoped_user)
+
+    item = portfolio["items"][0]
+    assert item["cognition"]["status"] == "attention"
+    assert item["cognition"]["dimensions_ready"] == 2
+    assert any(a["kind"] == "dimensions_incomplete" for a in item["attention"])
+    assert portfolio["summary"]["ready"] == 0
+    assert portfolio["summary"]["attention_required"] == 1
+
+
+@pytest.mark.asyncio
 async def test_build_portfolio_summary_covers_all_projects_beyond_page(
     runtime_pg, seed_project, monkeypatch
 ):

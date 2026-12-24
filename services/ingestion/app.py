@@ -517,11 +517,19 @@ async def ingest_code(
     except Exception as e:
         logger.warning("代码向量化失败（降级跳过）: %s", e)
 
-    # 4. 写入 code_modules 表
+    # 4. 写入 code_modules 表（file_path 持久化为仓库相对路径，便于与 code_refs 对齐）
     vec_map = {vr.id: vr.vector for vr in vector_results}
     model_name = vectorizer.model if vector_results else None
     signature = vectorizer.signature if vector_results else None
     created_module_ids: set[UUID] = set()
+    repo_root = repo_path.resolve()
+
+    def _relative_code_path(raw_path: str) -> str:
+        try:
+            return Path(raw_path).resolve().relative_to(repo_root).as_posix()
+        except (ValueError, OSError):
+            return raw_path
+
     for i, m in enumerate(modules):
         mid = module_ids[i] if i < len(module_ids) else str(uuid4())
         vec = vec_map.get(mid)
@@ -533,7 +541,7 @@ async def ingest_code(
             module_type=m.module_type,
             qualified_name=m.qualified_name,
             short_name=m.short_name,
-            file_path=m.file_path,
+            file_path=_relative_code_path(m.file_path),
             line_start=m.line_start,
             line_end=m.line_end,
             signature=m.signature,

@@ -6,6 +6,7 @@ CheckpointManager、CheckpointStorage 以及端到端流程。
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
@@ -888,6 +889,36 @@ class TestRunnerFactory:
 
 
 class TestReactRunner:
+    async def test_await_with_heartbeat_publishes_waiting_event(self, monkeypatch) -> None:
+        from reqradar.cognitive_rt.cognition import runner as runner_module
+
+        publisher = EventPublisher()
+
+        async def slow_call():
+            await asyncio.sleep(0.06)
+            return {"ok": True}
+
+        monkeypatch.setattr(runner_module, "_HEARTBEAT_INTERVAL_SECONDS", 0.02)
+        result = await runner_module._await_with_heartbeat(
+            slow_call(),
+            event_publisher=publisher,
+            session_id="heartbeat-session",
+            step=2,
+            phase="正在生成分析报告",
+        )
+
+        assert result == {"ok": True}
+        events = publisher.get_events("heartbeat-session")
+        heartbeats = [
+            event
+            for event in events
+            if event.event_type == EventType.CONTEXT_COLLECTED
+            and event.payload.get("heartbeat") is True
+        ]
+        assert heartbeats
+        assert "正在生成分析报告" in heartbeats[0].payload["summary"]
+        assert "第 2 步" in heartbeats[0].payload["summary"]
+
     async def test_react_runner_emits_real_tool_evidence_and_checkpoint(
         self, tmp_path, scripted_llm_client
     ) -> None:

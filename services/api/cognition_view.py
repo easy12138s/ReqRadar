@@ -446,6 +446,9 @@ def _build_dimensions(
     return dimensions
 
 
+MIN_READY_DIMENSIONS = 3
+
+
 def _build_attention(
     *,
     project_id: str,
@@ -457,6 +460,7 @@ def _build_attention(
     module_without_code_ref: int,
     scan: dict[str, Any] | None,
     project: Project,
+    dimensions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     attention: list[dict[str, Any]] = []
 
@@ -478,6 +482,16 @@ def _build_attention(
             f"/projects/{project_id}/cognition/profile",
             "查看画像",
         )
+    elif dimensions:
+        ready_count = sum(1 for dim in dimensions if dim.get("status") == "ready")
+        if ready_count < MIN_READY_DIMENSIONS:
+            _add(
+                "dimensions_incomplete",
+                max(1, len(dimensions) - ready_count),
+                f"认知维度覆盖不足（{ready_count}/{len(dimensions)} 就绪）",
+                f"/projects/{project_id}/cognition/profile",
+                "完善画像",
+            )
     if index_status in {"stale", "failed"}:
         _add(
             f"index_{index_status}",
@@ -710,6 +724,7 @@ async def build_cognition_view(
         module_without_code_ref=business_modules_without_code_ref,
         scan=scan,
         project=project,
+        dimensions=dimensions,
     )
     scan_meta = scan.get("scan_meta") if isinstance(scan, dict) else None
     revision = None
@@ -881,6 +896,7 @@ async def build_portfolio(
             module_without_code_ref=module_without_code_ref,
             scan=scan,
             project=project,
+            dimensions=dimensions,
         )
         attention_count = len(attention)
         if index_status == "indexing":

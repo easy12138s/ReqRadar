@@ -848,6 +848,54 @@ class RuntimeWikiService:
         return wiki, entries
 
 
+def _completion_properties(
+    entity_type: str,
+    title: str,
+    content: str,
+    raw_properties: dict[str, Any] | None,
+    *,
+    entry_id: str,
+) -> dict[str, Any]:
+    """用标题/正文补齐常见实体缺失的必填属性，避免 Agent 因字段名猜测触发 INVALID_INPUT。"""
+    props = dict(raw_properties or {})
+    body = content or title
+    if entity_type == "Constraint":
+        props.setdefault("constraint_type", "business_rule")
+        props.setdefault("description", body)
+    elif entity_type == "Risk":
+        props.setdefault("risk_description", body)
+        props.setdefault("severity", "medium")
+    elif entity_type == "Incident":
+        props.setdefault("incident_type", "analysis_observed")
+        props.setdefault("severity", "medium")
+        props.setdefault("summary", body)
+    elif entity_type == "Glossary":
+        props.setdefault("term", title)
+        props.setdefault("definition", body)
+    elif entity_type == "ModuleProfile":
+        props.setdefault("module_name", title)
+        props.setdefault("responsibility", body)
+    elif entity_type == "Decision":
+        props.setdefault("decision_id", f"wiki:{entry_id}")
+        props.setdefault("decision", body)
+    elif entity_type == "CodeSnippet":
+        props.setdefault("name", title)
+        props.setdefault("type", "module")
+        props.setdefault("responsibility", body)
+        props.setdefault("file_path", str(props.get("file_path") or "unknown"))
+    elif entity_type == "Solution":
+        props.setdefault("approach", body)
+        props.setdefault("version", "v1")
+    elif entity_type == "DesignIntent":
+        props.setdefault("rationale", body)
+        props.setdefault("trade_offs", "待补充")
+    elif entity_type == "Pitfall":
+        props.setdefault("symptom", title)
+        props.setdefault("root_cause", body)
+        props.setdefault("solution", body)
+    return props
+
+
 def build_wiki_promotion_item(
     *,
     entry: dict[str, Any],
@@ -887,14 +935,26 @@ def build_wiki_promotion_item(
         source["evidence_id"] = evidence_ids[0]
     if requested_by:
         source["requested_by"] = requested_by
+    from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
+    from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError, validate_node
+
+    canonical_type = canonical_node_type(entity_type)
+    body_text = str(content if content is not None else entry.get("content") or "")
+    completed_props = _completion_properties(
+        canonical_type, title, body_text, properties, entry_id=entry_id
+    )
+    try:
+        validate_node(canonical_type, completed_props)
+    except SchemaValidationError as exc:
+        raise WikiValidationError(f"候选属性不合规: {exc}") from exc
     item = {
         "item_type": "node",
         "action": "create",
-        "entity_type": entity_type,
+        "entity_type": canonical_type,
         "payload": {
             "title": title,
-            "content": str(content if content is not None else entry.get("content") or ""),
-            "properties": dict(properties or {}),
+            "content": body_text,
+            "properties": completed_props,
             "tags": list(tags if tags is not None else (entry.get("tags") or [])),
             "source": source,
         },

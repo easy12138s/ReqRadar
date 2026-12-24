@@ -182,6 +182,7 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
 async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
     pid = str(uuid.uuid4())
     mock_k.get_profile.return_value = {"profile": None}
+    mock_k.list_nodes.return_value = {"items": []}
     mock_k.submit.return_value = {
         "batch_id": "b-1",
         "status": "pending_review",
@@ -200,10 +201,11 @@ async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
         _scoped_user(pid), pid, project_name="ReqRadar", profile=profile
     )
     assert res["status"] == "pending_review"
-    assert res["pending"] == 1
+    assert res["pending"] == 2
+    assert res["module_candidates"] == 1
     args = mock_k.submit.call_args
     items = args.kwargs["items"]
-    assert len(items) == 1
+    assert len(items) == 2
     item = items[0]
     assert item["entity_type"] == "ProjectProfile"
     assert item["action"] == "create"
@@ -213,6 +215,19 @@ async def test_submit_profile_rebuild_builds_candidate_batch(mock_k):
         "repo_revision": "sha-1",
     }
     assert item["payload"]["properties"]["tech_stack"] == ["python", "postgres"]
+    module_item = items[1]
+    assert module_item["entity_type"] == "ModuleProfile"
+    assert module_item["action"] == "create"
+    assert module_item["payload"]["properties"]["module_kind"] == "code_directory"
+    assert module_item["payload"]["properties"]["paths"] == ["src/auth"]
+    assert module_item["payload"]["source"]["code_refs"] == [
+        {
+            "source_id": f"repo:{pid}",
+            "repo_revision": "sha-1",
+            "file_path": "src/auth",
+            "symbol_kind": "directory",
+        }
+    ]
     assert args.kwargs["batch_type"] == "profile_rebuild"
     assert "profile-rebuild:" in args.kwargs["operation_id"]
 

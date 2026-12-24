@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Empty, Input, Modal, Spin, Tag, message } from 'antd';
 import { getProjectKnowledge } from '@/api/knowledge';
-import { getModuleCode, submitNodeCreate, updateKnowledgeNode } from '@/api/cognition';
+import { getModuleCode, listCodeModules, submitNodeCreate, updateKnowledgeNode } from '@/api/cognition';
 import type { KnowledgeEntry } from '@/types/knowledge';
 import Button from '@/components/ui/Button';
 import { useAuth } from '@/context/AuthContext';
@@ -76,6 +76,11 @@ export default function ProjectModulesPage() {
     queryKey: ['project-modules', projectId],
     queryFn: () => getProjectKnowledge(projectId!, { types: 'module_profile', limit: 200 }),
     enabled: !!projectId,
+  });
+  const { data: codeModuleData } = useQuery({
+    queryKey: ['code-modules', projectId],
+    queryFn: () => listCodeModules(projectId!, { limit: 500 }),
+    enabled: !!projectId && view === 'code_directory',
   });
 
   const allModules = useMemo(() => data?.items ?? [], [data]);
@@ -231,7 +236,20 @@ export default function ProjectModulesPage() {
 
       {view === 'code_directory' && (
         codeDirectoryModules.length === 0 ? (
-          <Empty description="暂无代码目录型模块" />
+          (codeModuleData?.items ?? []).length === 0 ? (
+            <Empty description="暂无代码目录型模块" />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {(codeModuleData?.items ?? []).map((module) => (
+                <div key={module.id} style={rowStyle}>
+                  <strong>{module.qualified_name}</strong>
+                  <span style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
+                    {module.file_path} · {module.module_type}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             {codeDirectoryModules.map((entry) => {

@@ -125,7 +125,10 @@ export default function ProjectOverviewPage() {
   const scan = data.scan ?? {};
   const profile = data.profile ?? {};
   const profileProps = (profile.properties as Record<string, unknown> | undefined) ?? {};
-  const techStack = flattenTechStack(scan.tech_stack ?? profileProps.tech_stack);
+  const profileTechStack = flattenTechStack(profileProps.tech_stack);
+  const techStack = profileTechStack.length > 0 ? profileTechStack : flattenTechStack(scan.tech_stack);
+  const architecture = String(profileProps.architecture ?? scan.architecture_style ?? '—');
+  const description = String(profileProps.description ?? project.description ?? scan.description ?? '—');
   const allEntries = knowledge?.items ?? [];
   const modules = allEntries.filter(
     (entry) =>
@@ -134,10 +137,8 @@ export default function ProjectOverviewPage() {
   );
   const byType = (type: string, limit = 4) =>
     allEntries.filter((entry) => (entry.node_type ?? entry.knowledge_type) === type).slice(0, limit);
-  const latestVersion =
-    data.sources?.[0]?.revision ?? String(scan.schema_version ?? '—');
-  const domain =
-    String(profileProps.business_domain ?? profileProps.domain ?? project.source_type ?? '—');
+  const latestVersion = data.sources?.[0]?.revision ?? '—';
+  const domain = String(profileProps.business_domain ?? profileProps.domain ?? '—');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -145,7 +146,7 @@ export default function ProjectOverviewPage() {
         <h2 style={sectionTitleStyle}>A · 项目身份</h2>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px', fontSize: '13px' }}>
           <div>项目名称：{project.name}</div>
-          <div>业务描述：{project.description || String(scan.description ?? '—')}</div>
+          <div>业务描述：{description}</div>
           <div>业务领域：{domain}</div>
           <div>数据源：{project.source_type || '—'}</div>
           <div>最新版本：{latestVersion}</div>
@@ -193,7 +194,7 @@ export default function ProjectOverviewPage() {
         <section style={cardStyle}>
           <h2 style={sectionTitleStyle}>C · 技术栈与入口</h2>
           <p style={{ margin: '0 0 6px', fontSize: '13px' }}>
-            架构：{String(scan.architecture_style ?? profileProps.architecture ?? '—')}
+            架构：{architecture}
           </p>
           <p style={{ margin: 0, fontSize: '13px' }}>
             入口/依赖：{Array.isArray(scan.dependencies) && scan.dependencies.length > 0 ? scan.dependencies.slice(0, 8).join(', ') : techStack.join(', ') || '—'}

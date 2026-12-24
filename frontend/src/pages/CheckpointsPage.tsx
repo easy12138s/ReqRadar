@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Spin, Empty, Button, message } from 'antd';
+import { Spin, Empty, Button, Modal, message } from 'antd';
 import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
 import { getSession } from '@/api/sessions';
 import { checkpointTypeConfig } from '@/constants/statusMappings';
@@ -194,6 +194,18 @@ export default function CheckpointsPage() {
     }
   };
 
+  const confirmRestore = (version: number) => {
+    if (!sessionId || restoringVersion !== null) return;
+    Modal.confirm({
+      title: `确认恢复到检查点 v${version}？`,
+      content: `恢复后会话将回退到检查点 v${version} 的状态：当前推理进度、维度评估与证据状态可能回退，已完成会话也可能重新变为就绪。已生成的报告/知识候选不会被删除。`,
+      okText: '确认恢复',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: () => handleRestore(version),
+    });
+  };
+
   const checkpoints = data?.items ?? [];
   // 按 version 升序展示（旧 → 新），最新版本为最大 version
   const sorted = [...checkpoints].sort((a, b) => a.version - b.version);
@@ -242,7 +254,7 @@ export default function CheckpointsPage() {
                 isLast={idx === sorted.length - 1}
                 restoring={restoringVersion === cp.version}
                 restoreDisabled={restoringVersion !== null}
-                onRestore={handleRestore}
+                onRestore={confirmRestore}
               />
             ))}
           </div>

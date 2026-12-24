@@ -86,6 +86,60 @@ def test_query_plan_extracts_identifiers():
     assert "user_repo" in plan.exact_terms
 
 
+@pytest.mark.asyncio
+async def test_search_knowledge_uses_default_min_score_threshold(monkeypatch):
+    from reqradar.knowledge_svc.application import search as search_mod
+    from reqradar.knowledge_svc.application.principal import PrincipalContext
+
+    captured: dict = {}
+
+    async def fake_hybrid_search(**kwargs):
+        captured.update(kwargs)
+        return {"fused": [], "fused_pool": []}
+
+    monkeypatch.setattr(search_mod, "hybrid_search", fake_hybrid_search)
+    project_id = uuid.uuid4()
+    principal = PrincipalContext(
+        actor_id="user-1", role="admin", project_scope=frozenset({project_id})
+    )
+    result = await search_mod.search_knowledge(
+        session_factory=None,
+        embedding_client=SimpleNamespace(),
+        graph_store=SimpleNamespace(),
+        principal=principal,
+        project_id=project_id,
+        query="绝对不存在的关键字XYZ",
+    )
+    assert result["fused"] == []
+    assert captured["min_score"] == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
+async def test_rerank_filters_all_candidates_when_best_score_is_noise(monkeypatch):
+    from reqradar.knowledge_svc.search import fusion
+
+    class FakeSettings:
+        ENABLE_RERANK = True
+        RERANK_TOP_K = 10
+
+    class FakeEmbedding:
+        async def has_rerank(self):
+            return True
+
+        async def rerank(self, query, texts):
+            return [0.0023, 0.0011, 0.0004]
+
+    monkeypatch.setattr(fusion, "get_settings", lambda: FakeSettings())
+    items = [
+        _result(uuid.uuid4(), 0.30, source="vector") for _ in range(3)
+    ]
+    fused = fusion.rrf_fuse([items], top_n=10)
+    filtered = await fusion._apply_rerank(
+        fused, FakeEmbedding(), 10, "绝对不存在的关键字XYZ"
+    )
+    assert filtered == []
+
+
 def test_conflict_threshold_override_and_identity_normalizer(monkeypatch):
     fake_settings = SimpleNamespace(
         CONFLICT_SIMILARITY_THRESHOLD=0.85,

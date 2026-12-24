@@ -363,8 +363,24 @@ class ReportGenerator:
                 ReportRenderer,
             )
 
+            enriched = dict(report_data)
+            if not str(enriched.get("timestamp") or "").strip():
+                enriched["timestamp"] = (
+                    session_data.get("finished_at")
+                    or session_data.get("started_at")
+                    or session_data.get("created_at")
+                    or ""
+                )
+            if not str(enriched.get("requirement_path") or "").strip():
+                cfg = session_data.get("config") if isinstance(session_data.get("config"), dict) else {}
+                requirement_text = str(
+                    session_data.get("requirement_text") or cfg.get("requirement_text") or ""
+                ).strip()
+                enriched["requirement_path"] = (
+                    requirement_text[:100] if requirement_text else "用户需求描述"
+                )
             renderer = ReportRenderer(render_template_str=_INLINE_FALLBACK_TEMPLATE)
-            return renderer.render_from_data(report_data)
+            return renderer.render_from_data(enriched)
 
         if self._llm_client and session_data:
             try:

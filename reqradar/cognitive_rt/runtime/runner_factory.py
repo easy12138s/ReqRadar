@@ -21,6 +21,7 @@ def create_runner_components(
     llm_client: LiteLLMClient | None = None,
     wiki_service: object | None = None,
     knowledge_client: object | None = None,
+    project_documents: list[dict] | None = None,
 ) -> tuple[AnalysisAgent, LiteLLMClient, ToolRegistry]:
     """创建 Runner 运行所需的三个核心组件。
 
@@ -65,6 +66,7 @@ def create_runner_components(
         user_id=user_id,
         wiki_service=wiki_service,
         knowledge_client=knowledge_client,
+        project_documents=project_documents,
     )
 
     logger.info(
@@ -87,6 +89,7 @@ def _register_builtin_tools(
     user_id: str = "",
     wiki_service: object | None = None,
     knowledge_client: object | None = None,
+    project_documents: list[dict] | None = None,
 ) -> None:
     """注册所有已导出的内置工具。
 
@@ -118,7 +121,7 @@ def _register_builtin_tools(
     tools = [
         # 需要文件系统访问的工具：注入 repo_path
         SearchCodeTool(repo_path=safe_repo),
-        ReadFileTool(repo_path=safe_repo),
+        ReadFileTool(repo_path=safe_repo, documents=project_documents),
         # 长期知识读取统一走 knowledge-service（项目画像/模块/术语/需求/历史治理知识）
         ReadModuleSummaryTool(**knowledge_kwargs),
         ListModulesTool(**knowledge_kwargs),

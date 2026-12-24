@@ -37,11 +37,18 @@ def normalize_path_prefix(path_prefix: str | None) -> str | None:
     return normalized
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _path_clause(prefix: str):
-    """路径前缀匹配：精确等于 prefix 或其子路径（不匹配 src/ab 于 src/a）。"""
+    """路径前缀匹配：兼容相对路径与历史绝对路径（不匹配 src/ab 于 src/a）。"""
+    escaped = _escape_like(prefix)
     return or_(
         CodeModule.file_path == prefix,
         CodeModule.file_path.startswith(f"{prefix}/", autoescape=True),
+        CodeModule.file_path.contains(f"/{prefix}/", autoescape=True),
+        CodeModule.file_path.like(f"%/{escaped}", escape="\\"),
     )
 
 
