@@ -72,7 +72,7 @@ export default function ProjectActivityPage() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-      <h2 style={{ margin: 0 }}>活动与认知历史</h2>
+      <h2 style={{ margin: 0 }}>认知演进</h2>
 
       {capabilities.canManage && (
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>

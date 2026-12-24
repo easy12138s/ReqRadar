@@ -499,7 +499,7 @@ export default function NodeDetailDrawer({
                   size="small"
                   icon={<Link2 size={13} />}
                   onClick={() => {
-                    const url = `${window.location.origin}/app/v2/knowledge/${projectId}/entries?node=${detail.knowledge_id}`;
+                    const url = `${window.location.origin}/app/v2/projects/${projectId}/knowledge/assets?node=${detail.knowledge_id}`;
                     if (navigator.clipboard?.writeText) {
                       navigator.clipboard
                         .writeText(url)
@@ -753,7 +753,7 @@ export default function NodeDetailDrawer({
               <div style={sectionTitleStyle}>
                 历史版本
                 <a
-                  href={`/app/v2/projects/${projectId}/activity`}
+                  href={`/app/v2/projects/${projectId}/cognition/evolution`}
                   style={{ marginLeft: '8px', fontWeight: 400, textTransform: 'none', letterSpacing: 0, color: '#7C3AED' }}
                 >
                   查看历史

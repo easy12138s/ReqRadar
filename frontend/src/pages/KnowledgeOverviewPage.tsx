@@ -222,7 +222,7 @@ export default function KnowledgeOverviewPage() {
           <button
             type="button"
             className="knowledge-link-btn"
-            onClick={() => navigate(`/knowledge/${projectId}/ops`)}
+            onClick={() => navigate(`/projects/${projectId}/knowledge/quality`)}
           >
             前往运维 <ArrowRight size={12} />
           </button>
@@ -236,7 +236,7 @@ export default function KnowledgeOverviewPage() {
           value={formatNumber(data.nodes.total)}
           sub={`已归档 ${formatNumber(data.nodes.archived)} 条`}
           tone="default"
-          onClick={() => navigate(`/knowledge/${projectId}/entries`)}
+          onClick={() => navigate(`/projects/${projectId}/knowledge/assets`)}
         />
         <MetricCard
           icon={<Sparkles size={15} />}
@@ -244,7 +244,7 @@ export default function KnowledgeOverviewPage() {
           value={formatNumber(activeCount)}
           sub={`已替代 ${supersededCount} · 待审查 ${reviewCount}`}
           tone="success"
-          onClick={() => navigate(`/knowledge/${projectId}/entries`)}
+          onClick={() => navigate(`/projects/${projectId}/knowledge/assets`)}
         />
         <MetricCard
           icon={<ListChecks size={15} />}
@@ -258,7 +258,7 @@ export default function KnowledgeOverviewPage() {
               : '当前无待审候选'
           }
           tone={data.pending.batches > 0 ? 'warning' : 'default'}
-          onClick={() => navigate(`/knowledge/${projectId}/pending`)}
+          onClick={() => navigate(`/projects/${projectId}/knowledge/pending`)}
         />
         <MetricCard
           icon={<GitBranch size={15} />}
@@ -266,7 +266,7 @@ export default function KnowledgeOverviewPage() {
           value={formatNumber(data.edges.total)}
           sub={`${Object.keys(data.edges.by_type).length} 种关系类型`}
           tone="info"
-          onClick={() => navigate(`/knowledge/${projectId}/graph`)}
+          onClick={() => navigate(`/projects/${projectId}/cognition/graph`)}
         />
         <MetricCard
           icon={<Network size={15} />}
@@ -274,7 +274,7 @@ export default function KnowledgeOverviewPage() {
           value={`${embeddingPct}%`}
           sub={`${formatNumber(data.embeddings.ready)} / ${formatNumber(data.embeddings.total)} 条${data.embeddings.missing > 0 ? ` · 缺失 ${data.embeddings.missing}` : ''}`}
           tone={data.embeddings.missing > 0 ? 'warning' : 'accent'}
-          onClick={() => navigate(`/knowledge/${projectId}/ops`)}
+          onClick={() => navigate(`/projects/${projectId}/knowledge/quality`)}
         />
         <MetricCard
           icon={healthy ? <Activity size={15} /> : <AlertTriangle size={15} />}
@@ -282,7 +282,7 @@ export default function KnowledgeOverviewPage() {
           value={data.quality.orphan_nodes}
           sub={`孤儿节点 · 重复分组 ${data.quality.duplicate_groups_count} · 连通分量 ${data.quality.connected_components}`}
           tone={healthy ? 'success' : 'error'}
-          onClick={() => navigate(`/knowledge/${projectId}/ops`)}
+          onClick={() => navigate(`/projects/${projectId}/knowledge/quality`)}
         />
       </div>
 
@@ -351,7 +351,7 @@ export default function KnowledgeOverviewPage() {
             <button
               type="button"
               className="knowledge-link-btn"
-              onClick={() => navigate(`/knowledge/${projectId}/audit`)}
+              onClick={() => navigate(`/projects/${projectId}/knowledge/audit`)}
             >
               查看全部 <ArrowRight size={12} />
             </button>
@@ -419,7 +419,7 @@ export default function KnowledgeOverviewPage() {
           <button
             type="button"
             className="knowledge-link-btn"
-            onClick={() => navigate(`/knowledge/${projectId}/ops`)}
+            onClick={() => navigate(`/projects/${projectId}/knowledge/quality`)}
           >
             前往运维 <ArrowRight size={12} />
           </button>

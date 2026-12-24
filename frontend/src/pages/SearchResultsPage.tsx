@@ -104,7 +104,7 @@ export default function SearchResultsPage() {
               matchedProjects.map((project) => (
                 <div
                   key={project.id}
-                  onClick={() => navigate(`/projects/${project.id}/profile`)}
+                  onClick={() => navigate(`/projects/${project.id}`)}
                   style={resultRowStyle}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Empty, Spin, message } from 'antd';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import {
   Crosshair,
   Download,
@@ -63,6 +63,8 @@ function matchesQuery(node: KnowledgeEntry, query: string): boolean {
 
 export default function KnowledgeGraphPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
+  const [searchParams] = useSearchParams();
+  const requestedNodeId = searchParams.get('node');
   const [mode, setMode] = useState<ExplorerMode>('map');
   const [queryInput, setQueryInput] = useState('');
   const [query, setQuery] = useState('');
@@ -70,7 +72,7 @@ export default function KnowledgeGraphPage() {
   const [freshness, setFreshness] = useState('');
   const [selectedTypes, setSelectedTypes] = useState<Set<KnowledgeType>>(new Set(ALL_TYPES));
   const [disabledEdgeTypes, setDisabledEdgeTypes] = useState<Set<string>>(new Set());
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => requestedNodeId);
   const [selectedEdgeKey, setSelectedEdgeKey] = useState<string | null>(null);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
@@ -81,6 +83,14 @@ export default function KnowledgeGraphPage() {
   const [resetSignal, setResetSignal] = useState(0);
   const [newNodeIds, setNewNodeIds] = useState<Set<string>>(new Set());
   const [newNodePulseToken, setNewNodePulseToken] = useState(0);
+
+  // 支持从知识资产 / Dashboard / 通知等入口通过 ?node= 定位认知图谱节点。
+  useEffect(() => {
+    if (!requestedNodeId) return;
+    setStatus('all');
+    setSelectedTypes(new Set(ALL_TYPES));
+    setSelectedNodeId(requestedNodeId);
+  }, [requestedNodeId]);
 
   const explorerQuery = useQuery({
     queryKey: ['knowledge-graph-explorer', projectId],

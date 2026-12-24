@@ -96,12 +96,12 @@ export default function KnowledgeHubPage() {
             return (
               <div
                 key={project.id}
-                onClick={() => navigate(`/knowledge/${project.id}`)}
+                onClick={() => navigate(`/projects/${project.id}/knowledge`)}
                 role="button"
                 tabIndex={0}
                 className="knowledge-hub-card"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') navigate(`/knowledge/${project.id}`);
+                  if (e.key === 'Enter') navigate(`/projects/${project.id}/knowledge`);
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -124,7 +124,7 @@ export default function KnowledgeHubPage() {
                       className="knowledge-link-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        navigate(`/knowledge/${project.id}/graph`);
+                        navigate(`/projects/${project.id}/cognition/graph`);
                       }}
                     >
                       <GitBranch size={12} /> 图谱
@@ -164,13 +164,13 @@ export default function KnowledgeHubPage() {
                   className={`knowledge-audit-row${clickable ? ' clickable' : ''}`}
                   onClick={() => {
                     if (item.project_id) {
-                      navigate(`/knowledge/${item.project_id}/entries?node=${item.id}`);
+                      navigate(`/projects/${item.project_id}/knowledge/assets?node=${item.id}`);
                     }
                   }}
                   onKeyDown={(e) => {
                     if (clickable && item.project_id && (e.key === 'Enter' || e.key === ' ')) {
                       e.preventDefault();
-                      navigate(`/knowledge/${item.project_id}/entries?node=${item.id}`);
+                      navigate(`/projects/${item.project_id}/knowledge/assets?node=${item.id}`);
                     }
                   }}
                 >

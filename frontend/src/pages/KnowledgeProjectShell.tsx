@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { message, Spin } from 'antd';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { BookOpen, GitBranch, History, LayoutDashboard, ListChecks, RefreshCw, Settings2, Sparkles, Wrench } from 'lucide-react';
+import { BookOpen, History, LayoutDashboard, ListChecks, RefreshCw, Sparkles, Wrench } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { getProject } from '@/api/projects';
 import { getKnowledgeOverview, rebuildProjectKnowledge } from '@/api/knowledge';
@@ -53,8 +53,8 @@ export default function KnowledgeProjectShell() {
     onSuccess: (res) => {
       invalidateProjectKnowledge(queryClient, projectId);
       if (res.pending) {
-        message.success(`知识候选已提交审批：${res.pending} 条，请前往待审队列处理`);
-        navigate(`/knowledge/${projectId}/pending`);
+        message.success(`知识候选已提交审批：${res.pending} 条，请前往待审批处理`);
+        navigate(`/projects/${projectId}/knowledge/pending`);
       } else {
         message.success(`知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`);
       }
@@ -70,29 +70,27 @@ export default function KnowledgeProjectShell() {
     );
   }
 
-  const base = `/knowledge/${projectId}`;
+  const base = `/projects/${projectId}/knowledge`;
   const overview = overviewQuery.data;
   const tabs: TabDef[] = [
     { key: 'overview', label: '总览', path: base, icon: <LayoutDashboard size={14} />, exact: true },
     {
-      key: 'entries',
-      label: '知识条目',
-      path: `${base}/entries`,
+      key: 'assets',
+      label: '知识资产',
+      path: `${base}/assets`,
       icon: <BookOpen size={14} />,
       count: overview?.nodes.total,
     },
-    { key: 'graph', label: '知识图谱', path: `${base}/graph`, icon: <GitBranch size={14} /> },
     {
       key: 'pending',
-      label: '待审队列',
+      label: '待审批',
       path: `${base}/pending`,
       icon: <ListChecks size={14} />,
       count: overview?.pending.batches,
       countTone: (overview?.pending.batches ?? 0) > 0 ? 'warning' : 'default',
     },
-    { key: 'audit', label: '变更审计', path: `${base}/audit`, icon: <History size={14} /> },
-    { key: 'ops', label: '运维', path: `${base}/ops`, icon: <Wrench size={14} /> },
-    { key: 'manage', label: '知识管理', path: `${base}/manage`, icon: <Settings2 size={14} /> },
+    { key: 'audit', label: '变更记录', path: `${base}/audit`, icon: <History size={14} /> },
+    { key: 'quality', label: '质量维护', path: `${base}/quality`, icon: <Wrench size={14} /> },
   ];
 
   const isActive = (tab: TabDef) => {
@@ -103,8 +101,8 @@ export default function KnowledgeProjectShell() {
   return (
     <div>
       <PageHeader
-        title={projectQuery.data?.name ?? '项目知识库'}
-        subtitle={`项目知识库${projectQuery.data?.description ? ` · ${projectQuery.data.description}` : ''}`}
+        title="项目知识"
+        subtitle={`${projectQuery.data?.name ?? '当前项目'} · 知识资产与治理`}
         back
         backTo="/knowledge"
         actions={
@@ -133,11 +131,7 @@ export default function KnowledgeProjectShell() {
         }
       />
 
-      <div
-        role="tablist"
-        aria-label="知识库导航"
-        className="knowledge-tabs"
-      >
+      <div role="tablist" aria-label="知识库导航" className="knowledge-tabs">
         {tabs.map((tab) => {
           const active = isActive(tab);
           return (

@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import type { ReactNode, ChangeEvent, DragEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMemo } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { message } from 'antd';
@@ -526,7 +526,9 @@ function AiSuggestionsPanel({ suggestions, onPick }: {
 
 export default function AnalysisCreatePage() {
   const navigate = useNavigate();
-  const [projectId, setProjectId] = useState('');
+  const [searchParams] = useSearchParams();
+  const queriedProjectId = searchParams.get('projectId') ?? '';
+  const [projectId, setProjectId] = useState(queriedProjectId);
   const [requirementText, setRequirementText] = useState('');
   const [depth, setDepth] = useState<AnalysisDepth>('standard');
   const [projectDropdownOpen, setProjectDropdownOpen] = useState(false);
@@ -538,7 +540,17 @@ export default function AnalysisCreatePage() {
     queryKey: ['projects'],
     queryFn: () => listProjects({ limit: 100 }),
   });
-  const projects = projectsData?.items ?? [];
+  const projects = useMemo(() => projectsData?.items ?? [], [projectsData]);
+
+  // 项目内「新建分析」通过 ?projectId= 进入时自动预选当前项目。
+  useEffect(() => {
+    if (!queriedProjectId) return;
+    const matched = projects.find((project) => project.id === queriedProjectId);
+    if (matched) {
+      setSelectedProject(matched);
+      setProjectId(matched.id);
+    }
+  }, [queriedProjectId, projects]);
 
   // 所选项目的画像与知识（用于生成真实 AI 建议）
   const { data: profileData } = useQuery({

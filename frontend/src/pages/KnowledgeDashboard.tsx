@@ -18,9 +18,9 @@ function summarizeContent(content: string, max = 160): string {
   return clean.length > max ? `${clean.slice(0, max)}...` : clean;
 }
 
-const KNOWLEDGE_PAGE_SIZE = 24;
+export const KNOWLEDGE_PAGE_SIZE = 24;
 
-function KnowledgeCard({
+export function KnowledgeCard({
   entry,
   searchActive,
   onOpen,

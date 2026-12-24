@@ -6,9 +6,9 @@ import {
   Activity,
   BookOpen,
   FolderKanban,
-  PlusCircle,
   Settings,
   Search,
+  Plug,
   Bell,
   LogOut,
 } from 'lucide-react';
@@ -31,18 +31,17 @@ interface NavItemDef {
   accentIcon?: boolean;
 }
 
-/** 主导航项 */
+/** 主导航项：工作台 / 项目 / 分析中心 / 知识库 / Agent 集成 */
 const mainNavItems: NavItemDef[] = [
+  { key: 'dashboard', label: '工作台', icon: <LayoutDashboard size={18} />, path: '/dashboard', matchPrefixes: ['/dashboard'] },
   { key: 'projects', label: '项目', icon: <FolderKanban size={18} />, path: '/projects', matchPrefixes: ['/projects'] },
-  { key: 'sessions', label: '分析会话', icon: <Activity size={18} />, path: '/sessions', matchPrefixes: ['/sessions'] },
+  { key: 'analysis', label: '分析中心', icon: <Activity size={18} />, path: '/sessions', matchPrefixes: ['/sessions', '/analysis'] },
   { key: 'knowledge', label: '知识库', icon: <BookOpen size={18} />, path: '/knowledge', matchPrefixes: ['/knowledge'] },
-  { key: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={18} />, path: '/dashboard', matchPrefixes: ['/dashboard'] },
+  { key: 'integrations', label: 'Agent 集成', icon: <Plug size={18} />, path: '/settings/mcp', matchPrefixes: ['/settings/mcp', '/integrations'] },
 ];
 
-/** 新建分析项（分隔线下方） */
-const actionNavItems: NavItemDef[] = [
-  { key: 'new-analysis', label: '新建分析', icon: <PlusCircle size={18} />, path: '/analysis/new', matchPrefixes: ['/analysis/new'], accentIcon: true },
-];
+/** 新建分析不再作为一级导航项，改为顶栏全局快捷操作 */
+const actionNavItems: NavItemDef[] = [];
 
 /** 底部导航项 */
 const bottomNavItems: NavItemDef[] = [
@@ -50,8 +49,8 @@ const bottomNavItems: NavItemDef[] = [
 ];
 
 const BREADCRUMB_ROOT_MAP: Record<string, string> = {
-  dashboard: 'Dashboard',
-  sessions: '分析会话',
+  dashboard: '工作台',
+  sessions: '分析中心',
   analysis: '新建分析',
   knowledge: '知识库',
   projects: '项目管理',
@@ -66,12 +65,14 @@ const SESSION_SUBPAGE_MAP: Record<string, string> = {
 };
 
 const KNOWLEDGE_SUBPAGE_MAP: Record<string, string> = {
-  entries: '知识条目',
-  graph: '知识图谱',
-  pending: '待审队列',
-  audit: '变更审计',
-  ops: '运维',
-  manage: '知识管理',
+  assets: '知识资产',
+  entries: '知识资产',
+  graph: '认知图谱',
+  pending: '待审批',
+  audit: '变更记录',
+  ops: '质量维护',
+  quality: '质量维护',
+  manage: '知识资产',
 };
 
 /** 面包屑中实体名称截断，避免过长标题撑破顶栏 */
@@ -123,8 +124,9 @@ function useBreadcrumb(): string {
     if (segments.length === 0) return 'Dashboard';
     if (rootSegment === 'analysis') return '新建分析';
     if (rootSegment === 'settings') {
-      return segments[1] === 'mcp' ? '系统设置 / MCP 管理' : '系统设置';
+      return segments[1] === 'mcp' ? 'Agent 集成 / MCP 管理' : '系统设置';
     }
+    if (rootSegment === 'integrations') return 'Agent 集成 / MCP 管理';
     if (rootSegment === 'search') return '全局搜索';
 
     if (rootSegment === 'sessions') {
@@ -160,17 +162,24 @@ function useBreadcrumb(): string {
       } else if (workspaceProjectId) {
         if (projectName) parts.push(projectName);
         const sub = segments[2];
+        const cognitionSub = segments[3] ?? '';
         const subLabel =
           sub === 'cognition'
-            ? segments[3] === 'modules'
-              ? '模块'
-              : '蓝图'
+            ? cognitionSub === 'blueprint' || cognitionSub === 'profile' || cognitionSub === 'domain' || cognitionSub === 'architecture' || cognitionSub === 'data' || cognitionSub === 'governance' || cognitionSub === 'runtime'
+              ? '认知蓝图'
+              : cognitionSub === 'graph'
+                ? '认知图谱'
+                : cognitionSub === 'modules'
+                  ? '业务模块'
+                  : cognitionSub === 'evolution'
+                    ? '认知演进'
+                    : '认知概览'
             : sub === 'knowledge'
-              ? '知识库'
+              ? '知识'
               : sub === 'analysis'
-                ? '分析会话'
+                ? '分析'
                 : sub === 'activity'
-                  ? '活动'
+                  ? '认知演进'
                   : sub === 'sources'
                     ? '数据源'
                     : sub === 'settings'
@@ -303,8 +312,9 @@ export default function AppLayout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const breadcrumb = useBreadcrumb();
 
-  /** 判断导航项是否 active */
+  /** 判断导航项是否 active（系统设置与 Agent 集成在 /settings/mcp 下不重复高亮） */
   const isActive = (item: NavItemDef): boolean => {
+    if (item.key === 'settings') return location.pathname === '/settings';
     return item.matchPrefixes.some((prefix) => location.pathname.startsWith(prefix));
   };
 
@@ -410,6 +420,26 @@ export default function AppLayout({ children }: { children: ReactNode }) {
 
           {/* 弹性间隔 */}
           <div style={{ flex: 1 }} />
+
+          {/* 全局快捷操作：新建分析（不再占用一级导航） */}
+          <button
+            type="button"
+            onClick={() => navigate('/analysis/new')}
+            style={{
+              height: '32px',
+              padding: '0 12px',
+              border: '1px solid #7C3AED',
+              borderRadius: 'var(--radius-md)',
+              background: '#7C3AED',
+              color: '#FFFFFF',
+              fontSize: 'var(--text-sm)',
+              fontFamily: 'inherit',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            + 新建分析
+          </button>
 
           {/* 操作图标 */}
           <TopbarIcons onSettingsClick={() => navigate('/settings')} />

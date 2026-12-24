@@ -21,6 +21,8 @@ export type FreshnessStatus =
 
 export interface KnowledgeEntry {
   knowledge_id: string;
+  /** 兼容旧后端 / 旧组件使用的别名 */
+  id?: string;
   project_id: string;
   knowledge_type: KnowledgeType;
   node_type?: string;

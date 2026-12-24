@@ -352,9 +352,9 @@ export default function ProjectProfilePage() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <PageHeader
         back
-        backTo="/projects"
-        title={project?.name ?? '项目蓝图'}
-        subtitle={project?.description ?? undefined}
+        backTo={`/projects/${projectId}/cognition`}
+        title="认知蓝图"
+        subtitle={project ? `${project.name}${project.description ? ` · ${project.description}` : ''}` : undefined}
         actions={
           <>
             <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>

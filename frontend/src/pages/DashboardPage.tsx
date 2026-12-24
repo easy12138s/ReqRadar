@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { listSessions, startSession } from '@/api/sessions';
 import { listProjects } from '@/api/projects';
+import { getPortfolio, type PortfolioItem } from '@/api/cognition';
 import {
   getHotTopics,
   getRecentKnowledge,
@@ -198,6 +199,12 @@ export default function DashboardPage() {
     queryFn: () => listProjects({ limit: 100 }),
     staleTime: 60_000,
   });
+  const portfolioQuery = useQuery({
+    queryKey: ['projects-portfolio', 'dashboard'],
+    queryFn: () => getPortfolio({ limit: 100, offset: 0 }),
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+  });
   const recentKnowledgeQuery = useQuery({
     queryKey: ['knowledge', 'recent', 12],
     queryFn: () => getRecentKnowledge(12),
@@ -271,6 +278,29 @@ export default function DashboardPage() {
     [recentKnowledgeQuery.data],
   );
   const hotTopics = useMemo(() => hotTopicsQuery.data ?? [], [hotTopicsQuery.data]);
+  const portfolioItems = useMemo<PortfolioItem[]>(
+    () => portfolioQuery.data?.items ?? [],
+    [portfolioQuery.data],
+  );
+  const pendingReviewTotal = useMemo(
+    () => portfolioItems.reduce((sum, item) => sum + (item.pending_reviews ?? 0), 0),
+    [portfolioItems],
+  );
+  const attentionItems = useMemo(
+    () =>
+      portfolioItems
+        .flatMap((item) => (item.attention ?? []).map((attention) => ({ item, attention })))
+        .slice(0, 6),
+    [portfolioItems],
+  );
+  const pendingReviewProjects = useMemo(
+    () => portfolioItems.filter((item) => (item.pending_reviews ?? 0) > 0).slice(0, 6),
+    [portfolioItems],
+  );
+  const waitingSessions = useMemo(
+    () => sessions.filter((session) => session.status === 'WAITING_INPUT'),
+    [sessions],
+  );
 
   const activityEvents = useMemo<ActivityEvent[]>(() => {
     const sessionEvents: ActivityEvent[] = [];
@@ -381,7 +411,7 @@ export default function DashboardPage() {
         timestamp: item.updated_at,
         ts: Number.isNaN(ts) ? 0 : ts,
         to: item.project_id
-          ? `/knowledge/${item.project_id}/entries?node=${item.id}`
+          ? `/projects/${item.project_id}/knowledge/assets?node=${item.id}`
           : '/knowledge',
       });
     }
@@ -555,7 +585,130 @@ export default function DashboardPage() {
           loading={projectsQuery.isLoading}
           onClick={() => navigate('/knowledge')}
         />
+        <StatCard
+          label="待审批知识"
+          value={portfolioQuery.isError ? '—' : pendingReviewTotal}
+          hint={portfolioQuery.isError ? '审批数据加载失败' : '跨项目待审批知识批次'}
+          icon={<FileCheck size={15} />}
+          tone="warning"
+          loading={portfolioQuery.isLoading}
+          onClick={() => navigate('/knowledge')}
+        />
+        <StatCard
+          label="需要关注的认知"
+          value={portfolioQuery.isError ? '—' : attentionItems.length}
+          hint={portfolioQuery.isError ? '认知数据加载失败' : '认知缺口、冲突或数据源异常'}
+          icon={<ShieldCheck size={15} />}
+          tone={attentionItems.length > 0 ? 'warning' : 'neutral'}
+          loading={portfolioQuery.isLoading}
+          onClick={() => navigate('/projects')}
+        />
       </div>
+
+      <section className="dash-card" aria-label="待处理事项" style={{ marginBottom: 16 }}>
+        <div className="dash-card-header">
+          <div className="dash-card-title-wrap">
+            <h2 className="dash-card-title">待处理事项</h2>
+            <p className="dash-card-subtitle">把需要你采取行动的会话、审批和认知问题聚合在一起</p>
+          </div>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, padding: '0 16px 16px' }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>等待输入的会话 · {waitingSessions.length}</div>
+            {waitingSessions.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无等待输入的会话</div>
+            ) : (
+              waitingSessions.slice(0, 4).map((session) => (
+                <button
+                  key={session.session_id}
+                  type="button"
+                  onClick={() => navigate(`/sessions/${session.session_id}`)}
+                  style={taskButtonStyle}
+                >
+                  {getSessionTitle(session)}
+                </button>
+              ))
+            )}
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>待审批知识 · {pendingReviewTotal}</div>
+            {pendingReviewProjects.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无待审批知识</div>
+            ) : (
+              pendingReviewProjects.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigate(`/projects/${item.id}/knowledge/pending`)}
+                  style={taskButtonStyle}
+                >
+                  {item.name} · {item.pending_reviews} 个批次
+                </button>
+              ))
+            )}
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>需要关注的认知 · {attentionItems.length}</div>
+            {attentionItems.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>暂无需要关注的问题</div>
+            ) : (
+              attentionItems.map(({ item, attention }) => (
+                <button
+                  key={`${item.id}-${attention.kind}`}
+                  type="button"
+                  onClick={() => navigate(attention.action?.route ?? `/projects/${item.id}/cognition`)}
+                  style={taskButtonStyle}
+                >
+                  {item.name} · {attention.message}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
+
+      {projects.length > 0 && (
+        <section className="dash-card" aria-label="最近项目" style={{ marginBottom: 16 }}>
+          <div className="dash-card-header">
+            <div className="dash-card-title-wrap">
+              <h2 className="dash-card-title">最近项目</h2>
+              <p className="dash-card-subtitle">快速进入常用项目工作空间</p>
+            </div>
+            <div className="dash-card-actions">
+              <button type="button" className="dash-link-btn" onClick={() => navigate('/projects')}>
+                查看全部 <ChevronRight size={13} />
+              </button>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', padding: '0 16px 16px' }}>
+            {projects.slice(0, 6).map((project) => (
+              <button
+                key={project.id}
+                type="button"
+                onClick={() => navigate(`/projects/${project.id}`)}
+                style={{
+                  display: 'inline-flex',
+                  flexDirection: 'column',
+                  alignItems: 'flex-start',
+                  gap: 2,
+                  minWidth: 170,
+                  padding: '9px 12px',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 6,
+                  background: 'var(--color-surface)',
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text-primary)' }}>{project.name}</span>
+                <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {project.description || '进入项目工作空间'}
+                </span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="dash-main-grid">
         {/* 核心区域：最近分析 */}
@@ -881,7 +1034,7 @@ export default function DashboardPage() {
                     ? projectMap.get(item.project_id) ?? '未知项目'
                     : '未归属项目';
                   const target = item.project_id
-                    ? `/knowledge/${item.project_id}/entries?node=${item.id}`
+                    ? `/projects/${item.project_id}/knowledge/assets?node=${item.id}`
                     : '/knowledge';
                   return (
                     <button
@@ -989,3 +1142,19 @@ export default function DashboardPage() {
     </div>
   );
 }
+
+const taskButtonStyle: React.CSSProperties = {
+  display: 'block',
+  width: '100%',
+  padding: '6px 0',
+  border: 'none',
+  borderBottom: '1px solid var(--color-divider)',
+  background: 'transparent',
+  textAlign: 'left',
+  color: 'var(--color-text-secondary)',
+  fontSize: 12,
+  cursor: 'pointer',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+};
