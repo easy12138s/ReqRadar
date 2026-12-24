@@ -14,12 +14,13 @@ import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
 import { useAuth } from '@/context/AuthContext';
 import type { SessionResponse, EventRecord, WsEvent, DimensionState } from '@/types';
 import type { EventType } from '@/types';
-import { sessionStatusConfig, dimensionStatusConfig, dimensionDefs } from '@/constants/statusMappings';
+import { dimensionStatusConfig, dimensionDefs } from '@/constants/statusMappings';
 import type { DimensionDef } from '@/constants/statusMappings';
 import type { DimensionStatus } from '@/types/dimension';
 import { formatDateTime, formatTimeAgo, formatDuration, formatConfidence } from '@/utils/format';
 import Button from '@/components/ui/Button';
 import PulseDot from '@/components/ui/PulseDot';
+import TaskStatusBadge from '@/components/ui/TaskStatusBadge';
 import CodeBlock from '@/components/ui/CodeBlock';
 
 /* ===================== 类型定义 ===================== */
@@ -480,7 +481,6 @@ function SessionHeader({ session, isRunning, onCancel, onReport }: {
   onCancel: () => void;
   onReport: () => void;
 }) {
-  const statusCfg = sessionStatusConfig[session.status];
   const title = session.requirement_text
     ? (session.requirement_text.length > 50
       ? `${session.requirement_text.slice(0, 50)}...`
@@ -518,22 +518,7 @@ function SessionHeader({ session, isRunning, onCancel, onReport }: {
       >
         {title}
       </span>
-      <div
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '6px',
-          padding: '4px 10px',
-          borderRadius: '9999px',
-          background: statusCfg.bg,
-          color: statusCfg.color,
-          fontSize: 'var(--text-sm)',
-          fontWeight: 500,
-        }}
-      >
-        {isRunning && <PulseDot color={statusCfg.color} size={6} />}
-        {statusCfg.label}
-      </div>
+      <TaskStatusBadge family="analysis" status={session.status} size="default" showDot={isRunning} />
       <div style={{ display: 'flex', gap: '8px' }}>
         {isRunning && (
           <Button variant="danger" size="small" icon={<XCircle size={14} />} onClick={onCancel}>

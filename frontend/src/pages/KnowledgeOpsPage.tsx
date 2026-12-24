@@ -29,7 +29,7 @@ import {
 import type { KnowledgeEntry, KnowledgeReindexTask } from '@/types/knowledge';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import Button from '@/components/ui/Button';
-import StatusTag from '@/components/ui/StatusTag';
+import TaskStatusBadge from '@/components/ui/TaskStatusBadge';
 import { useAuth } from '@/context/AuthContext';
 import { getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
 import { formatDateTime, formatNumber, formatTimeAgo, truncateId } from '@/utils/format';
@@ -44,13 +44,6 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   }
   return fallback;
 }
-
-const TASK_STATUS: Record<string, { color: string; label: string }> = {
-  pending: { color: '#CA8A04', label: '等待中' },
-  running: { color: '#2563EB', label: '运行中' },
-  done: { color: '#16A34A', label: '已完成' },
-  failed: { color: '#DC2626', label: '失败' },
-};
 
 const OUTBOX_STATUS: Record<string, { color: string; label: string }> = {
   pending: { color: '#CA8A04', label: '待投递' },
@@ -439,14 +432,13 @@ export default function KnowledgeOpsPage() {
               </thead>
               <tbody>
                 {tasks.map((task) => {
-                  const statusCfg = TASK_STATUS[task.status] ?? { color: '#6B7280', label: task.status };
                   return (
                     <tr key={task.task_id} style={{ borderTop: '1px solid var(--color-divider)' }}>
                       <td style={{ padding: '8px' }}>
                         <code className="mono" title={task.task_id}>{truncateId(task.task_id, 12)}</code>
                       </td>
                       <td style={{ padding: '8px' }}>
-                        <StatusTag color={statusCfg.color} bg={`${statusCfg.color}1A`} label={statusCfg.label} size="small" />
+                        <TaskStatusBadge family="reindex" status={task.status} />
                       </td>
                       <td style={{ padding: '8px' }}>
                         <TaskProgress task={task} />
@@ -566,14 +558,13 @@ export default function KnowledgeOpsPage() {
                   </thead>
                   <tbody>
                     {outboxItems.map((item) => {
-                      const cfg = OUTBOX_STATUS[item.status] ?? { color: '#6B7280', label: item.status };
                       return (
                         <tr key={item.id} style={{ borderTop: '1px solid var(--color-divider)' }}>
                           <td style={{ padding: '8px' }}>
                             <code className="mono" title={item.operation_id}>{truncateId(item.operation_id, 42)}</code>
                           </td>
                           <td style={{ padding: '8px' }}>
-                            <StatusTag color={cfg.color} bg={`${cfg.color}1A`} label={cfg.label} size="small" />
+                            <TaskStatusBadge family="outbox" status={item.status} />
                           </td>
                           <td style={{ padding: '8px', color: 'var(--color-text-secondary)' }}>
                             {item.retry_count}/{item.max_retries}

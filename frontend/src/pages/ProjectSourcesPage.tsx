@@ -1,19 +1,31 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Spin, message } from 'antd';
 import { getCognition } from '@/api/cognition';
 import { indexProject, scanProjectProfile } from '@/api/projects';
 import Button from '@/components/ui/Button';
+import TaskFeedback from '@/components/ui/TaskFeedback';
 import { useAuth } from '@/context/AuthContext';
 import { getProjectCapabilities } from '@/utils/projectCapabilities';
+import type { TaskFamily } from '@/utils/taskFeedback';
+
+interface SourcesTaskFeedback {
+  family: TaskFamily;
+  status: string;
+  title: string;
+  message?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
 
 export default function ProjectSourcesPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const capabilities = getProjectCapabilities(user, projectId);
-  const [messageText, setMessageText] = useState('');
+  const [taskFeedback, setTaskFeedback] = useState<SourcesTaskFeedback | null>(null);
+  const startedAtRef = useRef<string>('');
 
   const { data, isLoading } = useQuery({
     queryKey: ['project-cognition', projectId],
@@ -21,23 +33,53 @@ export default function ProjectSourcesPage() {
     enabled: !!projectId,
   });
 
+  const now = () => new Date().toLocaleTimeString('zh-CN');
+
   const scanMutation = useMutation({
     mutationFn: () => scanProjectProfile(projectId!),
+    onMutate: () => {
+      startedAtRef.current = now();
+      setTaskFeedback({ family: 'profile_scan', status: 'running', title: '扫描项目画像', startedAt: startedAtRef.current });
+    },
     onSuccess: (res) => {
-      setMessageText(res.warnings?.length ? `扫描完成，提示：${res.warnings.join('；')}` : '扫描完成');
+      setTaskFeedback({
+        family: 'profile_scan',
+        status: res.warnings?.length ? 'warning' : 'success',
+        title: '扫描项目画像',
+        message: res.warnings?.length ? `扫描完成，提示：${res.warnings.join('；')}` : '扫描完成',
+        startedAt: startedAtRef.current,
+        finishedAt: now(),
+      });
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
     },
-    onError: () => message.error('扫描项目画像失败'),
+    onError: () => {
+      setTaskFeedback({ family: 'profile_scan', status: 'error', title: '扫描项目画像', message: '扫描项目画像失败', startedAt: startedAtRef.current, finishedAt: now() });
+      message.error('扫描项目画像失败');
+    },
   });
 
   const indexMutation = useMutation({
     mutationFn: () => indexProject(projectId!),
+    onMutate: () => {
+      startedAtRef.current = now();
+      setTaskFeedback({ family: 'index', status: 'running', title: '代码索引', startedAt: startedAtRef.current });
+    },
     onSuccess: (res) => {
-      setMessageText(`索引${res.status === 'ready' ? '完成' : res.status}${res.errors?.length ? `：${res.errors[0]}` : ''}`);
+      setTaskFeedback({
+        family: 'index',
+        status: res.status,
+        title: '代码索引',
+        message: res.errors?.length ? `索引${res.status === 'ready' ? '完成' : res.status}：${res.errors[0]}` : `索引${res.status === 'ready' ? '完成' : res.status}`,
+        startedAt: startedAtRef.current,
+        finishedAt: now(),
+      });
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
     },
-    onError: () => message.error('触发索引失败'),
+    onError: () => {
+      setTaskFeedback({ family: 'index', status: 'error', title: '代码索引', message: '触发索引失败', startedAt: startedAtRef.current, finishedAt: now() });
+      message.error('触发索引失败');
+    },
   });
 
   if (isLoading) return <Spin />;
@@ -69,7 +111,16 @@ export default function ProjectSourcesPage() {
           </div>
         )}
       </div>
-      {messageText && <div style={{ fontSize: '12px' }}>{messageText}</div>}
+      {taskFeedback && (
+        <TaskFeedback
+          family={taskFeedback.family}
+          status={taskFeedback.status}
+          title={taskFeedback.title}
+          message={taskFeedback.message}
+          startedAt={taskFeedback.startedAt}
+          finishedAt={taskFeedback.finishedAt}
+        />
+      )}
       {(data?.sources ?? []).map((src) => (
         <div key={src.source_id} style={{ border: '1px solid var(--color-border)', borderRadius: '8px', padding: '12px' }}>
           <div><strong>{src.kind}</strong> · {src.source_id}</div>
