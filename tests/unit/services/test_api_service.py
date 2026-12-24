@@ -2299,7 +2299,7 @@ class TestCognitionRoutes:
                     "X-Internal-API-Key": "dev-internal-key",
                     "X-User-Id": "mcp-user-1",
                     "X-User-Role": "dev",
-                    "X-User-Name": "mcp-tester",
+                    "X-User-Name": "%E7%AE%A1%E7%90%86%E5%91%98",
                 },
             )
         assert resp.status_code == 200, resp.text
@@ -2308,6 +2308,7 @@ class TestCognitionRoutes:
         assert call_args[2] == PROJECT_ID
         principal_user = call_args[1]
         assert principal_user["user_id"] == "mcp-user-1"
+        assert principal_user["username"] == "管理员"
         assert principal_user["is_superuser"] is False
         assert principal_user["project_roles"] == {PROJECT_ID: "dev"}
         assert principal_user["project_scope"] == [PROJECT_ID]

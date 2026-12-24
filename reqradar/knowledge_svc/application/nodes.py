@@ -77,6 +77,11 @@ async def list_nodes(
     if order not in {"asc", "desc"}:
         raise UserInputError(f"非法 order: {order!r}")
 
+    # status="all" 表示不按审批状态过滤（与 graph/explorer 等入口语义一致）；
+    # FilterSpec 中空字符串代表不过滤状态。
+    if status is not None and str(status).strip().lower() in {"", "all"}:
+        status = ""
+
     project_ids_scope: tuple[uuid.UUID, ...] | None = None
     if project_id is not None:
         policy.require_project_view(principal, project_id)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from typing import Any
 
 DETAIL_LEVELS = ("summary", "standard", "full")
@@ -121,8 +122,25 @@ _TYPE_PROP_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _normalize_references(value: Any) -> Any:
+    """DesignIntent.references 兼容分号/逗号分隔字符串与数组，统一输出数组。"""
+    if isinstance(value, str):
+        return [part.strip() for part in re.split(r"[;,]", value) if part.strip()]
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return value
+
+
+def _normalize_typed_props(node_type: str, props: dict[str, Any]) -> dict[str, Any]:
+    if node_type != "DesignIntent" or "references" not in props:
+        return props
+    normalized = copy.deepcopy(props)
+    normalized["references"] = _normalize_references(props.get("references"))
+    return normalized
+
+
 def _type_summary_fields(item: dict[str, Any], node_type: str) -> dict[str, Any]:
-    props = _props(item)
+    props = _normalize_typed_props(node_type, _props(item))
     fields: dict[str, Any] = {}
     if node_type == "Requirement":
         req_key = item.get("requirement_key")
@@ -160,10 +178,11 @@ def _type_summary_fields(item: dict[str, Any], node_type: str) -> dict[str, Any]
 
 
 def _summary_text(item: dict[str, Any], node_type: str) -> str:
-    props = _props(item)
-    content = item.get("content") or ""
-    if content:
-        return _truncate(content, SUMMARY_TEXT_CHARS)
+    props = _normalize_typed_props(node_type, _props(item))
+    for key in ("content", "content_preview"):
+        value = item.get(key) or ""
+        if value:
+            return _truncate(value, SUMMARY_TEXT_CHARS)
     for key in (
         "description",
         "definition",
@@ -175,9 +194,12 @@ def _summary_text(item: dict[str, Any], node_type: str) -> str:
         "rationale",
         "symptom",
         "solution",
+        "acceptance_criteria",
     ):
         value = props.get(key)
         if value:
+            if isinstance(value, list):
+                value = "；".join(str(item) for item in value if str(item).strip())
             return _truncate(value, SUMMARY_TEXT_CHARS)
     return ""
 
@@ -218,7 +240,7 @@ def project_knowledge_item(item: dict[str, Any], detail_level: str = "summary") 
         out["content"] = (
             _truncate(content, STANDARD_TEXT_CHARS) if level == "standard" else str(content)
         )
-    props = _props(item)
+    props = _normalize_typed_props(node_type, _props(item))
     if props:
         out["properties"] = copy.deepcopy(props) if level == "full" else _compact_props(props)
     if item.get("tags"):
@@ -313,12 +335,33 @@ def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
     if isinstance(result, dict) and isinstance(result.get("items"), list):
         items = result["items"]
         original = len(items)
+        prior_omitted = int(result.get("omitted_count") or 0)
         while items and json_size(result) > budget:
             items.pop()
         omitted = original - len(items)
         if omitted > 0:
             result["truncated"] = True
-            result["omitted_count"] = int(result.get("omitted_count") or 0) + omitted
+            result["budget_truncated"] = True
+            result["omitted_count"] = prior_omitted + omitted
+            if "offset" in result:
+                try:
+                    offset_value = max(0, int(result.get("offset") or 0))
+                except (TypeError, ValueError):
+                    offset_value = 0
+                result["next_offset"] = offset_value + len(items)
+                total_value = result.get("total")
+                if isinstance(total_value, int):
+                    result["has_more"] = result["next_offset"] < total_value
+                else:
+                    result["has_more"] = True
+            # 预算元数据本身也占字符：补删直到整体满足预算。
+            while items and json_size(result) > budget:
+                items.pop()
+                result["omitted_count"] = prior_omitted + (original - len(items))
+                if "next_offset" in result:
+                    result["next_offset"] = offset_value + len(items)
+                    if isinstance(result.get("total"), int):
+                        result["has_more"] = result["next_offset"] < result["total"]
         if json_size(result) <= budget:
             return result
 
@@ -327,6 +370,7 @@ def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
         shrunk = _truncate_strings(result, limit)
         if isinstance(shrunk, dict):
             shrunk["truncated"] = True
+            shrunk["budget_truncated"] = True
         if json_size(shrunk) <= budget:
             return shrunk
     return shrunk

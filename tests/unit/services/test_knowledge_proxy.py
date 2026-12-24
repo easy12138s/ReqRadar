@@ -105,7 +105,9 @@ def test_search_item_entry_preserves_rank_fields():
         "score": 0.9,
         "rank_score": 0.03,
         "rank_score_kind": "rrf",
-        "score_kind": "vector",
+        "score_kind": "exact",
+        "requirement_key": "SYS-1795",
+        "source_doc": "requirements/v2.19.md#1",
         "vector_ready": True,
         "confidence_score": 0.7,
     }
@@ -113,7 +115,9 @@ def test_search_item_entry_preserves_rank_fields():
     assert entry["knowledge_type"] == "Glossary"
     assert entry["rank_score"] == 0.03
     assert entry["rank_score_kind"] == "rrf"
-    assert entry["score_kind"] == "vector"
+    assert entry["score_kind"] == "exact"
+    assert entry["requirement_key"] == "SYS-1795"
+    assert entry["source_doc"] == "requirements/v2.19.md#1"
     assert entry["confidence"] == 0.7
 
 
@@ -172,10 +176,13 @@ async def test_list_and_search_pass_canonical_filters(mock_k):
         "candidates_total": 1,
     }
     out2 = await knowledge_proxy.search_project_knowledge(
-        _scoped_user(pid), pid, {"query": "令牌", "knowledge_types": ["glossary"], "top_k": 5}
+        _scoped_user(pid),
+        pid,
+        {"query": "令牌", "knowledge_types": ["glossary"], "top_k": 5, "min_score": 0.8},
     )
     assert out2["total"] == 1 and out2["items"][0]["rank_score_kind"] == "rrf"
     assert mock_k.search.call_args.kwargs["node_types"] == ["Glossary"]
+    assert mock_k.search.call_args.kwargs["min_score"] == 0.8
 
 
 @pytest.mark.asyncio

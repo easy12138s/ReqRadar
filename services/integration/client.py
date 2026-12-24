@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from urllib.parse import quote
 
 import httpx
 
@@ -185,11 +186,13 @@ class ServiceClient:
         del level, dimension  # 预算裁剪/维度过滤由 MCP 工具层基于统一读模型完成
         client = await self._get_client()
         role = principal.role if principal.role in {"admin", "pm", "dev", "viewer"} else "dev"
+        # HTTP header 只能安全承载 ASCII：对可能含中文的 display_name 做 percent-encoding，
+        # API 内部端点按 UTF-8 percent-decoding 还原（避免 httpx UnicodeEncodeError）。
         headers = {
             **self._trace_headers(),
             "X-User-Id": principal.actor_id or "system:mcp",
             "X-User-Role": role,
-            "X-User-Name": principal.display_name or "",
+            "X-User-Name": quote(principal.display_name or "", safe=""),
         }
         resp = await client.get(
             f"{self._api_service_url}/internal/v2/projects/{project_id}/cognition",

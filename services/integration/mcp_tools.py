@@ -21,6 +21,7 @@ from services.integration.mcp_format import (
     DEFAULT_TOP_K,
     MAX_CONTEXT_LIMIT,
     MAX_IMPACT_LIMIT,
+    MAX_LIST_LIMIT,
     MAX_TOP_K,
     clamp_limit,
     clamp_top_k,
@@ -257,7 +258,9 @@ def _format_node_item(item: dict[str, Any], detail_level: str) -> dict[str, Any]
     """统一 graph/list/search 条目的投影格式。"""
     projected = project_knowledge_item(item, detail_level)
     if item.get("edge_types") is not None:
-        projected["edge_types"] = list(item.get("edge_types") or [])
+        projected["edge_types"] = list(
+            dict.fromkeys(str(edge) for edge in (item.get("edge_types") or []) if str(edge))
+        )
     if item.get("depth") is not None:
         projected["depth"] = item.get("depth")
     evidence = _compact_evidence(item)
@@ -313,6 +316,11 @@ async def _build_module_context(
             and str(item.get("node_type") or item.get("type") or "") == "ModuleProfile"
             and (item.get("properties") or {}).get("module_kind") != "code_directory"
         ]
+    available_modules = [
+        str((item.get("properties") or {}).get("module_name") or item.get("title") or "").strip()
+        for item in candidates
+        if str((item.get("properties") or {}).get("module_name") or item.get("title") or "").strip()
+    ]
     if not candidates:
         return {
             "project_id": project_id,
@@ -320,6 +328,7 @@ async def _build_module_context(
             "module": None,
             "code_modules": [],
             "related_knowledge": [],
+            "available_modules": [],
             "warnings": [f"module_not_found:{target}"],
         }
     target_lower = target.lower()
@@ -351,6 +360,7 @@ async def _build_module_context(
             "module": None,
             "code_modules": [],
             "related_knowledge": [],
+            "available_modules": available_modules[:20],
             "warnings": [f"module_not_found:{target}"],
         }
     props = selected.get("properties") if isinstance(selected.get("properties"), dict) else {}
@@ -435,6 +445,16 @@ async def _search_impl(
         raise ValueError(f"preset 必须为 {list(_PRESETS)} 之一")
     level = normalize_detail_level(detail_level)
     k = clamp_top_k(top_k, default=DEFAULT_TOP_K, maximum=MAX_TOP_K)
+    warnings: list[str] = []
+    if top_k is not None:
+        try:
+            requested_k = int(top_k)
+        except (TypeError, ValueError):
+            requested_k = None
+        if requested_k is not None and requested_k != k:
+            warnings.append(
+                f"top_k_clamped: requested={requested_k} applied={k} allowed=1..{MAX_TOP_K}"
+            )
     requested = _canonical_types(node_types)
     allowed = _PRESET_TYPES.get(preset_value)
     types: list[str] | None
@@ -467,6 +487,22 @@ async def _search_impl(
     items = [_format_node_item(entry, level) for entry in fused if isinstance(entry, dict)]
     degraded = bool(result.get("degraded"))
     degraded_reason = str(result.get("degraded_reason") or "")
+    if min_score is not None:
+        exempt_low = 0
+        for entry in items:
+            if entry.get("score_kind") == "vector":
+                continue
+            try:
+                entry_score = float(entry.get("score")) if entry.get("score") is not None else None
+            except (TypeError, ValueError):
+                entry_score = None
+            if entry_score is not None and entry_score < float(min_score):
+                exempt_low += 1
+        if exempt_low:
+            warnings.append(
+                f"min_score_scope: 阈值按返回 score 比较（exact=1.0 豁免）；"
+                f"{exempt_low} 条低于阈值的非向量/兼容命中仍返回"
+            )
     payload: dict[str, Any] = {
         "project_id": project_id,
         "preset": preset_value,
@@ -478,6 +514,10 @@ async def _search_impl(
         "degraded": degraded,
         "query_terms": result.get("query_terms") or [],
         "detail_level": level,
+        "score_legend": {
+            "score": "相关性/阈值口径：vector=余弦相似度，fulltext=保留的 RRF 分，exact=1.0",
+            "rank_score": "排序口径：rerank=精排分，rrf=RRF 融合分，exact=1.0；items 按 rank_score 降序",
+        },
     }
     if degraded_reason:
         payload["degraded_reason"] = degraded_reason
@@ -486,8 +526,16 @@ async def _search_impl(
     if result.get("truncated"):
         payload["truncated"] = True
     if effective_freshness:
-        payload["freshness"] = effective_freshness
+        payload["freshness_filter"] = effective_freshness
+    if warnings:
+        payload["warnings"] = warnings
     payload = enforce_budget(payload)
+    if payload.get("budget_truncated"):
+        merged_warnings = list(payload.get("warnings") or [])
+        merged_warnings.append(
+            "response_budget_truncated: 响应超出预算已截断，请减小 top_k 或使用 summary 详情级别"
+        )
+        payload["warnings"] = merged_warnings
     detail = {
         "preset": preset_value,
         "search_timing_ms": result.get("timing_ms") or {},
@@ -994,6 +1042,50 @@ def register_tools(
             if not rules:
                 unknown.append("constraints_decisions_risks")
 
+            # 开发资产三类通道：设计意图 / 实现方案 / 踩坑，避免任务上下文只给需求+代码摘要。
+            design_intent_raw = await service_client.query_knowledge(
+                effective,
+                task_text,
+                knowledge_types=["DesignIntent"],
+                top_k=3,
+                principal=principal,
+            )
+            design_intents = [
+                _format_node_item(item, "summary")
+                for item in (design_intent_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            if not design_intents:
+                unknown.append("design_intents")
+            solution_raw = await service_client.query_knowledge(
+                effective,
+                task_text,
+                knowledge_types=["Solution"],
+                top_k=3,
+                principal=principal,
+            )
+            solutions = [
+                _format_node_item(item, "summary")
+                for item in (solution_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            if not solutions:
+                unknown.append("solutions")
+            pitfall_raw = await service_client.query_knowledge(
+                effective,
+                task_text,
+                knowledge_types=["Pitfall"],
+                top_k=3,
+                principal=principal,
+            )
+            pitfalls = [
+                _format_node_item(item, "summary")
+                for item in (pitfall_raw.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+            if not pitfalls:
+                unknown.append("pitfalls")
+
             snippet_query = task_text
             if files_list:
                 snippet_query = f"{task_text} {' '.join(files_list[:5])}"
@@ -1018,13 +1110,27 @@ def register_tools(
                 ]
                 if filtered:
                     snippets = filtered
+                elif snippets_all:
+                    warnings.append(f"files_not_matched: {files_list[:5]}")
             if not snippets:
                 unknown.append("code_snippets")
+            if budget_tokens is not None and int(budget_tokens) * 4 > response_budget_chars():
+                warnings.append(
+                    f"budget_tokens_capped: requested_chars={int(budget_tokens) * 4} "
+                    f"applied_cap={response_budget_chars()}"
+                )
 
             evidence: list[dict[str, Any]] = []
             stale_titles: list[str] = []
             active_count = 0
-            for collection in (requirements, rules, snippets):
+            for collection in (
+                requirements,
+                rules,
+                snippets,
+                design_intents,
+                solutions,
+                pitfalls,
+            ):
                 for item in collection:
                     if item.get("freshness") == "stale":
                         stale_titles.append(str(item.get("title") or item.get("id") or ""))
@@ -1051,6 +1157,9 @@ def register_tools(
                 "modules": module_contexts,
                 "requirements": requirements,
                 "rules": rules,
+                "design_intents": design_intents,
+                "solutions": solutions,
+                "pitfalls": pitfalls,
                 "code_snippets": snippets,
                 "evidence": evidence,
                 "freshness": {
@@ -1062,6 +1171,13 @@ def register_tools(
                 "warnings": warnings,
             }
             payload = enforce_budget(payload, max_chars=max_chars)
+            if isinstance(payload, dict) and payload.get("budget_truncated"):
+                merged_warnings = list(payload.get("warnings") or [])
+                if "response_budget_truncated" not in " ".join(map(str, merged_warnings)):
+                    merged_warnings.append(
+                        "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或提高 budget_tokens"
+                    )
+                payload["warnings"] = merged_warnings
             return _success(
                 audit_log,
                 tool_name,
@@ -1074,6 +1190,9 @@ def register_tools(
                 returned_count=len(payload.get("modules") or [])
                 + len(payload.get("requirements") or [])
                 + len(payload.get("rules") or [])
+                + len(payload.get("design_intents") or [])
+                + len(payload.get("solutions") or [])
+                + len(payload.get("pitfalls") or [])
                 + len(payload.get("code_snippets") or []),
             )
         except Exception as exc:  # noqa: BLE001
@@ -1195,9 +1314,23 @@ def register_tools(
             level = normalize_detail_level(detail_level)
             page_limit = clamp_limit(limit)
             page_offset = max(0, int(offset or 0))
+            warnings: list[str] = []
+            if limit is not None:
+                try:
+                    requested_limit = int(limit)
+                except (TypeError, ValueError):
+                    requested_limit = None
+                if requested_limit is not None and requested_limit != page_limit:
+                    warnings.append(
+                        f"limit_clamped: requested={requested_limit} applied={page_limit} "
+                        f"allowed=1..{MAX_LIST_LIMIT}"
+                    )
+            effective_status = (
+                "" if str(status or "").strip().lower() == "all" else status
+            )
             params: dict[str, Any] = {
                 "project_id": effective,
-                "status": status,
+                "status": effective_status,
                 "limit": page_limit,
                 "offset": page_offset,
             }
@@ -1230,7 +1363,15 @@ def register_tools(
                 "has_more": bool(result.get("has_more", page_offset + len(items) < total)),
                 "detail_level": level,
             }
+            if warnings:
+                payload["warnings"] = warnings
             payload = enforce_budget(payload)
+            if payload.get("budget_truncated"):
+                merged_warnings = list(payload.get("warnings") or [])
+                merged_warnings.append(
+                    "response_budget_truncated: 响应超出预算已截断，请减小 limit 或使用 next_offset 继续分页"
+                )
+                payload["warnings"] = merged_warnings
             return _success(
                 audit_log,
                 tool_name,
@@ -1483,10 +1624,31 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
+            warnings: list[str] = []
+            try:
+                requested_depth = int(depth or 1)
+            except (TypeError, ValueError):
+                requested_depth = None
             depth_value = max(1, min(3, int(depth or 1)))
+            if requested_depth is not None and requested_depth != depth_value:
+                warnings.append(
+                    f"depth_clamped: requested={requested_depth} applied={depth_value} allowed=1..3"
+                )
             limit_value = clamp_limit(
                 limit, default=DEFAULT_CONTEXT_LIMIT, maximum=MAX_CONTEXT_LIMIT
             )
+            if limit is not None:
+                try:
+                    requested_limit = int(limit)
+                except (TypeError, ValueError):
+                    requested_limit = None
+                if requested_limit is not None and requested_limit != limit_value:
+                    warnings.append(
+                        f"limit_clamped: requested={requested_limit} applied={limit_value} "
+                        f"allowed=1..{MAX_CONTEXT_LIMIT}"
+                    )
+            if node_id and query and str(query).strip():
+                warnings.append("query_ignored: node_id 已提供，query 不会参与种子选择")
             detail: dict[str, Any] = {"depth": depth_value}
             target_id = node_id
             if not target_id:
@@ -1514,6 +1676,8 @@ def register_tools(
                         "needs_disambiguation": False,
                         "detail_level": level,
                     }
+                    if warnings:
+                        empty["warnings"] = warnings
                     return _success(
                         audit_log,
                         tool_name,
@@ -1539,6 +1703,8 @@ def register_tools(
                         "candidates": candidates,
                         "detail_level": level,
                     }
+                    if warnings:
+                        ambiguous["warnings"] = warnings
                     ambiguous = enforce_budget(ambiguous)
                     detail["seed_selection"] = "needs_disambiguation"
                     detail["candidate_count"] = len(candidates)
@@ -1579,6 +1745,8 @@ def register_tools(
                 detail_level=level,
                 center=center,
             )
+            if warnings:
+                payload["warnings"] = list(dict.fromkeys([*(payload.get("warnings") or []), *warnings]))
             detail["returned"] = len(payload.get("items") or [])
             detail["truncated"] = bool(payload.get("truncated"))
             return _success(
@@ -1724,8 +1892,27 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
+            warnings: list[str] = []
+            try:
+                requested_depth = int(depth or 1)
+            except (TypeError, ValueError):
+                requested_depth = None
             depth_value = max(1, min(3, int(depth or 1)))
+            if requested_depth is not None and requested_depth != depth_value:
+                warnings.append(
+                    f"depth_clamped: requested={requested_depth} applied={depth_value} allowed=1..3"
+                )
             limit_value = clamp_limit(limit, default=DEFAULT_IMPACT_LIMIT, maximum=MAX_IMPACT_LIMIT)
+            if limit is not None:
+                try:
+                    requested_limit = int(limit)
+                except (TypeError, ValueError):
+                    requested_limit = None
+                if requested_limit is not None and requested_limit != limit_value:
+                    warnings.append(
+                        f"limit_clamped: requested={requested_limit} applied={limit_value} "
+                        f"allowed=1..{MAX_IMPACT_LIMIT}"
+                    )
             seed, seed_source = await _resolve_impact_seed(
                 service_client,
                 principal,
@@ -1742,7 +1929,6 @@ def register_tools(
                     status_code=403,
                 )
             seed_id = str(seed.get("node_id") or seed.get("id") or "")
-            warnings: list[str] = []
             graph = await service_client.graph_traverse(
                 principal,
                 project_id=effective,
@@ -1752,6 +1938,7 @@ def register_tools(
             )
             graph_items = [i for i in (graph.get("items") or []) if isinstance(i, dict)]
             direct_requirements: list[dict[str, Any]] = []
+            indirect_requirements: list[dict[str, Any]] = []
             related_knowledge: list[dict[str, Any]] = []
             historical_issues: list[dict[str, Any]] = []
             file_paths: list[str] = []
@@ -1762,15 +1949,31 @@ def register_tools(
                     continue
                 seen_ids.add(item_id)
                 node_type = str(item.get("node_type") or item.get("type") or "")
+                item_depth = item.get("depth")
                 projected = _format_node_item(item, level)
                 projected["classification"] = "derived"
                 projected["source"] = "knowledge_graph"
                 projected["evidence"] = {
-                    "edge_types": item.get("edge_types") or [],
-                    "depth": item.get("depth"),
+                    "edge_types": list(
+                        dict.fromkeys(
+                            str(edge)
+                            for edge in (item.get("edge_types") or [])
+                            if str(edge)
+                        )
+                    ),
+                    "depth": item_depth,
                 }
                 if node_type == "Requirement":
-                    direct_requirements.append(projected)
+                    # 仅 1 跳（depth<=1）属于直接关联需求；depth>=2 是间接需求，
+                    # 之前全部塞进 direct_requirements 导致语义错位与结果噪声。
+                    try:
+                        depth_num = int(item_depth)
+                    except (TypeError, ValueError):
+                        depth_num = 1
+                    if depth_num <= 1:
+                        direct_requirements.append(projected)
+                    else:
+                        indirect_requirements.append(projected)
                 elif node_type in {"Pitfall", "Incident", "Risk"}:
                     historical_issues.append(projected)
                 else:
@@ -1834,6 +2037,7 @@ def register_tools(
                 "seed": _format_node_item(seed, level),
                 "seed_source": seed_source,
                 "direct_requirements": direct_requirements,
+                "indirect_requirements": indirect_requirements,
                 "related_knowledge": related_knowledge,
                 "direct_code": direct_code,
                 "indirect_code": indirect_code,
@@ -1841,6 +2045,7 @@ def register_tools(
                 "uncertain_candidates": uncertain,
                 "summary": {
                     "direct_requirements": len(direct_requirements),
+                    "indirect_requirements": len(indirect_requirements),
                     "related_knowledge": len(related_knowledge),
                     "direct_code": len(direct_code),
                     "indirect_code": len(indirect_code),
@@ -1852,14 +2057,23 @@ def register_tools(
                 "detail_level": level,
             }
             if warnings:
-                payload["warnings"] = warnings[:10]
+                payload["warnings"] = list(dict.fromkeys(warnings))[:10]
             payload = enforce_budget(payload)
+            if isinstance(payload, dict) and payload.get("budget_truncated"):
+                merged_warnings = list(payload.get("warnings") or [])
+                if "response_budget_truncated" not in " ".join(map(str, merged_warnings)):
+                    merged_warnings.append(
+                        "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或 limit"
+                    )
+                payload["warnings"] = merged_warnings[:10]
             detail = {
                 "seed_id": seed_id,
                 "seed_source": seed_source,
                 "direct_code": len(direct_code),
                 "indirect_code": len(indirect_code),
-                "knowledge_items": len(related_knowledge) + len(direct_requirements),
+                "knowledge_items": len(related_knowledge)
+                + len(direct_requirements)
+                + len(indirect_requirements),
                 "partial": payload.get("partial"),
             }
             return _success(
@@ -1875,6 +2089,7 @@ def register_tools(
                     len(payload.get(k) or [])
                     for k in (
                         "direct_requirements",
+                        "indirect_requirements",
                         "related_knowledge",
                         "direct_code",
                         "indirect_code",

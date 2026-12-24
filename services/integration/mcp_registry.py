@@ -154,7 +154,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="context",
         description=(
             "按任务组装项目认知上下文：项目认知摘要 → 命中业务模块（含代码引用）→ 相关需求 → "
-            "约束/决策/风险 → CodeSnippet → 证据与 freshness；无匹配项列入 unknown 列表。"
+            "约束/决策/风险 → 设计意图/实现方案/踩坑 → CodeSnippet → 证据与 freshness；"
+            "无匹配项列入 unknown 列表。"
         ),
         scopes=("read",),
         examples=(
@@ -214,7 +215,10 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     "default": False,
                     "description": "requirements preset 下是否包含历史/被替代版本",
                 },
-                "min_score": {"type": "number"},
+                "min_score": {
+                    "type": "number",
+                    "description": "最低 score 阈值：显式传入时过滤低于阈值的向量/全文命中（exact=1.0 豁免）；缺省时仅启用向量默认阈值",
+                },
                 "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
                 "detail_level": _DETAIL,
             },
@@ -237,7 +241,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "tags": {"type": "string", "description": "逗号分隔标签"},
                 "external_id": {"type": "string"},
                 "requirement_key": {"type": "string"},
-                "status": {"type": "string", "default": "approved"},
+                "status": {
+                    "type": "string",
+                    "default": "approved",
+                    "description": "approved / archived / all（all=不按状态过滤）",
+                },
                 "freshness": {"type": "string"},
                 "confidence_min": {"type": "number"},
                 "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100},

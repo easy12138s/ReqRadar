@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, WebSocket
@@ -2424,9 +2424,9 @@ async def global_search(
     项目与会话由 BFF 从当前用户可访问范围读取，避免返回无权资源。
     """
     keyword = (q or "").strip()
-    from reqradar.kernel.models import CognitiveSession, Project
-
     from uuid import UUID as _UUID
+
+    from reqradar.kernel.models import CognitiveSession, Project
 
     if not keyword:
         return {
@@ -2597,7 +2597,8 @@ async def internal_get_project_cognition(
             detail={"error": {"code": "INVALID_ROLE", "message": f"非法角色: {role}"}},
         )
     actor_id = str(request.headers.get("X-User-Id") or "system:mcp").strip() or "system:mcp"
-    display_name = str(request.headers.get("X-User-Name") or "").strip() or actor_id
+    raw_display_name = str(request.headers.get("X-User-Name") or "")
+    display_name = unquote(raw_display_name).strip() or actor_id
     is_admin = role == "admin"
     user = {
         "user_id": actor_id,

@@ -172,6 +172,7 @@ def node_to_entry(node: dict[str, Any], *, project_id: str | None = None) -> dic
         "freshness": node.get("freshness") or "active",
         "status": node.get("status"),
         "version": node.get("version"),
+        "requirement_key": node.get("requirement_key"),
         "evidence_ids": evidence_ids,
         "source": source,
         "properties": node.get("properties") or {},
@@ -202,6 +203,9 @@ def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, 
         "confidence": confidence,
         "confidence_score": confidence,
         "freshness": item.get("freshness") or "active",
+        "status": item.get("status"),
+        "requirement_key": item.get("requirement_key"),
+        "source_doc": item.get("source_doc"),
         "score": item.get("score"),
         "vector_score": item.get("vector_score"),
         "rank_score": item.get("rank_score"),
@@ -297,6 +301,11 @@ async def search_project_knowledge(
                 if isinstance(body.get("min_confidence"), (int, float))
                 else None
             ),
+            min_score=(
+                float(body["min_score"])
+                if isinstance(body.get("min_score"), (int, float))
+                else None
+            ),
             top_k=int(body.get("top_k") or 10),
             tags=body.get("tags") if isinstance(body.get("tags"), list) else None,
         )
@@ -361,7 +370,7 @@ async def search_global_knowledge(
                     timeout=8.0,
                 )
             return project_id, data, bool(data.get("degraded"))
-        except (KnowledgeServiceError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+        except (KnowledgeServiceError, TimeoutError, Exception) as exc:  # noqa: BLE001
             logger.warning("global knowledge search project degraded: %s: %s", project_id, exc)
             return project_id, None, True
 

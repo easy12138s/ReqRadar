@@ -164,19 +164,35 @@ def _apply_min_score(
     fulltext_results: list[SearchResult],
     min_score: float | None,
     exact_results: list[SearchResult] | None = None,
+    *,
+    include_fulltext: bool = False,
 ) -> list[SearchResult]:
-    """在最终截断前过滤纯向量低分候选；确定性全文/Exact 命中始终豁免。"""
+    """在最终截断前按 min_score 过滤低分候选。
+
+    - 默认（调用方未显式传 min_score，用于引擎默认阈值）：只过滤向量命中，
+      纯全文（无向量分）与确定性 Exact 命中豁免；
+    - 显式传入 min_score（include_fulltext=True）：向量与全文命中都按返回的
+      score 比较阈值（全文口径为保留的 RRF 分），确定性 Exact 仍豁免（score=1.0）。
+
+    注意：一个节点同时被向量和全文召回时，其 score 已被替换为向量余弦分
+    （score_kind="vector"），必须按向量阈值过滤，不能被“全文豁免”误放行。
+    """
     if min_score is None:
         return fused
-    exempt_ids = {result.node_id for result in fulltext_results}
-    exempt_ids.update(result.node_id for result in exact_results or [])
-    return [
-        result
-        for result in fused
-        if result.node_id in exempt_ids
-        or result.score_kind != "vector"
-        or (result.score is not None and result.score >= min_score)
-    ]
+    exact_ids = {result.node_id for result in exact_results or []}
+    kept: list[SearchResult] = []
+    for result in fused:
+        if result.node_id in exact_ids or result.score_kind == "exact":
+            kept.append(result)
+            continue
+        kind = result.score_kind
+        if kind == "vector" or (include_fulltext and kind == "fulltext"):
+            if result.score is not None and float(result.score) >= min_score:
+                kept.append(result)
+            continue
+        # 兼容未知/无分数口径：不因阈值丢弃非阈值口径条目
+        kept.append(result)
+    return kept
 
 
 def _apply_vector_scores(
@@ -187,14 +203,15 @@ def _apply_vector_scores(
     """将融合结果的 score 替换为对应节点的向量余弦分（0~1）。
 
     排序仍由 RRF 决定（fused 已按 RRF 排好），此处仅替换展示/阈值用的 score。
-    无向量分（仅全文命中）的节点保留原 RRF 分（不入 map）。
+    无向量分（仅全文命中）的节点保留原 RRF 分（不入 map）；确定性 Exact 命中
+    使用 1.0（完全匹配），避免与 RRF/余弦口径混淆。
     """
     vector_score_map = {r.node_id: r.score for r in vector_results if r.score is not None}
     exact_ids = {result.node_id for result in exact_results or []}
     return [
         replace(r, score=vector_score_map[r.node_id], score_kind="vector")
         if r.node_id in vector_score_map
-        else replace(r, score_kind="exact")
+        else replace(r, score=1.0, score_kind="exact")
         if r.node_id in exact_ids
         else replace(r, score_kind="fulltext")
         for r in fused
@@ -377,6 +394,7 @@ async def hybrid_search(
     fulltext_query: str | None = None,
     query_vector: list[float] | None = None,
     min_score: float | None = None,
+    strict_min_score: bool = False,
     exact_terms: tuple[str, ...] = (),
     session_factory: Any = AsyncSessionLocal,
     content_loader: RerankContentLoader | None = None,
@@ -550,7 +568,13 @@ async def hybrid_search(
         # 替换展示/阈值用的 score；无向量分（仅全文命中）的节点保留原 RRF 分。
         fused_pool = _apply_vector_scores(fused_pool, vector_results, exact_results)
         # 阈值过滤在完整候选池形成后、Reranker/top_n 前执行，后续合格候选可以补位。
-        fused_pool = _apply_min_score(fused_pool, fulltext_results, min_score, exact_results)
+        fused_pool = _apply_min_score(
+            fused_pool,
+            fulltext_results,
+            min_score,
+            exact_results,
+            include_fulltext=strict_min_score,
+        )
         fused = fused_pool
     finally:
         timing.observe("fuse", time.perf_counter() - t_fuse)

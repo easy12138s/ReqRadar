@@ -86,6 +86,174 @@ def test_query_plan_extracts_identifiers():
     assert "user_repo" in plan.exact_terms
 
 
+def test_apply_min_score_filters_vector_hits_even_with_fulltext_overlap():
+    from reqradar.knowledge_svc.search import fusion
+
+    vector_hit = uuid.uuid4()
+    fulltext_only = uuid.uuid4()
+    exact_hit = uuid.uuid4()
+    fused = [
+        _result(vector_hit, 0.674, source="fused"),
+        _result(fulltext_only, 0.016, source="fused"),
+        _result(exact_hit, 1.0, source="fused"),
+    ]
+    fused[0].score_kind = "vector"
+    fused[1].score_kind = "fulltext"
+    fused[2].score_kind = "exact"
+    # 即使 vector_hit 同时出现在 fulltext_results 中，只要有向量分（score_kind=vector）
+    # 就必须按 min_score 阈值过滤；纯全文与 Exact 才豁免。
+    filtered = fusion._apply_min_score(
+        fused,
+        fulltext_results=[fused[0], fused[1]],
+        min_score=0.95,
+        exact_results=[fused[2]],
+    )
+    assert [item.node_id for item in filtered] == [fulltext_only, exact_hit]
+
+    # 显式 min_score（strict）时全文命中也按返回 score 过滤，仅 Exact 豁免
+    strict = fusion._apply_min_score(
+        fused,
+        fulltext_results=[fused[0], fused[1]],
+        min_score=0.95,
+        exact_results=[fused[2]],
+        include_fulltext=True,
+    )
+    assert [item.node_id for item in strict] == [exact_hit]
+
+
+def test_graph_node_summary_includes_content_preview():
+    from datetime import UTC, datetime
+
+    from reqradar.knowledge_svc.application.graph import _node_summary
+
+    node = SimpleNamespace(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        type="Requirement",
+        title="限价回写",
+        content="需求正文" * 100,
+        properties={"priority": "P1", "module": "医保"},
+        tags=[],
+        source={},
+        quality={},
+        status="approved",
+        freshness="active",
+        confidence_score=1.0,
+        version=1,
+        requirement_key="SYS-1795",
+        created_by="tester",
+        created_at=datetime.now(UTC),
+        is_deleted=False,
+    )
+    summary = _node_summary(node)
+    assert summary["content_preview"] == ("需求正文" * 100)[:240]
+    assert summary["title"] == "限价回写"
+
+
+def test_apply_vector_scores_uses_one_for_exact_hits():
+    from reqradar.knowledge_svc.search import fusion
+
+    exact = _result(uuid.uuid4(), 0.016, source="fused")
+    scored = fusion._apply_vector_scores([exact], vector_results=[], exact_results=[exact])
+    assert scored[0].score_kind == "exact"
+    assert scored[0].score == 1.0
+
+
+@pytest.mark.asyncio
+async def test_search_knowledge_prioritizes_exact_requirement_key(monkeypatch):
+    from datetime import UTC, datetime
+
+    from reqradar.knowledge_svc.application import search as search_mod
+    from reqradar.knowledge_svc.application.principal import PrincipalContext
+
+    project_id = uuid.uuid4()
+    principal = PrincipalContext(
+        actor_id="user-1", role="admin", project_scope=frozenset({project_id})
+    )
+    exact_node_id = uuid.uuid4()
+    other_node_id = uuid.uuid4()
+    exact_result = search_mod.SearchResult(
+        node_id=exact_node_id,
+        title="限价回写需求",
+        content="需求正文",
+        node_type="Requirement",
+        score=1.0,
+        source="exact",
+        properties={"module": "医保", "priority": "P1"},
+        tags=[],
+        requirement_key="SYS-1795",
+        score_kind="exact",
+        rank_score=1.0,
+        rank_score_kind="exact",
+    )
+    other_result = search_mod.SearchResult(
+        node_id=other_node_id,
+        title="提及 SYS-1795 的方案",
+        content="方案",
+        node_type="Solution",
+        score=0.016,
+        source="fulltext",
+        properties={},
+        tags=[],
+        score_kind="fulltext",
+        rank_score=0.016,
+        rank_score_kind="rrf",
+    )
+
+    async def fake_hybrid_search(**kwargs):
+        return {"fused": [other_result], "fused_pool": [other_result]}
+
+    async def fake_exact(session_factory, *, query, filters, top_k):
+        assert query == "SYS-1795"
+        return [exact_result]
+
+    async def fake_ready_ids(session, ids):
+        return set(ids)
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class FakeSession:
+        async def execute(self, stmt):
+            return FakeResult(
+                [
+                    (exact_node_id, "active", datetime.now(UTC)),
+                    (other_node_id, "active", datetime.now(UTC)),
+                ]
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def fake_session_factory():
+        return FakeSession()
+
+    monkeypatch.setattr(search_mod, "hybrid_search", fake_hybrid_search)
+    monkeypatch.setattr(search_mod, "_exact_requirement_results", fake_exact)
+    monkeypatch.setattr(search_mod, "get_node_ids_with_vectors", fake_ready_ids)
+    result = await search_mod.search_knowledge(
+        session_factory=fake_session_factory,
+        embedding_client=SimpleNamespace(),
+        graph_store=SimpleNamespace(),
+        principal=principal,
+        project_id=project_id,
+        query="SYS-1795",
+        top_k=5,
+    )
+    assert result["fused"][0]["node_id"] == str(exact_node_id)
+    assert result["fused"][0]["requirement_key"] == "SYS-1795"
+    assert result["fused"][0]["score"] == 1.0
+    assert result["fused"][0]["score_kind"] == "exact"
+    assert result["fused"][1]["node_id"] == str(other_node_id)
+
+
 @pytest.mark.asyncio
 async def test_search_knowledge_uses_default_min_score_threshold(monkeypatch):
     from reqradar.knowledge_svc.application import search as search_mod

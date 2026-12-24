@@ -82,7 +82,10 @@ async def _require_project_node(
 
 
 def _node_summary(node: KnowledgeNode) -> dict[str, Any]:
-    return node_to_dict(node, include_content=False)
+    """图遍历/上下文节点摘要：保留标题/属性并附带正文预览，避免 MCP summary 为空。"""
+    payload = node_to_dict(node, include_content=False)
+    payload["content_preview"] = (node.content or "")[:240]
+    return payload
 
 
 def _graph_node(node: KnowledgeNode, *, vector_ready: bool) -> dict[str, Any]:

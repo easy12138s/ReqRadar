@@ -168,8 +168,52 @@ class TestOutputContract:
         limited = enforce_budget(payload, max_chars=1000)
         assert len(limited["items"]) < 20
         assert limited["truncated"] is True
+        assert limited["budget_truncated"] is True
         assert limited["omitted_count"] == 20 - len(limited["items"])
         assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1000
+
+    def test_budget_truncation_returns_next_offset_for_paginated_payload(self):
+        payload = {
+            "project_id": "p1",
+            "items": [{"id": str(i), "content": "x" * 500} for i in range(20)],
+            "total": 100,
+            "limit": 20,
+            "offset": 20,
+            "has_more": True,
+        }
+        limited = enforce_budget(payload, max_chars=1500)
+        assert limited["truncated"] is True
+        assert limited["budget_truncated"] is True
+        assert limited["next_offset"] == 20 + len(limited["items"])
+        assert limited["has_more"] is True
+        assert limited["omitted_count"] == 20 - len(limited["items"])
+        assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1500
+
+    def test_summary_preview_and_references_normalization(self):
+        requirement = {
+            "node_id": "req-1",
+            "type": "Requirement",
+            "title": "限价回写",
+            "content_preview": "挂号费限价按快照回写预约金额",
+            "properties": {"priority": "P1", "module": "医保"},
+        }
+        summary = project_knowledge_item(requirement, "summary")
+        assert summary["summary"] == "挂号费限价按快照回写预约金额"
+
+        design_intent = {
+            "node_id": "di-1",
+            "type": "DesignIntent",
+            "title": "快照冻结",
+            "content": "正文",
+            "properties": {
+                "rationale": "原因",
+                "trade_offs": "取舍",
+                "references": "models/limit.py; services/limit.py",
+            },
+        }
+        standard = project_knowledge_item(design_intent, "standard")
+        assert standard["references"] == ["models/limit.py", "services/limit.py"]
+        assert standard["properties"]["references"] == ["models/limit.py", "services/limit.py"]
 
     def test_error_payload_unified_shape(self):
         exc = MCPIdentityError("MCP_PROJECT_FORBIDDEN", "项目不匹配", status_code=403)
@@ -224,6 +268,47 @@ class TestDevTools:
         finally:
             reset_mcp_context(tokens)
 
+    async def test_search_warnings_score_legend_and_list_status_all(self):
+        class LowScoreClient(FakeServiceClient):
+            async def query_knowledge(self, project_id, query, **kwargs):
+                return {
+                    "fused": [
+                        {
+                            "node_id": "ft-1",
+                            "title": "一期存档挂号费",
+                            "node_type": "Requirement",
+                            "content": "旧版内容",
+                            "score": 0.016,
+                            "score_kind": "fulltext",
+                            "rank_score": 0.016,
+                            "rank_score_kind": "rrf",
+                        }
+                    ],
+                    "degraded": False,
+                    "candidates_total": 1,
+                }
+
+        tools, client, _ = _register(LowScoreClient())
+        tokens = set_mcp_context(self._search_key(), "req-warn")
+        try:
+            result = await tools["search_knowledge"](
+                query="挂号费", top_k=30, min_score=0.95, freshness="active"
+            )
+            assert result["top_k"] == 20
+            assert result["freshness_filter"] == "active"
+            assert "freshness" not in result
+            assert "score" in result["score_legend"]
+            assert "rank_score" in result["score_legend"]
+            warnings = result.get("warnings") or []
+            assert any("top_k_clamped" in str(w) for w in warnings)
+            assert any("min_score_scope" in str(w) for w in warnings)
+
+            listed = await tools["list_knowledge"](status="all", limit=999)
+            assert client.calls[-1][2]["status"] == ""
+            assert any("limit_clamped" in str(w) for w in listed.get("warnings") or [])
+        finally:
+            reset_mcp_context(tokens)
+
     async def test_get_knowledge_context_disambiguation_and_expand(self):
         class MultiFake(FakeServiceClient):
             async def query_knowledge(self, project_id, query, **kwargs):
@@ -256,6 +341,10 @@ class TestDevTools:
             assert expanded["node_id"] == "n-1"
             assert expanded["items"][0]["node_type"] == "Constraint"
             assert expanded["center"]["id"] == "n-1"
+
+            ignored = await tools["get_knowledge_context"](node_id="n-1", query="术语", depth=9)
+            assert any("query_ignored" in str(w) for w in ignored.get("warnings") or [])
+            assert any("depth_clamped" in str(w) for w in ignored.get("warnings") or [])
         finally:
             reset_mcp_context(tokens)
 
@@ -369,8 +458,28 @@ class TestDevTools:
                             "title": "令牌过期踩坑",
                             "content": "坑",
                             "properties": {"symptom": "过期", "root_cause": "x", "solution": "y"},
-                            "edge_types": ["described_by"],
+                            "edge_types": ["described_by", "described_by"],
                             "depth": 1,
+                        },
+                        {
+                            "node_id": "req-direct",
+                            "project_id": project_id,
+                            "type": "Requirement",
+                            "title": "直接关联需求",
+                            "content": "直接需求正文",
+                            "properties": {"priority": "P1", "module": "auth"},
+                            "edge_types": ["relates_to"],
+                            "depth": 1,
+                        },
+                        {
+                            "node_id": "req-indirect",
+                            "project_id": project_id,
+                            "type": "Requirement",
+                            "title": "间接关联需求",
+                            "content": "间接需求正文",
+                            "properties": {"priority": "P2", "module": "auth"},
+                            "edge_types": ["relates_to"],
+                            "depth": 2,
                         },
                     ],
                     "truncated": False,
@@ -395,6 +504,11 @@ class TestDevTools:
             assert result["indirect_code"][0]["file_path"] == "session.py"
             assert result["indirect_code"][0]["classification"] == "derived"
             assert result["historical_issues"][0]["node_type"] == "Pitfall"
+            assert result["historical_issues"][0]["edge_types"] == ["described_by"]
+            assert result["direct_requirements"][0]["id"] == "req-direct"
+            assert result["indirect_requirements"][0]["id"] == "req-indirect"
+            assert result["summary"]["direct_requirements"] == 1
+            assert result["summary"]["indirect_requirements"] == 1
             assert result["uncertain_candidates"][0]["classification"] == "potential"
             assert result["partial"] is False
         finally:

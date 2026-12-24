@@ -8,6 +8,8 @@ import re
 import uuid
 from typing import Any
 
+from sqlalchemy import select
+
 from reqradar.knowledge_svc.application.principal import (
     DEFAULT_POLICY,
     AuthorizationPolicy,
@@ -24,8 +26,8 @@ from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.registry import NODE_TYPE_DEFS
 from reqradar.knowledge_svc.knowledge.repository import get_node_ids_with_vectors
-from reqradar.knowledge_svc.search.filters import FilterSpec
-from reqradar.knowledge_svc.search.fusion import hybrid_search
+from reqradar.knowledge_svc.search.filters import FilterSpec, compile_sqlalchemy
+from reqradar.knowledge_svc.search.fusion import SearchResult, _truncate, hybrid_search
 from reqradar.knowledge_svc.search.query_plan import build_query_plan
 from reqradar.knowledge_svc.search.tag_expansion import expand_tags_for_project
 
@@ -62,6 +64,63 @@ def parse_tsquery_lexemes(tsquery_text: str) -> list[str]:
 
 def _default_node_types() -> tuple[str, ...]:
     return tuple(sorted(name for name, d in NODE_TYPE_DEFS.items() if d.searchable))
+
+
+async def _exact_requirement_results(
+    session_factory: Any,
+    *,
+    query: str,
+    filters: FilterSpec,
+    top_k: int,
+) -> list[SearchResult]:
+    """需求主键精确检索：SYS-xxxx 等 requirement_key 命中优先返回本体。
+
+    全文/向量索引不包含 requirement_key 列（仅 title/content/properties），
+    因此精确需求号必须走 requirement_key 等值查询，避免被提及该编号的
+    Solution/Pitfall 或语义相近的无关需求挤占。
+    """
+    key = str(query or "").strip()
+    if not key or session_factory is None or top_k <= 0:
+        return []
+    candidates = sorted({key, key.upper()})
+    clauses = compile_sqlalchemy(filters)
+    stmt = (
+        select(KnowledgeNode)
+        .where(
+            KnowledgeNode.type == "Requirement",
+            KnowledgeNode.requirement_key.in_(candidates),
+            *clauses,
+        )
+        .order_by(KnowledgeNode.requirement_key.asc(), KnowledgeNode.created_at.desc())
+        .limit(top_k)
+    )
+    async with session_factory() as session:
+        rows = list((await session.execute(stmt)).scalars().all())
+    results: list[SearchResult] = []
+    for node in rows:
+        props = node.properties if isinstance(node.properties, dict) else {}
+        source_doc = props.get("source_doc")
+        results.append(
+            SearchResult(
+                node_id=node.id,
+                title=node.title,
+                content=_truncate(node.content),
+                node_type=node.type,
+                score=1.0,
+                source="exact",
+                properties=props,
+                tags=node.tags or [],
+                requirement_key=node.requirement_key,
+                status=node.status,
+                source_doc=str(source_doc) if source_doc else None,
+                version=node.version,
+                confidence_score=node.confidence_score,
+                score_kind="exact",
+                rank_score=1.0,
+                rank_score_kind="exact",
+            )
+        )
+    return results
 
 
 async def search_knowledge(
@@ -136,16 +195,38 @@ async def search_knowledge(
         graph_depth=graph_depth,
         fulltext_query=query_plan.keyword_query,
         min_score=effective_min_score,
+        strict_min_score=min_score is not None,
         exact_terms=query_plan.exact_terms if "CodeSnippet" in node_types else (),
         session_factory=session_factory,
     )
 
-    fused_raw = result.get("fused", [])
+    fused_raw = list(result.get("fused", []))
+    fused_pool = list(result.get("fused_pool") or fused_raw)
+
+    # 精确需求主键优先：requirement_key 是独立列，不参与全文/向量索引；
+    # 命中时把需求本体置于结果首位（score=1.0 / rank_score_kind=exact）。
+    if "Requirement" in node_types:
+        try:
+            exact_requirements = await _exact_requirement_results(
+                session_factory, query=query, filters=filters, top_k=top_k
+            )
+        except Exception as exc:  # noqa: BLE001 - 精确查找失败不阻断混合检索
+            logger.warning("exact requirement_key lookup failed: %s", exc)
+            exact_requirements = []
+        if exact_requirements:
+            exact_ids = {item.node_id for item in exact_requirements}
+            fused_raw = [
+                *exact_requirements,
+                *[item for item in fused_raw if item.node_id not in exact_ids],
+            ][:top_k]
+            fused_pool = [
+                *exact_requirements,
+                *[item for item in fused_pool if item.node_id not in exact_ids],
+            ]
+
     vector_ready_ids: set[uuid.UUID] = set()
     node_meta: dict[uuid.UUID, tuple[str, Any]] = {}
     if fused_raw:
-        from sqlalchemy import select
-
         async with session_factory() as session:
             ids = [r.node_id for r in fused_raw]
             vector_ready_ids = await get_node_ids_with_vectors(session, ids)
@@ -160,7 +241,6 @@ async def search_knowledge(
             ).all()
             node_meta = {row[0]: (row[1], row[2]) for row in rows}
 
-    fused_pool = result.get("fused_pool") or fused_raw
     degraded_map = result.get("degraded") or {}
     degraded_reason = (
         "; ".join(f"{k}: {v}" for k, v in degraded_map.items())

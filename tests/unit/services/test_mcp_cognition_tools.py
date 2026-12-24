@@ -154,11 +154,114 @@ async def test_get_task_context_returns_structured_sections_and_unknown():
         assert result["project_id"] == PROJECT_A
         assert result["task"] == "实现邮箱登录"
         assert "project_cognition" in result
-        for key in ("modules", "requirements", "rules", "code_snippets", "evidence", "freshness", "unknown"):
+        for key in (
+            "modules",
+            "requirements",
+            "rules",
+            "design_intents",
+            "solutions",
+            "pitfalls",
+            "code_snippets",
+            "evidence",
+            "freshness",
+            "unknown",
+        ):
             assert key in result
         assert isinstance(result["unknown"], list)
         assert result["unknown"]  # 假数据里无 ModuleProfile/Requirement 匹配
         assert client.calls
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
+async def test_get_task_context_queries_dev_assets_and_surfaces_warnings():
+    class DevAssetClient(FakeServiceClient):
+        async def query_knowledge(self, project_id, query, **kwargs):
+            types = kwargs.get("knowledge_types") or []
+            self.calls.append(("query", project_id, types, query))
+            if types == ["DesignIntent"]:
+                return {
+                    "fused": [
+                        {
+                            "node_id": "di-1",
+                            "title": "限价快照冻结",
+                            "node_type": "DesignIntent",
+                            "content": "准备金快照在内",
+                            "score_kind": "vector",
+                            "properties": {
+                                "rationale": "避免实时调价",
+                                "trade_offs": "快照可能过期",
+                                "references": "models/limit.py; services/limit_rule.py",
+                            },
+                        }
+                    ]
+                }
+            if types == ["Solution"]:
+                return {
+                    "fused": [
+                        {
+                            "node_id": "sol-1",
+                            "title": "快照落表方案",
+                            "node_type": "Solution",
+                            "content": "落 MedicalLimitSnapshot",
+                            "score_kind": "vector",
+                            "properties": {"approach": "prepare 时幂等落库", "version": "v1"},
+                        }
+                    ]
+                }
+            if types == ["Pitfall"]:
+                return {
+                    "fused": [
+                        {
+                            "node_id": "pit-1",
+                            "title": "挂号费限价回写踩坑",
+                            "node_type": "Pitfall",
+                            "content": "B 通道回写预约 amount",
+                            "score_kind": "vector",
+                            "properties": {
+                                "symptom": "金额不一致",
+                                "root_cause": "未回写",
+                                "solution": "按快照回写",
+                            },
+                        }
+                    ]
+                }
+            if types == ["CodeSnippet"]:
+                return {
+                    "fused": [
+                        {
+                            "node_id": "cs-1",
+                            "title": "LimitPriceService",
+                            "node_type": "CodeSnippet",
+                            "content": "服务",
+                            "score_kind": "vector",
+                            "properties": {"file_path": "services/limit.py"},
+                        }
+                    ]
+                }
+            return {"fused": []}
+
+    tools, client, _ = _register(DevAssetClient())
+    tokens = _ctx()
+    try:
+        result = await tools["get_task_context"](
+            task="医保挂号费限价 11815 回写",
+            files=["not/exist.py"],
+            budget_tokens=16000,
+        )
+        assert result["design_intents"][0]["id"] == "di-1"
+        assert result["solutions"][0]["id"] == "sol-1"
+        assert result["pitfalls"][0]["id"] == "pit-1"
+        assert result["design_intents"][0]["references"] == [
+            "models/limit.py",
+            "services/limit_rule.py",
+        ]
+        warnings = result.get("warnings") or []
+        assert any("files_not_matched" in str(w) for w in warnings)
+        assert any("budget_tokens_capped" in str(w) for w in warnings)
+        for key in ("design_intents", "solutions", "pitfalls"):
+            assert key not in result["unknown"]
     finally:
         reset_mcp_context(tokens)
 
@@ -247,7 +350,7 @@ async def test_integration_client_calls_api_internal_cognition(monkeypatch):
         transport=httpx.MockTransport(handler),
         headers={"X-Internal-API-Key": client._internal_key},
     )
-    key = _key(scopes=["read"], role="pm", project_id=PROJECT_A)
+    key = _key(scopes=["read"], role="pm", project_id=PROJECT_A, name="中文密钥")
     principal = build_principal_for_key(key, project_id=PROJECT_A, request_id="req-cog")
     try:
         out = await client.get_project_cognition(principal, PROJECT_A)
@@ -261,6 +364,7 @@ async def test_integration_client_calls_api_internal_cognition(monkeypatch):
     assert isinstance(headers, dict)
     assert headers["x-user-id"] == USER_A
     assert headers["x-user-role"] == "pm"
+    assert headers["x-user-name"] == "%E4%B8%AD%E6%96%87%E5%AF%86%E9%92%A5"
     assert headers["x-internal-api-key"] == client._internal_key
 
 
