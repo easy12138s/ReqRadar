@@ -457,6 +457,11 @@ async def test_build_portfolio_combines_batch_data(runtime_pg, seed_project, mon
     assert by_id[pid2]["cognition"]["profile_present"] is False
     assert by_id[pid2]["cognition"]["status"] == "no_cognition"
     assert portfolio["summary"]["no_cognition"] == 1
+    assert portfolio["summary"]["attention_required"] == 0
+    assert sum(
+        portfolio["summary"][key]
+        for key in ("ready", "attention_required", "indexing", "no_cognition")
+    ) == portfolio["summary"]["total"]
 
 
 @pytest.mark.asyncio
@@ -507,6 +512,11 @@ async def test_portfolio_marks_sparse_profile_as_attention(runtime_pg, seed_proj
     assert any(a["kind"] == "dimensions_incomplete" for a in item["attention"])
     assert portfolio["summary"]["ready"] == 0
     assert portfolio["summary"]["attention_required"] == 1
+    assert portfolio["summary"]["no_cognition"] == 0
+    assert sum(
+        portfolio["summary"][key]
+        for key in ("ready", "attention_required", "indexing", "no_cognition")
+    ) == portfolio["summary"]["total"]
 
 
 @pytest.mark.asyncio
@@ -597,7 +607,11 @@ async def test_build_portfolio_summary_covers_all_projects_beyond_page(
     assert page["summary"] == {
         "total": 3,
         "ready": 1,
-        "attention_required": 2,
+        "attention_required": 1,
         "indexing": 0,
         "no_cognition": 1,
     }
+    assert sum(
+        page["summary"][key]
+        for key in ("ready", "attention_required", "indexing", "no_cognition")
+    ) == page["summary"]["total"]

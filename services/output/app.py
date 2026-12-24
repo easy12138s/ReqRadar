@@ -364,13 +364,16 @@ class ReportGenerator:
             )
 
             enriched = dict(report_data)
-            if not str(enriched.get("timestamp") or "").strip():
-                enriched["timestamp"] = (
-                    session_data.get("finished_at")
-                    or session_data.get("started_at")
-                    or session_data.get("created_at")
-                    or ""
-                )
+            session_timestamp = (
+                session_data.get("finished_at")
+                or session_data.get("started_at")
+                or session_data.get("created_at")
+                or ""
+            )
+            # 分析时间以会话真实时间戳为准，覆盖 LLM 可能输出的“未提供时间”占位文本
+            enriched["timestamp"] = (
+                str(session_timestamp).strip() or datetime.now(UTC).isoformat()
+            )
             if not str(enriched.get("requirement_path") or "").strip():
                 cfg = session_data.get("config") if isinstance(session_data.get("config"), dict) else {}
                 requirement_text = str(

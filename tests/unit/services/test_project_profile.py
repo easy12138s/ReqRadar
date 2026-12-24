@@ -66,6 +66,18 @@ def test_scan_repository_unavailable_path_returns_warning_scan(tmp_path: Path):
     assert scan["scan_meta"]["warnings"] == ["未配置代码仓库，已跳过仓库扫描"]
 
 
+def test_scan_repository_readme_only_does_not_report_unknown_tech_stack(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Hello\n", encoding="utf-8")
+    project = _make_project(tmp_path, repo)
+
+    scan = project_profile.scan_repository(project)
+
+    assert scan["tech_stack"].get("languages", []) == []
+    assert "Unknown" not in str(scan["tech_stack"])
+
+
 def test_scan_repository_falls_back_to_content_revision_without_git(tmp_path: Path, monkeypatch):
     repo = tmp_path / "repo"
     _write_repo(repo)

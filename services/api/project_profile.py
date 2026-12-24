@@ -233,8 +233,7 @@ def _scan_repository_files(path: Path, project_name: str) -> dict:
         lang = _profile_lang_of(ext)
         if lang and lang != "Markdown":
             languages.append(f"{lang} ({count} files)")
-    if not languages:
-        languages = ["Unknown"]
+    # 仅含 README/文档的项目不伪造 "Unknown" 技术栈，前端统一展示“未识别”
 
     deps: set[str] = set()
     py_requires = ""

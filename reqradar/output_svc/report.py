@@ -26,6 +26,17 @@ def _normalize_priority(value: object) -> str:
     return _PRIORITY_LABELS.get(raw.lower(), raw)
 
 
+def _is_iso_timestamp(value: object) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
 def _normalize_evidence_items(items: object) -> list[dict[str, object]]:
     if not isinstance(items, list):
         return []
@@ -126,7 +137,7 @@ class ReportRenderer:
         template_data["priority"] = _normalize_priority(template_data.get("priority"))
         template_data.setdefault("priority_reason", "")
         template_data.setdefault("warnings", [])
-        if not str(template_data.get("timestamp") or "").strip():
+        if not _is_iso_timestamp(template_data.get("timestamp")):
             template_data["timestamp"] = datetime.now(UTC).isoformat()
         if not str(template_data.get("requirement_path") or "").strip():
             template_data["requirement_path"] = "用户需求描述"

@@ -99,6 +99,7 @@ JSON 字段：
 要求：
 - 达到充分性标准的维度必须标为 sufficient，并在 final_step 为 true 时结束分析
 - 即使不调用工具，也必须按上述 JSON 格式输出，不要只回复自然语言
+- 到达最后一步时不得再调用工具，必须直接输出评估 JSON
 """
 
 
@@ -220,6 +221,8 @@ def build_step_user_prompt(
     )
     if depth == "quick":
         prompt = QUICK_MODE_NOTE + "\n" + prompt
+    if step_count >= max_steps:
+        prompt += "\n\n这是最后一步：请直接输出评估 JSON，不要再调用工具。"
     return prompt
 
 

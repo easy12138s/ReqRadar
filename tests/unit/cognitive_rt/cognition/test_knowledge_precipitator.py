@@ -157,6 +157,45 @@ def test_extract_candidates_covers_new_types_and_provenance():
     )
 
 
+def test_extract_candidates_uses_report_terms_and_modules_without_relevance():
+    p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
+    data = {
+        "evidence_list": [],
+        "final_report_data": {
+            "terms": [
+                {
+                    "term": "7天无理由退货",
+                    "definition": "签收后 7 天内可申请无理由退货",
+                    "domain": "售后服务",
+                }
+            ],
+            "impact_modules": [
+                {
+                    "module": "客服FAQ知识源",
+                    "path": "FAQ.md",
+                    "reason": "当前唯一业务文档来源",
+                },
+                {
+                    "module": "低相关文档",
+                    "path": "docs",
+                    "relevance": "low",
+                    "reason": "仅参考资料",
+                },
+            ],
+        },
+    }
+    candidates = p.extract_candidates(data, project_id="p1", session_id="s1")
+    glossaries = [c for c in candidates if c["entity_type"] == "Glossary"]
+    modules = [c for c in candidates if c["entity_type"] == "ModuleProfile"]
+    assert len(glossaries) == 1
+    assert glossaries[0]["properties"]["term"] == "7天无理由退货"
+    assert glossaries[0]["properties"]["domain"] == "售后服务"
+    assert len(modules) == 1
+    assert modules[0]["properties"]["module_name"] == "客服FAQ知识源"
+    assert modules[0]["properties"]["module_kind"] == "business"
+    assert modules[0]["properties"]["paths"] == ["FAQ.md"]
+
+
 def test_evidence_excerpt_truncated_to_500():
     from reqradar.cognitive_rt.cognition.knowledge_precipitator import _evidence_entry
 

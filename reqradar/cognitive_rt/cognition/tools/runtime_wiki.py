@@ -11,6 +11,7 @@ from reqradar.cognitive_rt.runtime.wiki import (
     RuntimeWikiService,
     WikiError,
     WikiNotFoundError,
+    WikiValidationError,
     build_wiki_promotion_item,
 )
 
@@ -127,18 +128,28 @@ class WriteRuntimeWikiTool(BaseTool):
             return ToolResult(success=False, data="", error=f"{exc.code}: {exc.message}")
         except Exception as exc:  # noqa: BLE001
             return ToolResult(success=False, data="", error=str(exc))
+        entry_id = ""
+        entries = wiki.get("entries") if isinstance(wiki, dict) else []
+        if isinstance(entries, list):
+            for entry in entries:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("section") == section
+                    and entry.get("key") == key
+                ):
+                    entry_id = str(entry.get("id") or "")
+                    break
+        payload = {
+            "entry_id": entry_id,
+            "revision": wiki["revision"],
+            "section": section,
+            "key": key,
+            "frozen": wiki["frozen"],
+        }
         return ToolResult(
             success=True,
-            data=json.dumps(
-                {
-                    "revision": wiki["revision"],
-                    "section": section,
-                    "key": key,
-                    "frozen": wiki["frozen"],
-                },
-                ensure_ascii=False,
-            ),
-            structured_data={"wiki": wiki},
+            data=json.dumps(payload, ensure_ascii=False),
+            structured_data={"wiki": wiki, "entry_id": entry_id},
         )
 
 
@@ -156,7 +167,13 @@ class PromoteWikiEntryTool(BaseTool):
         "parameters": {
             "type": "object",
             "properties": {
-                "entry_id": {"type": "string", "description": "Wiki 条目 ID"},
+                "entry_id": {
+                    "type": "string",
+                    "description": (
+                        "Wiki 条目 ID（优先使用 write_runtime_wiki 返回的 entry_id；"
+                        "也兼容 section/key 或当前 Wiki 内唯一的 key）"
+                    ),
+                },
                 "entity_type": {
                     "type": "string",
                     "description": "目标知识节点类型（本体 canonical 名，如 Glossary/Risk/Constraint）",
@@ -194,6 +211,46 @@ class PromoteWikiEntryTool(BaseTool):
         self.actor_id = actor_id or f"system:analysis:{session_id}"
         self.request_id = request_id
 
+    async def _resolve_entry(self, entry_id: str) -> dict[str, Any]:
+        """按条目 UUID / section/key / 唯一 key 解析当前会话 Wiki 条目。"""
+        try:
+            return await self.wiki_service.get_entry(
+                entry_id, session_id=self.session_id, project_id=self.project_id
+            )
+        except (WikiValidationError, WikiNotFoundError):
+            pass
+        wiki = await self.wiki_service.get_wiki(
+            self.session_id, project_id=self.project_id, include_entries=True
+        )
+        entries = [
+            entry
+            for entry in (wiki.get("entries") or [])
+            if isinstance(entry, dict) and entry.get("status") != "archived"
+        ]
+        requested = entry_id.strip().strip("/")
+        matches: list[dict[str, Any]] = []
+        for entry in entries:
+            aliases = {str(entry.get("id") or ""), str(entry.get("key") or "")}
+            section = str(entry.get("section") or "")
+            key = str(entry.get("key") or "")
+            if section and key:
+                aliases.update({f"{section}/{key}", f"{section}:{key}"})
+            if requested in aliases:
+                matches.append(entry)
+        if len(matches) == 1:
+            return matches[0]
+        available = ", ".join(
+            f"{entry.get('id')}({entry.get('section')}/{entry.get('key')})" for entry in entries[:8]
+        )
+        suffix = (
+            f"；可用条目: {available}"
+            if available
+            else "；当前 Wiki 尚无条目，请先调用 write_runtime_wiki"
+        )
+        if len(matches) > 1:
+            raise WikiValidationError(f"entry_id 匹配到多个条目，请使用明确 ID{suffix}")
+        raise WikiNotFoundError(f"Wiki 条目不存在: {entry_id}{suffix}")
+
     async def execute(self, **kwargs) -> ToolResult:
         if self.wiki_service is None:
             return ToolResult(success=False, data="", error="Runtime Wiki service not configured")
@@ -216,9 +273,7 @@ class PromoteWikiEntryTool(BaseTool):
         )
 
         try:
-            entry = await self.wiki_service.get_entry(
-                entry_id, session_id=self.session_id, project_id=self.project_id
-            )
+            entry = await self._resolve_entry(entry_id)
             wiki = await self.wiki_service.get_wiki(
                 self.session_id, project_id=self.project_id, include_entries=False
             )

@@ -212,6 +212,7 @@ class TestReportFieldNormalization:
 
         report_data = {
             "requirement_title": "FAQ 分析",
+            "timestamp": "未提供生成时间；以需求编号 E2E-001 标识本次分析",
             "risk_level": "high",
             "priority": "high",
             "impact_domains": [{"domain": "客服"}],
@@ -233,6 +234,7 @@ class TestReportFieldNormalization:
         assert "| 高 |" in content or "| 高 " in content
         assert "7 天内无理由退货" in content
         assert "| report | 未知来源 |" in content
+        assert "未提供生成时间" not in content
 
         generator = output_module._report_generator
         assert generator is not None
@@ -257,4 +259,5 @@ class TestReportFieldNormalization:
         assert status["status"] == TaskStatus.COMPLETED.value
         content = client.get(f"/internal/v2/reports/{task_id}/content").json()["content"]
         assert "2026-12-24T01:00:00+00:00" in content
+        assert "未提供生成时间" not in content
         assert "请基于 FAQ 梳理退换货流程" in content

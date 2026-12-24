@@ -152,7 +152,7 @@ export default function ProjectOverviewPage() {
           <div>最新版本：{latestVersion}</div>
         </div>
         <div style={{ marginTop: '8px', display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-          {techStack.length === 0 ? <span>技术栈：—</span> : techStack.map((tech) => <Tag key={tech}>{tech}</Tag>)}
+          {techStack.length === 0 ? <span>技术栈：未识别</span> : techStack.map((tech) => <Tag key={tech}>{tech}</Tag>)}
         </div>
       </section>
 

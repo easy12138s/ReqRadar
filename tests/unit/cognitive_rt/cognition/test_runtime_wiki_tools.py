@@ -75,6 +75,8 @@ class TestRuntimeWikiTools:
         )
         assert result.success is True, result.error
         assert result.structured_data["wiki"]["revision"] == 1
+        assert result.structured_data["entry_id"] == result.structured_data["wiki"]["entries"][0]["id"]
+        assert result.structured_data["entry_id"] in result.data
 
         read_tool = ReadRuntimeWikiTool(
             session_id=tool_env["session_id"],
@@ -160,6 +162,46 @@ class TestRuntimeWikiTools:
         )
         assert again.success is True
         assert client.calls[1]["operation_id"] == call["operation_id"]
+
+    async def test_promote_tool_resolves_section_key_and_unique_key_alias(self, tool_env):
+        wiki = await tool_env["wiki_service"].upsert_entry(
+            tool_env["session_id"],
+            tool_env["project_id"],
+            section="findings",
+            key="glossary_return_invoice",
+            content="退换货与发票关键规则",
+            tags=["glossary"],
+        )
+        entry_id = wiki["entries"][0]["id"]
+        client = FakeKnowledgeClient()
+        tool = PromoteWikiEntryTool(
+            session_id=tool_env["session_id"],
+            project_id=tool_env["project_id"],
+            wiki_service=tool_env["wiki_service"],
+            knowledge_client=client,
+        )
+
+        by_key = await tool.execute(
+            entry_id="glossary_return_invoice",
+            entity_type="Glossary",
+            title="退换货与发票规则",
+        )
+        assert by_key.success is True, by_key.error
+        assert client.calls[-1]["items"][0]["payload"]["source"]["wiki_entry_id"] == entry_id
+        assert client.calls[-1]["items"][0]["entity_type"] == "Glossary"
+
+        by_section_key = await tool.execute(
+            entry_id="findings/glossary_return_invoice",
+            entity_type="Glossary",
+            title="退换货与发票规则",
+        )
+        assert by_section_key.success is True, by_section_key.error
+        assert client.calls[-1]["operation_id"] == client.calls[-2]["operation_id"]
+
+        missing = await tool.execute(entry_id="wiki-id-not-entry", entity_type="Glossary", title="x")
+        assert missing.success is False
+        assert "WIKI_NOT_FOUND" in missing.error
+        assert entry_id in missing.error
 
     async def test_promote_tool_rejects_other_session_entry(self, tool_env):
         wiki = await tool_env["wiki_service"].upsert_entry(

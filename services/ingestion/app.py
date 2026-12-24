@@ -24,7 +24,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.ingestion.chunking.chunker import MarkdownChunker
@@ -100,6 +100,88 @@ def build_document_identity(project_id: str, filename: str) -> tuple[str, str]:
     """按 (project_id, original_filename) 生成稳定文档身份与 freshness source_id。"""
     document_id = f"{project_id}:{filename}"
     return document_id, f"doc:{document_id}"
+
+
+def _normalize_code_path(raw_path: str, repo_root: Path) -> str:
+    """把代码路径规范为仓库相对 POSIX 路径，兼容历史绝对路径。"""
+    value = str(raw_path or "").strip().replace("\\", "/")
+    if not value:
+        return value
+    candidate = Path(value)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(repo_root).as_posix()
+        except (ValueError, OSError):
+            return value
+    while value.startswith("./"):
+        value = value[2:]
+    return value
+
+
+def _plan_code_module_upserts(
+    existing_rows: list,
+    modules: list,
+    *,
+    repo_root: Path,
+):
+    """按 (相对路径, qualified_name, module_type) 规划幂等 upsert 与重复清理。"""
+    existing_by_key: dict[tuple[str, str, str], list] = {}
+    for row in existing_rows:
+        key = (
+            _normalize_code_path(row.file_path, repo_root),
+            row.qualified_name,
+            row.module_type,
+        )
+        existing_by_key.setdefault(key, []).append(row)
+    for bucket in existing_by_key.values():
+        # 优先保留已经是相对路径的行，其次按 id 保持确定性
+        bucket.sort(
+            key=lambda row: (
+                1 if Path(str(row.file_path or "")).is_absolute() else 0,
+                str(row.id),
+            )
+        )
+
+    used_ids: set = set()
+    planned: list[dict] = []
+    for module in modules:
+        rel_path = _normalize_code_path(module.file_path, repo_root)
+        key = (rel_path, module.qualified_name, module.module_type)
+        match = next(
+            (row for row in existing_by_key.get(key, []) if row.id not in used_ids),
+            None,
+        )
+        module_id = match.id if match is not None else uuid4()
+        used_ids.add(module_id)
+        planned.append(
+            {
+                "module": module,
+                "path": rel_path,
+                "row": match,
+                "id": module_id,
+            }
+        )
+
+    parsed_keys = {
+        (item["path"], item["module"].qualified_name, item["module"].module_type)
+        for item in planned
+    }
+    duplicate_ids = []
+    for key in parsed_keys:
+        for row in existing_by_key.get(key, []):
+            if row.id not in used_ids:
+                duplicate_ids.append(row.id)
+    duplicate_id_set = set(duplicate_ids)
+    stale_rows = [
+        row
+        for row in existing_rows
+        if row.id not in used_ids and row.id not in duplicate_id_set
+    ]
+    return {
+        "items": planned,
+        "duplicate_ids": duplicate_ids,
+        "stale_rows": stale_rows,
+    }
 
 
 # ── 应用生命周期 ────────────────────────────────────────────────────────
@@ -494,66 +576,110 @@ async def ingest_code(
     parser = CodeParser()
     modules = parser.parse_directory(repo_path)
 
-    # 3. 向量化（失败时降级）
-    module_ids: list[str] = []
+    # 3. 规划幂等 upsert：迁移历史绝对路径、复用既有 ID、清理同键重复行
+    repo_root = repo_path.resolve()
+    existing_rows = list(
+        (
+            await session.execute(
+                select(CodeModule).where(CodeModule.project_id == project_uuid)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    plan = _plan_code_module_upserts(existing_rows, modules, repo_root=repo_root)
+    planned_items: list[dict] = plan["items"]
+    module_ids = [str(item["id"]) for item in planned_items]
+
+    # 4. 向量化（失败时降级）
     vector_results: list[VectorizeResult] = []
     try:
         vector_inputs = [
             VectorizeInput(
-                id=str(uuid4()),
-                content=f"{m.signature or m.short_name}\n{m.docstring or ''}",
+                id=str(item["id"]),
+                content=(
+                    f"{item['module'].signature or item['module'].short_name}\n"
+                    f"{item['module'].docstring or ''}"
+                ),
                 metadata={
                     "project_id": str(project_uuid),
-                    "module_type": m.module_type,
-                    "qualified_name": m.qualified_name,
-                    "file_path": m.file_path,
-                    "line_start": m.line_start,
+                    "module_type": item["module"].module_type,
+                    "qualified_name": item["module"].qualified_name,
+                    "file_path": item["path"],
+                    "line_start": item["module"].line_start,
                 },
             )
-            for m in modules
+            for item in planned_items
         ]
         vector_results = vectorizer.vectorize(vector_inputs)
-        module_ids = [vr.id for vr in vector_results]
     except Exception as e:
         logger.warning("代码向量化失败（降级跳过）: %s", e)
 
-    # 4. 写入 code_modules 表（file_path 持久化为仓库相对路径，便于与 code_refs 对齐）
+    # 5. 写入/更新 code_modules 表（file_path 持久化为仓库相对路径，便于与 code_refs 对齐）
     vec_map = {vr.id: vr.vector for vr in vector_results}
     model_name = vectorizer.model if vector_results else None
     signature = vectorizer.signature if vector_results else None
     created_module_ids: set[UUID] = set()
-    repo_root = repo_path.resolve()
-
-    def _relative_code_path(raw_path: str) -> str:
-        try:
-            return Path(raw_path).resolve().relative_to(repo_root).as_posix()
-        except (ValueError, OSError):
-            return raw_path
-
-    for i, m in enumerate(modules):
-        mid = module_ids[i] if i < len(module_ids) else str(uuid4())
-        vec = vec_map.get(mid)
-        module_uuid = UUID(mid)
-        created_module_ids.add(module_uuid)
-        code_mod = CodeModule(
-            id=module_uuid,
-            project_id=project_uuid,
-            module_type=m.module_type,
-            qualified_name=m.qualified_name,
-            short_name=m.short_name,
-            file_path=_relative_code_path(m.file_path),
-            line_start=m.line_start,
-            line_end=m.line_end,
-            signature=m.signature,
-            docstring=m.docstring,
-            embedding={"v": vec, "model": model_name, "signature": signature} if vec else None,
-            embedding_model=model_name if vec else None,
-            embedding_signature=signature if vec else None,
+    now = datetime.now(UTC)
+    for item in planned_items:
+        m = item["module"]
+        module_uuid = item["id"]
+        vec = vec_map.get(str(module_uuid))
+        code_mod = item["row"]
+        if code_mod is None:
+            code_mod = CodeModule(id=module_uuid, project_id=project_uuid)
+            session.add(code_mod)
+        code_mod.module_type = m.module_type
+        code_mod.qualified_name = m.qualified_name
+        code_mod.short_name = m.short_name
+        code_mod.file_path = item["path"]
+        code_mod.line_start = m.line_start
+        code_mod.line_end = m.line_end
+        code_mod.signature = m.signature
+        code_mod.docstring = m.docstring
+        code_mod.embedding = (
+            {"v": vec, "model": model_name, "signature": signature} if vec else None
         )
-        session.add(code_mod)
+        code_mod.embedding_model = model_name if vec else None
+        code_mod.embedding_signature = signature if vec else None
+        code_mod.is_stale = False
+        code_mod.updated_at = now
+        created_module_ids.add(module_uuid)
+
+    duplicate_ids = plan["duplicate_ids"]
+    if duplicate_ids:
+        from reqradar.kernel.models import CodeDependency, RequirementCodeLink
+
+        await session.execute(
+            delete(RequirementCodeLink).where(
+                RequirementCodeLink.code_module_id.in_(duplicate_ids)
+            )
+        )
+        await session.execute(
+            delete(CodeDependency).where(
+                or_(
+                    CodeDependency.source_module_id.in_(duplicate_ids),
+                    CodeDependency.target_module_id.in_(duplicate_ids),
+                )
+            )
+        )
+        await session.execute(delete(CodeModule).where(CodeModule.id.in_(duplicate_ids)))
+    for row in plan["stale_rows"]:
+        if not row.is_stale:
+            row.is_stale = True
+            row.updated_at = now
 
     await session.flush()
-    await _apply_pg_vectors(session, request, "code_modules", vec_map)
+    await _apply_pg_vectors(
+        session,
+        request,
+        "code_modules",
+        {
+            str(item["id"]): vec_map[str(item["id"])]
+            for item in planned_items
+            if str(item["id"]) in vec_map
+        },
+    )
     try:
         await _link_requirement_code(
             session,

@@ -639,6 +639,50 @@ class KnowledgePrecipitator:
                     "session_id": session_id,
                 }
             ]
+        for term_item in report.get("terms") or []:
+            domain = ""
+            if isinstance(term_item, str):
+                raw = term_item.strip()
+                if not raw:
+                    continue
+                if ":" in raw or "：" in raw:
+                    sep = ":" if ":" in raw else "："
+                    term, definition = [part.strip() for part in raw.split(sep, 1)]
+                else:
+                    term, definition = raw, raw
+            elif isinstance(term_item, dict):
+                term = str(
+                    term_item.get("term")
+                    or term_item.get("name")
+                    or term_item.get("title")
+                    or ""
+                ).strip()
+                definition = str(
+                    term_item.get("definition")
+                    or term_item.get("description")
+                    or term_item.get("content")
+                    or ""
+                ).strip()
+                domain = str(term_item.get("domain") or "").strip()
+            else:
+                continue
+            if not term or not definition:
+                continue
+            glossary_props: dict[str, Any] = {
+                "term": term[:256],
+                "definition": definition[:1000],
+            }
+            if domain:
+                glossary_props["domain"] = domain[:100]
+            add(
+                "Glossary",
+                _short_title(term),
+                f"{term}: {definition}",
+                glossary_props,
+                tags=["analysis", "glossary"],
+                source=report_source,
+            )
+
         for r in report.get("risks") or []:
             if isinstance(r, str):
                 desc, severity, mitigation = r, "medium", None
@@ -722,18 +766,22 @@ class KnowledgePrecipitator:
         for m in report.get("impact_modules") or []:
             if not isinstance(m, dict):
                 continue
-            relevance = str(m.get("relevance") or "").lower()
-            if relevance not in ("high", "medium"):
+            relevance = str(m.get("relevance") or "").strip().lower()
+            if relevance in ("low", "none", "ignored"):
                 continue
             module_name = str(m.get("module") or m.get("path") or m.get("name") or "").strip()
             if not module_name:
                 continue
             responsibility = str(
-                m.get("relevance_reason") or m.get("responsibility") or f"涉及模块 {module_name}"
+                m.get("relevance_reason")
+                or m.get("reason")
+                or m.get("responsibility")
+                or f"涉及模块 {module_name}"
             ).strip()
             props = {
                 "module_name": module_name[:256],
                 "responsibility": responsibility[:1000],
+                "module_kind": "business",
                 "paths": [str(m.get("path"))] if m.get("path") else [module_name],
             }
             add(

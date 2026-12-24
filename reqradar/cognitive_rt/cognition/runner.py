@@ -831,6 +831,17 @@ async def run_react_analysis(
         conversation_history: list[dict] = []
         emitted_evidence_ids: set[str] = set()
 
+        def _apply_step_assessment(result: dict) -> None:
+            update_agent_from_step_result(agent, result)
+            _publish_new_evidence(
+                event_publisher,
+                effective_session_id,
+                agent,
+                emitted_evidence_ids,
+                agent.step_count,
+            )
+            _publish_dimension_changed(event_publisher, effective_session_id, agent)
+
         async def _finish_step_round(tokens_used: int) -> None:
             """步骤收尾：无论本步是工具调用还是最终回答，都发布 STEP_COMPLETED 并按间隔创建检查点。"""
             session.round_end(agent.step_count, tokens_used)
@@ -1021,15 +1032,7 @@ async def run_react_analysis(
                     phase="正在等待模型推理",
                 )
                 if result:
-                    update_agent_from_step_result(agent, result)
-                    _publish_new_evidence(
-                        event_publisher,
-                        effective_session_id,
-                        agent,
-                        emitted_evidence_ids,
-                        agent.step_count,
-                    )
-                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
+                    _apply_step_assessment(result)
                 else:
                     agent._consecutive_failures += 1
                 if agent.should_terminate():
@@ -1047,17 +1050,28 @@ async def run_react_analysis(
                     phase="正在等待模型推理",
                 )
                 if result:
-                    update_agent_from_step_result(agent, result)
-                    _publish_new_evidence(
-                        event_publisher,
-                        effective_session_id,
-                        agent,
-                        emitted_evidence_ids,
-                        agent.step_count,
-                    )
-                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
+                    _apply_step_assessment(result)
                 else:
                     agent._consecutive_failures += 1
+                if agent.should_terminate():
+                    break
+                await asyncio.sleep(0)
+                continue
+
+            if agent.step_count >= agent.max_steps:
+                # 最后一步强制结构化评估，避免模型持续调用工具导致证据/维度始终为空
+                result = await _await_with_heartbeat(
+                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    event_publisher=event_publisher,
+                    session_id=effective_session_id,
+                    step=agent.step_count,
+                    phase="正在汇总最终评估",
+                )
+                if result:
+                    _apply_step_assessment(result)
+                else:
+                    agent._consecutive_failures += 1
+                await _finish_step_round(0)
                 if agent.should_terminate():
                     break
                 await asyncio.sleep(0)
@@ -1101,8 +1115,20 @@ async def run_react_analysis(
                 )
                 conversation_history.extend(tool_results)
                 agent._consecutive_empty_steps = 0
+                content_text = response.get("content")
+                if isinstance(content_text, str) and content_text.strip():
+                    try:
+                        parsed = _parse_json_response(content_text)
+                        if isinstance(parsed, dict) and (
+                            "dimension_status" in parsed or "key_findings" in parsed
+                        ):
+                            _apply_step_assessment(parsed)
+                    except (json.JSONDecodeError, ValueError):
+                        logger.debug("工具调用响应附带非 JSON 评估，已忽略")
                 await _finish_step_round(tokens_used)
                 if agent._cancelled or agent.step_count >= agent.max_steps:
+                    break
+                if agent.should_terminate():
                     break
                 await asyncio.sleep(0)
                 continue
@@ -1112,15 +1138,7 @@ async def run_react_analysis(
                     parsed = _parse_json_response(response["content"])
                     if not isinstance(parsed, dict):
                         raise ValueError("step 评估不是 JSON 对象: %s" % type(parsed).__name__)
-                    update_agent_from_step_result(agent, parsed)
-                    _publish_new_evidence(
-                        event_publisher,
-                        effective_session_id,
-                        agent,
-                        emitted_evidence_ids,
-                        agent.step_count,
-                    )
-                    _publish_dimension_changed(event_publisher, effective_session_id, agent)
+                    _apply_step_assessment(parsed)
 
                     if len(parsed.get("key_findings", [])) == 0:
                         agent._consecutive_empty_steps += 1

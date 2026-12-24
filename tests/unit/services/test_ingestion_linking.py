@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
@@ -91,3 +93,100 @@ async def test_link_requirement_code_creates_traceable_links(runtime_pg, seed_pr
         )
         await session.commit()
         assert again == 0
+
+
+class _FakeVectorizer:
+    model = "fake-embedding"
+    signature = "fake-signature"
+
+    def vectorize(self, inputs):
+        from reqradar.ingestion.vectorizer import VectorizeResult
+
+        return [VectorizeResult(id=item.id, vector=[0.1, 0.2, 0.3]) for item in inputs]
+
+
+class _FakeIngestRequest:
+    app = SimpleNamespace(
+        state=SimpleNamespace(vectorizer=_FakeVectorizer(), is_postgres=False)
+    )
+
+
+async def test_ingest_code_migrates_legacy_paths_and_is_idempotent(
+    runtime_pg, seed_project, tmp_path
+):
+    from reqradar.ingestion.parsers.code_parser import CodeParser
+    from services.ingestion.app import IngestCodeRequest, ingest_code
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="code-index-idempotent")
+    repo = tmp_path / "repo"
+    source_file = repo / "services" / "order" / "order_service.py"
+    source_file.parent.mkdir(parents=True)
+    source_file.write_text(
+        "class OrderService:\n"
+        "    def cancel_order(self):\n"
+        "        return True\n",
+        encoding="utf-8",
+    )
+    parsed = CodeParser().parse_directory(repo)
+    assert parsed
+    first = parsed[0]
+    rel_path = source_file.relative_to(repo).as_posix()
+    relative_id = uuid.uuid4()
+    legacy_id = uuid.uuid4()
+
+    async with factory() as session:
+        for row_id, file_path in (
+            (legacy_id, str(source_file)),
+            (relative_id, rel_path),
+        ):
+            session.add(
+                CodeModule(
+                    id=row_id,
+                    project_id=uuid.UUID(pid),
+                    module_type=first.module_type,
+                    qualified_name=first.qualified_name,
+                    short_name=first.short_name,
+                    file_path=file_path,
+                    line_start=first.line_start,
+                    line_end=first.line_end,
+                )
+            )
+        await session.commit()
+
+    request = IngestCodeRequest(project_id=pid, repo_path=str(repo))
+    async with factory() as session:
+        response = await ingest_code(request, session, _FakeIngestRequest())
+    assert response.items_count == len(parsed)
+
+    async with factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(CodeModule).where(CodeModule.project_id == uuid.UUID(pid))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == len(parsed)
+    assert all(not Path(row.file_path).is_absolute() for row in rows)
+    assert all(row.file_path == rel_path for row in rows)
+    ids_after_first = {row.id for row in rows}
+    assert relative_id in ids_after_first
+    assert legacy_id not in ids_after_first
+
+    async with factory() as session:
+        await ingest_code(request, session, _FakeIngestRequest())
+    async with factory() as session:
+        rows_again = (
+            (
+                await session.execute(
+                    select(CodeModule).where(CodeModule.project_id == uuid.UUID(pid))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows_again) == len(parsed)
+    assert {row.id for row in rows_again} == ids_after_first

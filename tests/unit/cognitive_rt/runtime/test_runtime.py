@@ -919,6 +919,89 @@ class TestReactRunner:
         assert "正在生成分析报告" in heartbeats[0].payload["summary"]
         assert "第 2 步" in heartbeats[0].payload["summary"]
 
+    async def test_last_step_forces_structured_assessment_for_evidence(self, tmp_path) -> None:
+        from reqradar.cognitive_rt.cognition.runner import run_react_analysis
+        from tests.mock_llm import EXPECTED_REPORT_DATA, STEP_3_STEP_DATA
+
+        (tmp_path / "auth.py").write_text(
+            "def login():\n    return True\n", encoding="utf-8"
+        )
+
+        class ToolLoopLLM:
+            _api_key = "test"
+
+            def __init__(self) -> None:
+                self.tool_calls = 0
+                self.step_assessments = 0
+
+            async def supports_tool_calling(self) -> bool:
+                return True
+
+            async def complete_with_tools(self, messages, tools, **kwargs):
+                self.tool_calls += 1
+                call = {
+                    "id": f"call-{self.tool_calls}",
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": "auth.py"}),
+                }
+                return {
+                    "content": None,
+                    "tool_calls": [call],
+                    "assistant_message": {"role": "assistant", "content": None},
+                    "tokens": 10,
+                }
+
+            async def complete_structured(self, messages, schema, **kwargs):
+                if schema.get("name") == "step_assessment":
+                    self.step_assessments += 1
+                    return json.loads(json.dumps(STEP_3_STEP_DATA, ensure_ascii=False))
+                return json.loads(json.dumps(EXPECTED_REPORT_DATA, ensure_ascii=False))
+
+            async def complete(self, messages, **kwargs):
+                return json.dumps(EXPECTED_REPORT_DATA, ensure_ascii=False)
+
+            def estimate_tokens(self, messages) -> int:
+                return 10
+
+        session_id = "runner-forced-assessment"
+        publisher = EventPublisher()
+        llm = ToolLoopLLM()
+        agent, client, registry = create_runner_components(
+            session_id=session_id,
+            requirement_text="分析 auth.py",
+            project_id=PROJECT_ID,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            repo_path=str(tmp_path),
+            llm_client=llm,
+        )
+        agent.max_steps = 2
+
+        report = await run_react_analysis(
+            agent=agent,
+            llm_client=client,
+            tool_registry=registry,
+            config={"depth": "quick"},
+            requirement_text="分析 auth.py",
+            session_id=session_id,
+            event_publisher=publisher,
+            checkpoint_interval=0,
+        )
+
+        assert report == EXPECTED_REPORT_DATA
+        assert llm.tool_calls == 1
+        assert llm.step_assessments == 1
+        assert agent.step_count == 2
+        assert agent.evidence_collector.evidences
+        assert agent.dimension_tracker.status_summary()["understanding"] == "sufficient"
+        events = publisher.get_events(session_id)
+        assert any(event.event_type == EventType.EVIDENCE_ADDED for event in events)
+        dim_events = [
+            event for event in events if event.event_type == EventType.DIMENSION_CHANGED
+        ]
+        assert dim_events
+        assert dim_events[-1].payload["understanding"] == "sufficient"
+
     async def test_react_runner_emits_real_tool_evidence_and_checkpoint(
         self, tmp_path, scripted_llm_client
     ) -> None:

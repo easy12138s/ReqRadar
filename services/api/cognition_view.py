@@ -907,13 +907,14 @@ async def build_portfolio(
             cognition_status = "attention"
         else:
             cognition_status = "ready"
-        if attention_count > 0:
-            summary_counts["attention_required"] += 1
-        if index_status == "indexing":
+        # 汇总口径与 cognition_status 一一互斥，保证四项之和恒等于 total
+        if cognition_status == "indexing":
             summary_counts["indexing"] += 1
-        if cognition_status == "no_cognition":
+        elif cognition_status == "no_cognition":
             summary_counts["no_cognition"] += 1
-        if cognition_status == "ready":
+        elif cognition_status == "attention":
+            summary_counts["attention_required"] += 1
+        else:
             summary_counts["ready"] += 1
         if not (effective_offset <= index < page_end):
             continue
