@@ -189,6 +189,18 @@ def upgrade() -> None:
         )
         batch_op.create_index("ix_code_modules_source_id", ["source_id"], unique=False)
 
+    # 去重历史重复边（若存在），确保唯一约束可安全创建
+    op.execute(
+        """
+        DELETE FROM code_dependencies a
+        USING code_dependencies b
+        WHERE a.project_id = b.project_id
+          AND a.source_module_id = b.source_module_id
+          AND a.target_module_id = b.target_module_id
+          AND a.dep_type = b.dep_type
+          AND a.id > b.id
+        """
+    )
     with op.batch_alter_table("code_dependencies") as batch_op:
         batch_op.add_column(
             sa.Column("confidence", sa.Float(), server_default="0.7", nullable=False)

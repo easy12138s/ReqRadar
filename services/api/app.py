@@ -3459,6 +3459,10 @@ async def update_evaluation_task(
         raise HTTPException(status_code=404, detail="评测任务不存在")
     if task.status == "locked":
         raise HTTPException(status_code=409, detail="评测任务已锁定，不可修改")
+    if req.split not in {"dev", "holdout"}:
+        raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
+    if req.status not in {"draft", "reviewed", "locked"}:
+        raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed/locked")
     for key in (
         "category",
         "difficulty",

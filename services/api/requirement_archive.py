@@ -26,6 +26,7 @@ from reqradar.kernel.models import RequirementDocument, RequirementRelease
 
 MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_DOC_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_DOCS = 500
 _DOC_EXTENSIONS = {".md", ".markdown"}
 
@@ -55,6 +56,7 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise ValueError("上传文件不是合法 zip 归档") from exc
+    total_uncompressed = 0
     with zf:
         for info in zf.infolist():
             if info.is_dir():
@@ -70,7 +72,12 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
                 continue
             if info.file_size > MAX_DOC_BYTES:
                 raise ValueError(f"需求文档过大: {rel}")
+            total_uncompressed += int(info.file_size or 0)
+            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError("需求归档解压后总大小超过限制")
             raw = zf.read(info)
+            if len(raw) > MAX_DOC_BYTES:
+                raise ValueError(f"需求文档过大: {rel}")
             text = raw.decode("utf-8", errors="replace")
             release_code = rel[: -len(suffix)]
             title = _extract_title(text, base[: -len(suffix)])
@@ -219,7 +226,9 @@ async def _ingest_markdown_document(
 ) -> dict[str, Any]:
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-    safe_filename = re.sub(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]+", "__", release_code).strip("_") + ".md"
+    slug = re.sub(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]+", "__", release_code).strip("_")[:80] or "requirement"
+    digest = hashlib.sha256(release_code.encode("utf-8")).hexdigest()[:10]
+    safe_filename = f"{slug}__{digest}.md"
     try:
         async with httpx.AsyncClient(timeout=120) as client:
             resp = await client.post(

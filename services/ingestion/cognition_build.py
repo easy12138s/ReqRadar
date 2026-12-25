@@ -33,7 +33,7 @@ from reqradar.kernel.models import (
 
 logger = logging.getLogger(__name__)
 
-LEASE_SECONDS = 600
+LEASE_SECONDS = 3600
 
 
 def _worker_id() -> str:
