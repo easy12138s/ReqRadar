@@ -3,8 +3,10 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { Empty, Modal, Spin, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronLeft, ChevronRight, Eye, LayoutGrid, List, RotateCcw, Search, Sparkles, Trash2 } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Eye, FileUp, LayoutGrid, List, RotateCcw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { deprecateKnowledge, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
+import { importRequirementArchive, previewRequirementArchive } from '@/api/projects';
+import type { RequirementArchivePreview } from '@/api/projects';
 import type { FreshnessStatus, KnowledgeEntry, KnowledgeType } from '@/types/knowledge';
 import { freshnessConfig, knowledgeTypeConfig } from '@/constants/statusMappings';
 import { formatConfidence, formatDateTime } from '@/utils/format';
@@ -28,6 +30,11 @@ export default function KnowledgeAssetsPage() {
   const [freshFilter, setFreshFilter] = useState<FreshnessStatus | ''>('');
   const [page, setPage] = useState(1);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => searchParams.get('node'));
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [archivePreview, setArchivePreview] = useState<RequirementArchivePreview | null>(null);
+  const [archivePublish, setArchivePublish] = useState(true);
+  const [archiveBusy, setArchiveBusy] = useState(false);
 
   const pageSize = view === 'cards' ? KNOWLEDGE_PAGE_SIZE : TABLE_PAGE_SIZE;
   const searchActive = debouncedQuery.length > 0;
@@ -112,6 +119,44 @@ export default function KnowledgeAssetsPage() {
       message.error(msg);
     },
   });
+
+  const handleArchiveFile = async (file: File | null) => {
+    setArchiveFile(file);
+    setArchivePreview(null);
+    if (!file) return;
+    setArchiveBusy(true);
+    try {
+      const preview = await previewRequirementArchive(projectId, file);
+      setArchivePreview(preview);
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      message.error(typeof detail === 'string' ? detail : '需求归档解析失败');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const handleArchiveImport = async () => {
+    if (!archiveFile) return;
+    setArchiveBusy(true);
+    try {
+      const result = await importRequirementArchive(projectId, archiveFile, archivePublish);
+      message.success(
+        `需求归档导入完成：新增/更新 ${result.summary.created}，未变化 ${result.summary.unchanged}` +
+          (archivePublish ? `，已发布 ${result.summary.published}` : ''),
+      );
+      setArchiveOpen(false);
+      setArchiveFile(null);
+      setArchivePreview(null);
+      invalidateProjectKnowledge(queryClient, projectId);
+      void queryClient.invalidateQueries({ queryKey: ['knowledge-assets', projectId] });
+    } catch (err: unknown) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      message.error(typeof detail === 'string' ? detail : '需求归档导入失败');
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
 
   const handleDeprecate = (entry: KnowledgeEntry) => {
     Modal.confirm({
@@ -372,6 +417,9 @@ export default function KnowledgeAssetsPage() {
               <List size={13} /> 表格
             </button>
           </div>
+          <Button variant="ghost" size="small" icon={<FileUp size={13} />} onClick={() => setArchiveOpen(true)}>
+            导入需求归档
+          </Button>
           <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
             {searchActive
               ? `找到 ${displayItems.length} 条相关结果`
@@ -450,6 +498,66 @@ export default function KnowledgeAssetsPage() {
           卡片视图用于浏览与发现，表格视图用于管理与批量检查；两种视图共享搜索、类型、新鲜度筛选与知识详情抽屉。
         </span>
       </div>
+
+      <Modal
+        title="导入需求归档（Markdown zip）"
+        open={archiveOpen}
+        onCancel={() => {
+          setArchiveOpen(false);
+          setArchiveFile(null);
+          setArchivePreview(null);
+        }}
+        okText={archivePublish ? '导入并发布' : '导入为草稿'}
+        cancelText="取消"
+        okButtonProps={{ disabled: !archivePreview || archiveBusy }}
+        confirmLoading={archiveBusy}
+        onOk={() => void handleArchiveImport()}
+        width={680}
+      >
+        <div style={{ display: 'grid', gap: 10 }}>
+          <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+            上传包含 Markdown 需求文档的 zip 归档。系统会经文档摄取生成 L0 切片与内容哈希，创建需求文档/版本；发布后同步为 Requirement 知识投影。
+          </div>
+          <input
+            type="file"
+            accept=".zip,application/zip"
+            onChange={(e) => void handleArchiveFile(e.target.files?.[0] ?? null)}
+          />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={archivePublish}
+              onChange={(e) => setArchivePublish(e.target.checked)}
+            />
+            导入后立即发布需求版本并同步知识投影
+          </label>
+          {archiveBusy && !archivePreview && <Spin size="small" />}
+          {archivePreview && (
+            <div style={{ display: 'grid', gap: 8 }}>
+              <div style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                共 {archivePreview.summary.total} 个文档：新增 {archivePreview.summary.new}，更新{' '}
+                {archivePreview.summary.updated}，未变化 {archivePreview.summary.unchanged}
+              </div>
+              <div style={{ maxHeight: 260, overflow: 'auto', border: '1px solid var(--color-border)', borderRadius: 6, padding: 8 }}>
+                {archivePreview.documents.slice(0, 100).map((doc) => (
+                  <div key={doc.relative_path} style={{ fontSize: 12, padding: '4px 0', borderBottom: '1px solid var(--color-divider)' }}>
+                    <div style={{ fontWeight: 500 }}>{doc.title}</div>
+                    <div style={{ color: 'var(--color-text-tertiary)' }}>
+                      {doc.release_code} · 下一步 v{doc.next_version}
+                      {doc.unchanged ? ' · 未变化将被跳过' : ''}
+                    </div>
+                  </div>
+                ))}
+                {archivePreview.documents.length > 100 && (
+                  <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', paddingTop: 6 }}>
+                    仅展示前 100 个文档，导入时会处理全部。
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
 
       <NodeDetailDrawer
         projectId={projectId}

@@ -53,6 +53,24 @@ interface NodeDetailDrawerProps {
   expanding?: boolean;
 }
 
+const trustLabels: Record<string, { label: string; color: string }> = {
+  verified: { label: '已验证', color: '#16A34A' },
+  sourced: { label: '有来源', color: '#2563EB' },
+  candidate: { label: '候选', color: '#CA8A04' },
+  needs_review: { label: '待复核', color: '#DC2626' },
+};
+const provenanceLabels: Record<string, string> = {
+  code_fact: '代码事实',
+  document_fact: '文档事实',
+  human_confirmed: '人工确认',
+  ai_inferred: 'AI 推断',
+};
+const impactLabels: Record<string, string> = {
+  normal: '普通',
+  important: '重要',
+  critical: '关键',
+};
+
 const sectionStyle = {
   marginBottom: '20px',
 } as const;
@@ -362,6 +380,40 @@ export default function NodeDetailDrawer({
                   label={freshCfg?.label ?? detail.freshness}
                   size="small"
                 />
+                {detail.trust_level && trustLabels[detail.trust_level] && (
+                  <StatusTag
+                    color={trustLabels[detail.trust_level].color}
+                    bg={`${trustLabels[detail.trust_level].color}1A`}
+                    label={trustLabels[detail.trust_level].label}
+                    size="small"
+                  />
+                )}
+                {detail.provenance_type && provenanceLabels[detail.provenance_type] && (
+                  <span
+                    style={{
+                      fontSize: 'var(--text-xs)',
+                      color: 'var(--color-text-secondary)',
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 9999,
+                      padding: '1px 8px',
+                    }}
+                  >
+                    {provenanceLabels[detail.provenance_type]}
+                  </span>
+                )}
+                {detail.impact_level && detail.impact_level !== 'normal' && (
+                  <span
+                    style={{
+                      fontSize: 'var(--text-xs)',
+                      color: detail.impact_level === 'critical' ? 'var(--state-error)' : 'var(--state-warning)',
+                      border: '1px solid currentColor',
+                      borderRadius: 9999,
+                      padding: '1px 8px',
+                    }}
+                  >
+                    {impactLabels[detail.impact_level] ?? detail.impact_level}
+                  </span>
+                )}
                 {detail.status && (
                   <span
                     style={{

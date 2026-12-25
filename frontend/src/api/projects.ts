@@ -142,3 +142,160 @@ export async function ingestDocument(projectId: string, file: File): Promise<Rec
   });
   return data;
 }
+
+export interface ProjectSource {
+  id: string;
+  project_id: string;
+  source_key: string;
+  source_type: 'git' | 'local' | 'upload';
+  location: string | null;
+  branch: string | null;
+  pinned_commit: string | null;
+  include_patterns: string[];
+  exclude_patterns: string[];
+  index_git: boolean;
+  is_active: boolean;
+  last_indexed_commit: string | null;
+  last_indexed_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ProjectSourceCreateRequest {
+  source_key: string;
+  source_type: 'git' | 'local' | 'upload';
+  location: string;
+  branch?: string | null;
+  pinned_commit?: string | null;
+  include_patterns?: string[];
+  exclude_patterns?: string[];
+  index_git?: boolean;
+  is_active?: boolean;
+}
+
+export interface CognitionBuildTaskStep {
+  step_key: string;
+  step_order: number;
+  status: string;
+  attempts: number;
+  total: number;
+  processed: number;
+  stats: Record<string, unknown>;
+  warnings: string[];
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface CognitionBuildTask {
+  task_id: string;
+  project_id: string;
+  status: string;
+  current_step: string | null;
+  options: Record<string, unknown>;
+  stats: Record<string, unknown>;
+  warnings: string[];
+  error: string | null;
+  actor: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string | null;
+  steps: CognitionBuildTaskStep[];
+}
+
+export async function listProjectSources(projectId: string): Promise<{ items: ProjectSource[] }> {
+  const { data } = await client.get(`/projects/${projectId}/sources`);
+  return data;
+}
+
+export async function createProjectSource(projectId: string, req: ProjectSourceCreateRequest): Promise<ProjectSource> {
+  const { data } = await client.post(`/projects/${projectId}/sources`, req);
+  return data;
+}
+
+export async function updateProjectSource(
+  projectId: string,
+  sourceId: string,
+  req: Partial<ProjectSourceCreateRequest>,
+): Promise<ProjectSource> {
+  const { data } = await client.put(`/projects/${projectId}/sources/${sourceId}`, req);
+  return data;
+}
+
+export async function deleteProjectSource(projectId: string, sourceId: string): Promise<void> {
+  await client.delete(`/projects/${projectId}/sources/${sourceId}`);
+}
+
+export async function createCognitionBuildTask(
+  projectId: string,
+  req: { options?: Record<string, unknown>; idempotency_key?: string; trigger?: string } = {},
+): Promise<CognitionBuildTask> {
+  const { data } = await client.post(`/projects/${projectId}/cognition-build/tasks`, req);
+  return data;
+}
+
+export async function listCognitionBuildTasks(
+  projectId: string,
+  params?: { limit?: number; offset?: number },
+): Promise<{ items: CognitionBuildTask[]; limit: number; offset: number }> {
+  const { data } = await client.get(`/projects/${projectId}/cognition-build/tasks`, { params });
+  return data;
+}
+
+export async function getCognitionBuildTask(projectId: string, taskId: string): Promise<CognitionBuildTask> {
+  const { data } = await client.get(`/projects/${projectId}/cognition-build/tasks/${taskId}`);
+  return data;
+}
+
+export async function cancelCognitionBuildTask(projectId: string, taskId: string): Promise<CognitionBuildTask> {
+  const { data } = await client.post(`/projects/${projectId}/cognition-build/tasks/${taskId}/cancel`);
+  return data;
+}
+
+export interface RequirementArchivePreviewItem {
+  relative_path: string;
+  collection: string;
+  release_code: string;
+  title: string;
+  content_hash: string;
+  size_bytes: number;
+  preview: string;
+  existing_version: number;
+  next_version: number;
+  unchanged: boolean;
+}
+
+export interface RequirementArchivePreview {
+  project_id: string;
+  documents: RequirementArchivePreviewItem[];
+  summary: { total: number; new: number; updated: number; unchanged: number };
+}
+
+export interface RequirementArchiveImportResult {
+  project_id: string;
+  items: Array<Record<string, unknown>>;
+  summary: { total: number; created: number; unchanged: number; published: number };
+}
+
+export async function previewRequirementArchive(projectId: string, file: File): Promise<RequirementArchivePreview> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const { data } = await client.post(`/projects/${projectId}/requirements/import/preview`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  return data;
+}
+
+export async function importRequirementArchive(
+  projectId: string,
+  file: File,
+  publish = true,
+): Promise<RequirementArchiveImportResult> {
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('publish', publish ? 'true' : 'false');
+  const { data } = await client.post(`/projects/${projectId}/requirements/import`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  });
+  return data;
+}

@@ -124,6 +124,7 @@ def materialized_source(
     pinned_commit: str | None = None,
     branch: str | None = None,
     cache_root: Path | None = None,
+    work_root: Path | None = None,
 ) -> Iterator[dict]:
     """按固定 commit 物化只读工作目录，退出时清理临时目录。
 
@@ -134,7 +135,11 @@ def materialized_source(
     if not location:
         raise SourceAccessError("数据源 location 不能为空")
     cache_base = cache_root or (Path(tempfile.gettempdir()) / "reqradar_source_cache")
-    temp_root = Path(tempfile.mkdtemp(prefix=f"rr-src-{source_key}-"))
+    if work_root is not None:
+        work_root.mkdir(parents=True, exist_ok=True)
+    temp_root = Path(
+        tempfile.mkdtemp(prefix=f"rr-src-{source_key}-", dir=str(work_root) if work_root else None)
+    )
     try:
         if source_type == "git" or (
             source_type in {"local", "upload"} and not _is_url(location) and (Path(location) / ".git").exists()

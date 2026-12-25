@@ -19,6 +19,10 @@ export type FreshnessStatus =
   | 'deprecated'
   | 'superseded';
 
+export type ProvenanceType = 'code_fact' | 'document_fact' | 'human_confirmed' | 'ai_inferred';
+export type TrustLevel = 'verified' | 'sourced' | 'candidate' | 'needs_review';
+export type ImpactLevel = 'normal' | 'important' | 'critical';
+
 export interface KnowledgeEntry {
   knowledge_id: string;
   /** 兼容旧后端 / 旧组件使用的别名 */
@@ -34,6 +38,9 @@ export interface KnowledgeEntry {
   confidence: number;
   confidence_score?: number;
   freshness: FreshnessStatus;
+  provenance_type?: ProvenanceType | null;
+  trust_level?: TrustLevel | null;
+  impact_level?: ImpactLevel | null;
   status?: string;
   evidence_ids: string[];
   source?: Record<string, unknown>;
