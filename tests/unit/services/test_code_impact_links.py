@@ -295,8 +295,8 @@ async def test_search_code_modules_orders_by_relevance_and_reports_truncation(
         await session.commit()
 
     result = search_code_modules(
-        sync_factory, project_id, "LimitPriceService", limit=1, max_candidates=2
+        sync_factory, project_id, "LimitPriceService", limit=1, max_candidates=1
     )
     assert result["truncated"] is True
-    assert result["candidate_count"] == 2
+    assert result["candidate_count"] == 1
     assert result["items"][0]["short_name"] == "LimitPriceService"

@@ -285,6 +285,23 @@ async def _cleanup_l0_documents(
                     headers={"X-Internal-API-Key": internal_key},
                 )
             if resp.status_code < 400:
+                failed_files: list[Any] = []
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict) and isinstance(body.get("failed_files"), list):
+                        failed_files = body["failed_files"]
+                except ValueError:
+                    failed_files = []
+                if not failed_files:
+                    return
+                last_error = RuntimeError(
+                    f"L0 清理部分文件失败: {failed_files[:3]}"
+                )
+                logger.warning(
+                    "需求归档补偿清理返回文件删除失败: project=%s failed=%s",
+                    project_id,
+                    failed_files[:5],
+                )
                 return
             last_error = RuntimeError(f"L0 清理失败: HTTP {resp.status_code} {resp.text[:200]}")
         except Exception as exc:  # noqa: BLE001 - 补偿清理失败只记录，不覆盖原始失败原因
@@ -431,11 +448,11 @@ async def import_archive(
         # 保留原始异常（含 HTTPException/CancelledError）：回滚与跨服务补偿均为尽力而为。
         try:
             await session.rollback()
-        except Exception:  # noqa: BLE001
+        except BaseException:  # noqa: BLE001
             logger.exception("需求归档失败后主库回滚失败: project=%s", project_id)
         try:
             await _cleanup_l0_documents(str(project_id), ingested_raw_context_ids)
-        except Exception:  # noqa: BLE001
+        except BaseException:  # noqa: BLE001
             logger.exception("需求归档失败后 L0 补偿清理异常: project=%s", project_id)
         raise
     return {"project_id": str(project_id), "items": items, "summary": summary}

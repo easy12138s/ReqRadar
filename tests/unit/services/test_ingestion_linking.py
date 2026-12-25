@@ -383,3 +383,64 @@ async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_pr
         assert await session.get(RawContext, other_raw_id) is not None
         links = list((await session.execute(select(RequirementCodeLink))).scalars().all())
         assert links == []
+
+
+async def test_ingest_cleanup_retains_rows_when_file_unlink_fails(
+    runtime_pg, seed_project, tmp_path, monkeypatch
+):
+    from services.ingestion.app import IngestCleanupRequest, ingest_cleanup
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="l0-cleanup-retry")
+    project_uuid = uuid.UUID(pid)
+    raw_id = uuid.uuid4()
+    l0_root = tmp_path / "l0"
+    raw_dir = l0_root / pid
+    raw_dir.mkdir(parents=True)
+    raw_file = raw_dir / "retry.md"
+    raw_file.write_text("# retry\n", encoding="utf-8")
+    async with factory() as session:
+        session.add(
+            RawContext(
+                id=raw_id,
+                project_id=project_uuid,
+                type="document",
+                uri=str(raw_file),
+                original_filename="retry.md",
+                size_bytes=8,
+                content_hash="hash-retry",
+                source="upload",
+            )
+        )
+        await session.commit()
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(l0_storage_path=l0_root))
+    )
+    original_unlink = Path.unlink
+
+    def fail_unlink(self, *args, **kwargs):
+        raise PermissionError("locked file")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    async with factory() as session:
+        first = await ingest_cleanup(
+            IngestCleanupRequest(project_id=pid, raw_context_ids=[str(raw_id)]),
+            session,
+            fake_request,
+        )
+    assert first["deleted_raw_contexts"] == 0
+    assert first["failed_files"][0]["raw_context_id"] == str(raw_id)
+    async with factory() as session:
+        assert await session.get(RawContext, raw_id) is not None
+
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    async with factory() as session:
+        second = await ingest_cleanup(
+            IngestCleanupRequest(project_id=pid, raw_context_ids=[str(raw_id)]),
+            session,
+            fake_request,
+        )
+    assert second["deleted_raw_contexts"] == 1
+    assert second["deleted_files"] == 1
+    assert second["failed_files"] == []
+    assert not raw_file.exists()

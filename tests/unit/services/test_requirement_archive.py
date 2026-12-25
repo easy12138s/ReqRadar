@@ -283,3 +283,72 @@ async def test_import_archive_preserves_original_error_when_cleanup_fails(
             )
     assert exc.value.status_code == 502
     assert "ingestion unavailable" in str(exc.value.detail)
+
+
+async def test_cleanup_l0_documents_logs_partial_failed_files(monkeypatch, caplog):
+    class _PartialClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return type(
+                "Resp",
+                (),
+                {
+                    "status_code": 200,
+                    "text": "",
+                    "json": lambda self: {
+                        "failed_files": [{"raw_context_id": "raw-1", "reason": "locked"}]
+                    },
+                },
+            )()
+
+    monkeypatch.setattr(archive.httpx, "AsyncClient", _PartialClient)
+    with caplog.at_level("WARNING"):
+        await archive._cleanup_l0_documents("project-1", ["raw-1"], attempts=1)
+    assert any("raw-1" in rec.message for rec in caplog.records)
+
+
+async def test_import_archive_preserves_original_error_when_cleanup_cancelled(
+    runtime_pg, seed_project, monkeypatch
+):
+    import asyncio
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="archive-cleanup-cancel")
+    from reqradar.kernel.models import User
+
+    user_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                username=f"tester-{user_id.hex[:8]}",
+                email=f"{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+
+    async def fake_ingest(project_id: str, *, release_code: str, content: str):
+        raise RuntimeError("ingestion unavailable")
+
+    async def cancelled_cleanup(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(archive, "_ingest_markdown_document", fake_ingest)
+    monkeypatch.setattr(archive, "_cleanup_l0_documents", cancelled_cleanup)
+    data = _zip_bytes({"v2.20/01-收费.md": "# 收费\n\n正文\n"})
+    user = {"user_id": str(user_id), "username": "tester"}
+    async with factory() as session:
+        with pytest.raises(HTTPException) as exc:
+            await archive.import_archive(
+                session, project_id=uuid.UUID(pid), user=user, data=data, publish=False
+            )
+    assert exc.value.status_code == 502

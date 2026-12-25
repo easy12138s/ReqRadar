@@ -225,6 +225,41 @@ class TestOutputContract:
         assert len(limited["code_snippets"]) == 0
         assert limited["code_modules"]
 
+    def test_budget_minimal_fallback_keeps_context_contract_keys(self):
+        payload = {
+            "project_id": "p1",
+            "task": "x" * 500,
+            "detail_level": "standard",
+            "project_cognition": {"attention": ["y" * 400]},
+            "requirements": [{"id": f"r{i}", "summary": "z" * 500} for i in range(10)],
+            "code_modules": [
+                {"code_module_id": f"m{i}", "qualified_name": "Q" * 300, "docstring": "d" * 500}
+                for i in range(10)
+            ],
+            "freshness": {"active_count": 20, "stale_count": 0, "stale_titles": []},
+            "unknown": ["solutions"] * 20,
+            "warnings": ["w" * 300] * 10,
+        }
+        limited = enforce_budget(
+            payload,
+            max_chars=600,
+            shrink_keys=("requirements", "code_modules"),
+        )
+        assert limited["budget_truncated"] is True
+        for key in (
+            "project_id",
+            "task",
+            "detail_level",
+            "truncated",
+            "budget_truncated",
+            "unknown",
+            "warnings",
+            "freshness",
+        ):
+            assert key in limited
+        assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 600
+        assert set(limited["budget_omitted_keys"]) == {"requirements", "code_modules"}
+
     def test_summary_preview_and_references_normalization(self):
         requirement = {
             "node_id": "req-1",

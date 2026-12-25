@@ -1218,20 +1218,21 @@ def register_tools(
                 "unknown": unknown,
                 "warnings": warnings,
             }
+            shrink_keys = (
+                "evidence",
+                "pitfalls",
+                "solutions",
+                "design_intents",
+                "code_snippets",
+                "rules",
+                "modules",
+                "requirements",
+                "code_modules",
+            )
             payload = enforce_budget(
                 payload,
                 max_chars=max_chars,
-                shrink_keys=(
-                    "evidence",
-                    "pitfalls",
-                    "solutions",
-                    "design_intents",
-                    "code_snippets",
-                    "rules",
-                    "modules",
-                    "requirements",
-                    "code_modules",
-                ),
+                shrink_keys=shrink_keys,
             )
             if isinstance(payload, dict) and payload.get("budget_truncated"):
                 merged_warnings = list(payload.get("warnings") or [])
@@ -1239,7 +1240,18 @@ def register_tools(
                     merged_warnings.append(
                         "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或提高 budget_tokens"
                     )
+                omitted = payload.get("budget_omitted_keys") or []
+                if omitted:
+                    marker = "budget_omitted_keys: " + ",".join(map(str, omitted))
+                    if marker not in merged_warnings:
+                        merged_warnings.append(marker)
                 payload["warnings"] = merged_warnings
+                # 追加警告本身也占预算：再次受限裁剪，保证最终响应不超硬预算。
+                payload = enforce_budget(
+                    payload,
+                    max_chars=max_chars,
+                    shrink_keys=shrink_keys,
+                )
             return _success(
                 audit_log,
                 tool_name,

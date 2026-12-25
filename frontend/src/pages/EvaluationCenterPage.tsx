@@ -60,18 +60,22 @@ export default function EvaluationCenterPage() {
   const capabilities = getProjectCapabilities(user, projectId);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [includeHoldout, setIncludeHoldout] = useState(false);
+  const [includeHoldoutProject, setIncludeHoldoutProject] = useState(projectId);
   const [harnessVersion, setHarnessVersion] = useState('');
   const [harnessVersionProject, setHarnessVersionProject] = useState(projectId);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
 
+  const effectiveIncludeHoldout =
+    includeHoldout && includeHoldoutProject === projectId && capabilities.canManage;
   const activeHarnessVersion =
     harnessVersionProject === projectId ? harnessVersion : '';
 
   const tasksQuery = useQuery({
-    queryKey: ['evaluation-tasks', projectId, includeHoldout],
-    queryFn: () => listEvaluationTasks(projectId, { include_holdout: includeHoldout }),
+    queryKey: ['evaluation-tasks', projectId, effectiveIncludeHoldout],
+    queryFn: () =>
+      listEvaluationTasks(projectId, { include_holdout: effectiveIncludeHoldout }),
     enabled: !!projectId,
   });
   const runsQuery = useQuery({
@@ -80,9 +84,9 @@ export default function EvaluationCenterPage() {
     enabled: !!projectId,
   });
   const reportQuery = useQuery({
-    queryKey: ['evaluation-report', projectId, includeHoldout, activeHarnessVersion],
+    queryKey: ['evaluation-report', projectId, effectiveIncludeHoldout, activeHarnessVersion],
     queryFn: () =>
-      getEvaluationReport(projectId, includeHoldout, activeHarnessVersion || undefined),
+      getEvaluationReport(projectId, effectiveIncludeHoldout, activeHarnessVersion || undefined),
     enabled: !!projectId,
   });
   const runs = runsQuery.data?.items ?? [];
@@ -90,12 +94,12 @@ export default function EvaluationCenterPage() {
     () =>
       Array.from(
         new Set(
-          [...runs.map((run) => run.harness_version), ...(reportQuery.data?.available_harness_versions ?? [])].filter(
+          (reportQuery.data?.available_harness_versions ?? []).filter(
             (version): version is string => Boolean(version),
           ),
         ),
       ),
-    [runs, reportQuery.data?.available_harness_versions],
+    [reportQuery.data?.available_harness_versions],
   );
 
   useEffect(() => {
@@ -103,7 +107,11 @@ export default function EvaluationCenterPage() {
       setHarnessVersion('');
       setHarnessVersionProject(projectId);
     }
-  }, [projectId, harnessVersionProject]);
+    if (includeHoldoutProject !== projectId) {
+      setIncludeHoldout(false);
+      setIncludeHoldoutProject(projectId);
+    }
+  }, [projectId, harnessVersionProject, includeHoldoutProject]);
 
   useEffect(() => {
     if (
@@ -212,7 +220,7 @@ export default function EvaluationCenterPage() {
 
   const handleExport = async () => {
     try {
-      const pack = await exportEvaluationPack(projectId, includeHoldout && capabilities.canManage);
+      const pack = await exportEvaluationPack(projectId, effectiveIncludeHoldout);
       const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -263,9 +271,12 @@ export default function EvaluationCenterPage() {
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <Checkbox
-            checked={includeHoldout}
+            checked={effectiveIncludeHoldout}
             disabled={!capabilities.canManage}
-            onChange={(e) => setIncludeHoldout(e.target.checked)}
+            onChange={(e) => {
+              setIncludeHoldoutProject(projectId);
+              setIncludeHoldout(e.target.checked);
+            }}
           >
             包含 holdout（需管理权限）
           </Checkbox>

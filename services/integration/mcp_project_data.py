@@ -337,6 +337,7 @@ def search_code_modules(
         }
     clauses = []
     db_score = literal(0)
+    ranked_terms = terms[:12]
     for term in terms:
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -349,7 +350,10 @@ def search_code_modules(
                 CodeModule.docstring.ilike(pattern, escape="\\"),
             ]
         )
-        # 数据库侧先按字段权重粗排，避免任意子集截断把高相关模块漏掉。
+    # 数据库侧仅对前 12 个高价值词做字段加权粗排，降低大仓库下的表达式成本。
+    for term in ranked_terms:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         db_score = (
             db_score
             + case((CodeModule.short_name.ilike(pattern, escape="\\"), 40), else_=0)
@@ -359,8 +363,10 @@ def search_code_modules(
             + case((CodeModule.docstring.ilike(pattern, escape="\\"), 10), else_=0)
         )
     effective_limit = max(1, min(int(limit), 50))
+    candidate_limit = max(1, int(max_candidates))
+    max_dependencies = 2000
     with sync_factory() as session:
-        rows = (
+        rows_all = (
             session.execute(
                 select(CodeModule)
                 .where(
@@ -374,11 +380,13 @@ def search_code_modules(
                     CodeModule.line_start.asc(),
                     CodeModule.id.asc(),
                 )
-                .limit(max(1, int(max_candidates)))
+                .limit(candidate_limit + 1)
             )
             .scalars()
             .all()
         )
+        candidates_truncated = len(rows_all) > candidate_limit
+        rows = list(rows_all[:candidate_limit])
         scored: list[tuple[float, CodeModule]] = []
         for module in rows:
             score = _score_code_module(module, terms)
@@ -415,12 +423,13 @@ def search_code_modules(
                         CodeDependency.dep_type.asc(),
                         CodeDependency.id.asc(),
                     )
-                    .limit(400)
+                    .limit(max_dependencies + 1)
                 )
                 .scalars()
                 .all()
             )
-            dependencies_truncated = len(deps) >= 400
+            dependencies_truncated = len(deps) > max_dependencies
+            deps = list(deps[:max_dependencies])
             missing_ids = {
                 mid
                 for dep in deps
@@ -483,7 +492,7 @@ def search_code_modules(
             "items": items,
             "query_terms": terms,
             "candidate_count": len(rows),
-            "truncated": len(rows) >= max(1, int(max_candidates)),
+            "truncated": candidates_truncated,
             "dependencies_truncated": dependencies_truncated,
         }
 

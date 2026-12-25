@@ -256,7 +256,7 @@ class EvaluationRunRequest(BaseModel):
     repeat_index: int = Field(default=1, ge=1)
     status: str = Field(default="succeeded")
     model: str | None = None
-    harness_version: str | None = None
+    harness_version: str | None = Field(default=None, max_length=64)
     config: dict = Field(default_factory=dict)
     output: dict = Field(default_factory=dict)
     trace: dict = Field(default_factory=dict)

@@ -99,6 +99,9 @@ _TYPE_PROP_FIELDS: dict[str, tuple[str, ...]] = {
         "external_id",
         "acceptance_criteria",
         "source_doc",
+        "source_document_id",
+        "supersedes_external_id",
+        "version_of_external_id",
     ),
     "CodeSnippet": (
         "name",
@@ -447,15 +450,33 @@ def enforce_budget(
         if json_size(result) <= budget:
             return result
 
+    protected_keys = {
+        "project_id",
+        "task",
+        "detail_level",
+        "truncated",
+        "budget_truncated",
+        "unknown",
+        "warnings",
+        "freshness",
+        "budget_omitted_keys",
+    }
+    omitted_keys: set[str] = set()
     if isinstance(result, dict) and shrink_keys:
         changed = False
         for key in shrink_keys:
             value = result.get(key)
             if key == "code_modules" and isinstance(value, list):
-                changed = _trim_code_dependencies(result, budget) or changed
+                before_deps = json_size(value)
+                if _trim_code_dependencies(result, budget):
+                    changed = True
+                    omitted_keys.add(key)
+                if json_size(value) != before_deps and not changed:
+                    changed = True
                 while value and json_size(result) > budget:
                     value.pop()
                     changed = True
+                    omitted_keys.add(key)
                 continue
             if key == "modules" and isinstance(value, list):
                 while json_size(result) > budget:
@@ -468,6 +489,7 @@ def enforce_budget(
                             inner.pop()
                             changed = True
                             popped_inner = True
+                            omitted_keys.add(key)
                             if json_size(result) <= budget:
                                 break
                     if not popped_inner:
@@ -475,12 +497,16 @@ def enforce_budget(
                 while value and json_size(result) > budget:
                     value.pop()
                     changed = True
+                    omitted_keys.add(key)
                 continue
             if not isinstance(value, list):
                 continue
             while value and json_size(result) > budget:
                 value.pop()
                 changed = True
+                omitted_keys.add(key)
+        if omitted_keys:
+            result["budget_omitted_keys"] = sorted(omitted_keys)
         if changed:
             result["truncated"] = True
             result["budget_truncated"] = True
@@ -498,20 +524,41 @@ def enforce_budget(
             return shrunk
     if isinstance(shrunk, dict):
         minimal = dict(shrunk)
-        for key in shrink_keys:
-            if isinstance(minimal.get(key), list):
-                minimal[key] = []
-        if json_size(minimal) <= budget:
-            return minimal
+        if omitted_keys and "budget_omitted_keys" not in minimal:
+            minimal["budget_omitted_keys"] = sorted(omitted_keys)
         for key in sorted(
             list(minimal.keys()), key=lambda item_key: json_size(minimal.get(item_key)), reverse=True
         ):
-            if key in {"truncated", "budget_truncated"}:
+            if key in protected_keys:
                 continue
             if json_size(minimal) <= budget:
                 break
             minimal.pop(key, None)
-        return minimal
+        for key in ("warnings", "unknown"):
+            if isinstance(minimal.get(key), list):
+                while minimal[key] and json_size(minimal) > budget:
+                    minimal[key].pop()
+        if isinstance(minimal.get("freshness"), dict):
+            minimal["freshness"] = {}
+        for key in shrink_keys:
+            if isinstance(minimal.get(key), list):
+                minimal[key] = []
+        for limit in (60, 30, 10, 1):
+            if json_size(minimal) <= budget:
+                break
+            minimal = _truncate_strings(minimal, limit)
+            minimal["truncated"] = True
+            minimal["budget_truncated"] = True
+        if json_size(minimal) <= budget:
+            return minimal
+        core = {
+            key: minimal[key]
+            for key in ("project_id", "task", "truncated", "budget_truncated")
+            if key in minimal
+        }
+        core.setdefault("truncated", True)
+        core.setdefault("budget_truncated", True)
+        return core
     return shrunk
 
 

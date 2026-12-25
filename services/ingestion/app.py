@@ -929,17 +929,50 @@ async def ingest_cleanup(
         .scalars()
         .all()
     )
-    found_ids = [row.id for row in rows]
     deleted_chunks = 0
     deleted_links = 0
     deleted_raw_contexts = 0
-    if found_ids:
+    deleted_files = 0
+    failed_files: list[dict[str, str]] = []
+    try:
+        l0_path = Path(request.app.state.l0_storage_path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        l0_path = None
+
+    # 先删除文件并确定可安全清理的 raw_context；文件删除失败的记录保留在库中，
+    # 以便调用方重试 cleanup 时能够再次命中并回收，避免孤儿文件永久残留。
+    removable_ids: list[UUID] = []
+    for row in rows:
+        try:
+            if l0_path is None:
+                raise ValueError("l0_root_unavailable")
+            raw_file = Path(row.uri).resolve()
+            try:
+                raw_file.relative_to(l0_path)
+            except ValueError:
+                failed_files.append(
+                    {"raw_context_id": str(row.id), "reason": "outside_l0_root"}
+                )
+                continue
+            if raw_file.is_file():
+                raw_file.unlink()
+                deleted_files += 1
+            removable_ids.append(row.id)
+        except (OSError, RuntimeError, ValueError) as exc:
+            failed_files.append(
+                {
+                    "raw_context_id": str(row.id),
+                    "reason": f"{type(exc).__name__}: {str(exc)[:120]}",
+                }
+            )
+
+    if removable_ids:
         # RawContext.superseded_by 为自引用外键：先解除指向待删除行的引用，避免 FK 失败。
         await session.execute(
             update(RawContext)
             .where(
                 RawContext.project_id == project_uuid,
-                RawContext.superseded_by.in_(found_ids),
+                RawContext.superseded_by.in_(removable_ids),
             )
             .values(superseded_by=None)
         )
@@ -948,7 +981,7 @@ async def ingest_cleanup(
                 await session.execute(
                     select(Chunk.id).where(
                         Chunk.project_id == project_uuid,
-                        Chunk.raw_context_id.in_(found_ids),
+                        Chunk.raw_context_id.in_(removable_ids),
                     )
                 )
             )
@@ -974,37 +1007,12 @@ async def ingest_cleanup(
             delete(RawContext).where(
                 RawContext.project_id == project_uuid,
                 RawContext.type == "document",
-                RawContext.id.in_(found_ids),
+                RawContext.id.in_(removable_ids),
             )
         )
         deleted_raw_contexts = int(result.rowcount or 0)
     await session.commit()
 
-    deleted_files = 0
-    failed_files: list[dict[str, str]] = []
-    try:
-        l0_path = Path(request.app.state.l0_storage_path).resolve()
-    except (OSError, RuntimeError, ValueError):
-        l0_path = None
-    for row in rows:
-        try:
-            if l0_path is None:
-                raise ValueError("l0_root_unavailable")
-            raw_file = Path(row.uri).resolve()
-            try:
-                raw_file.relative_to(l0_path)
-            except ValueError:
-                failed_files.append(
-                    {"raw_context_id": str(row.id), "reason": "outside_l0_root"}
-                )
-                continue
-            if raw_file.is_file():
-                raw_file.unlink()
-                deleted_files += 1
-        except (OSError, RuntimeError, ValueError) as exc:
-            failed_files.append(
-                {"raw_context_id": str(row.id), "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
-            )
     if failed_files:
         logger.warning(
             "ingest cleanup file removal incomplete: project=%s failed=%s",
