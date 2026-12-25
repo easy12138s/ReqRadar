@@ -373,3 +373,239 @@ async def test_long_step_honors_cancellation_and_releases_lease(
             )
         ).scalar_one()
         assert step.status == "cancelled"
+
+
+async def test_heartbeat_renews_lease_for_long_running_step(
+    runtime_pg, seed_project, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-heartbeat")
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-heartbeat",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_step(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+        return {}, [], 0, 0
+
+    monkeypatch.setattr(cb, "_step_index_code", fake_step)
+    monkeypatch.setattr(cb, "HEARTBEAT_INTERVAL_SECONDS", 0.05)
+
+    runner = asyncio.create_task(
+        execute_build_task(
+            task_id,
+            session_factory=factory,
+            vectorizer=_NoVectorizer(),
+            is_postgres=False,
+            knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    expired_at = datetime.now(UTC) - timedelta(seconds=10)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        db_task.lease_expires_at = expired_at
+        await session.commit()
+    await asyncio.sleep(0.2)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        assert db_task.lease_expires_at is not None
+        expires_at = db_task.lease_expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        assert expires_at > datetime.now(UTC)
+    release.set()
+    result = await asyncio.wait_for(runner, timeout=5)
+    assert result["status"] == "succeeded", result
+
+
+async def test_lost_lease_owner_failure_does_not_overwrite_new_owner(
+    runtime_pg, seed_project, monkeypatch
+):
+    from reqradar.kernel.models import Project
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-lost-lease")
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-lost-lease",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def fake_step(*_args, **_kwargs):
+        started.set()
+        await proceed.wait()
+        raise RuntimeError("old worker failed after takeover")
+
+    monkeypatch.setattr(cb, "_step_index_code", fake_step)
+    monkeypatch.setattr(cb, "HEARTBEAT_INTERVAL_SECONDS", 30)
+
+    runner = asyncio.create_task(
+        execute_build_task(
+            task_id,
+            session_factory=factory,
+            vectorizer=_NoVectorizer(),
+            is_postgres=False,
+            knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        db_task.lease_owner = "new-worker-owner"
+        await session.commit()
+    proceed.set()
+    result = await asyncio.wait_for(runner, timeout=3)
+    assert result["status"] == "lost_lease"
+
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        assert db_task.status == "running"
+        assert db_task.lease_owner == "new-worker-owner"
+        assert db_task.error is None
+        project = await session.get(Project, uuid.UUID(project_id))
+        assert project is not None and project.status == "ready"
+        step = (
+            await session.execute(
+                select(CognitionBuildStep).where(
+                    CognitionBuildStep.task_id == uuid.UUID(task_id),
+                    CognitionBuildStep.step_key == "index_code",
+                )
+            )
+        ).scalar_one()
+        assert step.status == "running"
+
+
+async def test_cancelled_task_failure_does_not_overwrite_cancelled_state(
+    runtime_pg, seed_project, monkeypatch
+):
+    from reqradar.kernel.models import Project
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-cancel-race")
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-cancel-race",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def fake_step(*_args, **_kwargs):
+        started.set()
+        await proceed.wait()
+        raise RuntimeError("old worker failed after cancellation")
+
+    monkeypatch.setattr(cb, "_step_index_code", fake_step)
+    monkeypatch.setattr(cb, "HEARTBEAT_INTERVAL_SECONDS", 30)
+
+    runner = asyncio.create_task(
+        execute_build_task(
+            task_id,
+            session_factory=factory,
+            vectorizer=_NoVectorizer(),
+            is_postgres=False,
+            knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        db_task.status = "cancelled"
+        db_task.lease_owner = None
+        db_task.lease_expires_at = None
+        await session.commit()
+    proceed.set()
+    result = await asyncio.wait_for(runner, timeout=3)
+    assert result["status"] == "cancelled"
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        assert db_task.status == "cancelled"
+        assert db_task.error is None
+        project = await session.get(Project, uuid.UUID(project_id))
+        assert project is not None and project.status == "ready"
+
+
+async def test_outer_cancel_waits_for_handler_cleanup(
+    runtime_pg, seed_project, monkeypatch
+):
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-outer-cancel")
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-outer-cancel",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    started = asyncio.Event()
+    cleanup_done = False
+
+    async def fake_step(*_args, **_kwargs):
+        nonlocal cleanup_done
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            cleanup_done = True
+            raise
+
+    monkeypatch.setattr(cb, "_step_index_code", fake_step)
+    monkeypatch.setattr(cb, "HEARTBEAT_INTERVAL_SECONDS", 0.05)
+
+    runner = asyncio.create_task(
+        execute_build_task(
+            task_id,
+            session_factory=factory,
+            vectorizer=_NoVectorizer(),
+            is_postgres=False,
+            knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    runner.cancel()
+    try:
+        await runner
+    except asyncio.CancelledError:
+        pass
+    assert cleanup_done is True

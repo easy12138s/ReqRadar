@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,9 +39,63 @@ from reqradar.kernel.models import (
 logger = logging.getLogger(__name__)
 
 LEASE_SECONDS = 3600
-HEARTBEAT_INTERVAL_SECONDS = max(
-    1.0, float(os.environ.get("COGNITION_BUILD_HEARTBEAT_SECONDS", "30"))
-)
+
+
+def _parse_heartbeat_interval() -> float:
+    raw = os.environ.get("COGNITION_BUILD_HEARTBEAT_SECONDS", "30")
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        logger.warning(
+            "COGNITION_BUILD_HEARTBEAT_SECONDS 非法(%r)，回退默认 30s", raw
+        )
+        return 30.0
+
+
+HEARTBEAT_INTERVAL_SECONDS = _parse_heartbeat_interval()
+
+
+def _lease_state(task: CognitionBuildTask | None, lease_owner: str) -> str | None:
+    """返回 None 表示仍持有 running 租约；否则返回 cancelled/lost_lease。"""
+    if task is None:
+        return "lost_lease"
+    if task.status == "cancelled":
+        return "cancelled"
+    if task.status != "running" or task.lease_owner != lease_owner:
+        return "lost_lease"
+    return None
+
+
+async def _lock_task(
+    session: AsyncSession, task_id: uuid.UUID
+) -> CognitionBuildTask | None:
+    return await session.get(CognitionBuildTask, task_id, with_for_update=True)
+
+
+async def _heartbeat_tick(
+    session_factory: Any, task_id: uuid.UUID, lease_owner: str
+) -> str | None:
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        result = await session.execute(
+            update(CognitionBuildTask)
+            .where(
+                CognitionBuildTask.id == task_id,
+                CognitionBuildTask.status == "running",
+                CognitionBuildTask.lease_owner == lease_owner,
+            )
+            .values(
+                lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
+                updated_at=now,
+            )
+        )
+        await session.commit()
+        if getattr(result, "rowcount", 0) == 1:
+            return None
+        task = await session.get(CognitionBuildTask, task_id)
+        if task is not None and task.status == "cancelled":
+            return "cancelled"
+        return "lost_lease"
 
 
 async def _run_handler_with_heartbeat(
@@ -56,6 +111,8 @@ async def _run_handler_with_heartbeat(
     返回 (handler_result, abort_reason)：
     - abort_reason 为 "cancelled" 或 "lost_lease" 时表示步骤被中断，handler
       的 asyncio 任务已取消，调用方不应再写入 succeeded。
+    - 心跳使用带 owner/status 条件的 UPDATE 续租，不会复活已取消或已被新
+      worker 接管的租约。
     """
     interval = max(0.01, float(interval_seconds or HEARTBEAT_INTERVAL_SECONDS))
     handler_task = asyncio.create_task(handler())
@@ -70,23 +127,11 @@ async def _run_handler_with_heartbeat(
             except TimeoutError:
                 pass
             try:
-                async with session_factory() as session:
-                    task = await session.get(CognitionBuildTask, task_id)
-                    if task is None:
-                        abort_reasons.append("lost_lease")
-                        handler_task.cancel()
-                        return
-                    if task.status == "cancelled":
-                        abort_reasons.append("cancelled")
-                        handler_task.cancel()
-                        return
-                    if task.lease_owner != lease_owner:
-                        abort_reasons.append("lost_lease")
-                        handler_task.cancel()
-                        return
-                    task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
-                    task.updated_at = datetime.now(UTC)
-                    await session.commit()
+                reason = await _heartbeat_tick(session_factory, task_id, lease_owner)
+                if reason is not None:
+                    abort_reasons.append(reason)
+                    handler_task.cancel()
+                    return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 心跳失败不终止 handler，下一周期重试
@@ -96,17 +141,67 @@ async def _run_handler_with_heartbeat(
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop())
     try:
-        result = await handler_task
-        return result, None
-    except asyncio.CancelledError:
+        try:
+            result = await handler_task
+        except asyncio.CancelledError:
+            if abort_reasons:
+                return None, abort_reasons[0]
+            raise
+        except Exception:
+            if abort_reasons:
+                return None, abort_reasons[0]
+            raise
         if abort_reasons:
             return None, abort_reasons[0]
-        raise
+        return result, None
     finally:
         stop_heartbeat.set()
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await heartbeat_task
+        if not heartbeat_task.done():
+            heartbeat_task.cancel()
+        if not handler_task.done():
+            handler_task.cancel()
+        # 等待 handler 的 finally/session 清理完成，同时保留外层 CancelledError 语义。
+        await asyncio.gather(heartbeat_task, handler_task, return_exceptions=True)
+
+
+@contextlib.asynccontextmanager
+async def _materialized_source_scope(**kwargs: Any):
+    """在线程中物化数据源，并在取消/退出时保证临时目录最终被清理。
+
+    asyncio.to_thread 取消只会停止等待、不会终止底层线程；若取消发生在
+    materialize_source 执行期间，由 worker 在线程末尾检测取消标记并自行清理。
+    """
+    cancel_event = threading.Event()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"result": None}
+
+    def _worker() -> dict[str, Any] | None:
+        materialized = materialize_source(**kwargs)
+        with lock:
+            if cancel_event.is_set():
+                cleanup_now = True
+            else:
+                state["result"] = materialized
+                cleanup_now = False
+        if cleanup_now:
+            cleanup_source_tree(materialized)
+            return None
+        return materialized
+
+    thread_task = asyncio.create_task(asyncio.to_thread(_worker))
+    materialized: dict[str, Any] | None = None
+    try:
+        materialized = await thread_task
+        yield materialized
+    finally:
+        with lock:
+            cancel_event.set()
+            pending = state.get("result")
+            if pending is materialized:
+                state["result"] = None
+        to_cleanup = materialized if materialized is not None else pending
+        if to_cleanup is not None:
+            await asyncio.shield(asyncio.to_thread(cleanup_source_tree, to_cleanup))
 
 
 def _worker_id() -> str:
@@ -227,53 +322,49 @@ async def _step_index_code(
         project_id
     ) / "work"
     for spec in source_specs:
-        materialized: dict[str, Any] | None = None
         try:
-            materialized = await asyncio.to_thread(
-                materialize_source,
+            async with _materialized_source_scope(
                 source_key=spec["source_key"],
                 source_type=spec["source_type"],
                 location=spec["location"],
                 pinned_commit=spec["pinned_commit"],
                 branch=spec["branch"],
                 work_root=work_root,
-            )
-            req = IngestCodeRequest(
-                project_id=str(project_id),
-                repo_path=str(materialized["work_dir"]),
-                source_id=spec["id"],
-                path_prefix=spec["source_key"],
-                include_patterns=spec["include_patterns"] or None,
-                exclude_patterns=spec["exclude_patterns"] or None,
-                max_files=options.get("max_files"),
-                extract_dependencies=bool(options.get("extract_dependencies", True)),
-                embed=bool(options.get("embed_code", True)),
-            )
-            async with session_factory() as session:
-                response = await ingest_code(
-                    req, session, _fake_request(vectorizer, is_postgres)
+            ) as materialized:
+                assert materialized is not None
+                req = IngestCodeRequest(
+                    project_id=str(project_id),
+                    repo_path=str(materialized["work_dir"]),
+                    source_id=spec["id"],
+                    path_prefix=spec["source_key"],
+                    include_patterns=spec["include_patterns"] or None,
+                    exclude_patterns=spec["exclude_patterns"] or None,
+                    max_files=options.get("max_files"),
+                    extract_dependencies=bool(options.get("extract_dependencies", True)),
+                    embed=bool(options.get("embed_code", True)),
                 )
-            async with session_factory() as db:
-                source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
-                if source_row is not None:
-                    source_row.last_indexed_commit = materialized["commit"]
-                    source_row.last_indexed_at = datetime.now(UTC)
-                    await db.commit()
-            per_source.append(
-                {
-                    "source_key": spec["source_key"],
-                    "commit": materialized["commit"],
-                    "items": response.items_count,
-                    "stats": response.stats or {},
-                    "dependencies": response.dependencies or {},
-                }
-            )
+                async with session_factory() as session:
+                    response = await ingest_code(
+                        req, session, _fake_request(vectorizer, is_postgres)
+                    )
+                async with session_factory() as db:
+                    source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
+                    if source_row is not None:
+                        source_row.last_indexed_commit = materialized["commit"]
+                        source_row.last_indexed_at = datetime.now(UTC)
+                        await db.commit()
+                per_source.append(
+                    {
+                        "source_key": spec["source_key"],
+                        "commit": materialized["commit"],
+                        "items": response.items_count,
+                        "stats": response.stats or {},
+                        "dependencies": response.dependencies or {},
+                    }
+                )
         except Exception as exc:  # noqa: BLE001 - 单源失败记录 warning，继续其他源
             failed += 1
             warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
-        finally:
-            if materialized is not None:
-                await asyncio.to_thread(cleanup_source_tree, materialized)
     if not per_source and source_specs:
         raise RuntimeError("数据源代码索引全部失败: " + "; ".join(warnings[:5]))
     return (
@@ -323,46 +414,42 @@ async def _step_ingest_git(
         if spec["source_type"] != "git" and not is_git_local:
             warnings.append(f"{spec['source_key']}: not a git source, skipped")
             continue
-        materialized: dict[str, Any] | None = None
         try:
-            materialized = await asyncio.to_thread(
-                materialize_source,
+            async with _materialized_source_scope(
                 source_key=spec["source_key"],
                 source_type=spec["source_type"],
                 location=location,
                 pinned_commit=spec["pinned_commit"],
                 branch=spec["branch"],
                 work_root=work_root,
-            )
-            git_repo = materialized.get("git_repo_path")
-            if not git_repo:
-                warnings.append(f"{spec['source_key']}: no git repository path")
+            ) as materialized:
+                assert materialized is not None
+                git_repo = materialized.get("git_repo_path")
+                if not git_repo:
+                    warnings.append(f"{spec['source_key']}: no git repository path")
+                    processed += 1
+                    continue
+                req = IngestGitRequest(
+                    project_id=str(project_id),
+                    repo_path=str(git_repo),
+                    source_id=spec["id"],
+                    max_commits=int(max_commits) if max_commits else None,
+                    rev=materialized.get("commit"),
+                )
+                async with session_factory() as session:
+                    response = await ingest_git(req, session, _fake_request(None, False))
+                per_source.append(
+                    {
+                        "source_key": spec["source_key"],
+                        "commit": materialized.get("commit"),
+                        "commits": response.items_count,
+                    }
+                )
                 processed += 1
-                continue
-            req = IngestGitRequest(
-                project_id=str(project_id),
-                repo_path=str(git_repo),
-                source_id=spec["id"],
-                max_commits=int(max_commits) if max_commits else None,
-                rev=materialized.get("commit"),
-            )
-            async with session_factory() as session:
-                response = await ingest_git(req, session, _fake_request(None, False))
-            per_source.append(
-                {
-                    "source_key": spec["source_key"],
-                    "commit": materialized.get("commit"),
-                    "commits": response.items_count,
-                }
-            )
-            processed += 1
         except Exception as exc:  # noqa: BLE001 - 单源 Git 失败记录 warning，继续其他源
             failed += 1
             warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
             processed += 1
-        finally:
-            if materialized is not None:
-                await asyncio.to_thread(cleanup_source_tree, materialized)
     return (
         {"sources": per_source, "ingested_sources": len(per_source), "failed_sources": failed},
         warnings,
@@ -644,14 +731,15 @@ async def execute_build_task(
         }
         for step_key in step_keys:
             async with session_factory() as session:
-                task = await session.get(CognitionBuildTask, tid)
-                if task is not None:
-                    if task.status == "cancelled":
-                        return {"task_id": str(tid), "status": "cancelled"}
-                    if task.lease_owner != lease_owner:
-                        return {"task_id": str(tid), "status": "lost_lease"}
-                    task.current_step = step_key
-                    task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                task = await _lock_task(session, tid)
+                state = _lease_state(task, lease_owner)
+                if state is not None:
+                    await session.rollback()
+                    return {"task_id": str(tid), "status": state}
+                assert task is not None
+                task.current_step = step_key
+                task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                task.updated_at = datetime.now(UTC)
                 await touch_task_step(
                     session,
                     task_id=tid,
@@ -673,8 +761,12 @@ async def execute_build_task(
                 if abort_reason is not None:
                     if abort_reason == "cancelled":
                         async with session_factory() as session:
-                            task = await session.get(CognitionBuildTask, tid)
-                            if task is not None:
+                            task = await _lock_task(session, tid)
+                            if (
+                                task is not None
+                                and task.status == "cancelled"
+                                and task.lease_owner in (None, lease_owner)
+                            ):
                                 await touch_task_step(
                                     session,
                                     task_id=tid,
@@ -682,17 +774,26 @@ async def execute_build_task(
                                     status="cancelled",
                                 )
                                 task.current_step = None
-                                task.lease_owner = None
-                                task.lease_expires_at = None
+                                if task.lease_owner == lease_owner:
+                                    task.lease_owner = None
+                                    task.lease_expires_at = None
                                 if task.finished_at is None:
                                     task.finished_at = datetime.now(UTC)
+                                task.updated_at = datetime.now(UTC)
                                 await session.commit()
+                            else:
+                                await session.rollback()
                         return {"task_id": str(tid), "status": "cancelled"}
                     return {"task_id": str(tid), "status": "lost_lease"}
                 assert step_result is not None
                 stats, warnings, total, processed = step_result
-                aggregated[step_key] = stats
                 async with session_factory() as session:
+                    task = await _lock_task(session, tid)
+                    state = _lease_state(task, lease_owner)
+                    if state is not None:
+                        await session.rollback()
+                        return {"task_id": str(tid), "status": state}
+                    assert task is not None
                     await touch_task_step(
                         session,
                         task_id=tid,
@@ -703,16 +804,22 @@ async def execute_build_task(
                         total=total,
                         processed=processed,
                     )
-                    task = await session.get(CognitionBuildTask, tid)
-                    if task is not None:
-                        merged_warnings = list(dict.fromkeys([*list(task.warnings or []), *warnings]))
-                        task.warnings = merged_warnings[:50]
-                        task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                    merged_warnings = list(dict.fromkeys([*list(task.warnings or []), *warnings]))
+                    task.warnings = merged_warnings[:50]
+                    task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                    task.updated_at = datetime.now(UTC)
                     await session.commit()
+                aggregated[step_key] = stats
             except Exception as exc:  # noqa: BLE001 - 步骤失败写入任务记录
                 err = f"{type(exc).__name__}: {str(exc)[:1000]}"
                 logger.exception("cognition build step failed: task=%s step=%s", tid, step_key)
                 async with session_factory() as session:
+                    task = await _lock_task(session, tid)
+                    state = _lease_state(task, lease_owner)
+                    if state is not None:
+                        await session.rollback()
+                        return {"task_id": str(tid), "status": state}
+                    assert task is not None
                     await touch_task_step(
                         session,
                         task_id=tid,
@@ -720,95 +827,95 @@ async def execute_build_task(
                         status="failed",
                         error=err,
                     )
-                    task = await session.get(CognitionBuildTask, tid)
-                    if task is not None:
-                        task.status = "failed"
-                        task.error = err
-                        task.current_step = step_key
-                        task.finished_at = datetime.now(UTC)
-                        task.lease_owner = None
-                        task.lease_expires_at = None
-                        task.stats = aggregated
-                        project = await session.get(Project, project_uuid)
-                        if project is not None:
-                            meta = dict(project.index_metadata or {})
-                            meta.update(
-                                {
-                                    "status": "failed",
-                                    "errors": [err],
-                                    "attempted_at": datetime.now(UTC).isoformat(),
-                                }
-                            )
-                            project.status = "failed"
-                            project.index_metadata = meta
-                        await write_operation_audit(
-                            session,
-                            project_id=project_uuid,
-                            actor=actor,
-                            action="cognition_build_failed",
-                            target_type="cognition_build_task",
-                            target_id=str(tid),
-                            task_id=tid,
-                            detail={"step": step_key, "error": err},
+                    task.status = "failed"
+                    task.error = err
+                    task.current_step = step_key
+                    task.finished_at = datetime.now(UTC)
+                    task.lease_owner = None
+                    task.lease_expires_at = None
+                    task.stats = aggregated
+                    task.updated_at = datetime.now(UTC)
+                    project = await session.get(Project, project_uuid)
+                    if project is not None:
+                        meta = dict(project.index_metadata or {})
+                        meta.update(
+                            {
+                                "status": "failed",
+                                "errors": [err],
+                                "attempted_at": datetime.now(UTC).isoformat(),
+                            }
                         )
+                        project.status = "failed"
+                        project.index_metadata = meta
+                    await write_operation_audit(
+                        session,
+                        project_id=project_uuid,
+                        actor=actor,
+                        action="cognition_build_failed",
+                        target_type="cognition_build_task",
+                        target_id=str(tid),
+                        task_id=tid,
+                        detail={"step": step_key, "error": err},
+                    )
                     await session.commit()
                 return {"task_id": str(tid), "status": "failed", "error": err}
+        source_revisions: dict[str, str] = {}
         async with session_factory() as session:
-            task = await session.get(CognitionBuildTask, tid)
-            if task is not None:
-                if task.status == "cancelled" or task.lease_owner != lease_owner:
-                    return {
-                        "task_id": str(tid),
-                        "status": "cancelled" if task.status == "cancelled" else "lost_lease",
-                    }
-                project = await session.get(Project, project_uuid)
-                source_rows = list(
-                    (
-                        await session.execute(
-                            select(ProjectSource).where(
-                                ProjectSource.project_id == project_uuid,
-                                ProjectSource.is_active.is_(True),
-                            )
+            task = await _lock_task(session, tid)
+            state = _lease_state(task, lease_owner)
+            if state is not None:
+                await session.rollback()
+                return {"task_id": str(tid), "status": state}
+            assert task is not None
+            project = await session.get(Project, project_uuid)
+            source_rows = list(
+                (
+                    await session.execute(
+                        select(ProjectSource).where(
+                            ProjectSource.project_id == project_uuid,
+                            ProjectSource.is_active.is_(True),
                         )
                     )
-                    .scalars()
-                    .all()
                 )
-                source_revisions = {
-                    f"repo:{project_uuid}:{src.source_key}": str(
-                        src.last_indexed_commit or src.pinned_commit
-                    )
-                    for src in source_rows
-                    if (src.last_indexed_commit or src.pinned_commit)
+                .scalars()
+                .all()
+            )
+            source_revisions = {
+                f"repo:{project_uuid}:{src.source_key}": str(
+                    src.last_indexed_commit or src.pinned_commit
+                )
+                for src in source_rows
+                if (src.last_indexed_commit or src.pinned_commit)
+            }
+            combined = hashlib.sha256(
+                json.dumps(source_revisions, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:64]
+            now_done = datetime.now(UTC)
+            failed_sources = int(
+                (aggregated.get("index_code") or {}).get("failed_sources") or 0
+            ) + int((aggregated.get("ingest_git") or {}).get("failed_sources") or 0)
+            partial = failed_sources > 0
+            if project is not None:
+                project.indexed_at = now_done
+                project.indexed_revision = combined
+                project.status = "stale" if partial else "ready"
+                project.index_metadata = {
+                    "status": "partial" if partial else "ready",
+                    "revision": combined,
+                    "source_revisions": source_revisions,
+                    "failed_sources": failed_sources,
+                    "errors": list(task.warnings or [])[:20] if partial else [],
+                    "attempted_at": now_done.isoformat(),
                 }
-                combined = hashlib.sha256(
-                    json.dumps(source_revisions, sort_keys=True).encode("utf-8")
-                ).hexdigest()[:64]
-                now_done = datetime.now(UTC)
-                failed_sources = int(
-                    (aggregated.get("index_code") or {}).get("failed_sources") or 0
-                ) + int((aggregated.get("ingest_git") or {}).get("failed_sources") or 0)
-                partial = failed_sources > 0
-                if project is not None:
-                    project.indexed_at = now_done
-                    project.indexed_revision = combined
-                    project.status = "stale" if partial else "ready"
-                    project.index_metadata = {
-                        "status": "partial" if partial else "ready",
-                        "revision": combined,
-                        "source_revisions": source_revisions,
-                        "failed_sources": failed_sources,
-                        "errors": list(task.warnings or [])[:20] if partial else [],
-                        "attempted_at": now_done.isoformat(),
-                    }
-                task.status = "succeeded"
-                task.current_step = None
-                task.finished_at = now_done
-                task.stats = aggregated
-                task.warnings = list(task.warnings or [])
-                task.lease_owner = None
-                task.lease_expires_at = None
-                await session.commit()
+            task.status = "succeeded"
+            task.current_step = None
+            task.finished_at = now_done
+            task.stats = aggregated
+            task.warnings = list(task.warnings or [])
+            task.lease_owner = None
+            task.lease_expires_at = None
+            task.updated_at = now_done
+            await session.commit()
         if source_revisions:
             try:
                 principal = build_service_principal(
