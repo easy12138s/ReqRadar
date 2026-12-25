@@ -210,23 +210,40 @@ def _normalize_tags(values: str | list[str] | None) -> list[str] | None:
 def _compact_evidence(item: dict[str, Any]) -> list[dict[str, Any]]:
     source = item.get("source") if isinstance(item.get("source"), dict) else {}
     raw = source.get("evidence")
-    if not isinstance(raw, list):
-        return []
     out: list[dict[str, Any]] = []
-    for ev in raw[:3]:
-        if not isinstance(ev, dict):
-            continue
+    if isinstance(raw, list):
+        for ev in raw[:3]:
+            if not isinstance(ev, dict):
+                continue
+            out.append(
+                {
+                    "evidence_id": ev.get("evidence_id"),
+                    "kind": ev.get("kind"),
+                    "source_uri": ev.get("source_uri"),
+                    "excerpt": str(ev.get("excerpt") or "")[:160],
+                    "observed_at": ev.get("observed_at"),
+                    "session_id": ev.get("session_id"),
+                }
+            )
+    doc_refs: list[dict[str, Any]] = []
+    if isinstance(source.get("doc_ref"), dict):
+        doc_refs.append(source["doc_ref"])
+    if isinstance(source.get("doc_refs"), list):
+        doc_refs.extend(r for r in source["doc_refs"] if isinstance(r, dict))
+    for ref in doc_refs[:3]:
         out.append(
             {
-                "evidence_id": ev.get("evidence_id"),
-                "kind": ev.get("kind"),
-                "source_uri": ev.get("source_uri"),
-                "excerpt": str(ev.get("excerpt") or "")[:160],
-                "observed_at": ev.get("observed_at"),
-                "session_id": ev.get("session_id"),
+                "kind": "document",
+                "source_uri": ref.get("section_path")
+                or ref.get("source_uri")
+                or ref.get("raw_context_id"),
+                "raw_context_id": ref.get("raw_context_id"),
+                "content_hash": ref.get("content_hash"),
+                "document_id": ref.get("document_id"),
+                "source_id": ref.get("source_id"),
             }
         )
-    return out
+    return out[:5]
 
 
 def _compact_code_refs(item: dict[str, Any]) -> list[dict[str, Any]]:

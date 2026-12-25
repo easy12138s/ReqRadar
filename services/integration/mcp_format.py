@@ -298,6 +298,12 @@ def _compact_source(source: Any) -> dict[str, Any]:
     for key in ("git_commit", "file_path", "line_range", "branch", "requirement_id"):
         if source.get(key) not in (None, ""):
             out[key] = source[key]
+    for key in ("doc_ref", "doc_refs"):
+        value = source.get(key)
+        if isinstance(value, dict) and value:
+            out[key] = copy.deepcopy(value)
+        elif isinstance(value, list) and value:
+            out[key] = copy.deepcopy(value[:5])
     return out
 
 
