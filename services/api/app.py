@@ -2970,19 +2970,9 @@ async def update_project(
 
 def _redact_source_location(location: str | None) -> str | None:
     """脱敏 URL 内嵌凭据，避免审计/列表泄露 token。"""
-    if not location:
-        return location
-    value = str(location)
-    parsed = urlsplit(value)
-    if parsed.scheme and parsed.netloc and parsed.password:
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port = f":{parsed.port}" if parsed.port else ""
-        user = parsed.username or ""
-        netloc = f"{user}:***@{host}{port}" if user else f"{host}{port}"
-        return parsed._replace(netloc=netloc).geturl()
-    return value
+    from reqradar.kernel.redaction import redact_location
+
+    return redact_location(location)
 
 
 def _project_source_to_dict(source: Any) -> dict:
@@ -3005,6 +2995,48 @@ def _project_source_to_dict(source: Any) -> dict:
         "created_at": source.created_at.isoformat() if source.created_at else None,
         "updated_at": source.updated_at.isoformat() if source.updated_at else None,
     }
+
+
+async def _mark_source_data_stale(session: AsyncSession, pid: Any, sid: Any) -> dict:
+    """将某数据源关联的 L1 代码/依赖/关联/提交全部标 stale，返回影响数量。"""
+    from reqradar.kernel.models import CodeDependency, CodeModule, GitCommit, RequirementCodeLink
+
+    module_ids = list(
+        (
+            await session.execute(
+                select(CodeModule.id).where(
+                    CodeModule.project_id == pid, CodeModule.source_id == sid
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    counts = {"code_modules": len(module_ids)}
+    if module_ids:
+        await session.execute(
+            update(CodeModule).where(CodeModule.id.in_(module_ids)).values(is_stale=True)
+        )
+        await session.execute(
+            update(RequirementCodeLink)
+            .where(RequirementCodeLink.code_module_id.in_(module_ids))
+            .values(is_stale=True)
+        )
+        await session.execute(
+            update(CodeDependency)
+            .where(
+                (CodeDependency.source_module_id.in_(module_ids))
+                | (CodeDependency.target_module_id.in_(module_ids))
+            )
+            .values(is_stale=True)
+        )
+    result = await session.execute(
+        update(GitCommit)
+        .where(GitCommit.project_id == pid, GitCommit.source_id == sid)
+        .values(is_stale=True)
+    )
+    counts["git_commits"] = int(getattr(result, "rowcount", 0) or 0)
+    return counts
 
 
 @app.get("/api/v2/projects/{project_id}/sources")
@@ -3155,17 +3187,34 @@ async def update_project_source(
 
         if not _re.match(r"^[0-9a-fA-F]{7,64}$", str(pinned_commit)):
             raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
-    if "location" in patch and not str(patch.get("location") or "").strip():
-        raise HTTPException(status_code=400, detail="location 不能为空")
+    if "location" in patch:
+        location_value = str(patch.get("location") or "").strip()
+        if not location_value:
+            raise HTTPException(status_code=400, detail="location 不能为空")
+        if "***@" in location_value or "***" in location_value:
+            raise HTTPException(status_code=400, detail="不能回写脱敏后的数据源地址")
     index_identity_changed = any(
         key in patch and patch.get(key) != getattr(source, key)
         for key in ("location", "branch", "pinned_commit")
     )
+    for key in ("include_patterns", "exclude_patterns", "index_git", "is_active"):
+        if key in patch and patch[key] is None:
+            raise HTTPException(status_code=400, detail=f"{key} 不能为 null")
     for key, value in patch.items():
         setattr(source, key, value)
+    source.updated_at = datetime.now(UTC)
+    stale_counts = {"code_modules": 0, "git_commits": 0}
+    source_key = source.source_key
     if index_identity_changed:
         source.last_indexed_commit = None
         source.last_indexed_at = None
+        stale_counts = await _mark_source_data_stale(session, pid, source.id)
+        from reqradar.kernel.models import Project
+
+        project = await session.get(Project, pid)
+        if project is not None:
+            project.status = "stale"
+            project.updated_at = datetime.now(UTC)
     await write_operation_audit(
         session,
         project_id=pid,
@@ -3181,11 +3230,16 @@ async def update_project_source(
                     else value
                 )
                 for key, value in patch.items()
-            }
+            },
+            "stale_counts": stale_counts,
         },
     )
     await session.commit()
     await session.refresh(source)
+    if index_identity_changed:
+        await knowledge_proxy.reconcile_source_freshness(
+            user, project_id, {f"repo:{project_id}:{source_key}": "__stale__"}
+        )
     return _project_source_to_dict(source)
 
 
@@ -3219,43 +3273,13 @@ async def delete_project_source(
         raise HTTPException(status_code=404, detail="数据源不存在")
     key = source.source_key
     # 删除前把该数据源产生的 L1 数据标 stale，避免旧索引继续参与影响分析
-    from reqradar.kernel.models import CodeDependency, CodeModule, GitCommit, RequirementCodeLink
+    stale_counts = await _mark_source_data_stale(session, pid, sid)
+    from reqradar.kernel.models import Project
 
-    module_ids = list(
-        (
-            await session.execute(
-                select(CodeModule.id).where(
-                    CodeModule.project_id == pid, CodeModule.source_id == sid
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if module_ids:
-        await session.execute(
-            update(CodeModule)
-            .where(CodeModule.id.in_(module_ids))
-            .values(is_stale=True)
-        )
-        await session.execute(
-            update(RequirementCodeLink)
-            .where(RequirementCodeLink.code_module_id.in_(module_ids))
-            .values(is_stale=True)
-        )
-        await session.execute(
-            update(CodeDependency)
-            .where(
-                (CodeDependency.source_module_id.in_(module_ids))
-                | (CodeDependency.target_module_id.in_(module_ids))
-            )
-            .values(is_stale=True)
-        )
-    await session.execute(
-        update(GitCommit)
-        .where(GitCommit.project_id == pid, GitCommit.source_id == sid)
-        .values(is_stale=True)
-    )
+    project = await session.get(Project, pid)
+    if project is not None:
+        project.status = "stale"
+        project.updated_at = datetime.now(UTC)
     await session.delete(source)
     await write_operation_audit(
         session,
@@ -3264,9 +3288,12 @@ async def delete_project_source(
         action="delete_project_source",
         target_type="project_source",
         target_id=source_id,
-        detail={"source_key": key},
+        detail={"source_key": key, "stale_counts": stale_counts},
     )
     await session.commit()
+    await knowledge_proxy.reconcile_source_freshness(
+        user, project_id, {f"repo:{project_id}:{key}": "__deleted__"}
+    )
 
 
 @app.post("/api/v2/projects/{project_id}/cognition-build/tasks", status_code=201)
@@ -3560,6 +3587,10 @@ async def create_evaluation_task(
     project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    from reqradar.evaluation.protocol import TASK_CATEGORIES
+
+    if req.category not in TASK_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"category 非法: {req.category}")
     if req.split not in {"dev", "holdout"}:
         raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
     if req.status not in {"draft", "reviewed", "locked"}:
@@ -3636,8 +3667,12 @@ async def update_evaluation_task(
     ).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="评测任务不存在")
+    from reqradar.evaluation.protocol import TASK_CATEGORIES
+
     if task.status == "locked":
         raise HTTPException(status_code=409, detail="评测任务已锁定，不可修改")
+    if req.category not in TASK_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"category 非法: {req.category}")
     if req.split not in {"dev", "holdout"}:
         raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
     if req.status not in {"draft", "reviewed", "locked"}:
@@ -3752,7 +3787,7 @@ async def import_evaluation_pack(
     session: DBSession,
     user: CurrentUser,
 ):
-    """导入评测任务包：已存在 task_key 跳过，锁定任务不覆盖。"""
+    """导入评测任务包：锁定任务跳过，其余按 task_key 新增或更新。"""
     from uuid import UUID
 
     from reqradar.cognition.tasks import write_operation_audit
@@ -3777,12 +3812,39 @@ async def import_evaluation_pack(
     actor = str(user.get("user_id") or user.get("username") or "unknown")
     created = updated = skipped = 0
     errors: list[dict] = []
+    seen_keys: set[str] = set()
+    from reqradar.evaluation.protocol import TASK_CATEGORIES
+
     for item in req.tasks:
+        key = str(item.task_key or "").strip()
+        if not key:
+            errors.append({"task_key": item.task_key, "error": "task_key 不能为空"})
+            continue
+        if key in seen_keys:
+            errors.append({"task_key": key, "error": "任务包内 task_key 重复"})
+            continue
+        seen_keys.add(key)
+        if item.category not in TASK_CATEGORIES:
+            errors.append({"task_key": key, "error": f"category 非法: {item.category}"})
+            continue
         if item.split not in {"dev", "holdout"}:
-            errors.append({"task_key": item.task_key, "error": "split 仅支持 dev/holdout"})
+            errors.append({"task_key": key, "error": "split 仅支持 dev/holdout"})
             continue
         if item.status not in {"draft", "reviewed", "locked"}:
-            errors.append({"task_key": item.task_key, "error": "status 仅支持 draft/reviewed/locked"})
+            errors.append({"task_key": key, "error": "status 仅支持 draft/reviewed/locked"})
+            continue
+        invalid_gold = next(
+            (
+                g
+                for g in (item.gold_items or [])
+                if not isinstance(g, dict)
+                or not str(g.get("layer") or "").strip()
+                or not str(g.get("statement") or "").strip()
+            ),
+            None,
+        )
+        if invalid_gold is not None:
+            errors.append({"task_key": key, "error": "gold_items 每项需包含 layer 与 statement"})
             continue
         existing = existing_tasks.get(item.task_key)
         if existing is not None and existing.status == "locked":
@@ -3864,6 +3926,15 @@ async def create_evaluation_run(
         raise HTTPException(status_code=404, detail="评测任务不存在")
     if task.split == "holdout":
         authz.require_project_access(user, project_id, manage=True, action="登记 holdout 评测运行")
+    from reqradar.evaluation.protocol import score_output
+
+    output_payload = dict(req.output or {})
+    if "claims" in output_payload:
+        score_payload = score_output(
+            {"gold_items": list(task.gold_items or [])}, output_payload
+        )
+    else:
+        score_payload = dict(req.score or {})
     run = EvaluationRun(
         project_id=pid,
         task_id=tid,
@@ -3873,11 +3944,11 @@ async def create_evaluation_run(
         model=req.model,
         harness_version=req.harness_version,
         config=dict(req.config or {}),
-        output=dict(req.output or {}),
+        output=output_payload,
         trace=dict(req.trace or {}),
         tokens=req.tokens,
         duration_ms=req.duration_ms,
-        score=dict(req.score or {}),
+        score=score_payload,
         created_by=str(user.get("user_id") or user.get("username") or "unknown"),
     )
     session.add(run)
@@ -3909,6 +3980,8 @@ async def list_evaluation_runs(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
     clauses = [EvaluationRun.project_id == pid]
+    if not can_manage:
+        clauses.append(EvaluationTask.split != "holdout")
     if task_id:
         try:
             clauses.append(EvaluationRun.task_id == UUID(task_id))
@@ -3928,11 +4001,7 @@ async def list_evaluation_runs(
             .offset(max(0, int(offset)))
         )
     ).all()
-    items = [
-        run_to_dict(run)
-        for run, task in rows
-        if can_manage or task.split != "holdout"
-    ]
+    items = [run_to_dict(run) for run, _task in rows]
     return {"items": items, "limit": max(1, min(int(limit), 500)), "offset": max(0, int(offset))}
 
 

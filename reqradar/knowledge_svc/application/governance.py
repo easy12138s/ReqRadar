@@ -70,6 +70,11 @@ def _has_structured_evidence(source: dict[str, Any] | None) -> bool:
     return bool(str(source.get("evidence_id") or "").strip())
 
 
+def has_structured_evidence(source: dict[str, Any] | None) -> bool:
+    """公开证据完整性判定，供审批策略/治理重算等复用。"""
+    return _has_structured_evidence(source)
+
+
 def impact_level_for_node(node_type: str, properties: dict[str, Any] | None = None) -> str:
     """确定性影响级别规则：关键规则/决策 > 重要规则/约束 > 普通知识。"""
     props = properties if isinstance(properties, dict) else {}

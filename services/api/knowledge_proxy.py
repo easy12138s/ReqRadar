@@ -516,6 +516,37 @@ async def submit_node_create(
             detail={"error": {"code": "INVALID_INPUT", "message": "title 不能为空"}},
         )
     entity_type = str(body.get("entity_type") or "ModuleProfile")
+    props = dict(properties)
+    fallback = content or title
+    if entity_type == "Glossary":
+        props.setdefault("term", title)
+        props.setdefault("definition", fallback)
+    elif entity_type == "ModuleProfile":
+        props.setdefault("module_name", title)
+        props.setdefault("responsibility", fallback)
+    elif entity_type == "Constraint":
+        props.setdefault("constraint_type", title)
+        props.setdefault("description", fallback)
+    elif entity_type == "Decision":
+        props.setdefault("decision_id", f"DEC-{uuid.uuid4().hex[:10]}")
+        props.setdefault("decision", title)
+    elif entity_type == "DesignIntent":
+        props.setdefault("rationale", fallback)
+        props.setdefault("trade_offs", "待补充")
+    elif entity_type == "Pitfall":
+        props.setdefault("symptom", title)
+        props.setdefault("root_cause", fallback)
+        props.setdefault("solution", "待补充")
+    elif entity_type == "Risk":
+        props.setdefault("risk_description", fallback)
+        props.setdefault("severity", "medium")
+    elif entity_type == "Solution":
+        props.setdefault("approach", fallback)
+        props.setdefault("version", "v1")
+    elif entity_type == "Requirement":
+        props.setdefault("priority", "P2")
+        props.setdefault("module", "general")
+    properties = props
     items = [
         {
             "item_type": "node",

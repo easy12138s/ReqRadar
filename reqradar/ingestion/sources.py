@@ -103,7 +103,11 @@ def _prepare_repo(location: str, cache_dir: Path) -> Path:
             try:
                 _run_git(["clone", "--no-checkout", "--quiet", location, str(cache_dir)])
             except subprocess.SubprocessError as exc:
-                raise SourceAccessError(f"Git 仓库克隆失败: {location}") from exc
+                from reqradar.kernel.redaction import redact_location
+
+                raise SourceAccessError(
+                    f"Git 仓库克隆失败: {redact_location(location)}"
+                ) from exc
         return cache_dir
     path = _ensure_allowed(Path(location))
     if not path.exists():

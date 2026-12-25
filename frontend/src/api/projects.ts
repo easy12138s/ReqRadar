@@ -190,6 +190,9 @@ export interface CognitionBuildTaskStep {
 export interface CognitionBuildTask {
   task_id: string;
   project_id: string;
+  task_type?: string;
+  trigger?: string;
+  idempotency_key?: string | null;
   status: string;
   current_step: string | null;
   options: Record<string, unknown>;

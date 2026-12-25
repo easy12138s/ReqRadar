@@ -47,28 +47,42 @@ def item_allows_auto_approval(
     entity_type: str | None = None,
 ) -> bool:
     """单条提交项是否允许自动通过：来源可信且治理等级不要求人工复核。"""
+    payload_map = payload if isinstance(payload, dict) else {}
+    if item_type == "edge" and action == "create":
+        # 替代/废弃类敏感关系必须人工审批，避免 lax 模式绕过治理
+        edge_type = str(entity_type or payload_map.get("edge_type") or "")
+        return edge_type not in {"supersedes", "conflicts_with"}
     if item_type != "node" or action != "create":
         return True
-    payload_map = payload if isinstance(payload, dict) else {}
     source = payload_map.get("source") or {}
-    origin = str(source.get("origin") or "") if isinstance(source, dict) else ""
+    source_map = source if isinstance(source, dict) else {}
+    origin = str(source_map.get("origin") or "")
     if origin not in LAX_TRUSTED_ORIGINS:
         return False
     node_type = str(entity_type or payload_map.get("entity_type") or "")
-    if node_type:
-        from reqradar.knowledge_svc.application.governance import compute_governance_profile
+    if not node_type:
+        return True
+    from reqradar.knowledge_svc.application.governance import (
+        compute_governance_profile,
+        has_structured_evidence,
+    )
 
-        profile = compute_governance_profile(
-            node_type=node_type,
-            source=source if isinstance(source, dict) else {},
-            quality=payload_map.get("quality") if isinstance(payload_map.get("quality"), dict) else {},
-            properties=payload_map.get("properties")
-            if isinstance(payload_map.get("properties"), dict)
-            else {},
-        )
-        # 重要/关键且缺证据等 needs_review 候选强制进入人工审批
-        if profile["trust_level"] == "needs_review":
-            return False
+    properties = (
+        payload_map.get("properties") if isinstance(payload_map.get("properties"), dict) else {}
+    )
+    profile = compute_governance_profile(
+        node_type=node_type,
+        source=source_map,
+        quality=payload_map.get("quality") if isinstance(payload_map.get("quality"), dict) else {},
+        properties=properties,
+    )
+    # 重要/关键节点缺结构化证据必须人工审批（即使来源为 user/import/mcp）
+    if profile["impact_level"] in {"important", "critical"} and not has_structured_evidence(
+        source_map
+    ):
+        return False
+    if profile["trust_level"] == "needs_review":
+        return False
     return True
 
 

@@ -1,15 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Checkbox, Input, Modal, Select, Spin, message } from 'antd';
 import {
   createEvaluationTask,
+  exportEvaluationPack,
   getEvaluationReport,
+  importEvaluationPack,
   listEvaluationRuns,
   listEvaluationTasks,
   lockEvaluationTask,
+  updateEvaluationTask,
 } from '@/api/evaluation';
 import type { EvaluationTask, EvaluationTaskInput } from '@/api/evaluation';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 import Button from '@/components/ui/Button';
 
 const categoryOptions = [
@@ -51,8 +56,12 @@ function parseJsonField(raw: string, label: string): unknown {
 export default function EvaluationCenterPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   const [includeHoldout, setIncludeHoldout] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
 
   const tasksQuery = useQuery({
@@ -78,16 +87,35 @@ export default function EvaluationCenterPage() {
   };
 
   const createMutation = useMutation({
-    mutationFn: (payload: EvaluationTaskInput) => createEvaluationTask(projectId, payload),
+    mutationFn: (payload: EvaluationTaskInput) =>
+      editingTaskId
+        ? updateEvaluationTask(projectId, editingTaskId, payload)
+        : createEvaluationTask(projectId, payload),
     onSuccess: () => {
-      message.success('评测任务已创建');
+      message.success(editingTaskId ? '评测任务已更新' : '评测任务已创建');
       setModalOpen(false);
+      setEditingTaskId(null);
       setForm(emptyForm);
       invalidate();
     },
     onError: (err: unknown) => {
       const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      message.error(typeof detail === 'string' ? detail : '创建评测任务失败');
+      message.error(typeof detail === 'string' ? detail : editingTaskId ? '更新评测任务失败' : '创建评测任务失败');
+    },
+  });
+
+  const importMutation = useMutation({
+    mutationFn: (tasks: EvaluationTaskInput[]) => importEvaluationPack(projectId, tasks),
+    onSuccess: (res) => {
+      message.success(`评测任务包导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}`);
+      if (res.errors?.length) {
+        message.warning(`有 ${res.errors.length} 条任务导入失败：${JSON.stringify(res.errors[0])}`);
+      }
+      invalidate();
+    },
+    onError: (err: unknown) => {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      message.error(typeof detail === 'string' ? detail : '导入评测任务包失败');
     },
   });
 
@@ -100,15 +128,18 @@ export default function EvaluationCenterPage() {
     onError: () => message.error('锁定失败'),
   });
 
-  const tasks = tasksQuery.data?.items ?? [];
+  const tasks = useMemo(() => tasksQuery.data?.items ?? [], [tasksQuery.data]);
   const runs = runsQuery.data?.items ?? [];
   const report = reportQuery.data;
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
-  const handleCreate = () => {
+  const handleSave = () => {
     try {
       const goldRaw = parseJsonField(form.goldJson, '金标 JSON');
       const rubricRaw = parseJsonField(form.rubricJson, 'Rubric JSON');
+      if (!form.task_key.trim() || !form.title.trim() || !form.prompt.trim()) {
+        throw new Error('任务键、标题和题面不能为空');
+      }
       if (goldRaw !== null && !Array.isArray(goldRaw)) {
         throw new Error('金标 JSON 必须是数组');
       }
@@ -130,11 +161,52 @@ export default function EvaluationCenterPage() {
     }
   };
 
-  const handleTaskClick = (task: EvaluationTask) => {
-    if (task.status === 'locked') {
-      lockMutation.mutate(task.id);
-      return;
+  const openEdit = (task: EvaluationTask) => {
+    setEditingTaskId(task.id);
+    setForm({
+      task_key: task.task_key,
+      category: task.category,
+      title: task.title,
+      prompt: task.prompt,
+      difficulty: task.difficulty,
+      split: task.split,
+      goldJson: JSON.stringify(task.gold_items ?? [], null, 2),
+      rubricJson: JSON.stringify(task.rubric ?? {}, null, 2),
+    });
+    setModalOpen(true);
+  };
+
+  const handleExport = async () => {
+    try {
+      const pack = await exportEvaluationPack(projectId, includeHoldout && capabilities.canManage);
+      const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `evaluation-pack-${projectId}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      message.error('导出评测任务包失败');
     }
+  };
+
+  const handleImportFile = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const rawTasks = Array.isArray(parsed) ? parsed : parsed?.tasks;
+      if (!Array.isArray(rawTasks)) {
+        throw new Error('任务包 JSON 必须包含 tasks 数组');
+      }
+      importMutation.mutate(rawTasks as EvaluationTaskInput[]);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '读取任务包失败');
+    }
+  };
+
+  const handleLock = (task: EvaluationTask) => {
     Modal.confirm({
       title: `锁定评测任务 ${task.task_key}？`,
       content: '锁定后任务题面与金标不可再修改，仅用于评测运行。',
@@ -156,14 +228,57 @@ export default function EvaluationCenterPage() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Checkbox checked={includeHoldout} onChange={(e) => setIncludeHoldout(e.target.checked)}>
+          <Checkbox
+            checked={includeHoldout}
+            disabled={!capabilities.canManage}
+            onChange={(e) => setIncludeHoldout(e.target.checked)}
+          >
             包含 holdout（需管理权限）
           </Checkbox>
-          <Button variant="accent" size="small" onClick={() => setModalOpen(true)}>
-            新建评测任务
-          </Button>
+          {capabilities.canManage && (
+            <>
+              <Button variant="ghost" size="small" onClick={() => void handleExport()}>
+                导出任务包
+              </Button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  void handleImportFile(e.target.files?.[0] ?? null);
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={importMutation.isPending}
+                onClick={() => importInputRef.current?.click()}
+              >
+                {importMutation.isPending ? '导入中...' : '导入任务包'}
+              </Button>
+              <Button
+                variant="accent"
+                size="small"
+                onClick={() => {
+                  setEditingTaskId(null);
+                  setForm(emptyForm);
+                  setModalOpen(true);
+                }}
+              >
+                新建评测任务
+              </Button>
+            </>
+          )}
         </div>
       </div>
+
+      {(tasksQuery.isError || runsQuery.isError || reportQuery.isError) && (
+        <div style={{ fontSize: 12, color: 'var(--state-error)' }}>
+          评测数据加载失败（可能需要管理权限或服务不可用）
+        </div>
+      )}
 
       <section>
         <h3 style={{ margin: '0 0 8px 0', fontSize: 14 }}>评测任务（{tasks.length}）</h3>
@@ -197,15 +312,20 @@ export default function EvaluationCenterPage() {
                     >
                       {statusLabel[task.status] ?? task.status}
                     </span>
-                    {task.status !== 'locked' && (
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        disabled={lockMutation.isPending}
-                        onClick={() => handleTaskClick(task)}
-                      >
-                        锁定
-                      </Button>
+                    {capabilities.canManage && task.status !== 'locked' && (
+                      <>
+                        <Button variant="ghost" size="small" onClick={() => openEdit(task)}>
+                          编辑
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          disabled={lockMutation.isPending}
+                          onClick={() => handleLock(task)}
+                        >
+                          锁定
+                        </Button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -283,11 +403,14 @@ export default function EvaluationCenterPage() {
       </section>
 
       <Modal
-        title="新建评测任务"
+        title={editingTaskId ? '编辑评测任务' : '新建评测任务'}
         open={modalOpen}
-        onCancel={() => setModalOpen(false)}
-        onOk={handleCreate}
-        okText="创建"
+        onCancel={() => {
+          setModalOpen(false);
+          setEditingTaskId(null);
+        }}
+        onOk={handleSave}
+        okText={editingTaskId ? '保存' : '创建'}
         cancelText="取消"
         confirmLoading={createMutation.isPending}
         width={720}

@@ -141,12 +141,13 @@ def _prepare_items(
                 raise UserInputError(f"items[{idx}] 不允许通过 update 变更节点归属项目")
             source = dict(payload.get("source") or {})
             source["origin"] = forced_origin
-            source.setdefault("project_id", str(project_id))
-            source.setdefault("created_by", principal.actor_id)
+            source["project_id"] = str(project_id)
+            source["created_by"] = principal.actor_id
             payload["source"] = normalize_source(source)
         elif item_type == "edge" and action == "create":
             props = dict(payload.get("properties") or {})
-            props.setdefault("project_id", str(project_id))
+            props["project_id"] = str(project_id)
+            props["created_by"] = principal.actor_id
             payload["properties"] = props
         item["payload"] = payload
         prepared.append(item)

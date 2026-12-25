@@ -80,6 +80,7 @@ async def build_cognition_audit(
     except Exception as exc:  # noqa: BLE001 - 审计降级不阻断
         knowledge_stats = {"error": type(exc).__name__}
 
+    knowledge_available = isinstance(knowledge_stats, dict) and "error" not in knowledge_stats
     by_trust = knowledge_stats.get("by_trust") if isinstance(knowledge_stats, dict) else {}
     by_trust = by_trust if isinstance(by_trust, dict) else {}
     by_freshness = (
@@ -103,6 +104,14 @@ async def build_cognition_audit(
     min_links = int(thresholds.get("min_requirement_code_links", 0))
     min_evidence_ratio = float(thresholds.get("min_sourced_or_verified_ratio", 0.0))
     checks: list[dict[str, Any]] = [
+        {
+            "key": "knowledge_stats_available",
+            "label": "知识服务统计可用",
+            "status": "pass" if knowledge_available else "fail",
+            "detail": "知识服务正常"
+            if knowledge_available
+            else f"知识服务不可用: {knowledge_stats.get('error') if isinstance(knowledge_stats, dict) else 'unknown'}",
+        },
         {
             "key": "sources_configured",
             "label": "已配置启用的代码数据源",

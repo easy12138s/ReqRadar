@@ -636,9 +636,9 @@ async def add_edge(
     不 commit。
     """
     validate_edge_type(edge_type)
-    edge_props = properties or {}
-    # 注入审计元数据（边属性），与 PDD 4.3 边属性示例对齐
-    edge_props.setdefault("created_by", actor)
+    edge_props = dict(properties or {})
+    # 注入审计元数据（边属性），与 PDD 4.3 边属性示例对齐；服务端强制覆盖防伪造
+    edge_props["created_by"] = actor
 
     await graph_store.add_edge(
         session,

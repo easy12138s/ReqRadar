@@ -8,9 +8,14 @@ const getProjectKnowledgeMock = vi.fn();
 
 vi.mock('@/api/cognition', () => ({
   getCognition: (...args: unknown[]) => getCognitionMock(...args),
+  getCognitionAudit: vi.fn().mockResolvedValue(null),
+  recomputeGovernance: vi.fn(),
 }));
 vi.mock('@/api/knowledge', () => ({
   getProjectKnowledge: (...args: unknown[]) => getProjectKnowledgeMock(...args),
+}));
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: null, token: null }),
 }));
 
 import CognitionOverviewPage from '@/pages/CognitionOverviewPage';

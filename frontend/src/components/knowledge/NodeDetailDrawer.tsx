@@ -26,9 +26,9 @@ import {
   getKnowledgeSubgraph,
   listKnowledgeNodeRevisions,
   restoreKnowledgeNodeRevision,
-  updateKnowledgeNode,
   verifyKnowledge,
 } from '@/api/knowledge';
+import { updateKnowledgeNode } from '@/api/cognition';
 import type { KnowledgeEntry } from '@/types/knowledge';
 import {
   auditActionConfig,
@@ -607,7 +607,7 @@ export default function NodeDetailDrawer({
                     {reindexMutation.isPending ? '提交中...' : '重新嵌入'}
                   </Button>
                 )}
-                {capabilities.canManage && (
+                {capabilities.canWrite && (
                   <Button
                     variant="ghost"
                     size="small"
@@ -622,7 +622,7 @@ export default function NodeDetailDrawer({
                     编辑
                   </Button>
                 )}
-                {capabilities.canManage && (
+                {capabilities.canWrite && (
                   <Button variant="ghost" size="small" onClick={() => setRelationOpen(true)}>
                     添加关系
                   </Button>

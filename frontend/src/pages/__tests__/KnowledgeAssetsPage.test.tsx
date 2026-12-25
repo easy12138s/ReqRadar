@@ -16,6 +16,12 @@ vi.mock('@/api/knowledge', () => ({
 vi.mock('@/components/knowledge/NodeDetailDrawer', () => ({
   default: () => <div data-testid="node-detail-drawer">drawer</div>,
 }));
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: null, token: null }),
+}));
+vi.mock('@/api/cognition', () => ({
+  submitNodeCreate: vi.fn(),
+}));
 
 import KnowledgeAssetsPage from '@/pages/KnowledgeAssetsPage';
 

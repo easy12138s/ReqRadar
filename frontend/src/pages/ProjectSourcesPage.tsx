@@ -217,7 +217,7 @@ export default function ProjectSourcesPage() {
   const handleDelete = (source: { id: string; source_key: string }) => {
     Modal.confirm({
       title: `移除数据源 ${source.source_key}？`,
-      content: '移除后新的认知构建将不再包含该仓库，已有索引数据会保留。',
+      content: '移除后该仓库产生的代码索引、依赖、关联与提交记录会标记为过期，不再作为当前事实参与影响分析。',
       okText: '移除',
       okButtonProps: { danger: true },
       cancelText: '取消',

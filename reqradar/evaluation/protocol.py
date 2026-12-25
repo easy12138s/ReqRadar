@@ -113,6 +113,8 @@ def score_output(task: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]
     layer_gold: dict[str, int] = {}
     layer_hit: dict[str, int] = {}
     layer_claim: dict[str, int] = {}
+    layer_matched_claims: dict[str, set[int]] = {}
+    layer_claim_counts: dict[str, int] = {}
 
     for idx, gold in enumerate(gold_items):
         if not isinstance(gold, dict):
@@ -124,11 +126,13 @@ def score_output(task: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]
                 matched_gold.add(idx)
                 matched_claim_indices.add(c_idx)
                 layer_hit[layer] = layer_hit.get(layer, 0) + 1
+                layer_matched_claims.setdefault(layer, set()).add(c_idx)
                 break
 
-    for claim in valid_claims:
+    for c_idx, claim in enumerate(valid_claims):
         layer = str(claim.get("layer") or "unknown")
         layer_claim[layer] = layer_claim.get(layer, 0) + 1
+        layer_claim_counts[layer] = layer_claim_counts.get(layer, 0) + 1
 
     critical_gold = [
         (idx, gold)
@@ -138,7 +142,7 @@ def score_output(task: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]
     critical_missed = [idx for idx, _gold in critical_gold if idx not in matched_gold]
     gold_count = sum(layer_gold.values())
     recalled = len(matched_gold)
-    precision = recalled / len(valid_claims) if valid_claims else 0.0
+    precision = len(matched_claim_indices) / len(valid_claims) if valid_claims else 0.0
     recall = recalled / gold_count if gold_count else 0.0
 
     confirmed_claims = [c for c in valid_claims if c.get("confidence") == "confirmed"]
@@ -163,10 +167,10 @@ def score_output(task: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]
     }
     layer_precision = {
         layer: round(
-            layer_hit.get(layer, 0) / layer_claim[layer], 6
+            len(layer_matched_claims.get(layer, set())) / count, 6
         )
-        for layer in layer_claim
-        if layer_claim[layer] > 0
+        for layer, count in layer_claim_counts.items()
+        if count > 0
     }
     layer_counts = {
         layer: {

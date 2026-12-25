@@ -133,16 +133,20 @@ def _index_status(project: Project, scan: dict[str, Any] | None) -> str:
         return "failed"
     if project.indexed_at is None:
         return "unknown"
-    if status == "stale" or meta_status == "stale":
+    if status == "stale" or meta_status in {"stale", "partial"}:
         return "stale"
     scan_meta = scan.get("scan_meta") if isinstance(scan, dict) else None
+    has_source_revisions = isinstance(metadata.get("source_revisions"), dict) and bool(
+        metadata.get("source_revisions")
+    )
     if (
-        isinstance(scan_meta, dict)
+        not has_source_revisions
+        and isinstance(scan_meta, dict)
         and scan_meta.get("source_revision")
         and project.indexed_revision
         and str(scan_meta.get("source_revision")) != str(project.indexed_revision)
     ):
-        # 扫描 revision 落后于已索引 revision 属于可提示的轻微陈旧
+        # 扫描 revision 落后于已索引 revision 属于可提示的轻微陈旧（仅单源旧口径）
         return "stale"
     return "ready"
 
@@ -733,6 +737,7 @@ async def build_cognition_view(
     if not revision:
         revision = project.indexed_revision
     from reqradar.kernel.models import ProjectSource
+    from reqradar.kernel.redaction import redact_location
 
     source_rows = list(
         (
@@ -758,7 +763,7 @@ async def build_cognition_view(
                     "source_key": src.source_key,
                     "kind": src.source_type,
                     "source_type": src.source_type,
-                    "location": src.location,
+                    "location": redact_location(src.location),
                     "branch": src.branch,
                     "pinned_commit": src.pinned_commit,
                     "revision": src_revision,

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Empty, Modal, Spin, Table, message } from 'antd';
+import { Empty, Input, Modal, Spin, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronLeft, ChevronRight, Eye, FileUp, LayoutGrid, List, RotateCcw, Search, Sparkles, Trash2 } from 'lucide-react';
-import { createKnowledgeNode, deprecateKnowledge, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
+import { deprecateKnowledge, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
+import { submitNodeCreate } from '@/api/cognition';
 import { importRequirementArchive, previewRequirementArchive } from '@/api/projects';
 import type { RequirementArchivePreview } from '@/api/projects';
 import type { FreshnessStatus, KnowledgeEntry, KnowledgeType } from '@/types/knowledge';
@@ -12,6 +13,8 @@ import { freshnessConfig, knowledgeTypeConfig } from '@/constants/statusMappings
 import { formatConfidence, formatDateTime } from '@/utils/format';
 import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
 import { KnowledgeCard, KNOWLEDGE_PAGE_SIZE } from './KnowledgeDashboard';
@@ -21,6 +24,8 @@ const TABLE_PAGE_SIZE = 20;
 export default function KnowledgeAssetsPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
   const [searchParams, setSearchParams] = useSearchParams();
   const view = searchParams.get('view') === 'table' ? 'table' : 'cards';
 
@@ -185,7 +190,10 @@ export default function KnowledgeAssetsPage() {
         .split(',')
         .map((t) => t.trim())
         .filter(Boolean);
-      await createKnowledgeNode(projectId, {
+      if (!createForm.title.trim()) {
+        throw new Error('标题不能为空');
+      }
+      await submitNodeCreate(projectId, {
         entity_type: createForm.entity_type,
         title: createForm.title.trim(),
         content: createForm.content.trim(),
@@ -472,12 +480,16 @@ export default function KnowledgeAssetsPage() {
               <List size={13} /> 表格
             </button>
           </div>
-          <Button variant="ghost" size="small" icon={<FileUp size={13} />} onClick={() => setArchiveOpen(true)}>
-            导入需求归档
-          </Button>
-          <Button variant="ghost" size="small" onClick={() => setCreateOpen(true)}>
-            新增知识
-          </Button>
+          {capabilities.canWrite && (
+            <>
+              <Button variant="ghost" size="small" icon={<FileUp size={13} />} onClick={() => setArchiveOpen(true)}>
+                导入需求归档
+              </Button>
+              <Button variant="ghost" size="small" onClick={() => setCreateOpen(true)}>
+                新增知识
+              </Button>
+            </>
+          )}
           <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
             {searchActive
               ? `找到 ${displayItems.length} 条相关结果`

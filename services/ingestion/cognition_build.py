@@ -632,6 +632,18 @@ async def execute_build_task(
                         task.lease_owner = None
                         task.lease_expires_at = None
                         task.stats = aggregated
+                        project = await session.get(Project, project_uuid)
+                        if project is not None:
+                            meta = dict(project.index_metadata or {})
+                            meta.update(
+                                {
+                                    "status": "failed",
+                                    "errors": [err],
+                                    "attempted_at": datetime.now(UTC).isoformat(),
+                                }
+                            )
+                            project.status = "failed"
+                            project.index_metadata = meta
                         await write_operation_audit(
                             session,
                             project_id=project_uuid,
@@ -676,15 +688,20 @@ async def execute_build_task(
                     json.dumps(source_revisions, sort_keys=True).encode("utf-8")
                 ).hexdigest()[:64]
                 now_done = datetime.now(UTC)
+                failed_sources = int(
+                    (aggregated.get("index_code") or {}).get("failed_sources") or 0
+                ) + int((aggregated.get("ingest_git") or {}).get("failed_sources") or 0)
+                partial = failed_sources > 0
                 if project is not None:
                     project.indexed_at = now_done
                     project.indexed_revision = combined
-                    project.status = "ready"
+                    project.status = "stale" if partial else "ready"
                     project.index_metadata = {
-                        "status": "ready",
+                        "status": "partial" if partial else "ready",
                         "revision": combined,
                         "source_revisions": source_revisions,
-                        "errors": [],
+                        "failed_sources": failed_sources,
+                        "errors": list(task.warnings or [])[:20] if partial else [],
                         "attempted_at": now_done.isoformat(),
                     }
                 task.status = "succeeded"

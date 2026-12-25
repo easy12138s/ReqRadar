@@ -1,8 +1,11 @@
 import { Link, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Empty, Spin, Tag } from 'antd';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { Empty, Spin, Tag, message } from 'antd';
 import { ArrowRight, Boxes, GitBranch, Network } from 'lucide-react';
-import { getCognition, getCognitionAudit } from '@/api/cognition';
+import { getCognition, getCognitionAudit, recomputeGovernance } from '@/api/cognition';
+import { useAuth } from '@/context/AuthContext';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
+import Button from '@/components/ui/Button';
 import type { CognitionDimension } from '@/api/cognition';
 import { getProjectKnowledge } from '@/api/knowledge';
 import type { KnowledgeEntry } from '@/types/knowledge';
@@ -40,6 +43,15 @@ const ENTITY_GROUPS: Array<{ type: string; title: string }> = [
 
 export default function CognitionOverviewPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
+  const { user } = useAuth();
+  const capabilities = getProjectCapabilities(user, projectId);
+  const recomputeMutation = useMutation({
+    mutationFn: () => recomputeGovernance(projectId),
+    onSuccess: (res) => {
+      message.success(`治理属性重算完成，变更 ${String((res as { changed?: number }).changed ?? 0)} 条`);
+    },
+    onError: () => message.error('治理属性重算失败'),
+  });
   const { data: cognition, isLoading } = useQuery({
     queryKey: ['project-cognition', projectId],
     queryFn: () => getCognition(projectId),
@@ -154,11 +166,23 @@ export default function CognitionOverviewPage() {
 
       {audit && (
         <section style={cardStyle}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <h3 style={sectionTitleStyle}>认知质量审计 / 数据就绪检查</h3>
-            <Tag color={audit.ready ? 'green' : audit.failed_checks.length > 0 ? 'red' : 'gold'}>
-              {audit.ready ? '通过' : audit.failed_checks.length > 0 ? '未通过' : '有警告'}
-            </Tag>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <Tag color={audit.ready ? 'green' : audit.failed_checks.length > 0 ? 'red' : 'gold'}>
+                {audit.ready ? '通过' : audit.failed_checks.length > 0 ? '未通过' : '有警告'}
+              </Tag>
+              {capabilities.canManage && (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  disabled={recomputeMutation.isPending}
+                  onClick={() => recomputeMutation.mutate()}
+                >
+                  {recomputeMutation.isPending ? '重算中...' : '重算治理属性'}
+                </Button>
+              )}
+            </div>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
             {audit.checks.map((check) => (
