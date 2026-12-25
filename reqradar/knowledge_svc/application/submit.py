@@ -373,16 +373,26 @@ async def submit_knowledge(
         operation_id=str(operation_id),
     )
     if existing_batch is not None:
+        from reqradar.knowledge_svc.approval.snapshot import (
+            SNAPSHOT_SCHEMA,
+            snapshot_to_auto_hint,
+        )
+
         replay_decision = (
             "auto_approved"
             if existing_batch.status == "approved"
             and existing_batch.reviewed_by == existing_batch.submitted_by
             else None
         )
+        replay_hint = existing_batch.conflict_hint
+        if isinstance(replay_hint, dict) and replay_hint.get("schema") == SNAPSHOT_SCHEMA:
+            replay_hint = snapshot_to_auto_hint(replay_hint)
+            if existing_batch.status == "pending_review":
+                replay_decision = "needs_human_review"
         return approval_result_to_dict(
             existing_batch,
             decision=replay_decision,
-            conflict_hint=existing_batch.conflict_hint,
+            conflict_hint=replay_hint,
         )
 
     prepared = _prepare_items(principal, project_id, items, batch_type=batch_type)

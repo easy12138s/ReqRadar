@@ -1881,6 +1881,8 @@ def build_release_sync_payload(
         requirement_sync["doc_refs"] = doc_refs
     if evidence:
         requirement_sync["evidence"] = evidence
+    if context_map.get("requirement_document_id"):
+        requirement_sync["source_document_id"] = str(context_map["requirement_document_id"])
     if supersedes_external_id:
         requirement_sync["supersedes_external_id"] = str(supersedes_external_id)
     return {

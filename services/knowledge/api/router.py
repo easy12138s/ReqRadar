@@ -1017,6 +1017,7 @@ async def sync_requirement(
             "doc_refs",
             "evidence",
             "requirement_key",
+            "source_document_id",
             "supersedes_external_id",
             "version_of_external_id",
         )

@@ -466,6 +466,7 @@ def test_build_release_sync_payload_uses_release_external_id():
         version=3,
         title="需求发布",
         content="需求正文",
+        context_json={"requirement_document_id": str(uuid.uuid4())},
     )
     payload = build_release_sync_payload(release, USER)
     assert payload["batch_type"] == "sync_requirement"
@@ -474,11 +475,13 @@ def test_build_release_sync_payload_uses_release_external_id():
     props = item["payload"]["properties"]
     assert props["external_id"] == "42"
     assert props["version"] == "3"
+    assert props["source_document_id"] == release.context_json["requirement_document_id"]
     assert item["payload"]["source"]["release_id"] == "42"
     assert item["payload"]["source"]["origin"] == "import"
     assert item["payload"]["source"]["document_id"] == "REL-001"
     assert payload["requirement_sync"]["document_id"] == "REL-001"
     assert payload["requirement_sync"]["external_id"] == "42"
+    assert payload["requirement_sync"]["source_document_id"] == release.context_json["requirement_document_id"]
     assert payload["requirement_sync"]["requirement_key"] == "REL-001:v3"
     assert payload["requirement_sync"]["source_ref"] == "reqradar://releases/42"
     assert payload["items"][0]["payload"]["requirement_key"] == "REL-001:v3"

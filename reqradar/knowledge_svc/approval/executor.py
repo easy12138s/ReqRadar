@@ -561,13 +561,14 @@ async def _resolve_ref(session: AsyncSession, ref: str, batch: ApprovalBatch) ->
 
     抛出 PayloadValidationError：无法解析引用
     """
+    normalized_ref = str(ref).strip() if ref is not None else ""
     # 1. 尝试 UUID 解析
     try:
-        return uuid.UUID(str(ref))
+        return uuid.UUID(normalized_ref)
     except (ValueError, TypeError, AttributeError):
         pass
 
-    # 2. 匹配同批次 items 的 ref
+    # 2. 匹配同批次 items 的 ref（两侧 strip，兼容历史批次中的空白 ref）
     # 遍历 batch.items，查找 item_type=node + action=create 且 payload.ref 匹配的项
     # 该项的 target_id 已在 _execute_node_create 后回填（审批通过时按顺序处理）
     for batch_item in batch.items:
@@ -575,12 +576,14 @@ async def _resolve_ref(session: AsyncSession, ref: str, batch: ApprovalBatch) ->
             continue
         item_payload = batch_item.payload or {}
         item_ref = item_payload.get("ref")
-        if item_ref == ref and batch_item.target_id is not None:
+        normalized_item_ref = str(item_ref).strip() if item_ref is not None else None
+        if normalized_item_ref == normalized_ref and batch_item.target_id is not None:
             return batch_item.target_id
 
     raise PayloadValidationError(
         f"无法解析临时引用: {ref}（既不是 UUID，也未在同批次找到匹配的 ref）"
     )
+
 
 
 def _merge_conflict_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:

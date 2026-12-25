@@ -158,6 +158,7 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
             "module": "general",
             "version": "2",
             "release_id": "42",
+            "source_document_id": "doc-42",
             "supersedes_external_id": "41",
         },
         "items": [],
@@ -176,6 +177,7 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
     assert call["external_id"] == "42"
     assert call["operation_id"] == "req-sync:42"
     assert call["requirement"]["supersedes_external_id"] == "41"
+    assert call["requirement"]["source_document_id"] == "doc-42"
     assert call["requirement"]["release_id"] == "42"
 
 
@@ -198,6 +200,7 @@ async def test_deliver_requirement_sync_fallback_preserves_evidence(runtime_pg, 
                         "priority": "P1",
                         "module": "billing",
                         "version": "1",
+                        "source_document_id": "doc-77",
                     },
                     "tags": ["requirement"],
                     "requirement_key": "REL-77:v1",
@@ -225,6 +228,7 @@ async def test_deliver_requirement_sync_fallback_preserves_evidence(runtime_pg, 
     assert requirement["doc_ref"]["raw_context_id"] == "rc-77"
     assert requirement["doc_refs"][0]["raw_context_id"] == "rc-78"
     assert requirement["evidence"][0]["evidence_id"] == "ev-77"
+    assert requirement["source_document_id"] == "doc-77"
 
 
 @pytest.mark.asyncio

@@ -432,6 +432,8 @@ async def _deliver_requirement_sync(
             "doc_refs": source.get("doc_refs"),
             "evidence": source.get("evidence"),
             "requirement_key": raw_payload.get("requirement_key") or source.get("requirement_key"),
+            "source_document_id": props.get("source_document_id")
+            or source.get("source_document_id"),
             "supersedes_external_id": source.get("supersedes_external_id")
             or props.get("supersedes_external_id"),
             "version_of_external_id": source.get("version_of_external_id")

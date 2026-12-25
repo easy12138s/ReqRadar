@@ -73,6 +73,22 @@ def test_build_item_diff_tolerates_malformed_historical_tags():
     assert all(change["field"] != "tags" for change in diff["changes"])
 
 
+def test_resolve_ref_tolerates_whitespace_in_historical_payloads():
+    import asyncio
+
+    from reqradar.knowledge_svc.approval.executor import _resolve_ref
+
+    target_id = uuid.uuid4()
+    item = SimpleNamespace(
+        item_type="node",
+        action="create",
+        payload={"ref": " requirement-current "},
+        target_id=target_id,
+    )
+    batch = SimpleNamespace(items=[item])
+    assert asyncio.run(_resolve_ref(None, "requirement-current", batch)) == target_id
+
+
 def test_build_item_diff_handles_missing_target_and_create_edge():
     missing = _build_item_diff(
         SimpleNamespace(

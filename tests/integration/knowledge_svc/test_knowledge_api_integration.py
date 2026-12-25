@@ -714,6 +714,7 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     external_id = f"release-{uuid.uuid4()}"
     release_id = str(uuid.uuid4())
     document_id = str(uuid.uuid4())
+    source_document_id = str(uuid.uuid4())
     op1 = f"sync-{uuid.uuid4()}"
     payload = {
         "project_id": str(project_id),
@@ -725,6 +726,7 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         "module": "auth",
         "release_id": release_id,
         "document_id": document_id,
+        "source_document_id": source_document_id,
         "doc_ref": {"raw_context_id": "rc-integration-1", "content_hash": "hash-1"},
         "doc_refs": [{"raw_context_id": "rc-integration-2", "content_hash": "hash-2"}],
         "evidence": [{"evidence_id": "ev-integration-1", "kind": "requirement_doc"}],
@@ -750,6 +752,7 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     assert detail1["properties"]["external_id"] == external_id
     assert detail1["properties"]["priority"] == "P1"
     assert detail1["properties"]["module"] == "auth"
+    assert detail1["properties"]["source_document_id"] == source_document_id
     assert detail1["source"]["release_id"] == release_id
     assert detail1["source"]["document_id"] == document_id
     assert detail1["source"]["doc_ref"]["raw_context_id"] == "rc-integration-1"
@@ -931,6 +934,88 @@ def test_requirement_new_version_supersedes_pending_projection(client, settings,
     assert detail.status_code == 200
     assert detail.json()["properties"]["supersedes_external_id"] == v1_external_id
     assert detail.json()["status"] == "approved"
+
+
+def test_requirement_supersede_conflicts_with_mixed_pending_batch(client, settings, project_id):
+    pm = _principal(project_id)
+    sync_agent = PrincipalContext(
+        actor_id="system:requirement-sync",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
+    old_external_id = f"release-mixed-old-{uuid.uuid4()}"
+    mixed = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        sync_agent,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"mixed-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "Requirement",
+                    "payload": {
+                        "title": "旧版本候选",
+                        "content": "旧版本正文",
+                        "properties": {
+                            "priority": "P2",
+                            "module": "auth",
+                            "external_id": old_external_id,
+                        },
+                        "ref": "old-req",
+                    },
+                },
+                {
+                    "item_type": "node",
+                    "action": "create",
+                    "entity_type": "Requirement",
+                    "payload": {
+                        "title": "同批次新需求",
+                        "content": "应保留的正文",
+                        "properties": {
+                            "priority": "P2",
+                            "module": "auth",
+                            "external_id": f"release-keep-{uuid.uuid4()}",
+                        },
+                        "ref": "keep-req",
+                    },
+                },
+            ],
+        },
+    )
+    assert mixed.status_code == 200, mixed.text
+    mixed_batch_id = mixed.json()["batch_id"]
+    v2 = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/requirements/sync",
+        sync_agent,
+        payload={
+            "project_id": str(project_id),
+            "operation_id": f"sync-mixed-v2-{uuid.uuid4()}",
+            "external_id": f"release-mixed-new-{uuid.uuid4()}",
+            "title": "新版本需求",
+            "content": "新版本正文",
+            "priority": "P1",
+            "module": "auth",
+            "release_id": str(uuid.uuid4()),
+            "supersedes_external_id": old_external_id,
+        },
+    )
+    assert v2.status_code == 409, v2.text
+    assert v2.json()["error"]["code"] == "SUPERSEDED_REQUIREMENT_MIXED_PENDING"
+    still_pending = _call(
+        client, settings, "GET", f"{BASE}/batches/{mixed_batch_id}", pm
+    )
+    assert still_pending.status_code == 200
+    assert still_pending.json()["status"] == "pending_review"
 
 
 def test_embedding_state_migration_and_consistency(session_factory, settings):
