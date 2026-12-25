@@ -71,6 +71,13 @@ class FreshnessReconcileRequest(BaseModel):
     limit: int = Field(default=500, ge=1, le=2000)
 
 
+class GovernanceRecomputeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool = False
+    limit: int = Field(default=500, ge=1, le=2000)
+
+
 class WatermarkCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

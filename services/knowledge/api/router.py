@@ -41,6 +41,7 @@ from services.knowledge.dependencies import (
 from services.knowledge.schemas import (
     ApproveRequest,
     FreshnessReconcileRequest,
+    GovernanceRecomputeRequest,
     GraphTraverseRequest,
     ProfilePutRequest,
     ProfilesBatchRequest,
@@ -257,6 +258,33 @@ async def mark_stale_nodes(
         limit=limit,
     )
     await session.commit()
+    return result
+
+
+@router.post("/projects/{project_id}/governance/recompute")
+async def recompute_governance(
+    project_id: uuid.UUID,
+    body: GovernanceRecomputeRequest,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    from reqradar.knowledge_svc.errors import ForbiddenError
+
+    if principal.role not in {"admin", "service"}:
+        raise ForbiddenError(
+            "仅管理员/服务主体可执行治理属性重算", code="GOVERNANCE_FORBIDDEN"
+        )
+    policy.require_project_view(principal, project_id)
+    result = await governance_app.recompute_governance(
+        session,
+        project_id=project_id,
+        dry_run=body.dry_run,
+        limit=body.limit,
+        actor=principal.actor_id,
+    )
+    if not body.dry_run:
+        await session.commit()
     return result
 
 

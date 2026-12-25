@@ -137,11 +137,18 @@ async def create_node(
 
     不 commit，由调用方控制事务。
     """
+    from reqradar.knowledge_svc.application.governance import compute_governance_profile
     from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
 
     node_type = canonical_node_type(node_type)
     validate_node(node_type, properties)
     validate_attribution(node_type, project_id=project_id)
+    governance = compute_governance_profile(
+        node_type=node_type,
+        source=source or {},
+        quality=quality or {},
+        properties=properties,
+    )
 
     node = KnowledgeNode(
         project_id=project_id,
@@ -155,6 +162,9 @@ async def create_node(
         quality=quality or {},
         status="approved",
         freshness=freshness,
+        provenance_type=governance["provenance_type"],
+        trust_level=governance["trust_level"],
+        impact_level=governance["impact_level"],
         confidence_score=confidence_score,
         version=1,
         created_by=created_by,
@@ -532,10 +542,30 @@ async def update_node(
         changes["source"] = "updated"
         node.source = source
 
+    # 来源/属性变化时重算显式治理属性（人工验证标记保持不降级）。
+    from reqradar.knowledge_svc.application.governance import compute_governance_profile
+
+    profile = compute_governance_profile(
+        node_type=node.type,
+        source=dict(node.source or {}),
+        quality=dict(node.quality or {}),
+        properties=dict(node.properties or {}),
+    )
+    previous_governance = {
+        "provenance_type": node.provenance_type,
+        "trust_level": node.trust_level,
+        "impact_level": node.impact_level,
+    }
+    if previous_governance != profile:
+        changes["governance"] = {"from": previous_governance, "to": profile}
+
     if not changes:
         # 无变更直接返回，避免无谓的版本递增
         return node
 
+    node.provenance_type = profile["provenance_type"]
+    node.trust_level = profile["trust_level"]
+    node.impact_level = profile["impact_level"]
     node.version += 1
 
     # 标题/正文/属性任一变更时重生成 facet 向量（embed 输入含属性段，属性变更影响向量）。

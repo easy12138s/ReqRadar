@@ -45,7 +45,108 @@ _SOURCE_CONFIDENCE: dict[str, tuple[float, str]] = {
     "mcp": (0.75, "mcp_submitted"),
     "scan": (0.6, "scan_generated"),
 }
-_HUMAN_VERIFIED_ORIGINS = frozenset({"user", "import", "approved-pipeline"})
+_HUMAN_VERIFIED_ORIGINS = frozenset({"user", "approved-pipeline"})
+
+PROVENANCE_TYPES = ("code_fact", "document_fact", "human_confirmed", "ai_inferred")
+TRUST_LEVELS = ("verified", "sourced", "candidate", "needs_review")
+IMPACT_LEVELS = ("normal", "important", "critical")
+
+_STRUCTURED_EVIDENCE_KEYS = ("evidence", "code_ref", "code_refs", "doc_ref", "doc_refs", "evidence_id")
+
+
+def _has_structured_evidence(source: dict[str, Any] | None) -> bool:
+    """可机检证据：非空 evidence 列表、合法 code_ref/doc_ref 或 evidence_id。"""
+    if not isinstance(source, dict):
+        return False
+    evidence = source.get("evidence")
+    if isinstance(evidence, list):
+        if any(isinstance(item, dict) and item for item in evidence):
+            return True
+    elif evidence not in (None, "", {}, []):
+        return True
+    for key in ("code_ref", "code_refs", "doc_ref", "doc_refs"):
+        value = source.get(key)
+        if isinstance(value, dict) and value:
+            return True
+        if isinstance(value, list) and any(isinstance(item, dict) and item for item in value):
+            return True
+    return bool(str(source.get("evidence_id") or "").strip())
+
+
+def impact_level_for_node(node_type: str, properties: dict[str, Any] | None = None) -> str:
+    """确定性影响级别规则：关键规则/决策 > 重要规则/约束 > 普通知识。"""
+    props = properties if isinstance(properties, dict) else {}
+    if node_type in {"Constraint", "Decision"}:
+        return "critical"
+    if node_type in {"ProjectProfile", "ModuleProfile"}:
+        return "important"
+    if node_type == "Requirement":
+        return "important" if str(props.get("priority") or "").upper() in {"P0", "P1"} else "normal"
+    if node_type in {"Risk", "Pitfall", "Incident"}:
+        severity = str(props.get("severity") or "").lower()
+        return "important" if severity in {"high", "critical", "p0", "p1"} else "normal"
+    return "normal"
+
+
+def provenance_type_for_source(
+    source: dict[str, Any] | None,
+    quality: dict[str, Any] | None = None,
+) -> str:
+    """按来源确定性推导 provenance_type；人工验证优先。"""
+    src = source if isinstance(source, dict) else {}
+    quality_map = quality if isinstance(quality, dict) else {}
+    if quality_map.get("human_verified") is True:
+        return "human_confirmed"
+    origin = str(src.get("origin") or "").strip()
+    if origin == "user":
+        return "human_confirmed"
+    if origin in {"import", "approved-pipeline"}:
+        return "document_fact"
+    if origin == "scan":
+        return "code_fact"
+    return "ai_inferred"
+
+
+def trust_level_for(
+    *,
+    provenance_type: str,
+    impact_level: str,
+    source: dict[str, Any] | None,
+    quality: dict[str, Any] | None,
+) -> str:
+    """按证据完整度与影响级别推导可信等级，无证据的重要/关键节点强制待复核。"""
+    has_evidence = _has_structured_evidence(source)
+    quality_map = quality if isinstance(quality, dict) else {}
+    if quality_map.get("human_verified") is True:
+        return "verified"
+    if impact_level in {"important", "critical"} and not has_evidence:
+        return "needs_review"
+    if provenance_type in {"code_fact", "document_fact"}:
+        return "sourced" if has_evidence else "candidate"
+    return "candidate"
+
+
+def compute_governance_profile(
+    *,
+    node_type: str,
+    source: dict[str, Any] | None = None,
+    quality: dict[str, Any] | None = None,
+    properties: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """统一治理属性推导入口，供创建/更新/人工验证/治理重算复用。"""
+    impact_level = impact_level_for_node(node_type, properties)
+    provenance_type = provenance_type_for_source(source, quality)
+    trust_level = trust_level_for(
+        provenance_type=provenance_type,
+        impact_level=impact_level,
+        source=source,
+        quality=quality,
+    )
+    return {
+        "provenance_type": provenance_type,
+        "trust_level": trust_level,
+        "impact_level": impact_level,
+    }
 
 
 def initial_confidence_for_source(source: dict[str, Any]) -> tuple[float, str]:
@@ -123,6 +224,8 @@ async def verify_node(
 
     node.confidence_score = new_confidence
     node.quality = quality
+    node.provenance_type = "human_confirmed"
+    node.trust_level = "verified"
     if node.freshness in {"active", "stale"}:
         node.freshness = "active"
     node.version += 1
@@ -143,6 +246,9 @@ async def verify_node(
             "verification_count": count,
             "previous_freshness": old_freshness,
             "freshness": node.freshness,
+            "provenance_type": node.provenance_type,
+            "trust_level": node.trust_level,
+            "impact_level": node.impact_level,
             "note": note,
         },
     )
@@ -402,4 +508,110 @@ async def reconcile_source_freshness(
                 "current_revision": current_revision,
             },
         )
+    return result
+
+
+async def recompute_governance(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    dry_run: bool = False,
+    limit: int = 500,
+    actor: str = "system:governance-recompute",
+) -> dict[str, Any]:
+    """按当前规则批量重算项目节点治理属性。
+
+    - 幂等：属性未变化不递增版本、不写修订；
+    - 人工验证节点保留 verified（human_verified 不被降级）；
+    - 不 commit，由调用方控制事务。
+    """
+    effective_batch = max(1, min(int(limit), 2000))
+    changed: list[tuple[KnowledgeNode, dict[str, str], dict[str, str]]] = []
+    seen = 0
+    cursor_created: Any = None
+    cursor_id: Any = None
+    while True:
+        clauses = [
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        ]
+        if cursor_created is not None and cursor_id is not None:
+            clauses.append(
+                or_(
+                    KnowledgeNode.created_at > cursor_created,
+                    (KnowledgeNode.created_at == cursor_created)
+                    & (KnowledgeNode.id > cursor_id),
+                )
+            )
+        rows = list(
+            (
+                await session.execute(
+                    select(KnowledgeNode)
+                    .where(*clauses)
+                    .order_by(KnowledgeNode.created_at.asc(), KnowledgeNode.id.asc())
+                    .limit(effective_batch)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            break
+        seen += len(rows)
+        for node in rows:
+            profile = compute_governance_profile(
+                node_type=node.type,
+                source=dict(node.source or {}),
+                quality=dict(node.quality or {}),
+                properties=dict(node.properties or {}),
+            )
+            previous = {
+                "provenance_type": node.provenance_type,
+                "trust_level": node.trust_level,
+                "impact_level": node.impact_level,
+            }
+            if previous != profile:
+                changed.append((node, previous, profile))
+        last = rows[-1]
+        cursor_created = getattr(last, "created_at", None)
+        cursor_id = getattr(last, "id", None)
+        if len(rows) < effective_batch or cursor_created is None or cursor_id is None:
+            break
+
+    result: dict[str, Any] = {
+        "project_id": str(project_id),
+        "checked": seen,
+        "changed": len(changed),
+        "dry_run": bool(dry_run),
+        "node_ids": [str(node.id) for node, _, _ in changed],
+    }
+    if dry_run or not changed:
+        return result
+
+    for node, _previous, profile in changed:
+        node.provenance_type = profile["provenance_type"]
+        node.trust_level = profile["trust_level"]
+        node.impact_level = profile["impact_level"]
+        node.version += 1
+    await session.flush()
+    await record_revisions_bulk(
+        session,
+        [node for node, _, _ in changed],
+        action="recompute_governance",
+        actor=actor,
+    )
+    await write_audit_log(
+        session,
+        actor=actor,
+        action="recompute_governance",
+        target_type="project",
+        target_id=project_id,
+        project_id=project_id,
+        detail={
+            "checked": seen,
+            "changed": len(changed),
+            "node_ids": [str(node.id) for node, _, _ in changed][:200],
+        },
+    )
     return result

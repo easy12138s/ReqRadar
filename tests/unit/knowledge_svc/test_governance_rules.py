@@ -13,6 +13,8 @@ from reqradar.knowledge_svc.application import governance as governance_module
 from reqradar.knowledge_svc.application.governance import (
     _match_source_revision,
     build_initial_quality,
+    compute_governance_profile,
+    impact_level_for_node,
     initial_confidence_for_source,
     reconcile_source_freshness,
 )
@@ -58,6 +60,69 @@ def test_initial_quality_marks_human_verified():
     assert q_scan["human_verified"] is False
     assert "last_verified_at" not in q_scan
     assert q_scan["confidence_basis"] == "scan_generated"
+
+
+def test_governance_profile_requires_evidence_for_important_nodes():
+    profile = compute_governance_profile(
+        node_type="Requirement",
+        source={"origin": "import", "source_ref": "reqradar://requirements/a"},
+        quality={"human_verified": False},
+        properties={"priority": "P0", "module": "core"},
+    )
+    assert profile == {
+        "provenance_type": "document_fact",
+        "trust_level": "needs_review",
+        "impact_level": "important",
+    }
+
+
+def test_governance_profile_marks_sourced_with_doc_ref():
+    profile = compute_governance_profile(
+        node_type="Requirement",
+        source={
+            "origin": "import",
+            "doc_ref": {"raw_context_id": "r1", "content_hash": "abc"},
+        },
+        quality={"human_verified": False},
+        properties={"priority": "P1", "module": "core"},
+    )
+    assert profile == {
+        "provenance_type": "document_fact",
+        "trust_level": "sourced",
+        "impact_level": "important",
+    }
+
+
+def test_governance_profile_ai_inferred_is_candidate():
+    profile = compute_governance_profile(
+        node_type="Requirement",
+        source={"origin": "analysis", "evidence": [{"kind": "code", "excerpt": "x"}]},
+        quality={"human_verified": False},
+        properties={"priority": "P2", "module": "core"},
+    )
+    assert profile["provenance_type"] == "ai_inferred"
+    assert profile["trust_level"] == "candidate"
+    assert profile["impact_level"] == "normal"
+
+
+def test_governance_profile_verified_human_not_downgraded():
+    profile = compute_governance_profile(
+        node_type="Constraint",
+        source={"origin": "import"},
+        quality={"human_verified": True},
+        properties={},
+    )
+    assert profile["provenance_type"] == "human_confirmed"
+    assert profile["trust_level"] == "verified"
+    assert profile["impact_level"] == "critical"
+
+
+def test_impact_level_for_node_types():
+    assert impact_level_for_node("Constraint", {}) == "critical"
+    assert impact_level_for_node("Decision", {}) == "critical"
+    assert impact_level_for_node("Requirement", {"priority": "P0"}) == "important"
+    assert impact_level_for_node("Requirement", {"priority": "P3"}) == "normal"
+    assert impact_level_for_node("Risk", {"severity": "high"}) == "important"
 
 
 def test_conflict_threshold_default_and_type_override(monkeypatch):
