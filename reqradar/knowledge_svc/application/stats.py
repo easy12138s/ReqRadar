@@ -51,6 +51,9 @@ def _empty_stats() -> dict[str, Any]:
         "archived": 0,
         "by_type": {},
         "by_freshness": {},
+        "by_trust": {},
+        "by_provenance": {},
+        "by_impact": {},
         **_empty_extended_metrics(),
     }
 
@@ -192,6 +195,36 @@ async def get_project_stats(
         .group_by(KnowledgeNode.freshness)
     )
     by_freshness = {str(f): int(c) for f, c in freshness_rows.all()}
+    trust_rows = await session.execute(
+        select(KnowledgeNode.trust_level, func.count())
+        .where(
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+        .group_by(KnowledgeNode.trust_level)
+    )
+    by_trust = {str(t): int(c) for t, c in trust_rows.all()}
+    provenance_rows = await session.execute(
+        select(KnowledgeNode.provenance_type, func.count())
+        .where(
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+        .group_by(KnowledgeNode.provenance_type)
+    )
+    by_provenance = {str(p): int(c) for p, c in provenance_rows.all()}
+    impact_rows = await session.execute(
+        select(KnowledgeNode.impact_level, func.count())
+        .where(
+            KnowledgeNode.project_id == project_id,
+            KnowledgeNode.status == "approved",
+            KnowledgeNode.is_deleted.is_(False),
+        )
+        .group_by(KnowledgeNode.impact_level)
+    )
+    by_impact = {str(i): int(c) for i, c in impact_rows.all()}
     approved = sum(by_type.values())
     archived = int(
         (
@@ -216,6 +249,9 @@ async def get_project_stats(
             "archived": archived,
             "by_type": by_type,
             "by_freshness": by_freshness,
+            "by_trust": by_trust,
+            "by_provenance": by_provenance,
+            "by_impact": by_impact,
             **extended,
         }
     )

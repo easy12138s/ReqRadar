@@ -1216,6 +1216,22 @@ async def process_knowledge_batches(
     )
 
 
+@app.get("/api/v2/projects/{project_id}/cognition/audit")
+async def get_cognition_audit(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """项目认知质量审计与数据就绪检查（复用现有统计与计数）。"""
+    from services.api.cognition_audit import build_cognition_audit
+
+    authz.require_project_access(user, project_id, action="查看认知质量审计")
+    try:
+        return await build_cognition_audit(session, user, project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+
+
 @app.post("/api/v2/projects/{project_id}/governance/recompute")
 async def recompute_project_governance(
     project_id: str,
