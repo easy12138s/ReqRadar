@@ -55,6 +55,10 @@ def _parse_heartbeat_interval() -> float:
 HEARTBEAT_INTERVAL_SECONDS = _parse_heartbeat_interval()
 
 
+class _LeaseAbortedError(RuntimeError):
+    """handler 写副作用前发现租约已丢失或任务已取消。"""
+
+
 def _lease_state(task: CognitionBuildTask | None, lease_owner: str) -> str | None:
     """返回 None 表示仍持有 running 租约；否则返回 cancelled/lost_lease。"""
     if task is None:
@@ -144,7 +148,9 @@ async def _run_handler_with_heartbeat(
         try:
             result = await handler_task
         except asyncio.CancelledError:
-            if abort_reasons:
+            current = asyncio.current_task()
+            outer_cancelled = bool(current is not None and current.cancelling())
+            if abort_reasons and not outer_cancelled:
                 return None, abort_reasons[0]
             raise
         except Exception:
@@ -160,8 +166,10 @@ async def _run_handler_with_heartbeat(
             heartbeat_task.cancel()
         if not handler_task.done():
             handler_task.cancel()
-        # 等待 handler 的 finally/session 清理完成，同时保留外层 CancelledError 语义。
-        await asyncio.gather(heartbeat_task, handler_task, return_exceptions=True)
+        # 等待 handler 的 finally/session 清理完成；shield 防止二次取消打断清理。
+        cleanup = asyncio.gather(heartbeat_task, handler_task, return_exceptions=True)
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(cleanup)
 
 
 @contextlib.asynccontextmanager
@@ -347,12 +355,6 @@ async def _step_index_code(
                     response = await ingest_code(
                         req, session, _fake_request(vectorizer, is_postgres)
                     )
-                async with session_factory() as db:
-                    source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
-                    if source_row is not None:
-                        source_row.last_indexed_commit = materialized["commit"]
-                        source_row.last_indexed_at = datetime.now(UTC)
-                        await db.commit()
                 per_source.append(
                     {
                         "source_key": spec["source_key"],
@@ -484,6 +486,8 @@ async def _step_build_links(
     *,
     session_factory: Any,
     knowledge_client: Any,
+    task_id: uuid.UUID,
+    lease_owner: str,
 ) -> tuple[dict[str, Any], list[str], int, int]:
     from reqradar.infrastructure.knowledge import build_service_principal
 
@@ -527,6 +531,10 @@ async def _step_build_links(
         stats = await sync_requirement_code_links(
             session, project_id, requirement_links=links
         )
+        task = await _lock_task(session, task_id)
+        if _lease_state(task, lease_owner) is not None:
+            await session.rollback()
+            raise _LeaseAbortedError("cognition build lease lost before link commit")
         await session.commit()
     return (
         {
@@ -573,9 +581,6 @@ async def _step_audit(
     project_id: uuid.UUID,
     *,
     session_factory: Any,
-    task_id: uuid.UUID,
-    actor: str,
-    aggregated: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str], int, int]:
     async with session_factory() as session:
         counts = {
@@ -632,17 +637,6 @@ async def _step_audit(
                 or 0
             ),
         }
-        await write_operation_audit(
-            session,
-            project_id=project_id,
-            actor=actor,
-            action="cognition_build_completed",
-            target_type="cognition_build_task",
-            target_id=str(task_id),
-            task_id=task_id,
-            detail={"counts": counts, "steps": aggregated},
-        )
-        await session.commit()
     return counts, [], 0, 0
 
 
@@ -716,7 +710,11 @@ async def execute_build_task(
                 project_uuid, session_factory=session_factory, options=options
             ),
             "build_requirement_code_links": lambda: _step_build_links(
-                project_uuid, session_factory=session_factory, knowledge_client=client
+                project_uuid,
+                session_factory=session_factory,
+                knowledge_client=client,
+                task_id=tid,
+                lease_owner=lease_owner,
             ),
             "recompute_governance": lambda: _step_recompute_governance(
                 project_uuid, knowledge_client=client
@@ -724,9 +722,6 @@ async def execute_build_task(
             "audit": lambda: _step_audit(
                 project_uuid,
                 session_factory=session_factory,
-                task_id=tid,
-                actor=actor,
-                aggregated=aggregated,
             ),
         }
         for step_key in step_keys:
@@ -760,6 +755,7 @@ async def execute_build_task(
                 )
                 if abort_reason is not None:
                     if abort_reason == "cancelled":
+                        actual_status = "cancelled"
                         async with session_factory() as session:
                             task = await _lock_task(session, tid)
                             if (
@@ -782,8 +778,13 @@ async def execute_build_task(
                                 task.updated_at = datetime.now(UTC)
                                 await session.commit()
                             else:
+                                actual_status = (
+                                    "cancelled"
+                                    if task is not None and task.status == "cancelled"
+                                    else "lost_lease"
+                                )
                                 await session.rollback()
-                        return {"task_id": str(tid), "status": "cancelled"}
+                        return {"task_id": str(tid), "status": actual_status}
                     return {"task_id": str(tid), "status": "lost_lease"}
                 assert step_result is not None
                 stats, warnings, total, processed = step_result
@@ -808,8 +809,45 @@ async def execute_build_task(
                     task.warnings = merged_warnings[:50]
                     task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
                     task.updated_at = datetime.now(UTC)
+                    if step_key == "index_code":
+                        source_commits = {
+                            str(entry.get("source_key")): entry.get("commit")
+                            for entry in (stats.get("sources") or [])
+                            if isinstance(entry, dict) and entry.get("source_key")
+                        }
+                        if source_commits:
+                            source_rows = list(
+                                (
+                                    await session.execute(
+                                        select(ProjectSource).where(
+                                            ProjectSource.project_id == project_uuid,
+                                            ProjectSource.source_key.in_(list(source_commits)),
+                                        )
+                                    )
+                                )
+                                .scalars()
+                                .all()
+                            )
+                            indexed_at = datetime.now(UTC)
+                            for source_row in source_rows:
+                                commit_value = source_commits.get(source_row.source_key)
+                                if commit_value:
+                                    source_row.last_indexed_commit = commit_value
+                                    source_row.last_indexed_at = indexed_at
                     await session.commit()
                 aggregated[step_key] = stats
+            except _LeaseAbortedError as exc:
+                logger.info(
+                    "cognition build step aborted by lease loss: task=%s step=%s error=%s",
+                    tid,
+                    step_key,
+                    exc,
+                )
+                async with session_factory() as session:
+                    task = await _lock_task(session, tid)
+                    state = _lease_state(task, lease_owner)
+                    await session.rollback()
+                return {"task_id": str(tid), "status": state or "lost_lease"}
             except Exception as exc:  # noqa: BLE001 - 步骤失败写入任务记录
                 err = f"{type(exc).__name__}: {str(exc)[:1000]}"
                 logger.exception("cognition build step failed: task=%s step=%s", tid, step_key)
@@ -915,6 +953,16 @@ async def execute_build_task(
             task.lease_owner = None
             task.lease_expires_at = None
             task.updated_at = now_done
+            await write_operation_audit(
+                session,
+                project_id=project_uuid,
+                actor=actor,
+                action="cognition_build_completed",
+                target_type="cognition_build_task",
+                target_id=str(tid),
+                task_id=tid,
+                detail={"counts": aggregated.get("audit") or {}, "steps": aggregated},
+            )
             await session.commit()
         if source_revisions:
             try:

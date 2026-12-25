@@ -16,6 +16,7 @@ from reqradar.kernel.models import (
     CognitionBuildStep,
     CognitionBuildTask,
     GitCommit,
+    OperationAuditLog,
     ProjectSource,
     RequirementCodeLink,
 )
@@ -176,6 +177,17 @@ async def test_execute_build_task_runs_all_steps(runtime_pg, seed_project, tmp_p
         assert links
         assert all(link.requirement_node_id == uuid.UUID(requirement_id) for link in links)
         assert any(link.link_type == "annotation" for link in links)
+        source_row = (
+            await session.execute(
+                select(ProjectSource).where(ProjectSource.project_id == uuid.UUID(project_id))
+            )
+        ).scalar_one()
+        assert source_row.last_indexed_commit == commit
+        assert source_row.last_indexed_at is not None
+        audits = list(
+            (await session.execute(select(OperationAuditLog))).scalars().all()
+        )
+        assert any(a.action == "cognition_build_completed" for a in audits)
 
 
 async def test_multi_source_build_does_not_stale_other_sources(
@@ -609,3 +621,105 @@ async def test_outer_cancel_waits_for_handler_cleanup(
     except asyncio.CancelledError:
         pass
     assert cleanup_done is True
+
+
+async def test_outer_cancel_wins_over_heartbeat_abort(runtime_pg, seed_project):
+    import uuid as _uuid
+    from datetime import UTC, datetime, timedelta
+
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-cancel-race2")
+    task_id = _uuid.uuid4()
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-cancel-race2",
+        )
+        task_id = task.id
+        task.status = "running"
+        task.lease_owner = "worker-owner"
+        task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+        await session.commit()
+
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+
+    async def handler():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.sleep(0.05)
+            raise
+
+    runner = asyncio.create_task(
+        cb._run_handler_with_heartbeat(
+            handler,
+            task_id=task_id,
+            lease_owner="worker-owner",
+            session_factory=factory,
+            interval_seconds=0.02,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, task_id)
+        assert db_task is not None
+        db_task.status = "cancelled"
+        db_task.lease_owner = None
+        await session.commit()
+    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+    runner.cancel()
+    try:
+        await asyncio.wait_for(runner, timeout=2)
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("outer cancellation must propagate even when heartbeat aborted")
+
+
+async def test_materialized_source_scope_cleans_up_after_cancellation(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+
+    from services.ingestion import cognition_build as cb
+
+    started = threading.Event()
+    cleaned: list[dict] = []
+
+    def fake_materialize(**kwargs):
+        started.set()
+        time.sleep(0.15)
+        return {"_temp_root": str(tmp_path / "temp"), "work_dir": str(tmp_path / "work")}
+
+    def fake_cleanup(materialized):
+        cleaned.append(materialized)
+
+    monkeypatch.setattr(cb, "materialize_source", fake_materialize)
+    monkeypatch.setattr(cb, "cleanup_source_tree", fake_cleanup)
+
+    async def runner():
+        async with cb._materialized_source_scope(
+            source_key="demo",
+            source_type="local",
+            location="/tmp/demo",
+            work_root=tmp_path,
+        ):
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(runner())
+    await asyncio.wait_for(asyncio.to_thread(started.wait, 2), timeout=3)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0.35)
+    assert len(cleaned) == 1
