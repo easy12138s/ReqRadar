@@ -456,6 +456,7 @@ async def ingest_document(
     request: Request,
     project_id: str = Form(description="项目 ID"),
     file: UploadFile | None = None,
+    embed: bool = Form(default=True, description="是否同步生成 chunk 向量（批量导入可延迟）"),
 ):
     """文档摄取 — 解析 → 切分 → 向量化 → PG 写入。
 
@@ -514,7 +515,7 @@ async def ingest_document(
     chunker = MarkdownChunker()
     chunk_datas = chunker.chunk(markdown_text)
 
-    # 5. 向量化（失败时降级，embedding 留空，后续可补索引）
+    # 5. 向量化（失败时降级，embedding 留空，后续可补索引；embed=False 支持批量导入延迟向量）
     chunk_ids: list[str] = []
     vector_results: list[VectorizeResult] = []
     try:
@@ -530,8 +531,9 @@ async def ingest_document(
             )
             for cd in chunk_datas
         ]
-        vector_results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
-        chunk_ids = [vr.id for vr in vector_results]
+        if embed:
+            vector_results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
+            chunk_ids = [vr.id for vr in vector_results]
     except Exception as e:
         logger.warning("向量化失败（降级跳过）: %s", e)
 

@@ -710,6 +710,7 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         "module": "auth",
         "release_id": release_id,
         "document_id": document_id,
+        "doc_ref": {"raw_context_id": "rc-integration-1", "content_hash": "hash-1"},
         "tags": ["login"],
     }
     first = _call(
@@ -734,6 +735,7 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     assert detail1["properties"]["module"] == "auth"
     assert detail1["source"]["release_id"] == release_id
     assert detail1["source"]["document_id"] == document_id
+    assert detail1["source"]["doc_ref"]["raw_context_id"] == "rc-integration-1"
     assert detail1["source"]["origin"] == "import"
 
     # 同一 external_id 再次同步 -> 更新同一投影节点

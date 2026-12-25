@@ -146,6 +146,9 @@ class RequirementSyncRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     release_id: str | None = None
     document_id: str | None = None
+    doc_ref: dict[str, Any] | None = None
+    doc_refs: list[dict[str, Any]] | None = None
+    evidence: list[dict[str, Any]] | None = None
     supersedes_external_id: str | None = None
     version_of_external_id: str | None = None
 

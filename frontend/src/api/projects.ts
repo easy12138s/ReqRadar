@@ -285,6 +285,7 @@ export async function previewRequirementArchive(projectId: string, file: File): 
   formData.append('file', file);
   const { data } = await client.post(`/projects/${projectId}/requirements/import/preview`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120_000,
   });
   return data;
 }
@@ -299,6 +300,7 @@ export async function importRequirementArchive(
   formData.append('publish', publish ? 'true' : 'false');
   const { data } = await client.post(`/projects/${projectId}/requirements/import`, formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 600_000,
   });
   return data;
 }

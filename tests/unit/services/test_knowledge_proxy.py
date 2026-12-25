@@ -636,6 +636,14 @@ def test_requirement_sync_payload_matches_schema():
         version=2,
         title="需求发布",
         content="需求正文",
+        context_json={
+            "doc_ref": {
+                "raw_context_id": "rc-99",
+                "content_hash": "hash-99",
+                "document_id": "doc-99",
+                "source_id": "doc:source-99",
+            }
+        },
     )
     payload = build_release_sync_payload(release, USER)
     request_body = {
@@ -646,6 +654,8 @@ def test_requirement_sync_payload_matches_schema():
     parsed = RequirementSyncRequest.model_validate(request_body)
     assert parsed.source_ref == "reqradar://releases/99"
     assert parsed.requirement_key == "REL-009:v2"
+    assert parsed.doc_ref is not None
+    assert parsed.doc_ref["raw_context_id"] == "rc-99"
 
 
 def test_principal_lax_mode_and_unowned_denied():
