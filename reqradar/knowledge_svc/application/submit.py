@@ -58,7 +58,10 @@ from reqradar.knowledge_svc.knowledge.repository import (
     VersionConflictError,
     get_nodes_by_ids,
 )
-from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError
+from reqradar.knowledge_svc.knowledge.schema import (
+    SchemaValidationError,
+    validate_edge_endpoints,
+)
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 logger = logging.getLogger("reqradar.knowledge_svc.application.submit")
@@ -170,24 +173,46 @@ async def _validate_project_refs(
     project_id: uuid.UUID,
     items: list[dict[str, Any]],
 ) -> list[str]:
-    """校验 update/edge 引用的已有节点均属于当前项目；返回 update 目标类型列表。"""
+    """校验 update/edge 引用、项目归属与边端点类型（提交时提前拒绝非法候选）。
+
+    edge+create 支持两类引用：
+    - 已有节点 UUID（必须属于当前项目且未删除）
+    - 同批次前序 node+create 的 payload.ref（临时引用）
+    提交时即校验端点类型符合边注册表约束，避免非法候选进入待审队列后
+    才在审批执行阶段失败。
+    """
     ref_ids: set[uuid.UUID] = set()
-    for item in items:
+    local_ref_types: dict[str, tuple[str, int]] = {}
+    for idx, item in enumerate(items):
         payload = item.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
         if item.get("item_type") == "node" and item.get("action") == "update":
             nid = _parse_uuid(payload.get("node_id"))
             if nid is None:
                 raise UserInputError("node+update 缺少合法 node_id")
             ref_ids.add(nid)
+        elif item.get("item_type") == "node" and item.get("action") == "create":
+            local_ref = payload.get("ref")
+            if isinstance(local_ref, str) and local_ref.strip():
+                ref_name = local_ref.strip()
+                if ref_name in local_ref_types:
+                    raise UserInputError(f"同批次 node+create 的 ref 不能重复: {ref_name}")
+                local_ref_types[ref_name] = (
+                    canonical_node_type(str(item.get("entity_type") or "")),
+                    idx,
+                )
         elif item.get("item_type") == "edge" and item.get("action") == "create":
             for key in ("from_ref", "to_ref"):
                 nid = _parse_uuid(payload.get(key))
                 if nid is not None:
                     ref_ids.add(nid)
-    if not ref_ids:
-        return []
-    nodes = await get_nodes_by_ids(
-        session, node_ids=list(ref_ids), status=None, include_deleted=False
+    nodes = (
+        await get_nodes_by_ids(
+            session, node_ids=list(ref_ids), status=None, include_deleted=False
+        )
+        if ref_ids
+        else []
     )
     node_map = {n.id: n for n in nodes}
     if len(node_map) != len(ref_ids):
@@ -195,6 +220,41 @@ async def _validate_project_refs(
     for node in node_map.values():
         if node.project_id != project_id:
             raise NotFoundError("引用的知识节点不存在或已删除", code="NODE_NOT_FOUND")
+
+    # 边端点类型提前校验（已有节点 + 同批次临时引用）
+    for idx, item in enumerate(items):
+        if item.get("item_type") != "edge" or item.get("action") != "create":
+            continue
+        payload = item.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
+        endpoint_types: list[str] = []
+        for key in ("from_ref", "to_ref"):
+            raw_ref = payload.get(key)
+            ref = str(raw_ref).strip() if raw_ref is not None else ""
+            if not ref:
+                raise UserInputError(f"items[{idx}] edge+create 缺少 {key}")
+            nid = _parse_uuid(raw_ref)
+            if nid is not None:
+                endpoint_types.append(node_map[nid].type)
+                continue
+            local = local_ref_types.get(ref)
+            if local is None:
+                raise UserInputError(
+                    f"items[{idx}] edge+create 引用了无法解析的临时引用: {ref}"
+                    "（需为已有节点 UUID 或同批次前序 node+create 的 ref）"
+                )
+            endpoint_type, create_idx = local
+            if create_idx >= idx:
+                raise UserInputError(
+                    f"items[{idx}] edge+create 引用的同批次节点必须排在边之前: {ref}"
+                )
+            endpoint_types.append(endpoint_type)
+        try:
+            validate_edge_endpoints(str(item.get("entity_type") or ""), *endpoint_types)
+        except SchemaValidationError as exc:
+            raise UserInputError(f"items[{idx}] 边端点校验失败: {exc}") from exc
+
     target_types: list[str] = []
     for item in items:
         if item.get("item_type") == "node" and item.get("action") == "update":
@@ -337,6 +397,73 @@ async def submit_knowledge(
     return approval_result_to_dict(batch, decision=decision, conflict_hint=conflict_hint)
 
 
+def _build_item_diff(
+    item: Any, target_nodes: dict[uuid.UUID, Any]
+) -> dict[str, Any]:
+    """为审批 item 生成逐项变更对比（update 显示前后值；create/edge 标注类型）。"""
+    payload = item.payload if isinstance(item.payload, dict) else {}
+    if item.item_type == "node" and item.action == "update":
+        nid = _parse_uuid(payload.get("node_id"))
+        target = target_nodes.get(nid) if nid is not None else None
+        if target is None:
+            return {"kind": "update", "target_missing": True, "changes": []}
+        changes: list[dict[str, Any]] = []
+        if payload.get("title") is not None and payload.get("title") != target.title:
+            changes.append(
+                {"field": "title", "label": "标题", "before": target.title, "after": payload.get("title")}
+            )
+        if payload.get("content") is not None and payload.get("content") != target.content:
+            changes.append(
+                {
+                    "field": "content",
+                    "label": "正文",
+                    "before": target.content,
+                    "after": payload.get("content"),
+                }
+            )
+        before_props = dict(target.properties or {})
+        after_props: dict[str, Any] | None = None
+        if payload.get("properties") is not None:
+            after_props = dict(payload.get("properties") or {})
+        elif payload.get("properties_patch") is not None:
+            after_props = {**before_props, **dict(payload.get("properties_patch") or {})}
+        if after_props is not None and after_props != before_props:
+            changes.append(
+                {
+                    "field": "properties",
+                    "label": "属性",
+                    "before": before_props,
+                    "after": after_props,
+                }
+            )
+        before_tags = list(target.tags or [])
+        after_tags: list[str] | None = None
+        if payload.get("tags") is not None:
+            after_tags = list(payload.get("tags") or [])
+        elif payload.get("tags_add") is not None or payload.get("tags_remove") is not None:
+            after_tags = list(before_tags)
+            for tag in payload.get("tags_add") or []:
+                if tag not in after_tags:
+                    after_tags.append(tag)
+            remove_tags = set(payload.get("tags_remove") or [])
+            if remove_tags:
+                after_tags = [tag for tag in after_tags if tag not in remove_tags]
+        if after_tags is not None and after_tags != before_tags:
+            changes.append(
+                {"field": "tags", "label": "标签", "before": before_tags, "after": after_tags}
+            )
+        return {
+            "kind": "update",
+            "target_version": target.version,
+            "changes": changes,
+        }
+    if item.item_type == "node" and item.action == "create":
+        return {"kind": "create", "changes": []}
+    if item.item_type == "edge" and item.action == "create":
+        return {"kind": "edge", "edge_type": item.entity_type, "changes": []}
+    return {"kind": item.action, "changes": []}
+
+
 async def get_batch(
     session: AsyncSession,
     principal: PrincipalContext,
@@ -357,21 +484,32 @@ async def get_batch(
             if nid is not None:
                 target_ids.append(nid)
     targets: dict[str, Any] = {}
+    target_nodes: dict[uuid.UUID, Any] = {}
     if target_ids:
         nodes = await get_nodes_by_ids(
             session, node_ids=target_ids, status=None, include_deleted=True
         )
+        target_nodes = {n.id: n for n in nodes}
         targets = {
             str(n.id): {
                 "node_id": str(n.id),
                 "type": n.type,
                 "title": n.title,
+                "content": n.content,
+                "properties": dict(n.properties or {}),
+                "tags": list(n.tags or []),
+                "source": dict(n.source or {}),
                 "status": n.status,
+                "freshness": n.freshness,
                 "version": n.version,
             }
             for n in nodes
         }
-    return batch_to_dict(batch, include_items=True, extra={"targets": targets})
+    data = batch_to_dict(batch, include_items=True, extra={"targets": targets})
+    for idx, item in enumerate(batch.items or []):
+        if idx < len(data.get("items", [])):
+            data["items"][idx]["diff"] = _build_item_diff(item, target_nodes)
+    return data
 
 
 async def list_pending(

@@ -1,0 +1,64 @@
+"""审批 item 级 diff 构建单元测试。"""
+
+from __future__ import annotations
+
+import uuid
+from types import SimpleNamespace
+
+from reqradar.knowledge_svc.application.submit import _build_item_diff
+
+
+def test_build_item_diff_for_node_update_fields_and_patch():
+    node_id = uuid.uuid4()
+    target = SimpleNamespace(
+        id=node_id,
+        title="旧标题",
+        content="旧正文",
+        properties={"term": "旧", "definition": "旧定义"},
+        tags=["旧标签"],
+        version=3,
+    )
+    item = SimpleNamespace(
+        item_type="node",
+        action="update",
+        entity_type="Glossary",
+        payload={
+            "node_id": str(node_id),
+            "title": "新标题",
+            "content": "新正文",
+            "properties_patch": {"definition": "新定义"},
+            "tags_add": ["新标签"],
+            "tags_remove": ["旧标签"],
+        },
+    )
+    diff = _build_item_diff(item, {node_id: target})
+    assert diff["kind"] == "update"
+    assert diff["target_version"] == 3
+    by_field = {c["field"]: c for c in diff["changes"]}
+    assert set(by_field) == {"title", "content", "properties", "tags"}
+    assert by_field["properties"]["before"] == {"term": "旧", "definition": "旧定义"}
+    assert by_field["properties"]["after"] == {"term": "旧", "definition": "新定义"}
+    assert by_field["tags"]["after"] == ["新标签"]
+
+
+def test_build_item_diff_handles_missing_target_and_create_edge():
+    missing = _build_item_diff(
+        SimpleNamespace(
+            item_type="node",
+            action="update",
+            entity_type="Glossary",
+            payload={"node_id": str(uuid.uuid4())},
+        ),
+        {},
+    )
+    assert missing["target_missing"] is True
+    create = _build_item_diff(
+        SimpleNamespace(item_type="node", action="create", entity_type="Glossary", payload={}),
+        {},
+    )
+    assert create == {"kind": "create", "changes": []}
+    edge = _build_item_diff(
+        SimpleNamespace(item_type="edge", action="create", entity_type="relates_to", payload={}),
+        {},
+    )
+    assert edge == {"kind": "edge", "edge_type": "relates_to", "changes": []}

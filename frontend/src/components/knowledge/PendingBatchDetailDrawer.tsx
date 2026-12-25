@@ -55,6 +55,90 @@ function StatusBadge({ status }: { status: string }) {
   return <StatusTag color={cfg.color} bg={`${cfg.color}1A`} label={cfg.label} size="small" />;
 }
 
+function formatDiffValue(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object') return JSON.stringify(value, null, 2);
+  return String(value);
+}
+
+function ItemDiff({ diff }: { diff: NonNullable<NonNullable<PendingKnowledgeBatch['items']>[number]['diff']> }) {
+  if (diff.kind !== 'update') return null;
+  const changes = diff.changes ?? [];
+  return (
+    <div
+      style={{
+        marginTop: 8,
+        border: '1px solid var(--color-border-light)',
+        borderRadius: 6,
+        padding: '8px 10px',
+        background: 'var(--color-bg)',
+      }}
+    >
+      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: 6 }}>
+        变更对比{diff.target_version ? `（目标节点 v${diff.target_version}）` : ''}
+      </div>
+      {diff.target_missing ? (
+        <div style={{ fontSize: 11, color: 'var(--state-warning)' }}>
+          目标节点不存在或已删除，无法生成前后对比
+        </div>
+      ) : changes.length === 0 ? (
+        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>与当前节点内容一致（无字段变化）</div>
+      ) : (
+        <div style={{ display: 'grid', gap: 8 }}>
+          {changes.map((change) => (
+            <div key={change.field}>
+              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginBottom: 3 }}>
+                {change.label || change.field}
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <div>
+                  <div style={{ fontSize: 10, color: 'var(--state-error)', marginBottom: 2 }}>变更前</div>
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: '6px 8px',
+                      borderRadius: 4,
+                      background: 'var(--state-error-bg)',
+                      fontSize: 11,
+                      color: 'var(--color-text-secondary)',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      maxHeight: 180,
+                      overflowY: 'auto',
+                    }}
+                  >
+                    {formatDiffValue(change.before)}
+                  </pre>
+                </div>
+                <div>
+                  <div style={{ fontSize: 10, color: '#16A34A', marginBottom: 2 }}>变更后</div>
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: '6px 8px',
+                      borderRadius: 4,
+                      background: '#F0FDF4',
+                      fontSize: 11,
+                      color: 'var(--color-text-secondary)',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      maxHeight: 180,
+                      overflowY: 'auto',
+                    }}
+                  >
+                    {formatDiffValue(change.after)}
+                  </pre>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ItemCard({
   item,
   onOpenNode,
@@ -163,6 +247,8 @@ function ItemCard({
           )}
         </>
       )}
+
+      {item.diff && <ItemDiff diff={item.diff} />}
 
       {propEntries.length > 0 && (
         <details style={{ marginTop: 8 }}>

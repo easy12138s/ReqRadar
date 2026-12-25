@@ -292,6 +292,18 @@ export interface PendingKnowledgeBatch {
     entity_type: string;
     payload: Record<string, unknown>;
     target_id?: string | null;
+    diff?: {
+      kind?: string;
+      edge_type?: string;
+      target_version?: number | null;
+      target_missing?: boolean;
+      changes?: Array<{
+        field: string;
+        label?: string;
+        before?: unknown;
+        after?: unknown;
+      }>;
+    } | null;
   }>;
 }
 
