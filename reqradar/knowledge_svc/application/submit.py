@@ -38,6 +38,7 @@ from reqradar.knowledge_svc.approval.policy import (
 from reqradar.knowledge_svc.approval.repository import (
     BatchNotFoundError,
     BatchStatusError,
+    find_batch_by_operation_id,
     get_batch_detail,
     get_pending_batch,
     list_batches_by_submission,
@@ -112,6 +113,13 @@ def _prepare_items(
             # 旧类型别名在校验/落库前统一规范化为 canonical 类型
             item["entity_type"] = canonical_node_type(str(item["entity_type"]))
         if item_type == "node" and action == "create":
+            raw_ref = payload.get("ref")
+            if isinstance(raw_ref, str):
+                normalized_ref = raw_ref.strip()
+                if normalized_ref:
+                    payload["ref"] = normalized_ref
+                else:
+                    payload.pop("ref", None)
             payload["project_id"] = str(project_id)
             payload["created_by"] = principal.actor_id
             source = dict(payload.get("source") or {})
@@ -148,6 +156,10 @@ def _prepare_items(
             source["created_by"] = principal.actor_id
             payload["source"] = normalize_source(source)
         elif item_type == "edge" and action == "create":
+            for ref_key in ("from_ref", "to_ref"):
+                raw_ref = payload.get(ref_key)
+                if isinstance(raw_ref, str):
+                    payload[ref_key] = raw_ref.strip()
             props = dict(payload.get("properties") or {})
             props["project_id"] = str(project_id)
             props["created_by"] = principal.actor_id
@@ -351,6 +363,28 @@ async def submit_knowledge(
     ]
     policy.require_submit(principal, project_id, batch_type, create_types)
 
+    # 幂等查询先于本次新增的强校验：历史批次即使在新校验规则下不再合法，
+    # 同一 operation_id 重放也应返回已有批次而不是 400/404。
+    existing_batch = await find_batch_by_operation_id(
+        session,
+        project_id=project_id,
+        submitted_by=principal.actor_id,
+        batch_type=batch_type,
+        operation_id=str(operation_id),
+    )
+    if existing_batch is not None:
+        replay_decision = (
+            "auto_approved"
+            if existing_batch.status == "approved"
+            and existing_batch.reviewed_by == existing_batch.submitted_by
+            else None
+        )
+        return approval_result_to_dict(
+            existing_batch,
+            decision=replay_decision,
+            conflict_hint=existing_batch.conflict_hint,
+        )
+
     prepared = _prepare_items(principal, project_id, items, batch_type=batch_type)
     update_types = await _validate_project_refs(session, project_id, prepared)
     if update_types:
@@ -397,20 +431,46 @@ async def submit_knowledge(
     return approval_result_to_dict(batch, decision=decision, conflict_hint=conflict_hint)
 
 
+def _as_tag_list(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    return [str(item) for item in value]
+
+
 def _build_item_diff(
-    item: Any, target_nodes: dict[uuid.UUID, Any]
+    item: Any,
+    target_nodes: dict[uuid.UUID, Any],
+    *,
+    historical: bool = False,
 ) -> dict[str, Any]:
-    """为审批 item 生成逐项变更对比（update 显示前后值；create/edge 标注类型）。"""
+    """为审批 item 生成逐项变更对比（update 显示前后值；create/edge 标注类型）。
+
+    historical=True 表示批次已处理，目标节点为当前状态，不再与审批时基线做
+    实时差异对比，仅标注历史批次避免误导。
+    """
     payload = item.payload if isinstance(item.payload, dict) else {}
     if item.item_type == "node" and item.action == "update":
         nid = _parse_uuid(payload.get("node_id"))
         target = target_nodes.get(nid) if nid is not None else None
+        if historical:
+            return {
+                "kind": "update",
+                "historical": True,
+                "target_missing": target is None,
+                "target_version": target.version if target is not None else None,
+                "changes": [],
+            }
         if target is None:
             return {"kind": "update", "target_missing": True, "changes": []}
         changes: list[dict[str, Any]] = []
         if payload.get("title") is not None and payload.get("title") != target.title:
             changes.append(
-                {"field": "title", "label": "标题", "before": target.title, "after": payload.get("title")}
+                {
+                    "field": "title",
+                    "label": "标题",
+                    "before": target.title,
+                    "after": payload.get("title"),
+                }
             )
         if payload.get("content") is not None and payload.get("content") != target.content:
             changes.append(
@@ -423,9 +483,9 @@ def _build_item_diff(
             )
         before_props = dict(target.properties or {})
         after_props: dict[str, Any] | None = None
-        if payload.get("properties") is not None:
+        if isinstance(payload.get("properties"), dict):
             after_props = dict(payload.get("properties") or {})
-        elif payload.get("properties_patch") is not None:
+        elif isinstance(payload.get("properties_patch"), dict):
             after_props = {**before_props, **dict(payload.get("properties_patch") or {})}
         if after_props is not None and after_props != before_props:
             changes.append(
@@ -436,16 +496,27 @@ def _build_item_diff(
                     "after": after_props,
                 }
             )
+        before_source = dict(target.source or {})
+        after_source = payload.get("source")
+        if isinstance(after_source, dict) and after_source != before_source:
+            changes.append(
+                {
+                    "field": "source",
+                    "label": "来源",
+                    "before": before_source,
+                    "after": after_source,
+                }
+            )
         before_tags = list(target.tags or [])
         after_tags: list[str] | None = None
-        if payload.get("tags") is not None:
-            after_tags = list(payload.get("tags") or [])
+        if "tags" in payload and payload.get("tags") is not None:
+            after_tags = _as_tag_list(payload.get("tags"))
         elif payload.get("tags_add") is not None or payload.get("tags_remove") is not None:
             after_tags = list(before_tags)
-            for tag in payload.get("tags_add") or []:
+            for tag in _as_tag_list(payload.get("tags_add")) or []:
                 if tag not in after_tags:
                     after_tags.append(tag)
-            remove_tags = set(payload.get("tags_remove") or [])
+            remove_tags = set(_as_tag_list(payload.get("tags_remove")) or [])
             if remove_tags:
                 after_tags = [tag for tag in after_tags if tag not in remove_tags]
         if after_tags is not None and after_tags != before_tags:
@@ -487,7 +558,11 @@ async def get_batch(
     target_nodes: dict[uuid.UUID, Any] = {}
     if target_ids:
         nodes = await get_nodes_by_ids(
-            session, node_ids=target_ids, status=None, include_deleted=True
+            session,
+            node_ids=target_ids,
+            status=None,
+            include_deleted=True,
+            project_id=batch.project_id,
         )
         target_nodes = {n.id: n for n in nodes}
         targets = {
@@ -506,9 +581,12 @@ async def get_batch(
             for n in nodes
         }
     data = batch_to_dict(batch, include_items=True, extra={"targets": targets})
+    historical = batch.status != "pending_review"
     for idx, item in enumerate(batch.items or []):
         if idx < len(data.get("items", [])):
-            data["items"][idx]["diff"] = _build_item_diff(item, target_nodes)
+            data["items"][idx]["diff"] = _build_item_diff(
+                item, target_nodes, historical=historical
+            )
     return data
 
 

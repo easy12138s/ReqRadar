@@ -448,3 +448,24 @@ async def _find_by_idempotency_key(
     )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def find_batch_by_operation_id(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    submitted_by: str,
+    batch_type: str,
+    operation_id: str,
+) -> ApprovalBatch | None:
+    """按幂等键查询已有批次并预加载 items（不存在返回 None）。"""
+    existing = await _find_by_idempotency_key(
+        session,
+        project_id=project_id,
+        submitted_by=submitted_by,
+        batch_type=batch_type,
+        operation_id=operation_id,
+    )
+    if existing is None:
+        return None
+    return await get_batch_detail(session, existing.id)

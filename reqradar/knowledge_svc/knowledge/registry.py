@@ -65,7 +65,17 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
     "Requirement": NodeTypeDef(
         name="Requirement",
         required_fields=frozenset({"priority", "module"}),
-        optional_fields=frozenset({"acceptance_criteria", "source_doc", "version", "external_id"}),
+        optional_fields=frozenset(
+            {
+                "acceptance_criteria",
+                "source_doc",
+                "version",
+                "external_id",
+                "source_document_id",
+                "supersedes_external_id",
+                "version_of_external_id",
+            }
+        ),
         enums={"priority": PRIORITY_ENUM},
         key_allocator="project_requirement_key",
         embed_fields=("priority", "module", "acceptance_criteria"),

@@ -44,6 +44,15 @@ def _validate_item_structure(item: dict[str, Any], idx: int) -> None:
         )
 
 
+def _validate_tag_fields(payload: dict[str, Any], idx: int) -> None:
+    for key in ("tags", "tags_add", "tags_remove"):
+        if key not in payload or payload[key] is None:
+            continue
+        value = payload[key]
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            raise PayloadValidationError(f"item[{idx}] {key} 必须为字符串数组")
+
+
 def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
     """校验 payload 合规性（提交时校验，避免审批通过时才发现错误）。"""
     item_type = item["item_type"]
@@ -86,6 +95,7 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
             validate_node(entity_type, properties)
         except SchemaValidationError as e:
             raise PayloadValidationError(f"item[{idx}] node+create 校验失败: {e}") from e
+        _validate_tag_fields(payload, idx)
 
     elif item_type == "edge" and action == "create":
         # edge + create：校验边类型
@@ -139,9 +149,7 @@ def _validate_item_payload(item: dict[str, Any], idx: int) -> None:
         base_version = payload.get("base_version")
         if base_version is not None and (not isinstance(base_version, int) or base_version < 1):
             raise PayloadValidationError(f"item[{idx}] base_version 必须为正整数")
-        for key in ("tags_add", "tags_remove"):
-            if key in payload and not isinstance(payload[key], list):
-                raise PayloadValidationError(f"item[{idx}] {key} 必须为数组")
+        _validate_tag_fields(payload, idx)
         if "properties_patch" in payload and not isinstance(payload["properties_patch"], dict):
             raise PayloadValidationError(f"item[{idx}] properties_patch 必须为对象")
         # node + update 提交时做强校验：避免非法候选进入待审队列、直到审批写入时才失败。

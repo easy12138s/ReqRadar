@@ -767,6 +767,16 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     assert second.status_code == 200, second.text
     assert second.json()["items"][0]["action"] == "update"
     assert second.json()["items"][0]["payload"]["node_id"] == node1
+    pending_detail = _call(
+        client, settings, "GET", f"{BASE}/batches/{second.json()['batch_id']}", pm
+    )
+    assert pending_detail.status_code == 200, pending_detail.text
+    pending_body = pending_detail.json()
+    assert node1 in pending_body["targets"]
+    update_diff = pending_body["items"][0]["diff"]
+    assert update_diff["kind"] == "update"
+    assert update_diff.get("historical") is not True
+    assert any(change["field"] == "content" for change in update_diff["changes"])
     approved2 = _approve(client, settings, pm, second.json()["batch_id"])
     assert approved2.status_code == 200, approved2.text
     detail2 = _call(client, settings, "GET", f"{BASE}/nodes/{node1}", pm).json()
@@ -790,6 +800,11 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
         client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=third_payload
     )
     assert third.status_code == 200, third.text
+    third_replay = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=third_payload
+    )
+    assert third_replay.status_code == 200, third_replay.text
+    assert third_replay.json()["batch_id"] == third.json()["batch_id"]
     approved3 = _approve(client, settings, pm, third.json()["batch_id"])
     assert approved3.status_code == 200, approved3.text
     assert approved3.json()["edges_created"] == 1
@@ -894,6 +909,14 @@ def test_requirement_new_version_supersedes_pending_projection(client, settings,
     assert body_v2["status"] == "pending_review"
     assert body_v2["items"][0]["action"] == "create"
     assert body_v2["items"][0]["payload"]["properties"]["supersedes_external_id"] == v1_external_id
+    assert body_v2.get("supersedes_skipped_pending") is True
+    replay = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=v2_payload
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["batch_id"] == body_v2["batch_id"]
+    assert replay.json()["status"] == "pending_review"
+    assert replay.json().get("supersedes_skipped_pending") is True
 
     old_batch = _call(client, settings, "GET", f"{BASE}/batches/{batch_v1}", pm)
     assert old_batch.status_code == 200

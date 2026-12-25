@@ -29,8 +29,10 @@ def test_build_item_diff_for_node_update_fields_and_patch():
             "properties_patch": {"definition": "新定义"},
             "tags_add": ["新标签"],
             "tags_remove": ["旧标签"],
+            "source": {"origin": "user", "project_id": "p1"},
         },
     )
+    target.source = {"origin": "user", "project_id": "p1"}
     diff = _build_item_diff(item, {node_id: target})
     assert diff["kind"] == "update"
     assert diff["target_version"] == 3
@@ -39,6 +41,36 @@ def test_build_item_diff_for_node_update_fields_and_patch():
     assert by_field["properties"]["before"] == {"term": "旧", "definition": "旧定义"}
     assert by_field["properties"]["after"] == {"term": "旧", "definition": "新定义"}
     assert by_field["tags"]["after"] == ["新标签"]
+
+    item.payload["source"] = {"origin": "user", "project_id": "p2"}
+    item.payload["tags_remove"] = [{"bad": "payload"}]
+    source_diff = _build_item_diff(item, {node_id: target})
+    source_change = next(c for c in source_diff["changes"] if c["field"] == "source")
+    assert source_change["after"]["project_id"] == "p2"
+    historical = _build_item_diff(item, {node_id: target}, historical=True)
+    assert historical["historical"] is True
+    assert historical["changes"] == []
+
+
+def test_build_item_diff_tolerates_malformed_historical_tags():
+    node_id = uuid.uuid4()
+    target = SimpleNamespace(
+        id=node_id,
+        title="t",
+        content="c",
+        properties={},
+        tags=[],
+        source={},
+        version=1,
+    )
+    item = SimpleNamespace(
+        item_type="node",
+        action="update",
+        entity_type="Glossary",
+        payload={"node_id": str(node_id), "tags": "not-a-list"},
+    )
+    diff = _build_item_diff(item, {node_id: target})
+    assert all(change["field"] != "tags" for change in diff["changes"])
 
 
 def test_build_item_diff_handles_missing_target_and_create_edge():

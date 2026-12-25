@@ -78,7 +78,11 @@ function ItemDiff({ diff }: { diff: NonNullable<NonNullable<PendingKnowledgeBatc
       <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: 6 }}>
         变更对比{diff.target_version ? `（目标节点 v${diff.target_version}）` : ''}
       </div>
-      {diff.target_missing ? (
+      {diff.historical ? (
+        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+          批次已处理，目标节点为当前状态，不展示审批后的实时差异
+        </div>
+      ) : diff.target_missing ? (
         <div style={{ fontSize: 11, color: 'var(--state-warning)' }}>
           目标节点不存在或已删除，无法生成前后对比
         </div>

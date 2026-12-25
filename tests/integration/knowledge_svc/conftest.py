@@ -32,8 +32,15 @@ class FakeEmbedding:
         self.calls: list[str] = []
 
     def _vector(self, text: str) -> list[float]:
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        values = [((digest[i % 32] * (i + 1) + i * 31) % 200) - 100.0 for i in range(1024)]
+        # 基于字符哈希的确定性 bag-of-chars 向量：共享字符的文本余弦相似度更高，
+        # 足以覆盖搜索/阈值路径，同时保持完全离线确定性。
+        values = [0.0] * 1024
+        for ch in str(text):
+            if ch.isspace():
+                continue
+            digest = hashlib.sha256(ch.encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:4], "big") % len(values)
+            values[idx] += 1.0 if digest[4] & 1 else -1.0
         norm = math.sqrt(sum(v * v for v in values)) or 1.0
         return [v / norm for v in values]
 

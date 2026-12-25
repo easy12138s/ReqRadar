@@ -297,6 +297,7 @@ export interface PendingKnowledgeBatch {
       edge_type?: string;
       target_version?: number | null;
       target_missing?: boolean;
+      historical?: boolean;
       changes?: Array<{
         field: string;
         label?: string;
