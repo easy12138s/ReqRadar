@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -37,6 +38,75 @@ from reqradar.kernel.models import (
 logger = logging.getLogger(__name__)
 
 LEASE_SECONDS = 3600
+HEARTBEAT_INTERVAL_SECONDS = max(
+    1.0, float(os.environ.get("COGNITION_BUILD_HEARTBEAT_SECONDS", "30"))
+)
+
+
+async def _run_handler_with_heartbeat(
+    handler: Any,
+    *,
+    task_id: uuid.UUID,
+    lease_owner: str,
+    session_factory: Any,
+    interval_seconds: float | None = None,
+) -> tuple[Any | None, str | None]:
+    """执行步骤 handler，同时周期续租并检测取消/租约丢失。
+
+    返回 (handler_result, abort_reason)：
+    - abort_reason 为 "cancelled" 或 "lost_lease" 时表示步骤被中断，handler
+      的 asyncio 任务已取消，调用方不应再写入 succeeded。
+    """
+    interval = max(0.01, float(interval_seconds or HEARTBEAT_INTERVAL_SECONDS))
+    handler_task = asyncio.create_task(handler())
+    stop_heartbeat = asyncio.Event()
+    abort_reasons: list[str] = []
+
+    async def _heartbeat_loop() -> None:
+        while not stop_heartbeat.is_set():
+            try:
+                await asyncio.wait_for(stop_heartbeat.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            try:
+                async with session_factory() as session:
+                    task = await session.get(CognitionBuildTask, task_id)
+                    if task is None:
+                        abort_reasons.append("lost_lease")
+                        handler_task.cancel()
+                        return
+                    if task.status == "cancelled":
+                        abort_reasons.append("cancelled")
+                        handler_task.cancel()
+                        return
+                    if task.lease_owner != lease_owner:
+                        abort_reasons.append("lost_lease")
+                        handler_task.cancel()
+                        return
+                    task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                    task.updated_at = datetime.now(UTC)
+                    await session.commit()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 心跳失败不终止 handler，下一周期重试
+                logger.warning(
+                    "cognition build heartbeat failed: task=%s error=%s", task_id, exc
+                )
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    try:
+        result = await handler_task
+        return result, None
+    except asyncio.CancelledError:
+        if abort_reasons:
+            return None, abort_reasons[0]
+        raise
+    finally:
+        stop_heartbeat.set()
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await heartbeat_task
 
 
 def _worker_id() -> str:
@@ -594,7 +664,33 @@ async def execute_build_task(
                 handler = handlers.get(step_key)
                 if handler is None:
                     raise ValueError(f"未知构建步骤: {step_key}")
-                stats, warnings, total, processed = await handler()
+                step_result, abort_reason = await _run_handler_with_heartbeat(
+                    handler,
+                    task_id=tid,
+                    lease_owner=lease_owner,
+                    session_factory=session_factory,
+                )
+                if abort_reason is not None:
+                    if abort_reason == "cancelled":
+                        async with session_factory() as session:
+                            task = await session.get(CognitionBuildTask, tid)
+                            if task is not None:
+                                await touch_task_step(
+                                    session,
+                                    task_id=tid,
+                                    step_key=step_key,
+                                    status="cancelled",
+                                )
+                                task.current_step = None
+                                task.lease_owner = None
+                                task.lease_expires_at = None
+                                if task.finished_at is None:
+                                    task.finished_at = datetime.now(UTC)
+                                await session.commit()
+                        return {"task_id": str(tid), "status": "cancelled"}
+                    return {"task_id": str(tid), "status": "lost_lease"}
+                assert step_result is not None
+                stats, warnings, total, processed = step_result
                 aggregated[step_key] = stats
                 async with session_factory() as session:
                     await touch_task_step(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import uuid
 from pathlib import Path
@@ -304,3 +305,71 @@ async def test_build_task_can_defer_code_embeddings(
         )
     assert modules
     assert all(m.embedding is None for m in modules)
+
+
+async def test_long_step_honors_cancellation_and_releases_lease(
+    runtime_pg, seed_project, monkeypatch
+):
+    from services.ingestion import cognition_build as cb
+
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-cancel")
+    async with factory() as session:
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-cancel",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    started = asyncio.Event()
+    cancelled = False
+
+    async def fake_step(*_args, **_kwargs):
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    monkeypatch.setattr(cb, "_step_index_code", fake_step)
+    monkeypatch.setattr(cb, "HEARTBEAT_INTERVAL_SECONDS", 0.05)
+
+    runner = asyncio.create_task(
+        execute_build_task(
+            task_id,
+            session_factory=factory,
+            vectorizer=_NoVectorizer(),
+            is_postgres=False,
+            knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        db_task.status = "cancelled"
+        db_task.lease_owner = None
+        db_task.lease_expires_at = None
+        await session.commit()
+    result = await asyncio.wait_for(runner, timeout=2)
+    assert result["status"] == "cancelled"
+    assert cancelled is True
+    async with factory() as session:
+        db_task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert db_task is not None
+        assert db_task.status == "cancelled"
+        assert db_task.lease_owner is None
+        step = (
+            await session.execute(
+                select(CognitionBuildStep).where(
+                    CognitionBuildStep.task_id == uuid.UUID(task_id),
+                    CognitionBuildStep.step_key == "index_code",
+                )
+            )
+        ).scalar_one()
+        assert step.status == "cancelled"
