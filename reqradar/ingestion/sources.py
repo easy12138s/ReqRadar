@@ -1,0 +1,159 @@
+"""项目源码数据源的通用物化工具。
+
+- Git 为版本真相源：按固定 commit 通过 ``git archive`` 提取到临时工作目录，不保存快照元数据表；
+- 本地目录仅允许在运行时配置 ``PROJECT_SOURCE_ROOTS`` 白名单内访问；
+- 开源代码不包含任何本机路径或仓库名。
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlparse
+
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
+_DEFAULT_IGNORE = shutil.ignore_patterns(
+    ".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"
+)
+
+
+class SourceAccessError(ValueError):
+    """数据源路径不在允许范围内或不是合法 Git 仓库。"""
+
+
+def allowed_source_roots() -> list[Path]:
+    raw = os.environ.get("PROJECT_SOURCE_ROOTS", "")
+    parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
+    return [Path(p).expanduser().resolve() for p in parts]
+
+
+def _is_url(value: str) -> bool:
+    parsed = urlparse(value)
+    return parsed.scheme in {"http", "https", "ssh", "git"}
+
+
+def _ensure_allowed(location: Path) -> Path:
+    resolved = location.expanduser().resolve()
+    roots = allowed_source_roots()
+    if roots and not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+        raise SourceAccessError(f"本地数据源路径不在 PROJECT_SOURCE_ROOTS 允许范围内: {resolved}")
+    if not roots:
+        raise SourceAccessError(
+            "未配置 PROJECT_SOURCE_ROOTS，拒绝访问本地数据源目录；请配置运行时允许根目录或使用 Git URL"
+        )
+    return resolved
+
+
+def _run_git(args: list[str], *, cwd: Path | None = None) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def resolve_git_commit(repo_path: Path, ref: str | None) -> str:
+    target = str(ref or "HEAD").strip()
+    if not target or (not _SHA_RE.match(target) and "/" in target and " " in target):
+        raise SourceAccessError(f"非法 Git 版本引用: {target!r}")
+    if target != "HEAD" and not target.startswith(("refs/", "origin/")) and not re.match(
+        r"^[0-9A-Za-z._/#-]+$", target
+    ):
+        raise SourceAccessError(f"非法 Git 版本引用: {target!r}")
+    try:
+        return _run_git(["-C", str(repo_path), "rev-parse", "--verify", f"{target}^{{commit}}"])
+    except subprocess.SubprocessError as exc:
+        raise SourceAccessError(f"Git commit 不存在: {target}") from exc
+
+
+def _prepare_repo(location: str, cache_dir: Path) -> Path:
+    if _is_url(location):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if (cache_dir / "HEAD").exists() or (cache_dir / ".git").exists():
+            try:
+                _run_git(["-C", str(cache_dir), "fetch", "--all", "--tags", "--prune"])
+            except subprocess.SubprocessError:
+                pass
+        else:
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            try:
+                _run_git(["clone", "--no-checkout", "--quiet", location, str(cache_dir)])
+            except subprocess.SubprocessError as exc:
+                raise SourceAccessError(f"Git 仓库克隆失败: {location}") from exc
+        return cache_dir
+    path = _ensure_allowed(Path(location))
+    if not path.exists():
+        raise SourceAccessError(f"数据源路径不存在: {path}")
+    return path
+
+
+def _archive_commit(repo_path: Path, commit: str, dest_dir: Path) -> None:
+    result = subprocess.run(
+        ["git", "-C", str(repo_path), "archive", "--format=tar", commit],
+        capture_output=True,
+        check=True,
+    )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
+        try:
+            archive.extractall(dest_dir, filter="data")
+        except Exception:  # noqa: BLE001 - 兼容旧 Python 的 filter 语义
+            archive.extractall(dest_dir)
+
+
+@contextmanager
+def materialized_source(
+    *,
+    source_key: str,
+    source_type: str,
+    location: str | None,
+    pinned_commit: str | None = None,
+    branch: str | None = None,
+    cache_root: Path | None = None,
+) -> Iterator[dict]:
+    """按固定 commit 物化只读工作目录，退出时清理临时目录。
+
+    返回: {"work_dir": Path, "commit": str | None, "git_repo_path": str | None}
+    """
+    if source_type not in {"git", "local", "upload"}:
+        raise SourceAccessError(f"不支持的数据源类型: {source_type}")
+    if not location:
+        raise SourceAccessError("数据源 location 不能为空")
+    cache_base = cache_root or (Path(tempfile.gettempdir()) / "reqradar_source_cache")
+    temp_root = Path(tempfile.mkdtemp(prefix=f"rr-src-{source_key}-"))
+    try:
+        if source_type == "git" or (
+            source_type in {"local", "upload"} and not _is_url(location) and (Path(location) / ".git").exists()
+        ):
+            repo_path = _prepare_repo(location, cache_base / source_key)
+            commit = resolve_git_commit(repo_path, pinned_commit or branch)
+            work_dir = temp_root / "tree"
+            _archive_commit(repo_path, commit, work_dir)
+            yield {
+                "work_dir": work_dir,
+                "commit": commit,
+                "git_repo_path": str(repo_path),
+            }
+            return
+        if _is_url(location):
+            raise SourceAccessError("仅 git 类型数据源支持 URL 地址")
+        source_path = _ensure_allowed(Path(location))
+        work_dir = temp_root / "tree"
+        shutil.copytree(source_path, work_dir, ignore=_DEFAULT_IGNORE)
+        yield {"work_dir": work_dir, "commit": None, "git_repo_path": None}
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)

@@ -73,6 +73,12 @@ class IngestCodeRequest(BaseModel):
 
     project_id: str = Field(description="项目 ID")
     repo_path: str = Field(description="代码仓库路径")
+    source_id: str | None = Field(default=None, description="项目数据源 ID")
+    path_prefix: str = Field(default="", description="写入 file_path 的仓库前缀（如仓库目录名）")
+    include_patterns: list[str] | None = Field(default=None, description="包含 glob")
+    exclude_patterns: list[str] | None = Field(default=None, description="排除 glob")
+    max_files: int | None = Field(default=None, description="最大文件数（None 不限制）")
+    extract_dependencies: bool = Field(default=True, description="是否提取代码依赖")
 
 
 class IngestGitRequest(BaseModel):
@@ -80,7 +86,12 @@ class IngestGitRequest(BaseModel):
 
     project_id: str = Field(description="项目 ID")
     repo_path: str = Field(description="Git 仓库路径")
-    max_commits: int = Field(default=500, description="最大提交数")
+    source_id: str | None = Field(default=None, description="项目数据源 ID")
+    max_commits: int | None = Field(default=None, description="最大提交数（None 使用解析器默认）")
+    rev: str | None = Field(default=None, description="固定 commit SHA / 版本引用")
+    since: str | None = Field(default=None, description="起始时间")
+    until: str | None = Field(default=None, description="结束时间")
+    first_parent: bool = Field(default=False, description="是否仅遍历第一父提交")
 
 
 class IngestResponse(BaseModel):
@@ -94,6 +105,8 @@ class IngestResponse(BaseModel):
         default=None, description="稳定文档身份（project_id:original_filename，跨上传稳定）"
     )
     source_id: str | None = Field(default=None, description="文档 freshness 稳定 source_id")
+    stats: dict | None = Field(default=None, description="摄取统计（文件/依赖等）")
+    dependencies: dict | None = Field(default=None, description="依赖提取统计")
 
 
 def build_document_identity(project_id: str, filename: str) -> tuple[str, str]:
@@ -123,8 +136,10 @@ def _plan_code_module_upserts(
     modules: list,
     *,
     repo_root: Path,
+    path_prefix: str = "",
 ):
-    """按 (相对路径, qualified_name, module_type) 规划幂等 upsert 与重复清理。"""
+    """按 (路径, qualified_name, module_type) 规划幂等 upsert 与重复清理。"""
+    prefix = str(path_prefix or "").strip().strip("/")
     existing_by_key: dict[tuple[str, str, str], list] = {}
     for row in existing_rows:
         key = (
@@ -146,7 +161,8 @@ def _plan_code_module_upserts(
     planned: list[dict] = []
     for module in modules:
         rel_path = _normalize_code_path(module.file_path, repo_root)
-        key = (rel_path, module.qualified_name, module.module_type)
+        path = f"{prefix}/{rel_path}" if prefix else rel_path
+        key = (path, module.qualified_name, module.module_type)
         match = next(
             (row for row in existing_by_key.get(key, []) if row.id not in used_ids),
             None,
@@ -156,7 +172,8 @@ def _plan_code_module_upserts(
         planned.append(
             {
                 "module": module,
-                "path": rel_path,
+                "rel_path": rel_path,
+                "path": path,
                 "row": match,
                 "id": module_id,
             }
@@ -542,6 +559,66 @@ async def ingest_document(
     )
 
 
+async def _sync_code_dependencies(
+    session: AsyncSession,
+    project_id: UUID,
+    planned_items: list[dict],
+    *,
+    stale_module_ids: set[UUID] | None = None,
+) -> dict:
+    """按当前解析结果幂等 upsert 代码依赖，并将失效依赖标记 stale。"""
+    from reqradar.ingestion.dependencies import extract_dependencies
+    from reqradar.kernel.models import CodeDependency
+
+    resolution = extract_dependencies(planned_items)
+    existing_deps = list(
+        (
+            await session.execute(
+                select(CodeDependency).where(CodeDependency.project_id == project_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_by_key = {
+        (dep.source_module_id, dep.target_module_id, dep.dep_type): dep
+        for dep in existing_deps
+    }
+    generated: set[tuple[UUID, UUID, str]] = set()
+    planned_ids = {item["id"] for item in planned_items}
+    touched_ids = planned_ids | set(stale_module_ids or set())
+    now = datetime.now(UTC)
+    for row in resolution.rows:
+        source_id = UUID(str(row["source_module_id"]))
+        target_id = UUID(str(row["target_module_id"]))
+        key = (source_id, target_id, row["dep_type"])
+        generated.add(key)
+        dep = existing_by_key.get(key)
+        if dep is None:
+            dep = CodeDependency(
+                id=uuid4(),
+                project_id=project_id,
+                source_module_id=source_id,
+                target_module_id=target_id,
+                dep_type=row["dep_type"],
+            )
+            session.add(dep)
+        dep.confidence = float(row.get("confidence", 0.7))
+        dep.evidence = dict(row.get("evidence") or {})
+        dep.rule_version = str(row.get("rule_version") or "")
+        dep.is_stale = False
+        dep.updated_at = now
+    for dep in existing_deps:
+        key = (dep.source_module_id, dep.target_module_id, dep.dep_type)
+        if key in generated:
+            continue
+        if dep.source_module_id in touched_ids or dep.target_module_id in touched_ids:
+            if not dep.is_stale:
+                dep.is_stale = True
+                dep.updated_at = now
+    return resolution.stats
+
+
 @app.post("/internal/v2/ingest/code")
 async def ingest_code(
     req: IngestCodeRequest,
@@ -572,9 +649,14 @@ async def ingest_code(
     )
     session.add(raw_context)
 
-    # 2. 解析代码
+    # 2. 解析代码（支持 include/exclude 与不限制文件数）
     parser = CodeParser()
-    modules = parser.parse_directory(repo_path)
+    modules, parse_stats = parser.parse_directory_with_stats(
+        repo_path,
+        max_files=req.max_files,
+        include_patterns=req.include_patterns,
+        exclude_patterns=req.exclude_patterns,
+    )
 
     # 3. 规划幂等 upsert：迁移历史绝对路径、复用既有 ID、清理同键重复行
     repo_root = repo_path.resolve()
@@ -587,11 +669,26 @@ async def ingest_code(
         .scalars()
         .all()
     )
-    plan = _plan_code_module_upserts(existing_rows, modules, repo_root=repo_root)
+    plan = _plan_code_module_upserts(
+        existing_rows,
+        modules,
+        repo_root=repo_root,
+        path_prefix=req.path_prefix,
+    )
     planned_items: list[dict] = plan["items"]
     module_ids = [str(item["id"]) for item in planned_items]
+    source_uuid = UUID(req.source_id) if req.source_id else None
 
-    # 4. 向量化（失败时降级）
+    # 4. 增量向量化：内容哈希与向量未变的模块跳过重复 embedding
+    vector_items = [
+        item
+        for item in planned_items
+        if not (
+            item["row"] is not None
+            and item["row"].content_hash == item["module"].content_hash
+            and item["row"].embedding is not None
+        )
+    ]
     vector_results: list[VectorizeResult] = []
     try:
         vector_inputs = [
@@ -609,16 +706,18 @@ async def ingest_code(
                     "line_start": item["module"].line_start,
                 },
             )
-            for item in planned_items
+            for item in vector_items
         ]
-        vector_results = vectorizer.vectorize(vector_inputs)
+        if vector_inputs:
+            vector_results = vectorizer.vectorize(vector_inputs)
     except Exception as e:
         logger.warning("代码向量化失败（降级跳过）: %s", e)
 
-    # 5. 写入/更新 code_modules 表（file_path 持久化为仓库相对路径，便于与 code_refs 对齐）
+    # 5. 写入/更新 code_modules 表（file_path 持久化为仓库相对路径或 <source_key>/<path>）
     vec_map = {vr.id: vr.vector for vr in vector_results}
-    model_name = vectorizer.model if vector_results else None
-    signature = vectorizer.signature if vector_results else None
+    vectorized_ids = {item["id"] for item in vector_items if str(item["id"]) in vec_map}
+    model_name = vectorizer.model if vector_inputs else None
+    signature = vectorizer.signature if vector_inputs else None
     created_module_ids: set[UUID] = set()
     now = datetime.now(UTC)
     for item in planned_items:
@@ -629,6 +728,7 @@ async def ingest_code(
         if code_mod is None:
             code_mod = CodeModule(id=module_uuid, project_id=project_uuid)
             session.add(code_mod)
+        code_mod.source_id = source_uuid
         code_mod.module_type = m.module_type
         code_mod.qualified_name = m.qualified_name
         code_mod.short_name = m.short_name
@@ -637,11 +737,13 @@ async def ingest_code(
         code_mod.line_end = m.line_end
         code_mod.signature = m.signature
         code_mod.docstring = m.docstring
-        code_mod.embedding = (
-            {"v": vec, "model": model_name, "signature": signature} if vec else None
-        )
-        code_mod.embedding_model = model_name if vec else None
-        code_mod.embedding_signature = signature if vec else None
+        code_mod.content_hash = m.content_hash
+        if module_uuid in vectorized_ids:
+            code_mod.embedding = (
+                {"v": vec, "model": model_name, "signature": signature} if vec else None
+            )
+            code_mod.embedding_model = model_name if vec else None
+            code_mod.embedding_signature = signature if vec else None
         code_mod.is_stale = False
         code_mod.updated_at = now
         created_module_ids.add(module_uuid)
@@ -680,6 +782,20 @@ async def ingest_code(
             if str(item["id"]) in vec_map
         },
     )
+
+    dependency_stats: dict = {}
+    if req.extract_dependencies:
+        try:
+            dependency_stats = await _sync_code_dependencies(
+                session,
+                project_uuid,
+                planned_items,
+                stale_module_ids={row.id for row in plan["stale_rows"]},
+            )
+        except Exception as exc:  # noqa: BLE001 - 依赖提取失败不阻断代码摄取
+            logger.warning("代码依赖提取失败: %s", exc)
+            dependency_stats = {"error": str(exc)[:200]}
+
     try:
         await _link_requirement_code(
             session,
@@ -694,6 +810,8 @@ async def ingest_code(
         raw_context_id=str(raw_id),
         items_count=len(modules),
         embedding_ids=module_ids,
+        stats={"parse": parse_stats},
+        dependencies=dependency_stats,
     )
 
 
@@ -725,27 +843,50 @@ async def ingest_git(
     )
     session.add(raw_context)
 
-    # 2. 解析 Git 历史
+    # 2. 解析 Git 历史（支持固定 rev / 时间窗 / first-parent）
     parser = GitParser()
-    commits = parser.parse_repo(repo_path, max_commits=req.max_commits)
+    commits = parser.parse_repo(
+        repo_path,
+        max_commits=req.max_commits,
+        rev=req.rev,
+        since=req.since,
+        until=req.until,
+        first_parent=req.first_parent,
+    )
 
-    # 3. 写入 git_commits 表
+    # 3. 按 (project_id, source_id, commit_hash) 幂等 upsert
+    source_uuid = UUID(req.source_id) if req.source_id else None
+    existing_stmt = select(GitCommit).where(GitCommit.project_id == project_uuid)
+    if source_uuid is None:
+        existing_stmt = existing_stmt.where(GitCommit.source_id.is_(None))
+    else:
+        existing_stmt = existing_stmt.where(GitCommit.source_id == source_uuid)
+    existing_by_hash = {
+        row.commit_hash: row
+        for row in (await session.execute(existing_stmt)).scalars().all()
+    }
     for c in commits:
-        git_commit = GitCommit(
-            id=uuid4(),
-            project_id=project_uuid,
-            commit_hash=c.commit_hash,
-            author=c.author,
-            author_email=c.author_email,
-            committed_at=c.committed_at,
-            message=c.message,
-            changed_files=c.changed_files or [],
-        )
-        session.add(git_commit)
+        git_commit = existing_by_hash.get(c.commit_hash)
+        if git_commit is None:
+            git_commit = GitCommit(
+                id=uuid4(),
+                project_id=project_uuid,
+                source_id=source_uuid,
+                commit_hash=c.commit_hash,
+            )
+            session.add(git_commit)
+        git_commit.source_id = source_uuid
+        git_commit.author = c.author
+        git_commit.author_email = c.author_email
+        git_commit.committed_at = c.committed_at
+        git_commit.message = c.message
+        git_commit.changed_files = c.changed_files or []
+        git_commit.is_stale = False
 
     await session.commit()
 
     return IngestResponse(
         raw_context_id=str(raw_id),
         items_count=len(commits),
+        stats={"commits": len(commits)},
     )

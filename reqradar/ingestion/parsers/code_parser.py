@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import ast
-import contextlib
+import fnmatch
+import hashlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,13 +66,16 @@ class CodeModuleData:
     signature: str | None = None
     docstring: str | None = None
     imports: list[str] = field(default_factory=list)
+    bases: list[str] = field(default_factory=list)
+    calls: list[str] = field(default_factory=list)
+    content_hash: str | None = None
     parent_name: str | None = None  # 父级 qualified_name
 
 
 class CodeParser:
     """多语言代码解析 — 提取模块/类/函数/方法的结构化信息。"""
 
-    MAX_FILES: int = 1000
+    MAX_FILES: int | None = None
 
     def parse_file(self, file_path: Path) -> list[CodeModuleData]:
         """解析单个代码文件。
@@ -97,39 +102,104 @@ class CodeParser:
             ) from e
 
         if suffix == ".py":
-            return self._parse_python(file_path, source)
+            results = self._parse_python(file_path, source)
         else:
-            return self._parse_with_tree_sitter(file_path, source, suffix)
+            results = self._parse_with_tree_sitter(file_path, source, suffix)
+        content_hash = hashlib.sha256(source.encode("utf-8", errors="replace")).hexdigest()
+        for item in results:
+            item.content_hash = content_hash
+        return results
 
-    def parse_directory(self, dir_path: Path, max_files: int | None = None) -> list[CodeModuleData]:
+    def parse_directory(
+        self,
+        dir_path: Path,
+        max_files: int | None = None,
+        *,
+        include_patterns: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
+    ) -> list[CodeModuleData]:
         """递归解析目录下所有支持的代码文件。
 
         Args:
             dir_path: 目录路径
-            max_files: 最大文件数限制
+            max_files: 最大文件数限制（None 表示不限制）
+            include_patterns: 相对路径 glob 白名单（为空表示全部支持的类型）
+            exclude_patterns: 相对路径 glob 黑名单
 
         Returns:
             CodeModuleData 列表
         """
+        modules, _stats = self.parse_directory_with_stats(
+            dir_path,
+            max_files=max_files,
+            include_patterns=include_patterns,
+            exclude_patterns=exclude_patterns,
+        )
+        return modules
+
+    def parse_directory_with_stats(
+        self,
+        dir_path: Path,
+        max_files: int | None = None,
+        *,
+        include_patterns: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
+    ) -> tuple[list[CodeModuleData], dict]:
+        """解析目录并返回逐文件统计（total/processed/skipped/failed/excluded）。"""
         limit = max_files if max_files is not None else self.MAX_FILES
+        includes = [str(p) for p in (include_patterns or []) if str(p).strip()]
+        excludes = [str(p) for p in (exclude_patterns or []) if str(p).strip()]
+        default_skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+        code_files: list[Path] = []
+        excluded = 0
+        for root, dirnames, filenames in os.walk(dir_path):
+            dirnames[:] = sorted(d for d in dirnames if d not in default_skip_dirs)
+            for filename in sorted(filenames):
+                path = Path(root) / filename
+                if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                rel = path.relative_to(dir_path).as_posix()
+                if includes and not any(fnmatch.fnmatch(rel, pat) for pat in includes):
+                    excluded += 1
+                    continue
+                if excludes and any(fnmatch.fnmatch(rel, pat) for pat in excludes):
+                    excluded += 1
+                    continue
+                code_files.append(path)
+        code_files.sort()
 
-        code_files = []
-        for ext in SUPPORTED_EXTENSIONS:
-            code_files.extend(dir_path.rglob(f"*{ext}"))
-        code_files = sorted(code_files)
-
-        if len(code_files) > limit:
-            raise IngestionException(
-                f"文件数过多: {len(code_files)} (最大 {limit})",
-                detail={"dir_path": str(dir_path), "file_count": len(code_files)},
-            )
+        stats: dict = {
+            "total_files": len(code_files) + excluded,
+            "selected_files": len(code_files),
+            "excluded_files": excluded,
+            "processed_files": 0,
+            "failed_files": 0,
+            "skipped_files": 0,
+            "failed": [],
+            "truncated": False,
+        }
+        if limit is not None and len(code_files) > limit:
+            stats["skipped_files"] = len(code_files) - limit
+            stats["truncated"] = True
+            code_files = code_files[:limit]
 
         results: list[CodeModuleData] = []
         for code_file in code_files:
-            with contextlib.suppress(IngestionException):
-                results.extend(self.parse_file(code_file))
-
-        return results
+            try:
+                parsed = self.parse_file(code_file)
+            except IngestionException as exc:
+                stats["failed_files"] += 1
+                if len(stats["failed"]) < 50:
+                    stats["failed"].append(
+                        {
+                            "file": code_file.relative_to(dir_path).as_posix(),
+                            "error": str(exc)[:300],
+                        }
+                    )
+                continue
+            stats["processed_files"] += 1
+            results.extend(parsed)
+        return results, stats
 
     def _parse_python(self, file_path: Path, source: str) -> list[CodeModuleData]:
         """解析 Python 文件（使用 ast 模块）。"""
@@ -467,6 +537,7 @@ class CodeParser:
                     line_end=node.end_lineno,
                     signature=sig,
                     docstring=docstring,
+                    bases=bases,
                     parent_name=parent_name,
                 )
             )
@@ -496,6 +567,7 @@ class CodeParser:
                     line_end=node.end_lineno,
                     signature=sig,
                     docstring=docstring,
+                    calls=self._extract_python_calls(node),
                     parent_name=parent_name,
                 )
             )
@@ -516,6 +588,7 @@ class CodeParser:
                     line_end=node.end_lineno,
                     signature=sig,
                     docstring=docstring,
+                    calls=self._extract_python_calls(node),
                     parent_name=parent_name,
                 )
             )
@@ -523,14 +596,29 @@ class CodeParser:
         return results
 
     @staticmethod
+    def _extract_python_calls(node: ast.AST) -> list[str]:
+        """提取函数/方法体内的调用名（点分形式，去重排序）。"""
+        calls: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                func = child.func
+                if isinstance(func, ast.Name):
+                    calls.add(func.id)
+                elif isinstance(func, ast.Attribute):
+                    calls.add(ast.unparse(func))
+        return sorted(calls)
+
+    @staticmethod
     def _extract_python_imports(tree: ast.Module) -> list[str]:
-        """提取 Python 模块的导入列表。"""
+        """提取 Python 模块的导入列表（相对导入保留前置点）。"""
         imports: list[str] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
             elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    imports.append(node.module)
+                prefix = "." * int(node.level or 0)
+                module = f"{prefix}{node.module or ''}"
+                if module:
+                    imports.append(module)
         return sorted(set(imports))
