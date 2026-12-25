@@ -44,6 +44,7 @@ def _call(
             "api-service": "api-secret",
             "cognitive-rt": "cognitive-secret",
             "integration-service": "integration-secret",
+            "ingestion-service": "ingestion-secret",
         }.get(service_id, "api-secret")
     query = urllib.parse.urlencode(params, doseq=True) if params else ""
     escaped = urllib.parse.quote(path, safe="/-._~")
@@ -551,7 +552,7 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
     assert other_ov.json()["nodes"]["total"] == 0
     assert other_ov.json()["edges"]["total"] == 0
 
-    # 非法边端点：implements 不允许 CodeSnippet -> Requirement
+    # 非法边端点：implements 不允许 CodeSnippet -> Requirement，提交时即拒绝
     bad_edge = _call(
         client,
         settings,
@@ -572,18 +573,32 @@ def test_graph_queries_and_edge_endpoint_validation(client, settings, project_id
             ],
         },
     )
-    assert bad_edge.status_code == 200
-    bad_approve = _approve(client, settings, pm, bad_edge.json()["batch_id"])
-    assert bad_approve.status_code == 400
-    assert bad_approve.json()["error"]["code"] == "INVALID_INPUT"
-    still_pending = _call(
+    assert bad_edge.status_code == 400
+    assert bad_edge.json()["error"]["code"] == "INVALID_INPUT"
+
+    # 无法解析的临时引用同样在提交时拒绝
+    bad_ref = _call(
         client,
         settings,
-        "GET",
-        f"{BASE}/batches/{bad_edge.json()['batch_id']}",
+        "POST",
+        f"{BASE}/submit",
         pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "update_requirement_relations",
+            "operation_id": f"bad-ref-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "edge",
+                    "action": "create",
+                    "entity_type": "relates_to",
+                    "payload": {"from_ref": "missing-ref", "to_ref": req_node, "properties": {}},
+                }
+            ],
+        },
     )
-    assert still_pending.json()["status"] == "pending_review"
+    assert bad_ref.status_code == 400
+    assert bad_ref.json()["error"]["code"] == "INVALID_INPUT"
 
 
 def test_reject_profile_update_and_state_errors(client, settings, project_id):
@@ -832,6 +847,67 @@ def test_requirement_projection_sync_idempotent_update_relation_archive(
     )
     assert audit.status_code == 200
     assert any(item["target_id"] == node1 for item in audit.json()["items"])
+
+
+def test_requirement_new_version_supersedes_pending_projection(client, settings, project_id):
+    pm = _principal(project_id)
+    sync_agent = PrincipalContext(
+        actor_id="system:requirement-sync",
+        role="service",
+        project_scope=frozenset({project_id}),
+        caller_service="cognitive-rt",
+    )
+    v1_external_id = f"release-pending-{uuid.uuid4()}"
+    v1_payload = {
+        "project_id": str(project_id),
+        "operation_id": f"sync-v1-{uuid.uuid4()}",
+        "external_id": v1_external_id,
+        "title": "待审旧版本需求",
+        "content": "旧版本正文",
+        "priority": "P2",
+        "module": "auth",
+        "release_id": str(uuid.uuid4()),
+    }
+    first = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=v1_payload
+    )
+    assert first.status_code == 200, first.text
+    batch_v1 = first.json()["batch_id"]
+    assert first.json()["status"] == "pending_review"
+
+    v2_payload = {
+        "project_id": str(project_id),
+        "operation_id": f"sync-v2-{uuid.uuid4()}",
+        "external_id": f"release-new-{uuid.uuid4()}",
+        "title": "新版本需求",
+        "content": "新版本正文",
+        "priority": "P1",
+        "module": "auth",
+        "release_id": str(uuid.uuid4()),
+        "supersedes_external_id": v1_external_id,
+    }
+    second = _call(
+        client, settings, "POST", f"{BASE}/requirements/sync", sync_agent, payload=v2_payload
+    )
+    assert second.status_code == 200, second.text
+    body_v2 = second.json()
+    assert body_v2["status"] == "pending_review"
+    assert body_v2["items"][0]["action"] == "create"
+    assert body_v2["items"][0]["payload"]["properties"]["supersedes_external_id"] == v1_external_id
+
+    old_batch = _call(client, settings, "GET", f"{BASE}/batches/{batch_v1}", pm)
+    assert old_batch.status_code == 200
+    assert old_batch.json()["status"] == "rejected"
+    assert "supersedes" in (old_batch.json().get("review_comment") or "")
+
+    approved = _approve(client, settings, pm, body_v2["batch_id"])
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["edges_created"] == 0
+    node_id = approved.json()["created"][0]["node_id"]
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm)
+    assert detail.status_code == 200
+    assert detail.json()["properties"]["supersedes_external_id"] == v1_external_id
+    assert detail.json()["status"] == "approved"
 
 
 def test_embedding_state_migration_and_consistency(session_factory, settings):

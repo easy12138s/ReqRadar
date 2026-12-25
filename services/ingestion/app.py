@@ -115,6 +115,15 @@ class IngestGitRequest(BaseModel):
     first_parent: bool = Field(default=False, description="是否仅遍历第一父提交")
 
 
+class IngestCleanupRequest(BaseModel):
+    """L0 摄取补偿清理请求（跨服务失败回滚已写入的 raw_context/chunks）。"""
+
+    project_id: str = Field(description="项目 ID")
+    raw_context_ids: list[str] = Field(
+        default_factory=list, max_length=1000, description="待清理的 raw_context ID 列表"
+    )
+
+
 class IngestResponse(BaseModel):
     """摄取响应。"""
 
@@ -873,6 +882,108 @@ async def ingest_code(
         stats={"parse": parse_stats},
         dependencies=dependency_stats,
     )
+
+
+@app.post("/internal/v2/ingest/cleanup")
+async def ingest_cleanup(
+    req: IngestCleanupRequest,
+    session: DBSession,
+    request: Request,
+):
+    """补偿清理指定 raw_context 的 L0 数据（切片、需求关联与原始文件）。
+
+    仅按 project_id + raw_context_ids 精确删除，供需求归档等跨服务批处理
+    在后续步骤失败时回滚已提交的 L0 副作用。
+    """
+    from reqradar.kernel.models import Chunk, RawContext, RequirementCodeLink
+
+    try:
+        project_uuid = UUID(req.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    raw_ids: list[UUID] = []
+    for raw in req.raw_context_ids:
+        try:
+            raw_ids.append(UUID(str(raw)))
+        except ValueError:
+            continue
+    if not raw_ids:
+        return {
+            "deleted_raw_contexts": 0,
+            "deleted_chunks": 0,
+            "deleted_links": 0,
+            "deleted_files": 0,
+        }
+    rows = list(
+        (
+            await session.execute(
+                select(RawContext).where(
+                    RawContext.project_id == project_uuid,
+                    RawContext.id.in_(raw_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    found_ids = [row.id for row in rows]
+    deleted_chunks = 0
+    deleted_links = 0
+    deleted_raw_contexts = 0
+    if found_ids:
+        chunk_ids = list(
+            (
+                await session.execute(
+                    select(Chunk.id).where(
+                        Chunk.project_id == project_uuid,
+                        Chunk.raw_context_id.in_(found_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if chunk_ids:
+            result = await session.execute(
+                delete(RequirementCodeLink).where(
+                    RequirementCodeLink.project_id == project_uuid,
+                    RequirementCodeLink.chunk_id.in_(chunk_ids),
+                )
+            )
+            deleted_links = int(result.rowcount or 0)
+            result = await session.execute(
+                delete(Chunk).where(
+                    Chunk.project_id == project_uuid,
+                    Chunk.id.in_(chunk_ids),
+                )
+            )
+            deleted_chunks = int(result.rowcount or 0)
+        result = await session.execute(
+            delete(RawContext).where(
+                RawContext.project_id == project_uuid,
+                RawContext.id.in_(found_ids),
+            )
+        )
+        deleted_raw_contexts = int(result.rowcount or 0)
+    await session.commit()
+
+    deleted_files = 0
+    l0_path = Path(request.app.state.l0_storage_path).resolve()
+    for row in rows:
+        try:
+            raw_file = Path(row.uri).resolve()
+            raw_file.relative_to(l0_path)
+            if raw_file.is_file():
+                raw_file.unlink()
+                deleted_files += 1
+        except (OSError, ValueError):
+            continue
+    return {
+        "deleted_raw_contexts": deleted_raw_contexts,
+        "deleted_chunks": deleted_chunks,
+        "deleted_links": deleted_links,
+        "deleted_files": deleted_files,
+    }
 
 
 @app.post("/internal/v2/ingest/git")

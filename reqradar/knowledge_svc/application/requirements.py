@@ -27,6 +27,8 @@ from reqradar.knowledge_svc.application.principal import (
 )
 from reqradar.knowledge_svc.application.serializers import node_to_dict
 from reqradar.knowledge_svc.application.submit import submit_knowledge
+from reqradar.knowledge_svc.approval.executor import review_reject
+from reqradar.knowledge_svc.approval.repository import list_pending_batches
 from reqradar.knowledge_svc.audit.service import write_audit_log
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient
 from reqradar.knowledge_svc.errors import ConflictError, NotFoundError, UserInputError
@@ -53,6 +55,48 @@ async def _find_projection(
         .limit(1)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _reject_superseded_pending_batches(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    target_external_id: str,
+    actor: str,
+) -> list[str]:
+    """拒绝已被新版本替代、但尚未审批入库的旧 Requirement 投影批次。"""
+    pending_batches = await list_pending_batches(
+        session,
+        project_id=project_id,
+        batch_type="sync_requirement",
+        limit=None,
+        offset=0,
+        with_items=True,
+    )
+    rejected: list[str] = []
+    for batch in pending_batches:
+        matched = False
+        for item in batch.items or []:
+            if item.item_type != "node" or item.entity_type != "Requirement":
+                continue
+            payload = item.payload if isinstance(item.payload, dict) else {}
+            props = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+            item_external_id = str(
+                props.get("external_id") or payload.get("external_id") or ""
+            ).strip()
+            if item_external_id == str(target_external_id):
+                matched = True
+                break
+        if not matched:
+            continue
+        await review_reject(
+            session,
+            batch_id=batch.id,
+            reviewed_by=actor,
+            review_comment=f"已被新版本需求同步替代（supersedes {target_external_id}）",
+        )
+        rejected.append(str(batch.id))
+    return rejected
 
 
 async def sync_requirement(
@@ -138,7 +182,14 @@ async def sync_requirement(
         "module": module,
         "external_id": external_id,
     }
-    for key in ("acceptance_criteria", "source_doc", "version", "source_document_id"):
+    for key in (
+        "acceptance_criteria",
+        "source_doc",
+        "version",
+        "source_document_id",
+        "supersedes_external_id",
+        "version_of_external_id",
+    ):
         if requirement.get(key) is not None:
             properties[key] = requirement[key]
 
@@ -230,10 +281,23 @@ async def sync_requirement(
         ("supersedes", requirement.get("supersedes_external_id")),
         ("version_of", requirement.get("version_of_external_id")),
     ]
+    supersedes_skipped = False
     for edge_type, target_external_id in relation_specs:
         if not target_external_id:
             continue
         target = await _find_projection(session, project_id, str(target_external_id))
+        if target is None and edge_type == "supersedes":
+            # 旧版本尚未审批入库：拒绝旧待审批次并省略边（不存在可指向的旧投影节点），
+            # 新版本节点保留 supersedes_external_id 属性用于追溯。
+            rejected_ids = await _reject_superseded_pending_batches(
+                session,
+                project_id=project_id,
+                target_external_id=str(target_external_id),
+                actor=principal.actor_id,
+            )
+            if rejected_ids:
+                supersedes_skipped = True
+                continue
         if target is None:
             raise NotFoundError(
                 f"关联的旧 Requirement 投影不存在: {target_external_id}",
@@ -268,4 +332,6 @@ async def sync_requirement(
     )
     result["projection_node_id"] = str(existing.id) if existing is not None else None
     result["external_id"] = external_id
+    if supersedes_skipped:
+        result["supersedes_skipped_pending"] = True
     return result

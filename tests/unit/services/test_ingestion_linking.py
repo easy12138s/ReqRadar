@@ -252,3 +252,83 @@ async def test_ingest_code_deferred_embedding_invalidates_changed_vectors(
     recomputed = await _calc_row()
     assert recomputed.embedding is not None
     assert recomputed.embedding_signature == "fake-signature"
+
+
+async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_project, tmp_path):
+    from services.ingestion.app import IngestCleanupRequest, ingest_cleanup
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="l0-cleanup")
+    project_uuid = uuid.UUID(pid)
+    raw_id = uuid.uuid4()
+    chunk_id = uuid.uuid4()
+    module_id = uuid.uuid4()
+    l0_root = tmp_path / "l0"
+    raw_dir = l0_root / pid / "20260101_000000"
+    raw_dir.mkdir(parents=True)
+    raw_file = raw_dir / "doc.md"
+    raw_file.write_text("# 测试\n", encoding="utf-8")
+    async with factory() as session:
+        session.add(
+            RawContext(
+                id=raw_id,
+                project_id=project_uuid,
+                type="document",
+                uri=str(raw_file),
+                original_filename="doc.md",
+                size_bytes=8,
+                content_hash="hash",
+                source="upload",
+            )
+        )
+        session.add(
+            Chunk(
+                id=chunk_id,
+                project_id=project_uuid,
+                raw_context_id=raw_id,
+                chunk_type="paragraph",
+                content="正文",
+                position=0,
+            )
+        )
+        session.add(
+            CodeModule(
+                id=module_id,
+                project_id=project_uuid,
+                module_type="module",
+                qualified_name="demo",
+                short_name="demo",
+                file_path="demo.py",
+                line_start=1,
+            )
+        )
+        await session.flush()
+        session.add(
+            RequirementCodeLink(
+                project_id=project_uuid,
+                chunk_id=chunk_id,
+                code_module_id=module_id,
+                link_type="annotation",
+                confidence=0.8,
+            )
+        )
+        await session.commit()
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(l0_storage_path=l0_root))
+    )
+    async with factory() as session:
+        result = await ingest_cleanup(
+            IngestCleanupRequest(project_id=pid, raw_context_ids=[str(raw_id)]),
+            session,
+            fake_request,
+        )
+    assert result["deleted_raw_contexts"] == 1
+    assert result["deleted_chunks"] == 1
+    assert result["deleted_links"] == 1
+    assert result["deleted_files"] == 1
+    assert not raw_file.exists()
+    async with factory() as session:
+        assert await session.get(RawContext, raw_id) is None
+        assert await session.get(Chunk, chunk_id) is None
+        links = list((await session.execute(select(RequirementCodeLink))).scalars().all())
+        assert links == []

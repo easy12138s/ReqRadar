@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 import re
 import uuid
@@ -29,6 +30,7 @@ MAX_DOC_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_DOCS = 500
 _DOC_EXTENSIONS = {".md", ".markdown"}
+logger = logging.getLogger(__name__)
 
 
 def _safe_rel_path(name: str) -> str:
@@ -264,6 +266,37 @@ async def _ingest_markdown_document(
     return resp.json()
 
 
+async def _cleanup_l0_documents(
+    project_id: str, raw_context_ids: list[str], *, attempts: int = 2
+) -> None:
+    """跨服务补偿：请求 ingestion-service 清理已写入的 L0 raw_context/chunks/文件。"""
+    if not raw_context_ids:
+        return
+    ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
+    internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    payload = {"project_id": str(project_id), "raw_context_ids": list(raw_context_ids)}
+    last_error: Exception | None = None
+    for _ in range(max(1, attempts)):
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(
+                    f"{ingestion_url}/internal/v2/ingest/cleanup",
+                    json=payload,
+                    headers={"X-Internal-API-Key": internal_key},
+                )
+            if resp.status_code < 400:
+                return
+            last_error = RuntimeError(f"L0 清理失败: HTTP {resp.status_code} {resp.text[:200]}")
+        except httpx.HTTPError as exc:
+            last_error = exc
+    logger.warning(
+        "需求归档失败后 L0 补偿清理未完成: project=%s raw_contexts=%d error=%s",
+        project_id,
+        len(raw_context_ids),
+        last_error,
+    )
+
+
 async def import_archive(
     session: AsyncSession,
     *,
@@ -272,7 +305,11 @@ async def import_archive(
     data: bytes,
     publish: bool = False,
 ) -> dict[str, Any]:
-    """导入需求归档：每文档走 ingestion L0 摄取 → RequirementDocument + RequirementRelease。"""
+    """导入需求归档：每文档走 ingestion L0 摄取 → RequirementDocument + RequirementRelease。
+
+    跨服务失败补偿：若中途摄取/落库失败，回滚主库事务并尽力调用 ingestion-service
+    清理本次已写入的 L0 raw_context/chunks/原始文件，避免留下孤儿数据。
+    """
     docs = parse_requirement_archive(data)
     user_uuid_raw = (user or {}).get("user_id")
     try:
@@ -283,107 +320,115 @@ async def import_archive(
         session, project_id, sorted({d["release_code"] for d in docs})
     )
     items: list[dict[str, Any]] = []
-    for doc in docs:
-        release_code = doc["release_code"]
-        prev = existing.get(release_code)
-        if prev and prev["content"] == doc["content"]:
+    ingested_raw_context_ids: list[str] = []
+    try:
+        for doc in docs:
+            release_code = doc["release_code"]
+            prev = existing.get(release_code)
+            if prev and prev["content"] == doc["content"]:
+                items.append(
+                    {
+                        "release_code": release_code,
+                        "relative_path": doc["relative_path"],
+                        "title": doc["title"],
+                        "status": "unchanged",
+                        "version": prev["version"],
+                    }
+                )
+                continue
+            version = (prev["version"] if prev else 0) + 1
+            try:
+                ingested = await _ingest_markdown_document(
+                    str(project_id), release_code=release_code, content=doc["content"]
+                )
+            except RuntimeError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            content_hash = str(ingested.get("content_hash") or doc["content_hash"])
+            raw_context_id = str(ingested.get("raw_context_id") or "")
+            if raw_context_id:
+                ingested_raw_context_ids.append(raw_context_id)
+            document_identity = str(ingested.get("document_id") or "")
+            source_id = str(ingested.get("source_id") or "")
+            requirement_document = RequirementDocument(
+                project_id=project_id,
+                user_id=user_uuid,
+                title=doc["title"],
+                consolidated_text=doc["content"],
+                source_files=[
+                    {
+                        "relative_path": doc["relative_path"],
+                        "release_code": release_code,
+                        "content_hash": content_hash,
+                        "raw_context_id": raw_context_id,
+                        "document_id": document_identity,
+                        "source_id": source_id,
+                        "raw_context_ref": ingested.get("raw_context_id"),
+                    }
+                ],
+                status="ready",
+                version=version,
+            )
+            session.add(requirement_document)
+            await session.flush()
+            context_json: dict[str, Any] = {
+                "relative_path": doc["relative_path"],
+                "collection": doc["collection"],
+                "requirement_document_id": requirement_document.id,
+                "raw_context_id": raw_context_id,
+                "document_id": document_identity,
+                "source_id": source_id,
+                "content_hash": content_hash,
+            }
+            release = RequirementRelease(
+                project_id=project_id,
+                user_id=user_uuid,
+                release_code=release_code,
+                version=version,
+                title=doc["title"],
+                content=doc["content"],
+                context_json=context_json,
+                status=ReleaseStatus.DRAFT,
+            )
+            session.add(release)
+            await session.flush()
+            operation_id = None
+            if publish:
+                operation_id = await publish_requirement_release(session, release, user)
+            existing[release_code] = {
+                "version": version,
+                "content": doc["content"],
+                "status": "published" if publish else "draft",
+            }
             items.append(
                 {
+                    "release_id": release.id,
                     "release_code": release_code,
                     "relative_path": doc["relative_path"],
                     "title": doc["title"],
-                    "status": "unchanged",
-                    "version": prev["version"],
-                }
-            )
-            continue
-        version = (prev["version"] if prev else 0) + 1
-        try:
-            ingested = await _ingest_markdown_document(
-                str(project_id), release_code=release_code, content=doc["content"]
-            )
-        except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        content_hash = str(ingested.get("content_hash") or doc["content_hash"])
-        raw_context_id = str(ingested.get("raw_context_id") or "")
-        document_identity = str(ingested.get("document_id") or "")
-        source_id = str(ingested.get("source_id") or "")
-        requirement_document = RequirementDocument(
-            project_id=project_id,
-            user_id=user_uuid,
-            title=doc["title"],
-            consolidated_text=doc["content"],
-            source_files=[
-                {
-                    "relative_path": doc["relative_path"],
-                    "release_code": release_code,
+                    "version": version,
+                    "status": "published" if publish else "draft",
+                    "requirement_key": f"{release_code}:v{version}",
                     "content_hash": content_hash,
-                    "raw_context_id": raw_context_id,
-                    "document_id": document_identity,
-                    "source_id": source_id,
-                    "raw_context_ref": ingested.get("raw_context_id"),
+                    "sync_operation_id": operation_id,
                 }
-            ],
-            status="ready",
-            version=version,
-        )
-        session.add(requirement_document)
-        await session.flush()
-        context_json: dict[str, Any] = {
-            "relative_path": doc["relative_path"],
-            "collection": doc["collection"],
-            "requirement_document_id": requirement_document.id,
-            "raw_context_id": raw_context_id,
-            "document_id": document_identity,
-            "source_id": source_id,
-            "content_hash": content_hash,
+            )
+        summary = {
+            "total": len(items),
+            "created": sum(1 for i in items if i["status"] != "unchanged"),
+            "unchanged": sum(1 for i in items if i["status"] == "unchanged"),
+            "published": sum(1 for i in items if i["status"] == "published"),
         }
-        release = RequirementRelease(
+        await write_operation_audit(
+            session,
             project_id=project_id,
-            user_id=user_uuid,
-            release_code=release_code,
-            version=version,
-            title=doc["title"],
-            content=doc["content"],
-            context_json=context_json,
-            status=ReleaseStatus.DRAFT,
+            actor=str(user_uuid),
+            action="import_requirement_archive",
+            target_type="requirement_archive",
+            detail={"summary": summary, "publish": bool(publish)},
         )
-        session.add(release)
-        await session.flush()
-        operation_id = None
-        if publish:
-            operation_id = await publish_requirement_release(session, release, user)
-        existing[release_code] = {
-            "version": version,
-            "content": doc["content"],
-            "status": "published" if publish else "draft",
-        }
-        items.append(
-            {
-                "release_id": release.id,
-                "release_code": release_code,
-                "relative_path": doc["relative_path"],
-                "title": doc["title"],
-                "version": version,
-                "status": "published" if publish else "draft",
-                "requirement_key": f"{release_code}:v{version}",
-                "content_hash": content_hash,
-                "sync_operation_id": operation_id,
-            }
-        )
-    summary = {
-        "total": len(items),
-        "created": sum(1 for i in items if i["status"] != "unchanged"),
-        "unchanged": sum(1 for i in items if i["status"] == "unchanged"),
-        "published": sum(1 for i in items if i["status"] == "published"),
-    }
-    await write_operation_audit(
-        session,
-        project_id=project_id,
-        actor=str(user_uuid),
-        action="import_requirement_archive",
-        target_type="requirement_archive",
-        detail={"summary": summary, "publish": bool(publish)},
-    )
-    await session.commit()
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        await _cleanup_l0_documents(str(project_id), ingested_raw_context_ids)
+        raise
     return {"project_id": str(project_id), "items": items, "summary": summary}

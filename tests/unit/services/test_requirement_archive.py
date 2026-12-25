@@ -7,6 +7,8 @@ import json
 import uuid
 import zipfile
 
+import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from reqradar.kernel.enums import ReleaseStatus
@@ -132,3 +134,96 @@ async def test_import_archive_creates_documents_releases_and_publishes(
             session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
         )
     assert again["summary"] == {"total": 2, "created": 0, "unchanged": 2, "published": 0}
+
+
+async def test_import_archive_compensates_l0_on_midway_failure(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="archive-compensate")
+    calls: list[tuple[str, list[str]]] = []
+    ingest_calls = 0
+
+    async def fake_ingest(project_id: str, *, release_code: str, content: str):
+        nonlocal ingest_calls
+        ingest_calls += 1
+        if ingest_calls == 2:
+            raise RuntimeError("ingestion unavailable")
+        raw_id = str(uuid.uuid4())
+        return {
+            "raw_context_id": raw_id,
+            "content_hash": "hash-" + release_code,
+            "document_id": f"{project_id}:{release_code}",
+            "source_id": f"doc:{project_id}:{release_code}",
+            "items_count": 1,
+        }
+
+    async def fake_cleanup(project_id: str, raw_context_ids: list[str]):
+        calls.append((project_id, list(raw_context_ids)))
+
+    monkeypatch.setattr(archive, "_ingest_markdown_document", fake_ingest)
+    monkeypatch.setattr(archive, "_cleanup_l0_documents", fake_cleanup)
+    data = _zip_bytes(
+        {
+            "v2.20/01-收费.md": "# 收费\n\n正文一\n",
+            "v2.20/02-药房.md": "# 药房\n\n正文二\n",
+        }
+    )
+    from reqradar.kernel.models import User
+
+    user_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                username=f"tester-{user_id.hex[:8]}",
+                email=f"{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+    user = {"user_id": str(user_id), "username": "tester"}
+    async with factory() as session:
+        with pytest.raises(HTTPException) as exc:
+            await archive.import_archive(
+                session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
+            )
+    assert exc.value.status_code == 502
+    assert len(calls) == 1
+    assert calls[0][0] == pid
+    assert len(calls[0][1]) == 1
+    async with factory() as session:
+        docs = list(
+            (
+                await session.execute(
+                    select(RequirementDocument).where(
+                        RequirementDocument.project_id == uuid.UUID(pid)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        releases = list(
+            (
+                await session.execute(
+                    select(RequirementRelease).where(
+                        RequirementRelease.project_id == uuid.UUID(pid)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        outbox = list(
+            (
+                await session.execute(
+                    select(KnowledgeOutbox).where(KnowledgeOutbox.project_id == uuid.UUID(pid))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert docs == []
+    assert releases == []
+    assert outbox == []
