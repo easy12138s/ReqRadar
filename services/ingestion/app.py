@@ -6,6 +6,7 @@
   POST /internal/v2/ingest/document  — 文档摄取 (multipart/form-data)
   POST /internal/v2/ingest/code      — 代码摄取 (JSON)
   POST /internal/v2/ingest/git       — Git 历史摄取 (JSON)
+  POST /internal/v2/ingest/cleanup   — L0 补偿清理（仅限 document raw_context）
   GET  /health                       — 健康检查
 """
 
@@ -26,7 +27,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.ingestion.chunking.chunker import MarkdownChunker
@@ -913,12 +914,14 @@ async def ingest_cleanup(
             "deleted_chunks": 0,
             "deleted_links": 0,
             "deleted_files": 0,
+            "failed_files": [],
         }
     rows = list(
         (
             await session.execute(
                 select(RawContext).where(
                     RawContext.project_id == project_uuid,
+                    RawContext.type == "document",
                     RawContext.id.in_(raw_ids),
                 )
             )
@@ -931,6 +934,15 @@ async def ingest_cleanup(
     deleted_links = 0
     deleted_raw_contexts = 0
     if found_ids:
+        # RawContext.superseded_by 为自引用外键：先解除指向待删除行的引用，避免 FK 失败。
+        await session.execute(
+            update(RawContext)
+            .where(
+                RawContext.project_id == project_uuid,
+                RawContext.superseded_by.in_(found_ids),
+            )
+            .values(superseded_by=None)
+        )
         chunk_ids = list(
             (
                 await session.execute(
@@ -961,6 +973,7 @@ async def ingest_cleanup(
         result = await session.execute(
             delete(RawContext).where(
                 RawContext.project_id == project_uuid,
+                RawContext.type == "document",
                 RawContext.id.in_(found_ids),
             )
         )
@@ -968,21 +981,42 @@ async def ingest_cleanup(
     await session.commit()
 
     deleted_files = 0
-    l0_path = Path(request.app.state.l0_storage_path).resolve()
+    failed_files: list[dict[str, str]] = []
+    try:
+        l0_path = Path(request.app.state.l0_storage_path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        l0_path = None
     for row in rows:
         try:
+            if l0_path is None:
+                raise ValueError("l0_root_unavailable")
             raw_file = Path(row.uri).resolve()
-            raw_file.relative_to(l0_path)
+            try:
+                raw_file.relative_to(l0_path)
+            except ValueError:
+                failed_files.append(
+                    {"raw_context_id": str(row.id), "reason": "outside_l0_root"}
+                )
+                continue
             if raw_file.is_file():
                 raw_file.unlink()
                 deleted_files += 1
-        except (OSError, ValueError):
-            continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            failed_files.append(
+                {"raw_context_id": str(row.id), "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
+            )
+    if failed_files:
+        logger.warning(
+            "ingest cleanup file removal incomplete: project=%s failed=%s",
+            project_uuid,
+            failed_files[:10],
+        )
     return {
         "deleted_raw_contexts": deleted_raw_contexts,
         "deleted_chunks": deleted_chunks,
         "deleted_links": deleted_links,
         "deleted_files": deleted_files,
+        "failed_files": failed_files,
     }
 
 

@@ -275,7 +275,7 @@ async def _cleanup_l0_documents(
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
     payload = {"project_id": str(project_id), "raw_context_ids": list(raw_context_ids)}
-    last_error: Exception | None = None
+    last_error: BaseException | None = None
     for _ in range(max(1, attempts)):
         try:
             async with httpx.AsyncClient(timeout=30) as client:
@@ -287,7 +287,7 @@ async def _cleanup_l0_documents(
             if resp.status_code < 400:
                 return
             last_error = RuntimeError(f"L0 清理失败: HTTP {resp.status_code} {resp.text[:200]}")
-        except httpx.HTTPError as exc:
+        except Exception as exc:  # noqa: BLE001 - 补偿清理失败只记录，不覆盖原始失败原因
             last_error = exc
     logger.warning(
         "需求归档失败后 L0 补偿清理未完成: project=%s raw_contexts=%d error=%s",
@@ -427,8 +427,15 @@ async def import_archive(
             detail={"summary": summary, "publish": bool(publish)},
         )
         await session.commit()
-    except Exception:
-        await session.rollback()
-        await _cleanup_l0_documents(str(project_id), ingested_raw_context_ids)
+    except BaseException:
+        # 保留原始异常（含 HTTPException/CancelledError）：回滚与跨服务补偿均为尽力而为。
+        try:
+            await session.rollback()
+        except Exception:  # noqa: BLE001
+            logger.exception("需求归档失败后主库回滚失败: project=%s", project_id)
+        try:
+            await _cleanup_l0_documents(str(project_id), ingested_raw_context_ids)
+        except Exception:  # noqa: BLE001
+            logger.exception("需求归档失败后 L0 补偿清理异常: project=%s", project_id)
         raise
     return {"project_id": str(project_id), "items": items, "summary": summary}

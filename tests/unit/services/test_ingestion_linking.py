@@ -268,6 +268,10 @@ async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_pr
     raw_dir.mkdir(parents=True)
     raw_file = raw_dir / "doc.md"
     raw_file.write_text("# 测试\n", encoding="utf-8")
+    child_id = uuid.uuid4()
+    git_raw_id = uuid.uuid4()
+    other_project_id = await seed_project(factory, name="l0-cleanup-other")
+    other_raw_id = uuid.uuid4()
     async with factory() as session:
         session.add(
             RawContext(
@@ -281,6 +285,45 @@ async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_pr
                 source="upload",
             )
         )
+        await session.flush()
+        session.add(
+            RawContext(
+                id=child_id,
+                project_id=project_uuid,
+                type="document",
+                uri=str(l0_root / pid / "child.md"),
+                original_filename="child.md",
+                size_bytes=4,
+                content_hash="hash-child",
+                source="upload",
+                superseded_by=raw_id,
+            )
+        )
+        session.add(
+            RawContext(
+                id=git_raw_id,
+                project_id=project_uuid,
+                type="git_history",
+                uri="git://repo",
+                original_filename="repo",
+                size_bytes=0,
+                content_hash="",
+                source="cli",
+            )
+        )
+        session.add(
+            RawContext(
+                id=other_raw_id,
+                project_id=uuid.UUID(other_project_id),
+                type="document",
+                uri=str(raw_file),
+                original_filename="other.md",
+                size_bytes=8,
+                content_hash="hash-other",
+                source="upload",
+            )
+        )
+        await session.flush()
         session.add(
             Chunk(
                 id=chunk_id,
@@ -318,7 +361,10 @@ async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_pr
     )
     async with factory() as session:
         result = await ingest_cleanup(
-            IngestCleanupRequest(project_id=pid, raw_context_ids=[str(raw_id)]),
+            IngestCleanupRequest(
+                project_id=pid,
+                raw_context_ids=[str(raw_id), str(git_raw_id), str(other_raw_id)],
+            ),
             session,
             fake_request,
         )
@@ -326,9 +372,14 @@ async def test_ingest_cleanup_removes_l0_rows_links_and_file(runtime_pg, seed_pr
     assert result["deleted_chunks"] == 1
     assert result["deleted_links"] == 1
     assert result["deleted_files"] == 1
+    assert result["failed_files"] == []
     assert not raw_file.exists()
     async with factory() as session:
         assert await session.get(RawContext, raw_id) is None
         assert await session.get(Chunk, chunk_id) is None
+        child = await session.get(RawContext, child_id)
+        assert child is not None and child.superseded_by is None
+        assert await session.get(RawContext, git_raw_id) is not None
+        assert await session.get(RawContext, other_raw_id) is not None
         links = list((await session.execute(select(RequirementCodeLink))).scalars().all())
         assert links == []

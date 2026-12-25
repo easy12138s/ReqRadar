@@ -227,3 +227,59 @@ async def test_import_archive_compensates_l0_on_midway_failure(
     assert docs == []
     assert releases == []
     assert outbox == []
+
+
+async def test_cleanup_l0_documents_swallows_unexpected_client_errors(monkeypatch):
+    class _BoomClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise ValueError("invalid ingestion url")
+
+    monkeypatch.setattr(archive.httpx, "AsyncClient", _BoomClient)
+    await archive._cleanup_l0_documents("project-1", ["raw-1"], attempts=1)
+
+
+async def test_import_archive_preserves_original_error_when_cleanup_fails(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="archive-preserve-error")
+    from reqradar.kernel.models import User
+
+    user_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                username=f"tester-{user_id.hex[:8]}",
+                email=f"{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+
+    async def fake_ingest(project_id: str, *, release_code: str, content: str):
+        raise RuntimeError("ingestion unavailable")
+
+    async def boom_cleanup(*args, **kwargs):
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(archive, "_ingest_markdown_document", fake_ingest)
+    monkeypatch.setattr(archive, "_cleanup_l0_documents", boom_cleanup)
+    data = _zip_bytes({"v2.20/01-收费.md": "# 收费\n\n正文\n"})
+    user = {"user_id": str(user_id), "username": "tester"}
+    async with factory() as session:
+        with pytest.raises(HTTPException) as exc:
+            await archive.import_archive(
+                session, project_id=uuid.UUID(pid), user=user, data=data, publish=False
+            )
+    assert exc.value.status_code == 502
+    assert "ingestion unavailable" in str(exc.value.detail)
