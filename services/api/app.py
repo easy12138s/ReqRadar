@@ -1180,6 +1180,41 @@ async def process_knowledge_batches(
     )
 
 
+@app.post("/api/v2/projects/{project_id}/governance/recompute")
+async def recompute_project_governance(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    dry_run: bool = Query(default=False),
+    limit: int = Query(default=500, ge=1, le=2000),
+):
+    """触发项目知识治理属性重算（管理员/项目管理者）。"""
+    authz.require_project_access(user, project_id, manage=True, action="治理属性重算")
+    result = await knowledge_proxy.recompute_governance(
+        user, project_id, dry_run=dry_run, limit=limit
+    )
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+
+    try:
+        pid = UUID(project_id)
+    except ValueError:
+        pid = None
+    if pid is not None and not dry_run:
+        await write_operation_audit(
+            session,
+            project_id=pid,
+            actor=str(user.get("user_id") or user.get("username") or "unknown"),
+            action="recompute_governance",
+            target_type="project",
+            target_id=project_id,
+            detail={"checked": result.get("checked"), "changed": result.get("changed")},
+        )
+        await session.commit()
+    return result
+
+
 @app.post("/api/v2/projects/{project_id}/knowledge/{kid}/verify")
 async def verify_knowledge(
     project_id: str,

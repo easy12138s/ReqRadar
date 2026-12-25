@@ -166,6 +166,9 @@ class GraphSearcher:
                     # 数据信任字段
                     version=node.version,
                     confidence_score=node.confidence_score,
+                    provenance_type=getattr(node, "provenance_type", None),
+                    trust_level=getattr(node, "trust_level", None),
+                    impact_level=getattr(node, "impact_level", None),
                 )
             )
 
@@ -237,6 +240,9 @@ class GraphSearcher:
                     # 数据信任字段
                     version=node.version,
                     confidence_score=node.confidence_score,
+                    provenance_type=getattr(node, "provenance_type", None),
+                    trust_level=getattr(node, "trust_level", None),
+                    impact_level=getattr(node, "impact_level", None),
                 )
             )
         return search_results

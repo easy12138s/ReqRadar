@@ -170,6 +170,9 @@ def node_to_entry(node: dict[str, Any], *, project_id: str | None = None) -> dic
         "confidence": node.get("confidence_score", 1.0),
         "confidence_score": node.get("confidence_score", 1.0),
         "freshness": node.get("freshness") or "active",
+        "provenance_type": node.get("provenance_type"),
+        "trust_level": node.get("trust_level"),
+        "impact_level": node.get("impact_level"),
         "status": node.get("status"),
         "version": node.get("version"),
         "requirement_key": node.get("requirement_key"),
@@ -203,6 +206,9 @@ def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, 
         "confidence": confidence,
         "confidence_score": confidence,
         "freshness": item.get("freshness") or "active",
+        "provenance_type": item.get("provenance_type"),
+        "trust_level": item.get("trust_level"),
+        "impact_level": item.get("impact_level"),
         "status": item.get("status"),
         "requirement_key": item.get("requirement_key"),
         "source_doc": item.get("source_doc"),
@@ -1335,6 +1341,22 @@ async def reconcile_source_freshness(
     except Exception as exc:  # noqa: BLE001 - freshness 同步失败不影响主流程
         logger.warning("reconcile source freshness degraded: %s", exc)
         return {"degraded": True, "error": type(exc).__name__}
+
+
+async def recompute_governance(
+    user: dict[str, Any],
+    project_id: str,
+    *,
+    dry_run: bool = False,
+    limit: int = 500,
+) -> dict[str, Any]:
+    principal = user_principal(user, project_id=project_id)
+    try:
+        return await knowledge_client.recompute_governance(
+            principal, project_id, dry_run=dry_run, limit=limit
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
 
 
 async def project_knowledge_stats(user: dict[str, Any], project_id: str) -> dict[str, Any]:

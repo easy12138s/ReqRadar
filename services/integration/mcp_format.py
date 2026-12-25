@@ -216,7 +216,14 @@ def project_knowledge_item(item: dict[str, Any], detail_level: str = "summary") 
     }
     out.update(_type_summary_fields(item, node_type))
 
-    for key in ("status", "freshness", "confidence_score"):
+    for key in (
+        "status",
+        "freshness",
+        "confidence_score",
+        "provenance_type",
+        "trust_level",
+        "impact_level",
+    ):
         if item.get(key) is not None:
             out[key] = item.get(key)
     if item.get("version") is not None and "version" not in out:

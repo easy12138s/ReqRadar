@@ -130,6 +130,9 @@ class SearchResult:
     # 数据信任字段（v1.1 新增）：
     version: int | None = None  # 节点版本号
     confidence_score: float | None = None  # 节点置信度（0~1，上下文注入权重）
+    provenance_type: str | None = None
+    trust_level: str | None = None
+    impact_level: str | None = None
     vector_generated_at: str | None = None  # 向量生成时间（ISO 8601）
     data_age_hours: float | None = None  # 数据年龄（小时）
     # 分数口径：vector=向量余弦；fulltext/exact=对应确定性命中保留的 RRF 分（无余弦）
