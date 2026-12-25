@@ -71,6 +71,7 @@ class Settings(BaseSettings):
             "api-service",
             "cognitive-rt",
             "integration-service",
+            "ingestion-service",
             "auth-service",
         ]
     )

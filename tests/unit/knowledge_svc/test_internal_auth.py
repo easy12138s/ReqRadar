@@ -223,6 +223,11 @@ def test_credentials_configured_vs_derived(settings):
     assert derived and derived != "api-secret"
 
 
+def test_default_trusted_services_include_ingestion_worker():
+    settings = Settings()
+    assert "ingestion-service" in settings.KNOWLEDGE_TRUSTED_SERVICES
+
+
 def test_sign_json_request_helper(settings):
     p = _principal()
     headers, body = sign_json_request(
