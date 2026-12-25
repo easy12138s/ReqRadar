@@ -106,6 +106,27 @@ class KnowledgeNode(Base):
         server_default=text("'active'"),
         comment="知识时效: active/stale/conflicted/deprecated/superseded",
     )
+    provenance_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="ai_inferred",
+        server_default=text("'ai_inferred'"),
+        comment="来源类型: code_fact/document_fact/human_confirmed/ai_inferred",
+    )
+    trust_level: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="candidate",
+        server_default=text("'candidate'"),
+        comment="可信等级: verified/sourced/candidate/needs_review",
+    )
+    impact_level: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="normal",
+        server_default=text("'normal'"),
+        comment="影响级别: normal/important/critical",
+    )
     confidence_score: Mapped[float] = mapped_column(
         Float,
         nullable=False,
@@ -139,6 +160,7 @@ class KnowledgeNode(Base):
     __table_args__ = (
         Index("idx_node_project_type_status", "project_id", "type", "status"),
         Index("idx_node_project_freshness", "project_id", "freshness"),
+        Index("idx_node_project_trust", "project_id", "trust_level"),
         Index("idx_node_project_tags", "tags", postgresql_using="gin"),
         Index("idx_node_tsv", "content_tsv", postgresql_using="gin"),
         Index("idx_node_requirement_key", "requirement_key"),
@@ -202,6 +224,15 @@ class KnowledgeNodeRevision(Base):
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
     freshness: Mapped[str] = mapped_column(String(16), nullable=False)
+    provenance_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="ai_inferred", server_default=text("'ai_inferred'")
+    )
+    trust_level: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="candidate", server_default=text("'candidate'")
+    )
+    impact_level: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="normal", server_default=text("'normal'")
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     confidence_score: Mapped[float] = mapped_column(Float, nullable=False)
     requirement_key: Mapped[str | None] = mapped_column(String(64), nullable=True)

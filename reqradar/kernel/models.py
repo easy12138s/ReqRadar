@@ -135,6 +135,44 @@ class Project(Base):
     __table_args__ = (UniqueConstraint("name", "owner_id", name="uq_project_name_owner"),)
 
 
+class ProjectSource(Base):
+    """项目代码数据源 — 支持单项目配置多个仓库并固定分支/commit。"""
+
+    __tablename__ = "project_sources"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    location: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    branch: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    pinned_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    include_patterns: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    exclude_patterns: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    index_git: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
+    last_indexed_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_indexed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "source_key", name="uq_project_sources_key"),
+        CheckConstraint(
+            "source_type IN ('git', 'local', 'upload')",
+            name="ck_project_sources_type",
+        ),
+    )
+
+
 class ProjectMember(Base):
     """项目成员关系表 — 项目级 RBAC 授权基础（owner/admin/pm/dev/viewer）。"""
 
@@ -919,6 +957,9 @@ class CodeModule(Base):
     project_id: Mapped[UUID] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
     )
+    source_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("project_sources.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     module_type: Mapped[str] = mapped_column(String(20), nullable=False)
     qualified_name: Mapped[str] = mapped_column(String(500), nullable=False)
     short_name: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -930,6 +971,7 @@ class CodeModule(Base):
     embedding: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     embedding_signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
@@ -964,8 +1006,14 @@ class CodeDependency(Base):
         ForeignKey("code_modules.id", ondelete="CASCADE"), nullable=False
     )
     dep_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, server_default="0.7", nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    rule_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
 
@@ -980,6 +1028,13 @@ class CodeDependency(Base):
             "source_module_id != target_module_id",
             name="ck_code_deps_no_self",
         ),
+        UniqueConstraint(
+            "project_id",
+            "source_module_id",
+            "target_module_id",
+            "dep_type",
+            name="uq_code_deps_edge",
+        ),
     )
 
 
@@ -991,6 +1046,9 @@ class GitCommit(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     project_id: Mapped[UUID] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    source_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("project_sources.id", ondelete="SET NULL"), nullable=True, index=True
     )
     commit_hash: Mapped[str] = mapped_column(String(40), nullable=False)
     author: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -1006,6 +1064,17 @@ class GitCommit(Base):
 
     project: Mapped[Project] = relationship(back_populates="git_commits")
 
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "source_id",
+            "commit_hash",
+            name="uq_git_commits_project_source_hash",
+        ),
+        Index("idx_git_commits_project_committed", "project_id", "committed_at"),
+        Index("idx_git_commits_project_author", "project_id", "author"),
+    )
+
 
 class RequirementCodeLink(Base):
     """L1 需求-代码关联表 — 需求文档与代码模块之间的关联证据。"""
@@ -1019,14 +1088,21 @@ class RequirementCodeLink(Base):
     chunk_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("chunks.id", ondelete="CASCADE"), nullable=True
     )
+    requirement_node_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    requirement_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     code_module_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("code_modules.id", ondelete="CASCADE"), nullable=True
     )
     link_type: Mapped[str] = mapped_column(String(20), nullable=False)
     confidence: Mapped[float] = mapped_column(Float, server_default="0.5", nullable=False)
     evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_json: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    rule_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_stale: Mapped[bool] = mapped_column(Boolean, server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
 
@@ -1040,6 +1116,16 @@ class RequirementCodeLink(Base):
         CheckConstraint(
             "confidence >= 0.0 AND confidence <= 1.0",
             name="ck_req_code_links_confidence",
+        ),
+        Index(
+            "idx_req_code_links_requirement_node",
+            "project_id",
+            "requirement_node_id",
+        ),
+        Index(
+            "idx_req_code_links_requirement_key",
+            "project_id",
+            "requirement_key",
         ),
     )
 
@@ -1186,3 +1272,114 @@ class RuntimeWikiRevision(Base):
     )
 
     __table_args__ = (UniqueConstraint("wiki_id", "revision", name="uq_runtime_wiki_revision"),)
+
+
+# ---------------------------------------------------------------------------
+# 认知构建任务与项目操作审计（跨服务构建编排 / 可追溯操作记录）
+# ---------------------------------------------------------------------------
+
+
+class CognitionBuildTask(Base):
+    """项目级认知构建任务 — 代码索引/依赖/Git/关联/治理的异步编排。"""
+
+    __tablename__ = "cognition_build_task"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    task_type: Mapped[str] = mapped_column(String(32), server_default="cognition_build")
+    trigger: Mapped[str] = mapped_column(String(32), server_default="manual")
+    status: Mapped[str] = mapped_column(String(20), server_default="pending", nullable=False)
+    current_step: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    options: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    stats: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    warnings: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    actor: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    steps: Mapped[list[CognitionBuildStep]] = relationship(
+        back_populates="task", cascade="all, delete-orphan", order_by="CognitionBuildStep.step_order"
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled')",
+            name="ck_cognition_build_task_status",
+        ),
+        UniqueConstraint(
+            "project_id", "idempotency_key", name="uq_cognition_build_task_idempotency"
+        ),
+        Index("ix_cognition_build_task_project_created", "project_id", "created_at"),
+        Index("ix_cognition_build_task_status", "status"),
+    )
+
+
+class CognitionBuildStep(Base):
+    """认知构建任务步骤 — 每步独立状态、统计与错误。"""
+
+    __tablename__ = "cognition_build_step"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("cognition_build_task.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    step_key: Mapped[str] = mapped_column(String(50), nullable=False)
+    step_order: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), server_default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    total: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    processed: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    stats: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    warnings: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    task: Mapped[CognitionBuildTask] = relationship(back_populates="steps")
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed', 'skipped', 'cancelled')",
+            name="ck_cognition_build_step_status",
+        ),
+        UniqueConstraint("task_id", "step_key", name="uq_cognition_build_step_key"),
+    )
+
+
+class OperationAuditLog(Base):
+    """项目操作审计（append-only）— 覆盖数据源/构建/导入/评测等非知识域操作。"""
+
+    __tablename__ = "operation_audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    task_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    detail: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_operation_audit_project_created", "project_id", "created_at"),
+        Index("ix_operation_audit_action_created", "action", "created_at"),
+    )

@@ -7,6 +7,8 @@ from reqradar.kernel.database import Base, create_engine, create_session_factory
 from reqradar.kernel.models import (
     AnalysisTask,
     Checkpoint,
+    CognitionBuildStep,
+    CognitionBuildTask,
     CognitiveSession,
     DimensionResult,
     Event,
@@ -15,9 +17,11 @@ from reqradar.kernel.models import (
     LLMCallLog,
     MCPAccessKey,
     MCPToolCall,
+    OperationAuditLog,
     PendingChange,
     Project,
     ProjectConfig,
+    ProjectSource,
     ReleaseStatus,
     Report,
     ReportChat,
@@ -53,6 +57,10 @@ class TestModelMapping:
         models = [
             User,
             Project,
+            ProjectSource,
+            CognitionBuildTask,
+            CognitionBuildStep,
+            OperationAuditLog,
             RevokedToken,
             UserConfig,
             SystemConfig,
@@ -111,6 +119,10 @@ class TestModelMapping:
             "runtime_wikis",
             "runtime_wiki_entries",
             "runtime_wiki_revisions",
+            "project_sources",
+            "cognition_build_task",
+            "cognition_build_step",
+            "operation_audit_log",
         }
         actual_tables = set(Base.metadata.tables.keys())
         assert expected_tables.issubset(actual_tables), (
@@ -118,7 +130,7 @@ class TestModelMapping:
         )
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 37
+        assert len(Base.metadata.tables) == 41
 
 
 class TestUserModel:
