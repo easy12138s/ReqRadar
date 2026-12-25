@@ -269,13 +269,10 @@ async def recompute_governance(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    from reqradar.knowledge_svc.errors import ForbiddenError
-
-    if principal.role not in {"admin", "service"}:
-        raise ForbiddenError(
-            "仅管理员/服务主体可执行治理属性重算", code="GOVERNANCE_FORBIDDEN"
-        )
-    policy.require_project_view(principal, project_id)
+    if principal.role == "service":
+        policy.require_project_view(principal, project_id)
+    else:
+        policy.require_manage(principal, project_id)
     result = await governance_app.recompute_governance(
         session,
         project_id=project_id,

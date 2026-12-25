@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import socket
@@ -12,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognition.tasks import touch_task_step, write_operation_audit
@@ -27,6 +29,7 @@ from reqradar.kernel.models import (
     CognitionBuildStep,
     CognitionBuildTask,
     GitCommit,
+    Project,
     ProjectSource,
     RequirementCodeLink,
 )
@@ -72,14 +75,32 @@ async def claim_next_task(session_factory: Any, worker_id: str | None = None) ->
             .all()
         )
         for task in rows:
-            task.status = "running"
-            task.lease_owner = owner
-            task.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-            if task.started_at is None:
-                task.started_at = now
-            task.updated_at = now
+            result = await session.execute(
+                update(CognitionBuildTask)
+                .where(
+                    CognitionBuildTask.id == task.id,
+                    (
+                        (CognitionBuildTask.status == "pending")
+                        | (
+                            (CognitionBuildTask.status == "running")
+                            & (
+                                (CognitionBuildTask.lease_expires_at < now)
+                                | CognitionBuildTask.lease_expires_at.is_(None)
+                            )
+                        )
+                    ),
+                )
+                .values(
+                    status="running",
+                    lease_owner=owner,
+                    lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
+                    started_at=task.started_at or now,
+                    updated_at=now,
+                )
+            )
             await session.commit()
-            return str(task.id)
+            if getattr(result, "rowcount", 0) == 1:
+                return str(task.id)
     return None
 
 
@@ -277,6 +298,7 @@ async def _fetch_nodes(client: Any, principal: Any, project_id: str, node_type: 
             "project_id": project_id,
             "node_type": node_type,
             "status": "approved",
+            "freshness": "active",
             "limit": 200,
             "offset": offset,
         }
@@ -464,7 +486,10 @@ async def execute_build_task(
     knowledge_client: Any | None = None,
 ) -> dict[str, Any]:
     """执行单个构建任务（供 worker 与测试直接调用）。"""
-    from reqradar.infrastructure.knowledge import KnowledgeServiceClient
+    from reqradar.infrastructure.knowledge import (
+        KnowledgeServiceClient,
+        build_service_principal,
+    )
 
     tid = uuid.UUID(str(task_id))
     async with session_factory() as session:
@@ -473,13 +498,20 @@ async def execute_build_task(
             raise ValueError(f"认知构建任务不存在: {task_id}")
         if task.status == "cancelled":
             return {"task_id": str(tid), "status": "cancelled"}
+        now = datetime.now(UTC)
+        if task.status == "running":
+            if task.lease_owner not in (None, _worker_id()) and (
+                task.lease_expires_at is not None and task.lease_expires_at > now
+            ):
+                return {"task_id": str(tid), "status": "lost_lease"}
+        lease_owner = task.lease_owner or _worker_id()
         task.status = "running"
         task.error = None
-        task.lease_owner = _worker_id()
-        task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+        task.lease_owner = lease_owner
+        task.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
         if task.started_at is None:
-            task.started_at = datetime.now(UTC)
-        task.updated_at = datetime.now(UTC)
+            task.started_at = now
+        task.updated_at = now
         project_id = task.project_id
         actor = task.actor or "system:cognition-build"
         options = dict(task.options or {})
@@ -534,6 +566,8 @@ async def execute_build_task(
                 if task is not None:
                     if task.status == "cancelled":
                         return {"task_id": str(tid), "status": "cancelled"}
+                    if task.lease_owner != lease_owner:
+                        return {"task_id": str(tid), "status": "lost_lease"}
                     task.current_step = step_key
                     task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
                 await touch_task_step(
@@ -602,13 +636,66 @@ async def execute_build_task(
         async with session_factory() as session:
             task = await session.get(CognitionBuildTask, tid)
             if task is not None:
+                if task.status == "cancelled" or task.lease_owner != lease_owner:
+                    return {
+                        "task_id": str(tid),
+                        "status": "cancelled" if task.status == "cancelled" else "lost_lease",
+                    }
+                project = await session.get(Project, project_uuid)
+                source_rows = list(
+                    (
+                        await session.execute(
+                            select(ProjectSource).where(
+                                ProjectSource.project_id == project_uuid,
+                                ProjectSource.is_active.is_(True),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                source_revisions = {
+                    f"repo:{project_uuid}:{src.source_key}": str(
+                        src.last_indexed_commit or src.pinned_commit
+                    )
+                    for src in source_rows
+                    if (src.last_indexed_commit or src.pinned_commit)
+                }
+                combined = hashlib.sha256(
+                    json.dumps(source_revisions, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:64]
+                now_done = datetime.now(UTC)
+                if project is not None:
+                    project.indexed_at = now_done
+                    project.indexed_revision = combined
+                    project.status = "ready"
+                    project.index_metadata = {
+                        "status": "ready",
+                        "revision": combined,
+                        "source_revisions": source_revisions,
+                        "errors": [],
+                        "attempted_at": now_done.isoformat(),
+                    }
                 task.status = "succeeded"
                 task.current_step = None
-                task.finished_at = datetime.now(UTC)
+                task.finished_at = now_done
                 task.stats = aggregated
+                task.warnings = list(task.warnings or [])
                 task.lease_owner = None
                 task.lease_expires_at = None
                 await session.commit()
+        if source_revisions:
+            try:
+                principal = build_service_principal(
+                    actor_id="system:cognition-build",
+                    project_id=project_uuid,
+                    caller_service=client.service_id,
+                )
+                await client.reconcile_freshness(
+                    principal, str(project_uuid), source_revisions
+                )
+            except Exception as exc:  # noqa: BLE001 - freshness 同步失败不阻断任务完成
+                logger.warning("cognition build reconcile freshness failed: %s", exc)
         return {"task_id": str(tid), "status": "succeeded", "stats": aggregated}
     finally:
         if own_client:

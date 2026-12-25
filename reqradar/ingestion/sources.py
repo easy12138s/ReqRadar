@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
@@ -79,6 +80,15 @@ def resolve_git_commit(repo_path: Path, ref: str | None) -> str:
         raise SourceAccessError(f"Git commit 不存在: {target}") from exc
 
 
+def validate_source_key(source_key: str) -> str:
+    key = str(source_key or "").strip()
+    if key in {".", ".."} or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", key):
+        raise SourceAccessError(
+            "source_key 非法：仅允许字母/数字/下划线/中划线，且不能为 . 或 .."
+        )
+    return key
+
+
 def _prepare_repo(location: str, cache_dir: Path) -> Path:
     if _is_url(location):
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -109,10 +119,8 @@ def _archive_commit(repo_path: Path, commit: str, dest_dir: Path) -> None:
     )
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
-        try:
-            archive.extractall(dest_dir, filter="data")
-        except Exception:  # noqa: BLE001 - 兼容旧 Python 的 filter 语义
-            archive.extractall(dest_dir)
+        # Python >=3.12 使用 data filter 拒绝危险成员（路径穿越/越界链接/设备文件）
+        archive.extractall(dest_dir, filter="data")
 
 
 @contextmanager
@@ -134,7 +142,14 @@ def materialized_source(
         raise SourceAccessError(f"不支持的数据源类型: {source_type}")
     if not location:
         raise SourceAccessError("数据源 location 不能为空")
+    validate_source_key(source_key)
     cache_base = cache_root or (Path(tempfile.gettempdir()) / "reqradar_source_cache")
+    cache_base = cache_base.expanduser().resolve()
+    cache_base.mkdir(parents=True, exist_ok=True)
+    cache_name = f"{source_key}-{hashlib.sha256(location.encode('utf-8')).hexdigest()[:12]}"
+    cache_dir = (cache_base / cache_name).resolve()
+    if cache_dir.parent != cache_base:
+        raise SourceAccessError("非法缓存目录")
     if work_root is not None:
         work_root.mkdir(parents=True, exist_ok=True)
     temp_root = Path(
@@ -144,7 +159,7 @@ def materialized_source(
         if source_type == "git" or (
             source_type in {"local", "upload"} and not _is_url(location) and (Path(location) / ".git").exists()
         ):
-            repo_path = _prepare_repo(location, cache_base / source_key)
+            repo_path = _prepare_repo(location, cache_dir)
             commit = resolve_git_commit(repo_path, pinned_commit or branch)
             work_dir = temp_root / "tree"
             _archive_commit(repo_path, commit, work_dir)

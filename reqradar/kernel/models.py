@@ -597,7 +597,12 @@ class RequirementRelease(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("release_code", "version", name="uq_requirement_release_code_version"),
+        UniqueConstraint(
+            "project_id",
+            "release_code",
+            "version",
+            name="uq_requirement_release_code_version",
+        ),
     )
 
 

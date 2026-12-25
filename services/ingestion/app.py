@@ -683,17 +683,15 @@ async def ingest_code(
         exclude_patterns=req.exclude_patterns,
     )
 
-    # 3. 规划幂等 upsert：迁移历史绝对路径、复用既有 ID、清理同键重复行
+    # 3. 规划幂等 upsert：按 source 范围加载既有行，避免多仓库互相标 stale
     repo_root = repo_path.resolve()
-    existing_rows = list(
-        (
-            await session.execute(
-                select(CodeModule).where(CodeModule.project_id == project_uuid)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    source_uuid = UUID(req.source_id) if req.source_id else None
+    existing_stmt = select(CodeModule).where(CodeModule.project_id == project_uuid)
+    if source_uuid is not None:
+        existing_stmt = existing_stmt.where(CodeModule.source_id == source_uuid)
+    else:
+        existing_stmt = existing_stmt.where(CodeModule.source_id.is_(None))
+    existing_rows = list((await session.execute(existing_stmt)).scalars().all())
     plan = _plan_code_module_upserts(
         existing_rows,
         modules,
@@ -702,16 +700,17 @@ async def ingest_code(
     )
     planned_items: list[dict] = plan["items"]
     module_ids = [str(item["id"]) for item in planned_items]
-    source_uuid = UUID(req.source_id) if req.source_id else None
 
-    # 4. 增量向量化：内容哈希与向量未变的模块跳过重复 embedding
+    # 4. 增量向量化：新行/内容变化/缺失向量/模型签名变化才重算
+    current_signature = getattr(vectorizer, "signature", None)
     vector_items = [
         item
         for item in planned_items
-        if not (
-            item["row"] is not None
-            and item["row"].content_hash == item["module"].content_hash
-            and item["row"].embedding is not None
+        if (
+            item["row"] is None
+            or item["row"].content_hash != item["module"].content_hash
+            or item["row"].embedding is None
+            or item["row"].embedding_signature != current_signature
         )
     ]
     vector_results: list[VectorizeResult] = []
@@ -741,6 +740,7 @@ async def ingest_code(
     # 5. 写入/更新 code_modules 表（file_path 持久化为仓库相对路径或 <source_key>/<path>）
     vec_map = {vr.id: vr.vector for vr in vector_results}
     vectorized_ids = {item["id"] for item in vector_items if str(item["id"]) in vec_map}
+    attempted_vector_ids = {item["id"] for item in vector_items}
     model_name = vectorizer.model if vector_inputs else None
     signature = vectorizer.signature if vector_inputs else None
     created_module_ids: set[UUID] = set()
@@ -769,6 +769,11 @@ async def ingest_code(
             )
             code_mod.embedding_model = model_name if vec else None
             code_mod.embedding_signature = signature if vec else None
+        elif module_uuid in attempted_vector_ids:
+            # 需要重算但本次嵌入失败/部分返回：清空旧向量，确保下次重试不会绑错内容
+            code_mod.embedding = None
+            code_mod.embedding_model = None
+            code_mod.embedding_signature = None
         code_mod.is_stale = False
         code_mod.updated_at = now
         created_module_ids.add(module_uuid)

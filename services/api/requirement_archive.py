@@ -33,6 +33,8 @@ _DOC_EXTENSIONS = {".md", ".markdown"}
 
 def _safe_rel_path(name: str) -> str:
     raw = str(name or "").replace("\\", "/").strip()
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError(f"归档包含非法路径: {name}")
     parts: list[str] = []
     for part in raw.split("/"):
         if part in ("", "."):
@@ -42,6 +44,8 @@ def _safe_rel_path(name: str) -> str:
         parts.append(part)
     if not parts:
         raise ValueError("归档包含空路径")
+    if any(part.startswith(".") for part in parts[:-1]):
+        raise ValueError(f"归档包含隐藏目录路径: {name}")
     return "/".join(parts)
 
 
@@ -57,8 +61,12 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
     except zipfile.BadZipFile as exc:
         raise ValueError("上传文件不是合法 zip 归档") from exc
     total_uncompressed = 0
+    seen_release_codes: set[str] = set()
+    infos = zf.infolist()
+    if len(infos) > MAX_DOCS * 4 + 100:
+        raise ValueError("归档条目数量过多")
     with zf:
-        for info in zf.infolist():
+        for info in infos:
             if info.is_dir():
                 continue
             rel = _safe_rel_path(info.filename)
@@ -70,16 +78,28 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
                 continue
             if base.lower() == "readme.md" or base.lower() == "readme.markdown":
                 continue
+            if info.flag_bits & 0x1:
+                raise ValueError("不支持加密的 zip 归档")
             if info.file_size > MAX_DOC_BYTES:
                 raise ValueError(f"需求文档过大: {rel}")
             total_uncompressed += int(info.file_size or 0)
             if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
                 raise ValueError("需求归档解压后总大小超过限制")
-            raw = zf.read(info)
+            try:
+                raw = zf.read(info)
+            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                raise ValueError(f"归档读取失败: {rel}") from exc
             if len(raw) > MAX_DOC_BYTES:
                 raise ValueError(f"需求文档过大: {rel}")
             text = raw.decode("utf-8", errors="replace")
-            release_code = rel[: -len(suffix)]
+            release_code = rel[: -len(suffix)].strip("/")
+            if len(release_code) > 100 or len(release_code) + 5 > 64:
+                raise ValueError(f"需求标识过长（上限 100，且 requirement_key 需 <=64）: {release_code[:60]}")
+            if not release_code:
+                raise ValueError(f"交付路径无法生成需求标识: {rel}")
+            if release_code in seen_release_codes:
+                raise ValueError(f"归档内存在重复需求标识: {release_code}")
+            seen_release_codes.add(release_code)
             title = _extract_title(text, base[: -len(suffix)])
             docs.append(
                 {
@@ -333,6 +353,11 @@ async def import_archive(
         operation_id = None
         if publish:
             operation_id = await publish_requirement_release(session, release, user)
+        existing[release_code] = {
+            "version": version,
+            "content": doc["content"],
+            "status": "published" if publish else "draft",
+        }
         items.append(
             {
                 "release_id": release.id,

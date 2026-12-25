@@ -77,6 +77,17 @@ def upgrade() -> None:
         schema="knowledge",
     )
 
+    # 修正历史错误数据：旧规则曾把 origin=import 标记为 human_verified=true
+    op.execute(
+        """
+        UPDATE knowledge.knowledge_node
+        SET quality = jsonb_set(COALESCE(quality, '{}'::jsonb), '{human_verified}', 'false'::jsonb)
+        WHERE source->>'origin' = 'import'
+          AND quality->>'human_verified' = 'true'
+          AND COALESCE((quality->>'verification_count')::int, 0) = 0
+          AND COALESCE(quality->>'last_verified_by', '') = ''
+        """
+    )
     op.add_column(
         "knowledge_node_revision",
         sa.Column(

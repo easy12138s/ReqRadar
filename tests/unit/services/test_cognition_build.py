@@ -175,3 +175,71 @@ async def test_execute_build_task_runs_all_steps(runtime_pg, seed_project, tmp_p
         assert links
         assert all(link.requirement_node_id == uuid.UUID(requirement_id) for link in links)
         assert any(link.link_type == "annotation" for link in links)
+
+
+async def test_multi_source_build_does_not_stale_other_sources(
+    runtime_pg, seed_project, tmp_path, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-multi")
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    commit_a = _init_repo(repo_a)
+    commit_b = _init_repo(repo_b)
+    monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("PROJECT_DATA_DIR", str(tmp_path / "data"))
+
+    async with factory() as session:
+        session.add_all(
+            [
+                ProjectSource(
+                    project_id=uuid.UUID(project_id),
+                    source_key="repo-a",
+                    source_type="git",
+                    location=str(repo_a),
+                    pinned_commit=commit_a,
+                    index_git=False,
+                    is_active=True,
+                ),
+                ProjectSource(
+                    project_id=uuid.UUID(project_id),
+                    source_key="repo-b",
+                    source_type="git",
+                    location=str(repo_b),
+                    pinned_commit=commit_b,
+                    index_git=False,
+                    is_active=True,
+                ),
+            ]
+        )
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-multi",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    result = await execute_build_task(
+        task_id,
+        session_factory=factory,
+        vectorizer=_FakeVectorizer(),
+        is_postgres=False,
+        knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+    )
+    assert result["status"] == "succeeded", result
+    async with factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(CodeModule).where(CodeModule.project_id == uuid.UUID(project_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert rows
+    assert {m.file_path.split("/", 1)[0] for m in rows} == {"repo-a", "repo-b"}
+    assert all(not m.is_stale for m in rows)
+    assert len({m.source_id for m in rows}) == 2

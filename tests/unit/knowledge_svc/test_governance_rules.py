@@ -109,12 +109,23 @@ def test_governance_profile_verified_human_not_downgraded():
     profile = compute_governance_profile(
         node_type="Constraint",
         source={"origin": "import"},
-        quality={"human_verified": True},
+        quality={"human_verified": True, "verification_count": 1, "last_verified_by": "u1"},
         properties={},
     )
     assert profile["provenance_type"] == "human_confirmed"
     assert profile["trust_level"] == "verified"
     assert profile["impact_level"] == "critical"
+
+
+def test_governance_profile_legacy_import_human_verified_flag_not_trusted():
+    profile = compute_governance_profile(
+        node_type="Constraint",
+        source={"origin": "import"},
+        quality={"human_verified": True, "verification_count": 0},
+        properties={},
+    )
+    assert profile["provenance_type"] == "document_fact"
+    assert profile["trust_level"] == "needs_review"
 
 
 def test_impact_level_for_node_types():

@@ -3015,13 +3015,15 @@ async def create_project_source(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
     key = req.source_key.strip().strip("/")
-    if not key or not _re.match(r"^[A-Za-z0-9_.-]{1,100}$", key):
+    if not key or key in {".", ".."} or not _re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", key):
         raise HTTPException(
             status_code=400,
-            detail="source_key 仅支持字母/数字/下划线/点/中划线，长度 1~100",
+            detail="source_key 仅支持字母/数字/下划线/中划线，且不能为 . 或 ..",
         )
     if req.source_type not in {"git", "local", "upload"}:
         raise HTTPException(status_code=400, detail="source_type 仅支持 git/local/upload")
+    if not req.location.strip():
+        raise HTTPException(status_code=400, detail="location 不能为空")
     if req.pinned_commit and not _re.match(r"^[0-9a-fA-F]{7,64}$", req.pinned_commit):
         raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
     existing = (
@@ -3342,22 +3344,28 @@ async def cancel_cognition_build_task_api(
         raise HTTPException(status_code=404, detail="认知构建任务不存在")
     if task.status in {"succeeded", "failed"}:
         raise HTTPException(status_code=409, detail="任务已结束，无法取消")
-    task.status = "cancelled"
-    task.finished_at = datetime.now(UTC)
     steps = list(
         (
             await session.execute(
-                select(CognitionBuildStep).where(
-                    CognitionBuildStep.task_id == tid,
-                    CognitionBuildStep.status == "pending",
-                )
+                select(CognitionBuildStep)
+                .where(CognitionBuildStep.task_id == tid)
+                .order_by(CognitionBuildStep.step_order.asc())
             )
         )
         .scalars()
         .all()
     )
+    if task.status == "cancelled":
+        return task_to_dict(task, steps)
+    task.status = "cancelled"
+    task.finished_at = datetime.now(UTC)
+    task.lease_owner = None
+    task.lease_expires_at = None
+    now_cancel = datetime.now(UTC)
     for step in steps:
-        step.status = "cancelled"
+        if step.status in {"pending", "running"}:
+            step.status = "cancelled"
+            step.finished_at = now_cancel
     await write_operation_audit(
         session,
         project_id=pid,

@@ -51,9 +51,6 @@ PROVENANCE_TYPES = ("code_fact", "document_fact", "human_confirmed", "ai_inferre
 TRUST_LEVELS = ("verified", "sourced", "candidate", "needs_review")
 IMPACT_LEVELS = ("normal", "important", "critical")
 
-_STRUCTURED_EVIDENCE_KEYS = ("evidence", "code_ref", "code_refs", "doc_ref", "doc_refs", "evidence_id")
-
-
 def _has_structured_evidence(source: dict[str, Any] | None) -> bool:
     """可机检证据：非空 evidence 列表、合法 code_ref/doc_ref 或 evidence_id。"""
     if not isinstance(source, dict):
@@ -88,14 +85,28 @@ def impact_level_for_node(node_type: str, properties: dict[str, Any] | None = No
     return "normal"
 
 
+def _explicit_human_verified(
+    source: dict[str, Any] | None, quality: dict[str, Any] | None
+) -> bool:
+    """判断是否属于显式人工确认；兼容历史上 import 误标 human_verified=true 的脏数据。"""
+    src = source if isinstance(source, dict) else {}
+    quality_map = quality if isinstance(quality, dict) else {}
+    if quality_map.get("human_verified") is not True:
+        return False
+    origin = str(src.get("origin") or "").strip()
+    if origin == "import":
+        count = int(quality_map.get("verification_count") or 0)
+        return count > 0 or bool(str(quality_map.get("last_verified_by") or "").strip())
+    return True
+
+
 def provenance_type_for_source(
     source: dict[str, Any] | None,
     quality: dict[str, Any] | None = None,
 ) -> str:
     """按来源确定性推导 provenance_type；人工验证优先。"""
     src = source if isinstance(source, dict) else {}
-    quality_map = quality if isinstance(quality, dict) else {}
-    if quality_map.get("human_verified") is True:
+    if _explicit_human_verified(src, quality):
         return "human_confirmed"
     origin = str(src.get("origin") or "").strip()
     if origin == "user":
@@ -116,8 +127,7 @@ def trust_level_for(
 ) -> str:
     """按证据完整度与影响级别推导可信等级，无证据的重要/关键节点强制待复核。"""
     has_evidence = _has_structured_evidence(source)
-    quality_map = quality if isinstance(quality, dict) else {}
-    if quality_map.get("human_verified") is True:
+    if _explicit_human_verified(source, quality):
         return "verified"
     if impact_level in {"important", "critical"} and not has_evidence:
         return "needs_review"
