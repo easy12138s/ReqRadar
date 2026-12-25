@@ -506,9 +506,9 @@ async def ingest_document(
     )
     session.add(raw_context)
 
-    # 3. 解析文档
+    # 3. 解析文档（CPU/文件解析放线程池）
     parser = DocumentParser()
-    markdown_text = parser.parse_file(raw_file)
+    markdown_text = await asyncio.to_thread(parser.parse_file, raw_file)
 
     # 4. 切分
     chunker = MarkdownChunker()
@@ -530,7 +530,7 @@ async def ingest_document(
             )
             for cd in chunk_datas
         ]
-        vector_results = vectorizer.vectorize(vector_inputs)
+        vector_results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
         chunk_ids = [vr.id for vr in vector_results]
     except Exception as e:
         logger.warning("向量化失败（降级跳过）: %s", e)
@@ -674,9 +674,10 @@ async def ingest_code(
     )
     session.add(raw_context)
 
-    # 2. 解析代码（支持 include/exclude 与不限制文件数）
+    # 2. 解析代码（支持 include/exclude；在线程池执行避免阻塞事件循环）
     parser = CodeParser()
-    modules, parse_stats = parser.parse_directory_with_stats(
+    modules, parse_stats = await asyncio.to_thread(
+        parser.parse_directory_with_stats,
         repo_path,
         max_files=req.max_files,
         include_patterns=req.include_patterns,
@@ -733,7 +734,7 @@ async def ingest_code(
             for item in vector_items
         ]
         if vector_inputs:
-            vector_results = vectorizer.vectorize(vector_inputs)
+            vector_results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
     except Exception as e:
         logger.warning("代码向量化失败（降级跳过）: %s", e)
 

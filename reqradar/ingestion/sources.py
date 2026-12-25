@@ -123,8 +123,7 @@ def _archive_commit(repo_path: Path, commit: str, dest_dir: Path) -> None:
         archive.extractall(dest_dir, filter="data")
 
 
-@contextmanager
-def materialized_source(
+def materialize_source(
     *,
     source_key: str,
     source_type: str,
@@ -133,11 +132,8 @@ def materialized_source(
     branch: str | None = None,
     cache_root: Path | None = None,
     work_root: Path | None = None,
-) -> Iterator[dict]:
-    """按固定 commit 物化只读工作目录，退出时清理临时目录。
-
-    返回: {"work_dir": Path, "commit": str | None, "git_repo_path": str | None}
-    """
+) -> dict:
+    """按固定 commit 物化只读工作目录（同步执行；调用方负责 cleanup_source_tree）。"""
     if source_type not in {"git", "local", "upload"}:
         raise SourceAccessError(f"不支持的数据源类型: {source_type}")
     if not location:
@@ -157,23 +153,64 @@ def materialized_source(
     )
     try:
         if source_type == "git" or (
-            source_type in {"local", "upload"} and not _is_url(location) and (Path(location) / ".git").exists()
+            source_type in {"local", "upload"}
+            and not _is_url(location)
+            and (Path(location) / ".git").exists()
         ):
             repo_path = _prepare_repo(location, cache_dir)
             commit = resolve_git_commit(repo_path, pinned_commit or branch)
             work_dir = temp_root / "tree"
             _archive_commit(repo_path, commit, work_dir)
-            yield {
+            return {
                 "work_dir": work_dir,
                 "commit": commit,
                 "git_repo_path": str(repo_path),
+                "_temp_root": temp_root,
             }
-            return
         if _is_url(location):
             raise SourceAccessError("仅 git 类型数据源支持 URL 地址")
         source_path = _ensure_allowed(Path(location))
         work_dir = temp_root / "tree"
         shutil.copytree(source_path, work_dir, ignore=_DEFAULT_IGNORE)
-        yield {"work_dir": work_dir, "commit": None, "git_repo_path": None}
-    finally:
+        return {
+            "work_dir": work_dir,
+            "commit": None,
+            "git_repo_path": None,
+            "_temp_root": temp_root,
+        }
+    except Exception:
         shutil.rmtree(temp_root, ignore_errors=True)
+        raise
+
+
+def cleanup_source_tree(materialized: dict) -> None:
+    temp_root = materialized.get("_temp_root")
+    if temp_root:
+        shutil.rmtree(str(temp_root), ignore_errors=True)
+
+
+@contextmanager
+def materialized_source(
+    *,
+    source_key: str,
+    source_type: str,
+    location: str | None,
+    pinned_commit: str | None = None,
+    branch: str | None = None,
+    cache_root: Path | None = None,
+    work_root: Path | None = None,
+) -> Iterator[dict]:
+    """按固定 commit 物化只读工作目录，退出时清理临时目录。"""
+    materialized = materialize_source(
+        source_key=source_key,
+        source_type=source_type,
+        location=location,
+        pinned_commit=pinned_commit,
+        branch=branch,
+        cache_root=cache_root,
+        work_root=work_root,
+    )
+    try:
+        yield materialized
+    finally:
+        cleanup_source_tree(materialized)

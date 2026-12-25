@@ -9,6 +9,7 @@ const NAV_ITEMS = [
   { to: 'analysis', label: '分析' },
   { to: 'knowledge', label: '知识' },
   { to: 'sources', label: '数据源' },
+  { to: 'evaluation', label: '评测' },
 ];
 
 export default function ProjectWorkspaceShell() {

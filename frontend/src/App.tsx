@@ -9,6 +9,7 @@ import ErrorBoundary from '@/components/ErrorBoundary';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
+const EvaluationCenterPage = lazy(() => import('@/pages/EvaluationCenterPage'));
 const AnalysisCreatePage = lazy(() => import('@/pages/AnalysisCreatePage'));
 const SessionDetailPage = lazy(() => import('@/pages/SessionDetailPage'));
 const SessionEventsPage = lazy(() => import('@/pages/SessionEventsPage'));
@@ -197,6 +198,7 @@ export default function App() {
                         <Route path="analysis" element={<SessionListPage />} />
                         <Route path="activity" element={<LegacyActivityRedirect />} />
                         <Route path="sources" element={<ProjectSourcesPage />} />
+                        <Route path="evaluation" element={<EvaluationCenterPage />} />
                         <Route path="settings" element={<ProjectSettingsPage />} />
                       </Route>
                       <Route path="/projects/:projectId/profile" element={<LegacyProfileRedirect />} />

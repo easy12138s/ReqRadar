@@ -20,7 +20,8 @@ from urllib.parse import unquote, urlsplit
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
@@ -229,6 +230,12 @@ class EvaluationTaskRequest(BaseModel):
     negative_examples: list[dict] = Field(default_factory=list)
     rubric: dict = Field(default_factory=dict)
     exclusion_list: list[str] = Field(default_factory=list)
+
+
+class EvaluationPackRequest(BaseModel):
+    """评测任务包导入请求。"""
+
+    tasks: list[EvaluationTaskRequest] = Field(default_factory=list)
 
 
 class EvaluationRunRequest(BaseModel):
@@ -2938,13 +2945,30 @@ async def update_project(
     return _project_to_response(project)
 
 
+def _redact_source_location(location: str | None) -> str | None:
+    """脱敏 URL 内嵌凭据，避免审计/列表泄露 token。"""
+    if not location:
+        return location
+    value = str(location)
+    parsed = urlsplit(value)
+    if parsed.scheme and parsed.netloc and parsed.password:
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        user = parsed.username or ""
+        netloc = f"{user}:***@{host}{port}" if user else f"{host}{port}"
+        return parsed._replace(netloc=netloc).geturl()
+    return value
+
+
 def _project_source_to_dict(source: Any) -> dict:
     return {
         "id": str(source.id),
         "project_id": str(source.project_id),
         "source_key": source.source_key,
         "source_type": source.source_type,
-        "location": source.location,
+        "location": _redact_source_location(source.location),
         "branch": source.branch,
         "pinned_commit": source.pinned_commit,
         "include_patterns": list(source.include_patterns or []),
@@ -3049,7 +3073,11 @@ async def create_project_source(
         is_active=bool(req.is_active),
     )
     session.add(source)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=f"数据源 {key} 已存在") from exc
     await write_operation_audit(
         session,
         project_id=pid,
@@ -3057,7 +3085,11 @@ async def create_project_source(
         action="create_project_source",
         target_type="project_source",
         target_id=str(source.id),
-        detail={"source_key": key, "source_type": req.source_type, "location": source.location},
+        detail={
+            "source_key": key,
+            "source_type": req.source_type,
+            "location": _redact_source_location(source.location),
+        },
     )
     await session.commit()
     await session.refresh(source)
@@ -3093,15 +3125,24 @@ async def update_project_source(
     ).scalar_one_or_none()
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
-    patch = req.model_dump(exclude_none=True)
+    patch = req.model_dump(exclude_unset=True)
     pinned_commit = patch.get("pinned_commit")
     if pinned_commit:
         import re as _re
 
         if not _re.match(r"^[0-9a-fA-F]{7,64}$", str(pinned_commit)):
             raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
+    if "location" in patch and not str(patch.get("location") or "").strip():
+        raise HTTPException(status_code=400, detail="location 不能为空")
+    index_identity_changed = any(
+        key in patch and patch.get(key) != getattr(source, key)
+        for key in ("location", "branch", "pinned_commit")
+    )
     for key, value in patch.items():
         setattr(source, key, value)
+    if index_identity_changed:
+        source.last_indexed_commit = None
+        source.last_indexed_at = None
     await write_operation_audit(
         session,
         project_id=pid,
@@ -3109,7 +3150,16 @@ async def update_project_source(
         action="update_project_source",
         target_type="project_source",
         target_id=str(source.id),
-        detail={"patch": patch},
+        detail={
+            "patch": {
+                key: (
+                    _redact_source_location(value)
+                    if key == "location"
+                    else value
+                )
+                for key, value in patch.items()
+            }
+        },
     )
     await session.commit()
     await session.refresh(source)
@@ -3145,6 +3195,44 @@ async def delete_project_source(
     if source is None:
         raise HTTPException(status_code=404, detail="数据源不存在")
     key = source.source_key
+    # 删除前把该数据源产生的 L1 数据标 stale，避免旧索引继续参与影响分析
+    from reqradar.kernel.models import CodeDependency, CodeModule, GitCommit, RequirementCodeLink
+
+    module_ids = list(
+        (
+            await session.execute(
+                select(CodeModule.id).where(
+                    CodeModule.project_id == pid, CodeModule.source_id == sid
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if module_ids:
+        await session.execute(
+            update(CodeModule)
+            .where(CodeModule.id.in_(module_ids))
+            .values(is_stale=True)
+        )
+        await session.execute(
+            update(RequirementCodeLink)
+            .where(RequirementCodeLink.code_module_id.in_(module_ids))
+            .values(is_stale=True)
+        )
+        await session.execute(
+            update(CodeDependency)
+            .where(
+                (CodeDependency.source_module_id.in_(module_ids))
+                | (CodeDependency.target_module_id.in_(module_ids))
+            )
+            .values(is_stale=True)
+        )
+    await session.execute(
+        update(GitCommit)
+        .where(GitCommit.project_id == pid, GitCommit.source_id == sid)
+        .values(is_stale=True)
+    )
     await session.delete(source)
     await write_operation_audit(
         session,
@@ -3596,6 +3684,129 @@ async def lock_evaluation_task(
     await session.commit()
     await session.refresh(task)
     return task_to_dict(task)
+
+
+@app.get("/api/v2/projects/{project_id}/evaluation/pack")
+async def export_evaluation_pack(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    include_holdout: bool = Query(default=False),
+):
+    """导出评测任务包（JSON，默认隐藏 holdout）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationTask
+    from services.api.evaluation import task_to_dict
+
+    authz.require_project_access(user, project_id, action="导出评测任务包")
+    can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
+    if include_holdout and not can_manage:
+        raise HTTPException(status_code=403, detail="仅项目管理者可导出 holdout 评测任务")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    clauses = [EvaluationTask.project_id == pid]
+    if not (can_manage and include_holdout):
+        clauses.append(EvaluationTask.split == "dev")
+    rows = list(
+        (
+            await session.execute(
+                select(EvaluationTask).where(*clauses).order_by(EvaluationTask.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {"project_id": project_id, "tasks": [task_to_dict(t) for t in rows]}
+
+
+@app.post("/api/v2/projects/{project_id}/evaluation/pack/import")
+async def import_evaluation_pack(
+    project_id: str,
+    req: EvaluationPackRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """导入评测任务包：已存在 task_key 跳过，锁定任务不覆盖。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import EvaluationTask, Project
+
+    authz.require_project_access(user, project_id, manage=True, action="导入评测任务包")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    existing_tasks = {
+        row.task_key: row
+        for row in (
+            await session.execute(select(EvaluationTask).where(EvaluationTask.project_id == pid))
+        )
+        .scalars()
+        .all()
+    }
+    actor = str(user.get("user_id") or user.get("username") or "unknown")
+    created = updated = skipped = 0
+    errors: list[dict] = []
+    for item in req.tasks:
+        if item.split not in {"dev", "holdout"}:
+            errors.append({"task_key": item.task_key, "error": "split 仅支持 dev/holdout"})
+            continue
+        if item.status not in {"draft", "reviewed", "locked"}:
+            errors.append({"task_key": item.task_key, "error": "status 仅支持 draft/reviewed/locked"})
+            continue
+        existing = existing_tasks.get(item.task_key)
+        if existing is not None and existing.status == "locked":
+            skipped += 1
+            continue
+        if existing is None:
+            existing = EvaluationTask(
+                project_id=pid,
+                task_key=item.task_key,
+                category=item.category,
+                created_by=actor,
+            )
+            session.add(existing)
+            existing_tasks[item.task_key] = existing
+            created += 1
+        else:
+            updated += 1
+        existing.category = item.category
+        existing.difficulty = item.difficulty
+        existing.split = item.split
+        existing.status = item.status
+        existing.title = item.title
+        existing.prompt = item.prompt
+        existing.repo_scope = list(item.repo_scope or [])
+        existing.snapshot_ref = dict(item.snapshot_ref or {})
+        existing.source_provenance = dict(item.source_provenance or {})
+        existing.gold_items = list(item.gold_items or [])
+        existing.negative_examples = list(item.negative_examples or [])
+        existing.rubric = dict(item.rubric or {})
+        existing.exclusion_list = list(item.exclusion_list or [])
+        existing.updated_at = datetime.now(UTC)
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=actor,
+        action="import_evaluation_pack",
+        target_type="evaluation_pack",
+        detail={"created": created, "updated": updated, "skipped": skipped, "errors": errors},
+    )
+    await session.commit()
+    return {
+        "project_id": project_id,
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 @app.post("/api/v2/projects/{project_id}/evaluation/runs", status_code=201)

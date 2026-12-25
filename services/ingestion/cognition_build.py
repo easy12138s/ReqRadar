@@ -22,7 +22,7 @@ from reqradar.ingestion.linking import (
     build_requirement_links,
     sync_requirement_code_links,
 )
-from reqradar.ingestion.sources import materialized_source
+from reqradar.ingestion.sources import cleanup_source_tree, materialize_source
 from reqradar.kernel.models import (
     CodeDependency,
     CodeModule,
@@ -152,60 +152,64 @@ async def _step_index_code(
 
     per_source: list[dict[str, Any]] = []
     warnings: list[str] = []
-    processed = 0
     failed = 0
     work_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(
         project_id
     ) / "work"
     for spec in source_specs:
-        processed += 1
+        materialized: dict[str, Any] | None = None
         try:
-            with materialized_source(
+            materialized = await asyncio.to_thread(
+                materialize_source,
                 source_key=spec["source_key"],
                 source_type=spec["source_type"],
                 location=spec["location"],
                 pinned_commit=spec["pinned_commit"],
                 branch=spec["branch"],
                 work_root=work_root,
-            ) as materialized:
-                req = IngestCodeRequest(
-                    project_id=str(project_id),
-                    repo_path=str(materialized["work_dir"]),
-                    source_id=spec["id"],
-                    path_prefix=spec["source_key"],
-                    include_patterns=spec["include_patterns"] or None,
-                    exclude_patterns=spec["exclude_patterns"] or None,
-                    max_files=options.get("max_files"),
-                    extract_dependencies=bool(options.get("extract_dependencies", True)),
+            )
+            req = IngestCodeRequest(
+                project_id=str(project_id),
+                repo_path=str(materialized["work_dir"]),
+                source_id=spec["id"],
+                path_prefix=spec["source_key"],
+                include_patterns=spec["include_patterns"] or None,
+                exclude_patterns=spec["exclude_patterns"] or None,
+                max_files=options.get("max_files"),
+                extract_dependencies=bool(options.get("extract_dependencies", True)),
+            )
+            async with session_factory() as session:
+                response = await ingest_code(
+                    req, session, _fake_request(vectorizer, is_postgres)
                 )
-                async with session_factory() as session:
-                    response = await ingest_code(
-                        req, session, _fake_request(vectorizer, is_postgres)
-                    )
-                async with session_factory() as db:
-                    source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
-                    if source_row is not None:
-                        source_row.last_indexed_commit = materialized["commit"]
-                        source_row.last_indexed_at = datetime.now(UTC)
-                        await db.commit()
-                per_source.append(
-                    {
-                        "source_key": spec["source_key"],
-                        "commit": materialized["commit"],
-                        "items": response.items_count,
-                        "stats": response.stats or {},
-                        "dependencies": response.dependencies or {},
-                    }
-                )
-        except Exception as exc:  # noqa: BLE001 - 记录后整体任务失败由上层处理
+            async with session_factory() as db:
+                source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
+                if source_row is not None:
+                    source_row.last_indexed_commit = materialized["commit"]
+                    source_row.last_indexed_at = datetime.now(UTC)
+                    await db.commit()
+            per_source.append(
+                {
+                    "source_key": spec["source_key"],
+                    "commit": materialized["commit"],
+                    "items": response.items_count,
+                    "stats": response.stats or {},
+                    "dependencies": response.dependencies or {},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 单源失败记录 warning，继续其他源
             failed += 1
             warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
-            raise
+        finally:
+            if materialized is not None:
+                await asyncio.to_thread(cleanup_source_tree, materialized)
+    if not per_source and source_specs:
+        raise RuntimeError("数据源代码索引全部失败: " + "; ".join(warnings[:5]))
     return (
-        {"sources": per_source, "indexed_sources": len(per_source)},
+        {"sources": per_source, "indexed_sources": len(per_source), "failed_sources": failed},
         warnings,
-        processed,
-        failed,
+        len(source_specs),
+        len(per_source),
     )
 
 
@@ -248,45 +252,51 @@ async def _step_ingest_git(
         if spec["source_type"] != "git" and not is_git_local:
             warnings.append(f"{spec['source_key']}: not a git source, skipped")
             continue
-        processed += 1
+        materialized: dict[str, Any] | None = None
         try:
-            with materialized_source(
+            materialized = await asyncio.to_thread(
+                materialize_source,
                 source_key=spec["source_key"],
                 source_type=spec["source_type"],
                 location=location,
                 pinned_commit=spec["pinned_commit"],
                 branch=spec["branch"],
                 work_root=work_root,
-            ) as materialized:
-                git_repo = materialized.get("git_repo_path")
-                if not git_repo:
-                    warnings.append(f"{spec['source_key']}: no git repository path")
-                    continue
-                req = IngestGitRequest(
-                    project_id=str(project_id),
-                    repo_path=str(git_repo),
-                    source_id=spec["id"],
-                    max_commits=int(max_commits) if max_commits else None,
-                    rev=materialized.get("commit"),
-                )
-                async with session_factory() as session:
-                    response = await ingest_git(req, session, _fake_request(None, False))
-                per_source.append(
-                    {
-                        "source_key": spec["source_key"],
-                        "commit": materialized.get("commit"),
-                        "commits": response.items_count,
-                    }
-                )
-        except Exception as exc:  # noqa: BLE001
+            )
+            git_repo = materialized.get("git_repo_path")
+            if not git_repo:
+                warnings.append(f"{spec['source_key']}: no git repository path")
+                processed += 1
+                continue
+            req = IngestGitRequest(
+                project_id=str(project_id),
+                repo_path=str(git_repo),
+                source_id=spec["id"],
+                max_commits=int(max_commits) if max_commits else None,
+                rev=materialized.get("commit"),
+            )
+            async with session_factory() as session:
+                response = await ingest_git(req, session, _fake_request(None, False))
+            per_source.append(
+                {
+                    "source_key": spec["source_key"],
+                    "commit": materialized.get("commit"),
+                    "commits": response.items_count,
+                }
+            )
+            processed += 1
+        except Exception as exc:  # noqa: BLE001 - 单源 Git 失败记录 warning，继续其他源
             failed += 1
             warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
-            raise
+            processed += 1
+        finally:
+            if materialized is not None:
+                await asyncio.to_thread(cleanup_source_tree, materialized)
     return (
-        {"sources": per_source, "ingested_sources": len(per_source)},
+        {"sources": per_source, "ingested_sources": len(per_source), "failed_sources": failed},
         warnings,
-        processed,
-        failed,
+        len(source_specs),
+        len(per_source),
     )
 
 
@@ -369,7 +379,7 @@ async def _step_build_links(
         },
         [] if requirements else ["项目暂无 Requirement 知识节点，关联为空"],
         len(requirements),
-        0,
+        len(requirements),
     )
 
 
@@ -389,14 +399,15 @@ async def _step_recompute_governance(
         principal, str(project_id), dry_run=False, limit=500
     )
     changed = int(stats.get("changed") or 0)
+    checked = int(stats.get("checked") or 0)
     return (
         {
-            "checked": int(stats.get("checked") or 0),
+            "checked": checked,
             "changed": changed,
         },
         [],
-        int(stats.get("checked") or 0),
-        0,
+        checked,
+        checked,
     )
 
 

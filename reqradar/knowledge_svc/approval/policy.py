@@ -39,13 +39,37 @@ from reqradar.knowledge_svc.search.vector import VectorSearcher
 LAX_TRUSTED_ORIGINS: frozenset[str] = frozenset({"user", "import", "approved-pipeline", "mcp"})
 
 
-def item_allows_auto_approval(item_type: str, action: str, payload: dict[str, Any] | None) -> bool:
-    """单条提交项是否允许自动通过（非 node+create 不限制来源）。"""
+def item_allows_auto_approval(
+    item_type: str,
+    action: str,
+    payload: dict[str, Any] | None,
+    *,
+    entity_type: str | None = None,
+) -> bool:
+    """单条提交项是否允许自动通过：来源可信且治理等级不要求人工复核。"""
     if item_type != "node" or action != "create":
         return True
-    source = (payload or {}).get("source") or {}
+    payload_map = payload if isinstance(payload, dict) else {}
+    source = payload_map.get("source") or {}
     origin = str(source.get("origin") or "") if isinstance(source, dict) else ""
-    return origin in LAX_TRUSTED_ORIGINS
+    if origin not in LAX_TRUSTED_ORIGINS:
+        return False
+    node_type = str(entity_type or payload_map.get("entity_type") or "")
+    if node_type:
+        from reqradar.knowledge_svc.application.governance import compute_governance_profile
+
+        profile = compute_governance_profile(
+            node_type=node_type,
+            source=source if isinstance(source, dict) else {},
+            quality=payload_map.get("quality") if isinstance(payload_map.get("quality"), dict) else {},
+            properties=payload_map.get("properties")
+            if isinstance(payload_map.get("properties"), dict)
+            else {},
+        )
+        # 重要/关键且缺证据等 needs_review 候选强制进入人工审批
+        if profile["trust_level"] == "needs_review":
+            return False
+    return True
 
 
 def items_allow_auto_approval(items: list[dict[str, Any]]) -> bool:
@@ -57,6 +81,7 @@ def items_allow_auto_approval(items: list[dict[str, Any]]) -> bool:
             str(raw.get("item_type") or ""),
             str(raw.get("action") or ""),
             raw.get("payload") if isinstance(raw.get("payload"), dict) else {},
+            entity_type=raw.get("entity_type"),
         ):
             return False
     return True
@@ -69,6 +94,7 @@ def batch_allows_auto_approval(batch: ApprovalBatch) -> bool:
             item.item_type,
             item.action,
             item.payload if isinstance(item.payload, dict) else {},
+            entity_type=item.entity_type,
         )
         for item in batch.items
     )
