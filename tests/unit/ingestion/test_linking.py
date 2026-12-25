@@ -25,7 +25,7 @@ def test_build_requirement_links_uses_module_profile_and_identifiers():
     modules = [
         {
             "id": str(uuid.uuid4()),
-            "file_path": "his-back-outpatient-service/application/app_charge/views.py",
+            "file_path": "outpatient-service/application/app_charge/views.py",
             "qualified_name": "views.ChargeViewSet",
             "short_name": "ChargeViewSet",
             "module_type": "class",
@@ -33,7 +33,7 @@ def test_build_requirement_links_uses_module_profile_and_identifiers():
         },
         {
             "id": str(uuid.uuid4()),
-            "file_path": "his-back-outpatient-service/application/app_register/helpers.py",
+            "file_path": "outpatient-service/application/app_register/helpers.py",
             "qualified_name": "helpers.RegistrationFeeHelper",
             "short_name": "RegistrationFeeHelper",
             "module_type": "class",
@@ -46,7 +46,7 @@ def test_build_requirement_links_uses_module_profile_and_identifiers():
             "title": "门诊服务",
             "properties": {
                 "module_name": "门诊服务",
-                "paths": ["his-back-outpatient-service"],
+                "paths": ["outpatient-service"],
                 "related_requirements": ["SYS-100"],
             },
         }

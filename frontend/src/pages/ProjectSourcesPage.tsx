@@ -290,7 +290,7 @@ export default function ProjectSourcesPage() {
               数据源键（路径前缀）
               <Input
                 size="small"
-                placeholder="如 his-back-outpatient-service"
+                placeholder="如 outpatient-service"
                 value={form.source_key}
                 onChange={(e) => setForm({ ...form, source_key: e.target.value })}
               />

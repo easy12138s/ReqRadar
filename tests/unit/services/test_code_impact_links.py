@@ -27,7 +27,7 @@ async def test_read_code_impact_uses_requirement_node_links(runtime_pg, seed_pro
                 module_type="class",
                 qualified_name="views.ChargeViewSet",
                 short_name="ChargeViewSet",
-                file_path="his-back-outpatient-service/application/charge/views.py",
+                file_path="outpatient-service/application/charge/views.py",
                 line_start=10,
             )
         )
@@ -112,7 +112,7 @@ async def test_search_code_modules_returns_ranked_modules_and_dependencies(
                     module_type="class",
                     qualified_name="billing.LimitPriceService",
                     short_name="LimitPriceService",
-                    file_path="his-back-outpatient-service/billing/limit_service.py",
+                    file_path="outpatient-service/billing/limit_service.py",
                     line_start=1,
                     line_end=80,
                     signature="class LimitPriceService",
@@ -124,7 +124,7 @@ async def test_search_code_modules_returns_ranked_modules_and_dependencies(
                     module_type="class",
                     qualified_name="billing.ChargeViewSet",
                     short_name="ChargeViewSet",
-                    file_path="his-back-outpatient-service/billing/views.py",
+                    file_path="outpatient-service/billing/views.py",
                     line_start=10,
                     line_end=60,
                     signature="class ChargeViewSet",
