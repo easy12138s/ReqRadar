@@ -446,6 +446,21 @@ class KnowledgeServiceClient:
             payload=payload,
         )
 
+    async def recompute_governance(
+        self,
+        principal: PrincipalContext,
+        project_id: str,
+        *,
+        dry_run: bool = False,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/projects/{project_id}/governance/recompute",
+            principal=principal,
+            payload={"dry_run": dry_run, "limit": limit},
+        )
+
     async def stats(self, principal: PrincipalContext, project_id: str) -> dict[str, Any]:
         return await self.request(
             "GET", f"{API_PREFIX}/stats", principal=principal, params={"project_id": project_id}

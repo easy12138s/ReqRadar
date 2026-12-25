@@ -178,6 +178,40 @@ class UpdateProjectRequest(BaseModel):
     source_config: dict | None = Field(default=None, description="来源配置")
 
 
+class ProjectSourceRequest(BaseModel):
+    """项目数据源配置请求。"""
+
+    source_key: str = Field(description="数据源键（作为 <repo>/<path> 路径前缀）")
+    source_type: str = Field(description="类型: git/local/upload")
+    location: str = Field(description="仓库地址或本地路径（受运行时允许根目录约束）")
+    branch: str | None = Field(default=None, description="分支")
+    pinned_commit: str | None = Field(default=None, description="固定 commit SHA")
+    include_patterns: list[str] = Field(default_factory=list, description="包含 glob")
+    exclude_patterns: list[str] = Field(default_factory=list, description="排除 glob")
+    index_git: bool = Field(default=True, description="是否摄取 Git 历史")
+    is_active: bool = Field(default=True, description="是否启用")
+
+
+class ProjectSourceUpdateRequest(BaseModel):
+    """项目数据源更新请求（字段均为可选）。"""
+
+    location: str | None = Field(default=None)
+    branch: str | None = Field(default=None)
+    pinned_commit: str | None = Field(default=None)
+    include_patterns: list[str] | None = Field(default=None)
+    exclude_patterns: list[str] | None = Field(default=None)
+    index_git: bool | None = Field(default=None)
+    is_active: bool | None = Field(default=None)
+
+
+class CognitionBuildTaskRequest(BaseModel):
+    """认知构建任务创建请求。"""
+
+    options: dict = Field(default_factory=dict, description="构建选项")
+    idempotency_key: str | None = Field(default=None, description="幂等键")
+    trigger: str = Field(default="manual", description="触发来源")
+
+
 class ProjectResponse(BaseModel):
     """项目响应。"""
 
@@ -2755,6 +2789,439 @@ async def update_project(
     await session.commit()
     await session.refresh(project)
     return _project_to_response(project)
+
+
+def _project_source_to_dict(source: Any) -> dict:
+    return {
+        "id": str(source.id),
+        "project_id": str(source.project_id),
+        "source_key": source.source_key,
+        "source_type": source.source_type,
+        "location": source.location,
+        "branch": source.branch,
+        "pinned_commit": source.pinned_commit,
+        "include_patterns": list(source.include_patterns or []),
+        "exclude_patterns": list(source.exclude_patterns or []),
+        "index_git": bool(source.index_git),
+        "is_active": bool(source.is_active),
+        "last_indexed_commit": source.last_indexed_commit,
+        "last_indexed_at": source.last_indexed_at.isoformat()
+        if source.last_indexed_at
+        else None,
+        "created_at": source.created_at.isoformat() if source.created_at else None,
+        "updated_at": source.updated_at.isoformat() if source.updated_at else None,
+    }
+
+
+@app.get("/api/v2/projects/{project_id}/sources")
+async def list_project_sources(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """列出项目多仓库数据源配置。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import ProjectSource
+
+    authz.require_project_access(user, project_id, action="查看项目数据源")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    rows = list(
+        (
+            await session.execute(
+                select(ProjectSource)
+                .where(ProjectSource.project_id == pid)
+                .order_by(ProjectSource.source_key.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {"items": [_project_source_to_dict(row) for row in rows]}
+
+
+@app.post("/api/v2/projects/{project_id}/sources", status_code=201)
+async def create_project_source(
+    project_id: str,
+    req: ProjectSourceRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """新增项目数据源（多仓库配置）。"""
+    import re as _re
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import Project, ProjectSource
+
+    authz.require_project_access(user, project_id, manage=True, action="配置项目数据源")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    project = (
+        await session.execute(select(Project).where(Project.id == pid))
+    ).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    key = req.source_key.strip().strip("/")
+    if not key or not _re.match(r"^[A-Za-z0-9_.-]{1,100}$", key):
+        raise HTTPException(
+            status_code=400,
+            detail="source_key 仅支持字母/数字/下划线/点/中划线，长度 1~100",
+        )
+    if req.source_type not in {"git", "local", "upload"}:
+        raise HTTPException(status_code=400, detail="source_type 仅支持 git/local/upload")
+    if req.pinned_commit and not _re.match(r"^[0-9a-fA-F]{7,64}$", req.pinned_commit):
+        raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
+    existing = (
+        await session.execute(
+            select(ProjectSource).where(
+                ProjectSource.project_id == pid,
+                ProjectSource.source_key == key,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"数据源 {key} 已存在")
+    source = ProjectSource(
+        project_id=pid,
+        source_key=key,
+        source_type=req.source_type,
+        location=req.location.strip(),
+        branch=req.branch,
+        pinned_commit=req.pinned_commit,
+        include_patterns=list(req.include_patterns or []),
+        exclude_patterns=list(req.exclude_patterns or []),
+        index_git=bool(req.index_git),
+        is_active=bool(req.is_active),
+    )
+    session.add(source)
+    await session.flush()
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="create_project_source",
+        target_type="project_source",
+        target_id=str(source.id),
+        detail={"source_key": key, "source_type": req.source_type, "location": source.location},
+    )
+    await session.commit()
+    await session.refresh(source)
+    return _project_source_to_dict(source)
+
+
+@app.put("/api/v2/projects/{project_id}/sources/{source_id}")
+async def update_project_source(
+    project_id: str,
+    source_id: str,
+    req: ProjectSourceUpdateRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """更新项目数据源配置。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import ProjectSource
+
+    authz.require_project_access(user, project_id, manage=True, action="更新项目数据源")
+    try:
+        pid = UUID(project_id)
+        sid = UUID(source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或数据源 ID") from exc
+    source = (
+        await session.execute(
+            select(ProjectSource).where(
+                ProjectSource.project_id == pid, ProjectSource.id == sid
+            )
+        )
+    ).scalar_one_or_none()
+    if source is None:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    patch = req.model_dump(exclude_none=True)
+    pinned_commit = patch.get("pinned_commit")
+    if pinned_commit:
+        import re as _re
+
+        if not _re.match(r"^[0-9a-fA-F]{7,64}$", str(pinned_commit)):
+            raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
+    for key, value in patch.items():
+        setattr(source, key, value)
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="update_project_source",
+        target_type="project_source",
+        target_id=str(source.id),
+        detail={"patch": patch},
+    )
+    await session.commit()
+    await session.refresh(source)
+    return _project_source_to_dict(source)
+
+
+@app.delete("/api/v2/projects/{project_id}/sources/{source_id}", status_code=204)
+async def delete_project_source(
+    project_id: str,
+    source_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """删除项目数据源配置（索引数据保留，后续构建不再包含该源）。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import ProjectSource
+
+    authz.require_project_access(user, project_id, manage=True, action="删除项目数据源")
+    try:
+        pid = UUID(project_id)
+        sid = UUID(source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或数据源 ID") from exc
+    source = (
+        await session.execute(
+            select(ProjectSource).where(
+                ProjectSource.project_id == pid, ProjectSource.id == sid
+            )
+        )
+    ).scalar_one_or_none()
+    if source is None:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    key = source.source_key
+    await session.delete(source)
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="delete_project_source",
+        target_type="project_source",
+        target_id=source_id,
+        detail={"source_key": key},
+    )
+    await session.commit()
+
+
+@app.post("/api/v2/projects/{project_id}/cognition-build/tasks", status_code=201)
+async def create_cognition_build_task_api(
+    project_id: str,
+    req: CognitionBuildTaskRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """创建认知构建任务（索引/依赖/Git/关联/治理异步执行）。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import create_cognition_build_task, task_to_dict
+    from reqradar.kernel.models import CognitionBuildStep, Project, ProjectSource
+
+    authz.require_project_access(user, project_id, manage=True, action="创建认知构建任务")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    project = (
+        await session.execute(select(Project).where(Project.id == pid))
+    ).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    active_sources = len(
+        (
+            await session.execute(
+                select(ProjectSource.id).where(
+                    ProjectSource.project_id == pid,
+                    ProjectSource.is_active.is_(True),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if active_sources == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="项目未配置启用的数据源，请先在项目数据源中配置至少一个仓库",
+        )
+    task = await create_cognition_build_task(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        trigger=req.trigger,
+        options=req.options,
+        idempotency_key=req.idempotency_key,
+    )
+    await session.commit()
+    steps = list(
+        (
+            await session.execute(
+                select(CognitionBuildStep)
+                .where(CognitionBuildStep.task_id == task.id)
+                .order_by(CognitionBuildStep.step_order.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return task_to_dict(task, steps)
+
+
+@app.get("/api/v2/projects/{project_id}/cognition-build/tasks")
+async def list_cognition_build_tasks_api(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    limit: int = 20,
+    offset: int = 0,
+):
+    """列出项目认知构建任务。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import task_to_dict
+    from reqradar.kernel.models import CognitionBuildStep, CognitionBuildTask
+
+    authz.require_project_access(user, project_id, action="查看认知构建任务")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    tasks = list(
+        (
+            await session.execute(
+                select(CognitionBuildTask)
+                .where(CognitionBuildTask.project_id == pid)
+                .order_by(CognitionBuildTask.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items = []
+    for task in tasks:
+        steps = list(
+            (
+                await session.execute(
+                    select(CognitionBuildStep)
+                    .where(CognitionBuildStep.task_id == task.id)
+                    .order_by(CognitionBuildStep.step_order.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        items.append(task_to_dict(task, steps))
+    return {"items": items, "limit": limit, "offset": offset}
+
+
+@app.get("/api/v2/projects/{project_id}/cognition-build/tasks/{task_id}")
+async def get_cognition_build_task_api(
+    project_id: str,
+    task_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """获取认知构建任务详情（含步骤与统计）。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import task_to_dict
+    from reqradar.kernel.models import CognitionBuildStep, CognitionBuildTask
+
+    authz.require_project_access(user, project_id, action="查看认知构建任务")
+    try:
+        pid = UUID(project_id)
+        tid = UUID(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或任务 ID") from exc
+    task = (
+        await session.execute(
+            select(CognitionBuildTask).where(
+                CognitionBuildTask.project_id == pid, CognitionBuildTask.id == tid
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="认知构建任务不存在")
+    steps = list(
+        (
+            await session.execute(
+                select(CognitionBuildStep)
+                .where(CognitionBuildStep.task_id == tid)
+                .order_by(CognitionBuildStep.step_order.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return task_to_dict(task, steps)
+
+
+@app.post("/api/v2/projects/{project_id}/cognition-build/tasks/{task_id}/cancel")
+async def cancel_cognition_build_task_api(
+    project_id: str,
+    task_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """取消尚未完成的认知构建任务。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import task_to_dict, write_operation_audit
+    from reqradar.kernel.models import CognitionBuildStep, CognitionBuildTask
+
+    authz.require_project_access(user, project_id, manage=True, action="取消认知构建任务")
+    try:
+        pid = UUID(project_id)
+        tid = UUID(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或任务 ID") from exc
+    task = (
+        await session.execute(
+            select(CognitionBuildTask).where(
+                CognitionBuildTask.project_id == pid, CognitionBuildTask.id == tid
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="认知构建任务不存在")
+    if task.status in {"succeeded", "failed"}:
+        raise HTTPException(status_code=409, detail="任务已结束，无法取消")
+    task.status = "cancelled"
+    task.finished_at = datetime.now(UTC)
+    steps = list(
+        (
+            await session.execute(
+                select(CognitionBuildStep).where(
+                    CognitionBuildStep.task_id == tid,
+                    CognitionBuildStep.status == "pending",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for step in steps:
+        step.status = "cancelled"
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="cancel_build_task",
+        target_type="cognition_build_task",
+        target_id=str(tid),
+        task_id=tid,
+    )
+    await session.commit()
+    return task_to_dict(task, steps)
 
 
 @app.delete("/api/v2/projects/{project_id}", status_code=204)

@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -223,10 +225,33 @@ async def lifespan(app: FastAPI):
     l0_storage = os.environ.get("L0_STORAGE_PATH", "data/l0")
     app.state.l0_storage_path = Path(l0_storage)
 
+    stop_event = asyncio.Event()
+    worker_task: asyncio.Task | None = None
+    if os.environ.get("COGNITION_BUILD_WORKER_ENABLED", "true").lower() not in {
+        "0",
+        "false",
+        "no",
+    }:
+        from services.ingestion.cognition_build import worker_loop
+
+        worker_task = asyncio.create_task(
+            worker_loop(
+                session_factory=app.state.db_session_factory,
+                vectorizer=app.state.vectorizer,
+                is_postgres=app.state.is_postgres,
+                stop_event=stop_event,
+            )
+        )
+
     logger.info("Ingestion Service 就绪: DB=%s", database_url[:50])
 
     yield
 
+    stop_event.set()
+    if worker_task is not None:
+        worker_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker_task
     await engine.dispose()
     logger.info("Ingestion Service 关闭")
 

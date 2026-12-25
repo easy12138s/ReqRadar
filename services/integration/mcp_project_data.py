@@ -294,24 +294,39 @@ def read_code_impact(
                 }
 
         if identifiers:
+            identifier_set = {str(ident) for ident in identifiers}
             links = session.execute(
                 select(RequirementCodeLink, Chunk)
-                .join(Chunk, RequirementCodeLink.chunk_id == Chunk.id)
+                .outerjoin(Chunk, RequirementCodeLink.chunk_id == Chunk.id)
                 .where(
                     RequirementCodeLink.project_id == pid,
                     RequirementCodeLink.is_stale.is_(False),
                 )
-                .limit(1000)
+                .limit(2000)
             ).all()
             for link, chunk in links:
                 if link.code_module_id is None or link.code_module_id not in modules:
                     continue
-                content = chunk.content or ""
-                matched = next((ident for ident in identifiers if ident in content), None)
+                matched: str | None = None
+                evidence_text = link.evidence or ""
+                # 新模型：Requirement 知识节点直接关联，不再依赖 chunk
+                if link.requirement_node_id is not None and str(link.requirement_node_id) in identifier_set:
+                    matched = str(link.requirement_node_id)
+                elif link.requirement_key and str(link.requirement_key) in identifier_set:
+                    matched = str(link.requirement_key)
+                elif chunk is not None:
+                    content = chunk.content or ""
+                    matched = next((ident for ident in identifiers if ident in content), None)
+                    if matched is not None and not evidence_text:
+                        evidence_text = f"chunk 命中需求标识: {matched}"
                 if matched is None:
                     continue
                 module = modules[link.code_module_id]
                 existing = direct_map.get(module.id)
+                confidence = float(link.confidence or 0.5)
+                classification = (
+                    "confirmed" if confidence >= 0.85 else "derived" if confidence >= 0.65 else "candidate"
+                )
                 item = {
                     "code_module_id": str(module.id),
                     "module_type": module.module_type,
@@ -322,9 +337,14 @@ def read_code_impact(
                     "line_end": module.line_end,
                     "relation": f"requirement_code_link:{link.link_type}",
                     "source": "requirement_code_links",
-                    "classification": "confirmed",
-                    "confidence": float(link.confidence or 0.5),
-                    "evidence": link.evidence or f"chunk 命中需求标识: {matched}",
+                    "classification": classification,
+                    "confidence": confidence,
+                    "evidence": evidence_text or f"需求关联命中: {matched}",
+                    "evidence_detail": dict(link.evidence_json or {}),
+                    "requirement_node_id": (
+                        str(link.requirement_node_id) if link.requirement_node_id else None
+                    ),
+                    "requirement_key": link.requirement_key,
                 }
                 if existing is None or item["confidence"] > existing["confidence"]:
                     direct_map[module.id] = item

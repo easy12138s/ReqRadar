@@ -732,19 +732,56 @@ async def build_cognition_view(
         revision = scan_meta.get("source_revision")
     if not revision:
         revision = project.indexed_revision
-    sources = [
-        {
-            "source_id": f"repo:{project_id}",
-            "kind": "repo",
-            "revision": revision,
-            "index_status": index_status,
-            "indexed_at": _iso(project.indexed_at),
-            "last_sync_at": _iso(project.last_sync_at),
-        }
-    ]
+    from reqradar.kernel.models import ProjectSource
+
+    source_rows = list(
+        (
+            await session.execute(
+                select(ProjectSource)
+                .where(ProjectSource.project_id == pid, ProjectSource.is_active.is_(True))
+                .order_by(ProjectSource.source_key.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    sources: list[dict[str, Any]] = []
     source_revisions: dict[str, str] = {}
-    if revision:
-        source_revisions[f"repo:{project_id}"] = str(revision)
+    if source_rows:
+        for src in source_rows:
+            sid = f"repo:{project_id}:{src.source_key}"
+            src_revision = src.last_indexed_commit or src.pinned_commit
+            sources.append(
+                {
+                    "source_id": sid,
+                    "id": str(src.id),
+                    "source_key": src.source_key,
+                    "kind": src.source_type,
+                    "source_type": src.source_type,
+                    "location": src.location,
+                    "branch": src.branch,
+                    "pinned_commit": src.pinned_commit,
+                    "revision": src_revision,
+                    "index_status": index_status,
+                    "indexed_at": _iso(src.last_indexed_at) or _iso(project.indexed_at),
+                    "last_sync_at": _iso(project.last_sync_at),
+                }
+            )
+            if src_revision:
+                source_revisions[sid] = str(src_revision)
+    else:
+        sources = [
+            {
+                "source_id": f"repo:{project_id}",
+                "kind": "repo",
+                "revision": revision,
+                "index_status": index_status,
+                "indexed_at": _iso(project.indexed_at),
+                "last_sync_at": _iso(project.last_sync_at),
+            }
+        ]
+        if revision:
+            source_revisions[f"repo:{project_id}"] = str(revision)
     dimensions_ready = sum(1 for dim in dimensions if dim.get("status") == "ready")
     result: dict[str, Any] = {
         "project_id": project_id,

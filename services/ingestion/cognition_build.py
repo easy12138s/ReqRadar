@@ -1,0 +1,643 @@
+"""项目认知构建 worker — 异步执行代码索引/依赖/Git/关联/治理步骤。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import socket
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.cognition.tasks import touch_task_step, write_operation_audit
+from reqradar.ingestion.linking import (
+    build_requirement_links,
+    sync_requirement_code_links,
+)
+from reqradar.ingestion.sources import materialized_source
+from reqradar.kernel.models import (
+    CodeDependency,
+    CodeModule,
+    CognitionBuildStep,
+    CognitionBuildTask,
+    GitCommit,
+    ProjectSource,
+    RequirementCodeLink,
+)
+
+logger = logging.getLogger(__name__)
+
+LEASE_SECONDS = 600
+
+
+def _worker_id() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def _fake_request(vectorizer: Any, is_postgres: bool) -> Any:
+    return SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(vectorizer=vectorizer, is_postgres=is_postgres)
+        )
+    )
+
+
+async def claim_next_task(session_factory: Any, worker_id: str | None = None) -> str | None:
+    """抢占一个 pending 或租约过期的 running 任务，返回 task_id。"""
+    owner = worker_id or _worker_id()
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(CognitionBuildTask)
+                    .where(
+                        (CognitionBuildTask.status == "pending")
+                        | (
+                            (CognitionBuildTask.status == "running")
+                            & (CognitionBuildTask.lease_expires_at < now)
+                        )
+                    )
+                    .order_by(CognitionBuildTask.created_at.asc())
+                    .limit(5)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for task in rows:
+            task.status = "running"
+            task.lease_owner = owner
+            task.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+            if task.started_at is None:
+                task.started_at = now
+            task.updated_at = now
+            await session.commit()
+            return str(task.id)
+    return None
+
+
+async def _list_active_sources(session: AsyncSession, project_id: uuid.UUID) -> list[ProjectSource]:
+    return list(
+        (
+            await session.execute(
+                select(ProjectSource)
+                .where(
+                    ProjectSource.project_id == project_id,
+                    ProjectSource.is_active.is_(True),
+                )
+                .order_by(ProjectSource.source_key.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def _step_index_code(
+    project_id: uuid.UUID,
+    *,
+    session_factory: Any,
+    vectorizer: Any,
+    is_postgres: bool,
+    options: dict[str, Any],
+) -> tuple[dict[str, Any], list[str], int, int]:
+    from services.ingestion.app import IngestCodeRequest, ingest_code
+
+    async with session_factory() as session:
+        sources = await _list_active_sources(session, project_id)
+        source_specs = [
+            {
+                "id": str(s.id),
+                "source_key": s.source_key,
+                "source_type": s.source_type,
+                "location": s.location,
+                "pinned_commit": s.pinned_commit,
+                "branch": s.branch,
+                "include_patterns": list(s.include_patterns or []),
+                "exclude_patterns": list(s.exclude_patterns or []),
+                "index_git": bool(s.index_git),
+            }
+            for s in sources
+        ]
+    if not source_specs:
+        raise ValueError("项目未配置启用的数据源（project_sources）")
+
+    per_source: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    processed = 0
+    failed = 0
+    work_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(
+        project_id
+    ) / "work"
+    for spec in source_specs:
+        processed += 1
+        try:
+            with materialized_source(
+                source_key=spec["source_key"],
+                source_type=spec["source_type"],
+                location=spec["location"],
+                pinned_commit=spec["pinned_commit"],
+                branch=spec["branch"],
+                work_root=work_root,
+            ) as materialized:
+                req = IngestCodeRequest(
+                    project_id=str(project_id),
+                    repo_path=str(materialized["work_dir"]),
+                    source_id=spec["id"],
+                    path_prefix=spec["source_key"],
+                    include_patterns=spec["include_patterns"] or None,
+                    exclude_patterns=spec["exclude_patterns"] or None,
+                    max_files=options.get("max_files"),
+                    extract_dependencies=bool(options.get("extract_dependencies", True)),
+                )
+                async with session_factory() as session:
+                    response = await ingest_code(
+                        req, session, _fake_request(vectorizer, is_postgres)
+                    )
+                async with session_factory() as db:
+                    source_row = await db.get(ProjectSource, uuid.UUID(spec["id"]))
+                    if source_row is not None:
+                        source_row.last_indexed_commit = materialized["commit"]
+                        source_row.last_indexed_at = datetime.now(UTC)
+                        await db.commit()
+                per_source.append(
+                    {
+                        "source_key": spec["source_key"],
+                        "commit": materialized["commit"],
+                        "items": response.items_count,
+                        "stats": response.stats or {},
+                        "dependencies": response.dependencies or {},
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 - 记录后整体任务失败由上层处理
+            failed += 1
+            warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
+            raise
+    return (
+        {"sources": per_source, "indexed_sources": len(per_source)},
+        warnings,
+        processed,
+        failed,
+    )
+
+
+async def _step_ingest_git(
+    project_id: uuid.UUID,
+    *,
+    session_factory: Any,
+    options: dict[str, Any],
+) -> tuple[dict[str, Any], list[str], int, int]:
+    from services.ingestion.app import IngestGitRequest, ingest_git
+
+    async with session_factory() as session:
+        sources = await _list_active_sources(session, project_id)
+        source_specs = [
+            {
+                "id": str(s.id),
+                "source_key": s.source_key,
+                "source_type": s.source_type,
+                "location": s.location,
+                "pinned_commit": s.pinned_commit,
+                "branch": s.branch,
+                "index_git": bool(s.index_git),
+            }
+            for s in sources
+        ]
+    per_source: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    processed = 0
+    failed = 0
+    max_commits = options.get("git_max_commits")
+    work_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / str(
+        project_id
+    ) / "work"
+    for spec in source_specs:
+        if not spec["index_git"]:
+            warnings.append(f"{spec['source_key']}: index_git disabled, skipped")
+            continue
+        location = spec["location"] or ""
+        is_git_local = Path(location).exists() and (Path(location) / ".git").exists()
+        if spec["source_type"] != "git" and not is_git_local:
+            warnings.append(f"{spec['source_key']}: not a git source, skipped")
+            continue
+        processed += 1
+        try:
+            with materialized_source(
+                source_key=spec["source_key"],
+                source_type=spec["source_type"],
+                location=location,
+                pinned_commit=spec["pinned_commit"],
+                branch=spec["branch"],
+                work_root=work_root,
+            ) as materialized:
+                git_repo = materialized.get("git_repo_path")
+                if not git_repo:
+                    warnings.append(f"{spec['source_key']}: no git repository path")
+                    continue
+                req = IngestGitRequest(
+                    project_id=str(project_id),
+                    repo_path=str(git_repo),
+                    source_id=spec["id"],
+                    max_commits=int(max_commits) if max_commits else None,
+                    rev=materialized.get("commit"),
+                )
+                async with session_factory() as session:
+                    response = await ingest_git(req, session, _fake_request(None, False))
+                per_source.append(
+                    {
+                        "source_key": spec["source_key"],
+                        "commit": materialized.get("commit"),
+                        "commits": response.items_count,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            warnings.append(f"{spec['source_key']}: {type(exc).__name__}: {str(exc)[:200]}")
+            raise
+    return (
+        {"sources": per_source, "ingested_sources": len(per_source)},
+        warnings,
+        processed,
+        failed,
+    )
+
+
+async def _fetch_nodes(client: Any, principal: Any, project_id: str, node_type: str) -> list[dict]:
+    items: list[dict] = []
+    offset = 0
+    while True:
+        params = {
+            "project_id": project_id,
+            "node_type": node_type,
+            "status": "approved",
+            "limit": 200,
+            "offset": offset,
+        }
+        data = await client.list_nodes(principal, params=params)
+        batch = data.get("items") or []
+        items.extend(batch)
+        if not data.get("has_more") or not batch:
+            break
+        offset += len(batch)
+    return items
+
+
+async def _step_build_links(
+    project_id: uuid.UUID,
+    *,
+    session_factory: Any,
+    knowledge_client: Any,
+) -> tuple[dict[str, Any], list[str], int, int]:
+    from reqradar.infrastructure.knowledge import build_service_principal
+
+    principal = build_service_principal(
+        actor_id="system:cognition-build",
+        project_id=project_id,
+        caller_service=knowledge_client.service_id,
+    )
+    requirements = await _fetch_nodes(
+        knowledge_client, principal, str(project_id), "Requirement"
+    )
+    profiles = await _fetch_nodes(
+        knowledge_client, principal, str(project_id), "ModuleProfile"
+    )
+    async with session_factory() as session:
+        modules = list(
+            (
+                await session.execute(
+                    select(CodeModule).where(
+                        CodeModule.project_id == project_id,
+                        CodeModule.is_stale.is_(False),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        module_dicts = [
+            {
+                "id": str(m.id),
+                "file_path": m.file_path,
+                "qualified_name": m.qualified_name,
+                "short_name": m.short_name,
+                "module_type": m.module_type,
+                "line_start": m.line_start,
+                "line_end": m.line_end,
+            }
+            for m in modules
+        ]
+        links = build_requirement_links(requirements, module_dicts, profiles)
+        stats = await sync_requirement_code_links(
+            session, project_id, requirement_links=links
+        )
+        await session.commit()
+    return (
+        {
+            "requirements": len(requirements),
+            "module_profiles": len(profiles),
+            "code_modules": len(modules),
+            **stats,
+        },
+        [] if requirements else ["项目暂无 Requirement 知识节点，关联为空"],
+        len(requirements),
+        0,
+    )
+
+
+async def _step_recompute_governance(
+    project_id: uuid.UUID,
+    *,
+    knowledge_client: Any,
+) -> tuple[dict[str, Any], list[str], int, int]:
+    from reqradar.infrastructure.knowledge import build_service_principal
+
+    principal = build_service_principal(
+        actor_id="system:cognition-build",
+        project_id=project_id,
+        caller_service=knowledge_client.service_id,
+    )
+    stats = await knowledge_client.recompute_governance(
+        principal, str(project_id), dry_run=False, limit=500
+    )
+    changed = int(stats.get("changed") or 0)
+    return (
+        {
+            "checked": int(stats.get("checked") or 0),
+            "changed": changed,
+        },
+        [],
+        int(stats.get("checked") or 0),
+        0,
+    )
+
+
+async def _step_audit(
+    project_id: uuid.UUID,
+    *,
+    session_factory: Any,
+    task_id: uuid.UUID,
+    actor: str,
+    aggregated: dict[str, Any],
+) -> tuple[dict[str, Any], list[str], int, int]:
+    async with session_factory() as session:
+        counts = {
+            "code_modules": int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(CodeModule)
+                        .where(
+                            CodeModule.project_id == project_id,
+                            CodeModule.is_stale.is_(False),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            ),
+            "code_dependencies": int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(CodeDependency)
+                        .where(
+                            CodeDependency.project_id == project_id,
+                            CodeDependency.is_stale.is_(False),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            ),
+            "requirement_code_links": int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(RequirementCodeLink)
+                        .where(
+                            RequirementCodeLink.project_id == project_id,
+                            RequirementCodeLink.is_stale.is_(False),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            ),
+            "git_commits": int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(GitCommit)
+                        .where(
+                            GitCommit.project_id == project_id,
+                            GitCommit.is_stale.is_(False),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            ),
+        }
+        await write_operation_audit(
+            session,
+            project_id=project_id,
+            actor=actor,
+            action="cognition_build_completed",
+            target_type="cognition_build_task",
+            target_id=str(task_id),
+            task_id=task_id,
+            detail={"counts": counts, "steps": aggregated},
+        )
+        await session.commit()
+    return counts, [], 0, 0
+
+
+async def execute_build_task(
+    task_id: str | uuid.UUID,
+    *,
+    session_factory: Any,
+    vectorizer: Any,
+    is_postgres: bool,
+    knowledge_client: Any | None = None,
+) -> dict[str, Any]:
+    """执行单个构建任务（供 worker 与测试直接调用）。"""
+    from reqradar.infrastructure.knowledge import KnowledgeServiceClient
+
+    tid = uuid.UUID(str(task_id))
+    async with session_factory() as session:
+        task = await session.get(CognitionBuildTask, tid)
+        if task is None:
+            raise ValueError(f"认知构建任务不存在: {task_id}")
+        if task.status == "cancelled":
+            return {"task_id": str(tid), "status": "cancelled"}
+        task.status = "running"
+        task.error = None
+        task.lease_owner = _worker_id()
+        task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+        if task.started_at is None:
+            task.started_at = datetime.now(UTC)
+        task.updated_at = datetime.now(UTC)
+        project_id = task.project_id
+        actor = task.actor or "system:cognition-build"
+        options = dict(task.options or {})
+        await session.commit()
+
+    client = knowledge_client or KnowledgeServiceClient(service_id="ingestion-service")
+    own_client = knowledge_client is None
+    aggregated: dict[str, Any] = {}
+    project_uuid = project_id
+    try:
+        async with session_factory() as session:
+            steps = list(
+                (
+                    await session.execute(
+                        select(CognitionBuildStep)
+                        .where(CognitionBuildStep.task_id == tid)
+                        .order_by(CognitionBuildStep.step_order.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            step_keys = [s.step_key for s in steps]
+        handlers = {
+            "index_code": lambda: _step_index_code(
+                project_uuid,
+                session_factory=session_factory,
+                vectorizer=vectorizer,
+                is_postgres=is_postgres,
+                options=options,
+            ),
+            "ingest_git": lambda: _step_ingest_git(
+                project_uuid, session_factory=session_factory, options=options
+            ),
+            "build_requirement_code_links": lambda: _step_build_links(
+                project_uuid, session_factory=session_factory, knowledge_client=client
+            ),
+            "recompute_governance": lambda: _step_recompute_governance(
+                project_uuid, knowledge_client=client
+            ),
+            "audit": lambda: _step_audit(
+                project_uuid,
+                session_factory=session_factory,
+                task_id=tid,
+                actor=actor,
+                aggregated=aggregated,
+            ),
+        }
+        for step_key in step_keys:
+            async with session_factory() as session:
+                task = await session.get(CognitionBuildTask, tid)
+                if task is not None:
+                    if task.status == "cancelled":
+                        return {"task_id": str(tid), "status": "cancelled"}
+                    task.current_step = step_key
+                    task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                await touch_task_step(
+                    session,
+                    task_id=tid,
+                    step_key=step_key,
+                    status="running",
+                    increment_attempt=True,
+                )
+                await session.commit()
+            try:
+                handler = handlers.get(step_key)
+                if handler is None:
+                    raise ValueError(f"未知构建步骤: {step_key}")
+                stats, warnings, total, processed = await handler()
+                aggregated[step_key] = stats
+                async with session_factory() as session:
+                    await touch_task_step(
+                        session,
+                        task_id=tid,
+                        step_key=step_key,
+                        status="succeeded",
+                        stats=stats,
+                        warnings=warnings,
+                        total=total,
+                        processed=processed,
+                    )
+                    task = await session.get(CognitionBuildTask, tid)
+                    if task is not None:
+                        merged_warnings = list(dict.fromkeys([*list(task.warnings or []), *warnings]))
+                        task.warnings = merged_warnings[:50]
+                        task.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
+                    await session.commit()
+            except Exception as exc:  # noqa: BLE001 - 步骤失败写入任务记录
+                err = f"{type(exc).__name__}: {str(exc)[:1000]}"
+                logger.exception("cognition build step failed: task=%s step=%s", tid, step_key)
+                async with session_factory() as session:
+                    await touch_task_step(
+                        session,
+                        task_id=tid,
+                        step_key=step_key,
+                        status="failed",
+                        error=err,
+                    )
+                    task = await session.get(CognitionBuildTask, tid)
+                    if task is not None:
+                        task.status = "failed"
+                        task.error = err
+                        task.current_step = step_key
+                        task.finished_at = datetime.now(UTC)
+                        task.lease_owner = None
+                        task.lease_expires_at = None
+                        task.stats = aggregated
+                        await write_operation_audit(
+                            session,
+                            project_id=project_uuid,
+                            actor=actor,
+                            action="cognition_build_failed",
+                            target_type="cognition_build_task",
+                            target_id=str(tid),
+                            task_id=tid,
+                            detail={"step": step_key, "error": err},
+                        )
+                    await session.commit()
+                return {"task_id": str(tid), "status": "failed", "error": err}
+        async with session_factory() as session:
+            task = await session.get(CognitionBuildTask, tid)
+            if task is not None:
+                task.status = "succeeded"
+                task.current_step = None
+                task.finished_at = datetime.now(UTC)
+                task.stats = aggregated
+                task.lease_owner = None
+                task.lease_expires_at = None
+                await session.commit()
+        return {"task_id": str(tid), "status": "succeeded", "stats": aggregated}
+    finally:
+        if own_client:
+            await client.close()
+
+
+async def worker_loop(
+    *,
+    session_factory: Any,
+    vectorizer: Any,
+    is_postgres: bool,
+    stop_event: asyncio.Event,
+    poll_interval: float = 2.0,
+) -> None:
+    """常驻轮询构建任务队列；服务关闭时通过 stop_event 退出。"""
+    while not stop_event.is_set():
+        try:
+            task_id = await claim_next_task(session_factory)
+            if task_id:
+                await execute_build_task(
+                    task_id,
+                    session_factory=session_factory,
+                    vectorizer=vectorizer,
+                    is_postgres=is_postgres,
+                )
+                continue
+        except Exception as exc:  # noqa: BLE001 - worker 不因单次异常退出
+            logger.warning("cognition build worker loop error: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
+        except TimeoutError:
+            pass

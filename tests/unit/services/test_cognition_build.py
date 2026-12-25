@@ -1,0 +1,177 @@
+"""认知构建任务 worker 端到端测试（SQLite + 临时 Git 仓库）。"""
+
+from __future__ import annotations
+
+import subprocess
+import uuid
+from pathlib import Path
+
+from sqlalchemy import func, select
+
+from reqradar.cognition.tasks import create_cognition_build_task
+from reqradar.kernel.models import (
+    CodeDependency,
+    CodeModule,
+    CognitionBuildStep,
+    CognitionBuildTask,
+    GitCommit,
+    ProjectSource,
+    RequirementCodeLink,
+)
+from services.ingestion.cognition_build import execute_build_task
+
+
+class _FakeVectorizer:
+    model = "fake-embedding"
+    signature = "fake-signature"
+
+    def vectorize(self, inputs):
+        from reqradar.ingestion.vectorizer import VectorizeResult
+
+        return [VectorizeResult(id=item.id, vector=[0.1, 0.2, 0.3]) for item in inputs]
+
+
+class _FakeKnowledgeClient:
+    service_id = "ingestion-service"
+
+    def __init__(self, requirement_id: str):
+        self.requirement_id = requirement_id
+        self.recompute_calls = 0
+
+    async def list_nodes(self, principal, *, params=None):
+        node_type = (params or {}).get("node_type")
+        if node_type == "Requirement":
+            return {
+                "items": [
+                    {
+                        "node_id": self.requirement_id,
+                        "requirement_key": "REQ-001",
+                        "title": "登录服务",
+                        "content": "LoginService 需要校验 token 并调用 verify_token",
+                        "properties": {"priority": "P1", "module": "auth"},
+                        "source": {"origin": "import", "doc_ref": {"raw_context_id": "r", "content_hash": "h"}},
+                    }
+                ],
+                "has_more": False,
+            }
+        return {"items": [], "has_more": False}
+
+    async def recompute_governance(self, principal, project_id, *, dry_run=False, limit=500):
+        self.recompute_calls += 1
+        return {"checked": 1, "changed": 0, "dry_run": dry_run}
+
+    async def close(self):
+        pass
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+
+
+def _init_repo(repo: Path) -> str:
+    repo.mkdir(parents=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Tester")
+    (repo / "service.py").write_text(
+        "def verify_token(token):\n"
+        "    return bool(token)\n\n"
+        "class LoginService:\n"
+        "    def login(self, token):\n"
+        "        return verify_token(token)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "service.py")
+    _git(repo, "commit", "-m", "init")
+    out = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    )
+    return out.stdout.strip()
+
+
+async def test_execute_build_task_runs_all_steps(runtime_pg, seed_project, tmp_path, monkeypatch):
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-e2e")
+    repo = tmp_path / "repo"
+    commit = _init_repo(repo)
+    monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("PROJECT_DATA_DIR", str(tmp_path / "data"))
+
+    async with factory() as session:
+        session.add(
+            ProjectSource(
+                project_id=uuid.UUID(project_id),
+                source_key="demo-repo",
+                source_type="git",
+                location=str(repo),
+                pinned_commit=commit,
+                branch="master",
+                index_git=True,
+                is_active=True,
+            )
+        )
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            idempotency_key="build-1",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    requirement_id = str(uuid.uuid4())
+    client = _FakeKnowledgeClient(requirement_id)
+    result = await execute_build_task(
+        task_id,
+        session_factory=factory,
+        vectorizer=_FakeVectorizer(),
+        is_postgres=False,
+        knowledge_client=client,
+    )
+    assert result["status"] == "succeeded", result
+    assert client.recompute_calls == 1
+
+    async with factory() as session:
+        task = await session.get(CognitionBuildTask, uuid.UUID(task_id))
+        assert task is not None and task.status == "succeeded"
+        steps = list(
+            (
+                await session.execute(
+                    select(CognitionBuildStep).where(CognitionBuildStep.task_id == uuid.UUID(task_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert {s.step_key for s in steps} == {
+            "index_code",
+            "ingest_git",
+            "build_requirement_code_links",
+            "recompute_governance",
+            "audit",
+        }
+        assert all(s.status == "succeeded" for s in steps)
+
+        modules = list(
+            (
+                await session.execute(
+                    select(CodeModule).where(CodeModule.project_id == uuid.UUID(project_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert modules
+        assert all(m.file_path.startswith("demo-repo/") for m in modules)
+        assert all(m.content_hash for m in modules)
+        dep_rows = list((await session.execute(select(CodeDependency))).scalars().all())
+        assert dep_rows
+        assert any(dep.dep_type == "call" for dep in dep_rows)
+        commits = int(
+            (await session.execute(select(func.count()).select_from(GitCommit))).scalar_one()
+        )
+        assert commits == 1
+        links = list((await session.execute(select(RequirementCodeLink))).scalars().all())
+        assert links
+        assert all(link.requirement_node_id == uuid.UUID(requirement_id) for link in links)
+        assert any(link.link_type == "annotation" for link in links)
