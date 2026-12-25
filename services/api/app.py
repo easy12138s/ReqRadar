@@ -1387,7 +1387,7 @@ async def _enrich_code_ref_revisions(
             return
         from uuid import UUID
 
-        from reqradar.kernel.models import Project
+        from reqradar.kernel.models import Project, ProjectSource
 
         pid = UUID(project_id)
         project = (
@@ -1398,14 +1398,49 @@ async def _enrich_code_ref_revisions(
             scan_meta = project.profile_data.get("scan_meta")
             if isinstance(scan_meta, dict):
                 revision = scan_meta.get("source_revision")
-        if not revision:
-            return
+        try:
+            source_rows = list(
+                (
+                    await session.execute(
+                        select(ProjectSource).where(
+                            ProjectSource.project_id == pid,
+                            ProjectSource.is_active.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        except Exception:  # noqa: BLE001 - 兼容旧/降级会话，回退单源
+            source_rows = []
+        source_by_id = {
+            f"repo:{project_id}:{src.source_key}": src for src in source_rows
+        }
         for ref in refs:
             if not isinstance(ref, dict):
                 continue
-            ref.setdefault("source_id", f"repo:{project_id}")
+            source_id = str(ref.get("source_id") or "")
+            if not source_id:
+                file_path = str(ref.get("file_path") or "").lstrip("/")
+                matched = next(
+                    (
+                        src
+                        for src in source_rows
+                        if file_path == src.source_key or file_path.startswith(src.source_key + "/")
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    source_id = f"repo:{project_id}:{matched.source_key}"
+                else:
+                    source_id = f"repo:{project_id}"
+                ref["source_id"] = source_id
+            src = source_by_id.get(source_id)
             if not ref.get("repo_revision"):
-                ref["repo_revision"] = str(revision)
+                if src is not None and (src.last_indexed_commit or src.pinned_commit):
+                    ref["repo_revision"] = str(src.last_indexed_commit or src.pinned_commit)
+                elif revision and (src is not None or source_id == f"repo:{project_id}"):
+                    ref["repo_revision"] = str(revision)
     except Exception as exc:  # noqa: BLE001 - 补全失败降级，不阻断候选提交
         logger.debug("enrich code_ref revision skipped: project=%s error=%s", project_id, exc)
 
@@ -1439,7 +1474,7 @@ async def revalidate_knowledge_node(
     """复核 stale 节点：仅返回代码版本差异提示，不自动改内容。"""
     from uuid import UUID
 
-    from reqradar.kernel.models import Project
+    from reqradar.kernel.models import Project, ProjectSource
 
     authz.require_project_access(user, project_id, action="复核知识节点")
     try:
@@ -1452,33 +1487,55 @@ async def revalidate_knowledge_node(
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
     entry = await knowledge_proxy.get_knowledge_detail(user, project_id, node_id)
-    current_revision = project.indexed_revision
+    legacy_revision = project.indexed_revision
     scan_meta = {}
     if isinstance(project.profile_data, dict) and isinstance(
         project.profile_data.get("scan_meta"), dict
     ):
         scan_meta = project.profile_data["scan_meta"]
-    if not current_revision and scan_meta.get("source_revision"):
-        current_revision = str(scan_meta["source_revision"])
+    if not legacy_revision and scan_meta.get("source_revision"):
+        legacy_revision = str(scan_meta["source_revision"])
+    try:
+        source_rows = list(
+            (
+                await session.execute(
+                    select(ProjectSource).where(
+                        ProjectSource.project_id == pid,
+                        ProjectSource.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    except Exception:  # noqa: BLE001 - 兼容旧/降级会话，回退单源
+        source_rows = []
+    revisions_by_source: dict[str, str] = {}
+    for src in source_rows:
+        rev = src.last_indexed_commit or src.pinned_commit
+        if rev:
+            revisions_by_source[f"repo:{project_id}:{src.source_key}"] = str(rev)
+    if legacy_revision:
+        revisions_by_source.setdefault(f"repo:{project_id}", str(legacy_revision))
     source = entry.get("source") if isinstance(entry.get("source"), dict) else {}
     refs: list[dict] = []
     if isinstance(source.get("code_ref"), dict):
         refs.append(source["code_ref"])
     if isinstance(source.get("code_refs"), list):
         refs.extend(r for r in source["code_refs"] if isinstance(r, dict))
-    expected_source_id = f"repo:{project_id}"
     diffs: list[dict] = []
     for ref in refs:
         recorded = ref.get("repo_revision")
-        source_id = ref.get("source_id")
+        source_id = str(ref.get("source_id") or "")
+        if not source_id:
+            source_id = f"repo:{project_id}"
+        current_revision = revisions_by_source.get(source_id)
         if not recorded or not current_revision:
-            continue
-        if source_id and str(source_id) != expected_source_id:
             continue
         if str(recorded) != str(current_revision):
             diffs.append(
                 {
-                    "source_id": str(source_id or expected_source_id),
+                    "source_id": source_id,
                     "file_path": ref.get("file_path"),
                     "recorded_revision": str(recorded),
                     "current_revision": str(current_revision),
@@ -1487,7 +1544,10 @@ async def revalidate_knowledge_node(
     return {
         "project_id": project_id,
         "node_id": node_id,
-        "current_revision": current_revision,
+        "current_revision": legacy_revision or (
+            next(iter(revisions_by_source.values()), None) if len(revisions_by_source) == 1 else None
+        ),
+        "source_revisions": revisions_by_source,
         "stale": bool(diffs),
         "diffs": diffs,
         "message": (
