@@ -550,6 +550,62 @@ async def submit_node_create(
     }
 
 
+async def submit_edge_create(
+    user: dict[str, Any],
+    project_id: str,
+    body: dict[str, Any],
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """提交知识关系候选（edge+create），走现有审批流。"""
+    principal = user_principal(user, project_id=project_id)
+    from_ref = str(body.get("from_ref") or body.get("from_id") or "").strip()
+    to_ref = str(body.get("to_ref") or body.get("to_id") or "").strip()
+    edge_type = str(body.get("edge_type") or body.get("relation_type") or "").strip()
+    if not from_ref or not to_ref or not edge_type:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_INPUT", "message": "from_ref/to_ref/edge_type 必填"}},
+        )
+    if from_ref == to_ref:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "INVALID_INPUT", "message": "关系两端不能相同"}},
+        )
+    items = [
+        {
+            "item_type": "edge",
+            "action": "create",
+            "entity_type": edge_type,
+            "payload": {
+                "from_ref": from_ref,
+                "to_ref": to_ref,
+                "edge_type": edge_type,
+                "properties": body.get("properties")
+                if isinstance(body.get("properties"), dict)
+                else {},
+            },
+        }
+    ]
+    effective_operation_id = operation_id or f"api-create-edge:{project_id}:{uuid.uuid4().hex}"
+    try:
+        result = await knowledge_client.submit(
+            principal,
+            project_id=project_id,
+            operation_id=effective_operation_id,
+            items=items,
+            batch_type="submit_knowledge",
+        )
+    except KnowledgeServiceError as exc:
+        raise _http_error(exc) from exc
+    return {
+        "project_id": project_id,
+        "batch_id": result.get("batch_id"),
+        "status": result.get("status"),
+        "decision": result.get("decision"),
+        "items": result.get("items") or [],
+    }
+
+
 async def submit_node_update(
     user: dict[str, Any],
     project_id: str,

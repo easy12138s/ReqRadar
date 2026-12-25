@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  createKnowledgeEdge,
   createKnowledgeReindex,
   deprecateKnowledge,
   getKnowledgeChangelog,
@@ -25,6 +26,7 @@ import {
   getKnowledgeSubgraph,
   listKnowledgeNodeRevisions,
   restoreKnowledgeNodeRevision,
+  updateKnowledgeNode,
   verifyKnowledge,
 } from '@/api/knowledge';
 import type { KnowledgeEntry } from '@/types/knowledge';
@@ -139,6 +141,14 @@ export default function NodeDetailDrawer({
   const [deprecateReason, setDeprecateReason] = useState('');
   const [selectedRevision, setSelectedRevision] = useState<number | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<number | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [editProperties, setEditProperties] = useState('{}');
+  const [editTags, setEditTags] = useState('');
+  const [relationOpen, setRelationOpen] = useState(false);
+  const [relationTarget, setRelationTarget] = useState('');
+  const [relationType, setRelationType] = useState('relates_to');
 
   useEffect(() => {
     if (!open) {
@@ -146,6 +156,8 @@ export default function NodeDetailDrawer({
       setDeprecateReason('');
       setSelectedRevision(null);
       setRestoreTarget(null);
+      setEditOpen(false);
+      setRelationOpen(false);
     }
   }, [open]);
 
@@ -223,6 +235,55 @@ export default function NodeDetailDrawer({
       onClose();
     },
     onError: (err: unknown) => message.error(extractErrorMessage(err, '废弃失败，请稍后重试')),
+  });
+
+  const editMutation = useMutation({
+    mutationFn: async () => {
+      let properties: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(editProperties || '{}');
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('properties 必须为 JSON 对象');
+        }
+        properties = parsed as Record<string, unknown>;
+      } catch (err) {
+        throw new Error(err instanceof Error ? `属性 JSON 不合法: ${err.message}` : '属性 JSON 不合法');
+      }
+      return updateKnowledgeNode(projectId, nodeId!, {
+        base_version: detailQuery.data?.version ?? 1,
+        title: editTitle.trim(),
+        content: editContent.trim(),
+        properties,
+        tags: editTags
+          .split(',')
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+        operation_id: `ui-update:${nodeId}:${Date.now()}`,
+      });
+    },
+    onSuccess: () => {
+      message.success('知识更新候选已提交');
+      setEditOpen(false);
+      invalidateProjectKnowledge(queryClient, projectId);
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交更新候选失败')),
+  });
+
+  const relationMutation = useMutation({
+    mutationFn: () =>
+      createKnowledgeEdge(projectId, {
+        from_ref: nodeId!,
+        to_ref: relationTarget.trim(),
+        edge_type: relationType,
+        operation_id: `ui-edge:${nodeId}:${Date.now()}`,
+      }),
+    onSuccess: () => {
+      message.success('关系候选已提交');
+      setRelationOpen(false);
+      setRelationTarget('');
+      invalidateProjectKnowledge(queryClient, projectId);
+    },
+    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交关系候选失败')),
   });
 
   const reindexMutation = useMutation({
@@ -544,6 +605,26 @@ export default function NodeDetailDrawer({
                     onClick={() => reindexMutation.mutate()}
                   >
                     {reindexMutation.isPending ? '提交中...' : '重新嵌入'}
+                  </Button>
+                )}
+                {capabilities.canManage && (
+                  <Button
+                    variant="ghost"
+                    size="small"
+                    onClick={() => {
+                      setEditTitle(detail.topic || '');
+                      setEditContent(detail.content || '');
+                      setEditProperties(JSON.stringify(detail.properties ?? {}, null, 2));
+                      setEditTags((detail.tags ?? []).join(', '));
+                      setEditOpen(true);
+                    }}
+                  >
+                    编辑
+                  </Button>
+                )}
+                {capabilities.canManage && (
+                  <Button variant="ghost" size="small" onClick={() => setRelationOpen(true)}>
+                    添加关系
                   </Button>
                 )}
                 <Button
@@ -943,6 +1024,78 @@ export default function NodeDetailDrawer({
       >
         <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
           确认恢复到 v{restoreTarget}？恢复会生成一个新版本，且不改变当前节点的 status / freshness / quality。
+        </div>
+      </Modal>
+
+      <Modal
+        title="编辑知识候选"
+        open={editOpen}
+        okText="提交候选"
+        cancelText="取消"
+        confirmLoading={editMutation.isPending}
+        onCancel={() => setEditOpen(false)}
+        onOk={() => editMutation.mutate()}
+        width={640}
+      >
+        <div style={{ display: 'grid', gap: 8 }}>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            标题
+            <Input size="small" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            正文
+            <Input.TextArea rows={5} value={editContent} onChange={(e) => setEditContent(e.target.value)} />
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            属性 JSON
+            <Input.TextArea rows={4} value={editProperties} onChange={(e) => setEditProperties(e.target.value)} />
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            标签（逗号分隔）
+            <Input size="small" value={editTags} onChange={(e) => setEditTags(e.target.value)} />
+          </label>
+        </div>
+      </Modal>
+
+      <Modal
+        title="添加知识关系候选"
+        open={relationOpen}
+        okText="提交候选"
+        cancelText="取消"
+        confirmLoading={relationMutation.isPending}
+        onCancel={() => setRelationOpen(false)}
+        onOk={() => {
+          if (!relationTarget.trim()) {
+            message.warning('请填写目标节点 ID');
+            return;
+          }
+          relationMutation.mutate();
+        }}
+      >
+        <div style={{ display: 'grid', gap: 8 }}>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            关系类型
+            <select
+              className="knowledge-select"
+              value={relationType}
+              onChange={(e) => setRelationType(e.target.value)}
+            >
+              {Object.entries(edgeTypeConfig).map(([key, cfg]) => (
+                <option key={key} value={key}>
+                  {cfg.label || key}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            目标节点 ID
+            <Input
+              size="small"
+              value={relationTarget}
+              onChange={(e) => setRelationTarget(e.target.value)}
+              placeholder="填写目标知识节点 UUID"
+            />
+          </label>
         </div>
       </Modal>
 

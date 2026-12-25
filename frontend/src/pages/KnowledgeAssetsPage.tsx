@@ -4,7 +4,7 @@ import { Empty, Modal, Spin, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ChevronLeft, ChevronRight, Eye, FileUp, LayoutGrid, List, RotateCcw, Search, Sparkles, Trash2 } from 'lucide-react';
-import { deprecateKnowledge, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
+import { createKnowledgeNode, deprecateKnowledge, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
 import { importRequirementArchive, previewRequirementArchive } from '@/api/projects';
 import type { RequirementArchivePreview } from '@/api/projects';
 import type { FreshnessStatus, KnowledgeEntry, KnowledgeType } from '@/types/knowledge';
@@ -35,6 +35,15 @@ export default function KnowledgeAssetsPage() {
   const [archivePreview, setArchivePreview] = useState<RequirementArchivePreview | null>(null);
   const [archivePublish, setArchivePublish] = useState(true);
   const [archiveBusy, setArchiveBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createForm, setCreateForm] = useState({
+    entity_type: 'Glossary',
+    title: '',
+    content: '',
+    propertiesJson: '{}',
+    tags: '',
+  });
 
   const pageSize = view === 'cards' ? KNOWLEDGE_PAGE_SIZE : TABLE_PAGE_SIZE;
   const searchActive = debouncedQuery.length > 0;
@@ -155,6 +164,52 @@ export default function KnowledgeAssetsPage() {
       message.error(typeof detail === 'string' ? detail : '需求归档导入失败');
     } finally {
       setArchiveBusy(false);
+    }
+  };
+
+  const handleCreateKnowledge = async () => {
+    setCreateBusy(true);
+    try {
+      let properties: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(createForm.propertiesJson || '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          properties = parsed as Record<string, unknown>;
+        } else {
+          throw new Error('properties 必须是 JSON 对象');
+        }
+      } catch (err) {
+        throw new Error(err instanceof Error ? `properties JSON 不合法: ${err.message}` : 'properties JSON 不合法');
+      }
+      const tags = createForm.tags
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      await createKnowledgeNode(projectId, {
+        entity_type: createForm.entity_type,
+        title: createForm.title.trim(),
+        content: createForm.content.trim(),
+        properties,
+        tags,
+      });
+      message.success('知识候选已提交，等待审批或已按规则生效');
+      setCreateOpen(false);
+      setCreateForm({ entity_type: 'Glossary', title: '', content: '', propertiesJson: '{}', tags: '' });
+      invalidateProjectKnowledge(queryClient, projectId);
+      void queryClient.invalidateQueries({ queryKey: ['knowledge-assets', projectId] });
+    } catch (err) {
+      const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+      const msg =
+        typeof detail === 'string'
+          ? detail
+          : detail && typeof detail === 'object' && 'error' in detail
+            ? (detail as { error?: { message?: string } }).error?.message
+            : err instanceof Error
+              ? err.message
+              : '创建知识失败';
+      message.error(msg ?? '创建知识失败');
+    } finally {
+      setCreateBusy(false);
     }
   };
 
@@ -420,6 +475,9 @@ export default function KnowledgeAssetsPage() {
           <Button variant="ghost" size="small" icon={<FileUp size={13} />} onClick={() => setArchiveOpen(true)}>
             导入需求归档
           </Button>
+          <Button variant="ghost" size="small" onClick={() => setCreateOpen(true)}>
+            新增知识
+          </Button>
           <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
             {searchActive
               ? `找到 ${displayItems.length} 条相关结果`
@@ -498,6 +556,74 @@ export default function KnowledgeAssetsPage() {
           卡片视图用于浏览与发现，表格视图用于管理与批量检查；两种视图共享搜索、类型、新鲜度筛选与知识详情抽屉。
         </span>
       </div>
+
+      <Modal
+        title="新增知识候选"
+        open={createOpen}
+        onCancel={() => setCreateOpen(false)}
+        onOk={() => void handleCreateKnowledge()}
+        okText="提交候选"
+        cancelText="取消"
+        confirmLoading={createBusy}
+        width={640}
+      >
+        <div style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              知识类型
+              <select
+                className="knowledge-select"
+                value={createForm.entity_type}
+                onChange={(e) => setCreateForm({ ...createForm, entity_type: e.target.value })}
+              >
+                <option value="Glossary">术语 Glossary</option>
+                <option value="ModuleProfile">模块画像 ModuleProfile</option>
+                <option value="Constraint">约束 Constraint</option>
+                <option value="Decision">决策 Decision</option>
+                <option value="DesignIntent">设计意图 DesignIntent</option>
+                <option value="Pitfall">踩坑 Pitfall</option>
+                <option value="Risk">风险 Risk</option>
+                <option value="Solution">方案 Solution</option>
+              </select>
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              标题
+              <Input
+                size="small"
+                value={createForm.title}
+                onChange={(e) => setCreateForm({ ...createForm, title: e.target.value })}
+              />
+            </label>
+          </div>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            正文内容
+            <Input.TextArea
+              rows={4}
+              value={createForm.content}
+              onChange={(e) => setCreateForm({ ...createForm, content: e.target.value })}
+            />
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            类型属性 JSON（如 ModuleProfile 需 module_name/responsibility；Requirement 需 priority/module）
+            <Input.TextArea
+              rows={3}
+              value={createForm.propertiesJson}
+              onChange={(e) => setCreateForm({ ...createForm, propertiesJson: e.target.value })}
+            />
+          </label>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+            标签（逗号分隔）
+            <Input
+              size="small"
+              value={createForm.tags}
+              onChange={(e) => setCreateForm({ ...createForm, tags: e.target.value })}
+            />
+          </label>
+          <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>
+            提交后进入现有审批流；重要/关键且缺证据的候选需要人工审批。
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         title="导入需求归档（Markdown zip）"

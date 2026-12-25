@@ -143,6 +143,16 @@ class KnowledgeNodeUpdateRequest(BaseModel):
     source: dict | None = Field(default=None, description="来源信息")
 
 
+class KnowledgeEdgeCreateRequest(BaseModel):
+    """知识关系创建候选请求。"""
+
+    operation_id: str | None = Field(default=None, description="幂等操作标识")
+    from_ref: str = Field(description="起点节点 ID")
+    to_ref: str = Field(description="终点节点 ID")
+    edge_type: str = Field(description="关系类型")
+    properties: dict = Field(default_factory=dict, description="关系属性")
+
+
 class KnowledgeNodeCreateRequest(BaseModel):
     """节点创建候选请求（如业务 ModuleProfile）。"""
 
@@ -1468,6 +1478,19 @@ async def create_knowledge_node(
         project_id,
         body,
         operation_id=req.operation_id,
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/edges", status_code=201)
+async def create_knowledge_edge(
+    project_id: str,
+    req: KnowledgeEdgeCreateRequest,
+    user: CurrentUser,
+):
+    """提交知识关系候选（edge+create，进入审批流）。"""
+    authz.require_project_access(user, project_id, write=True, action="创建知识关系")
+    return await knowledge_proxy.submit_edge_create(
+        user, project_id, req.model_dump(exclude_none=True), operation_id=req.operation_id
     )
 
 

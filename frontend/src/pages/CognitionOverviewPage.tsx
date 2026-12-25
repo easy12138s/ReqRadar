@@ -2,7 +2,7 @@ import { Link, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Empty, Spin, Tag } from 'antd';
 import { ArrowRight, Boxes, GitBranch, Network } from 'lucide-react';
-import { getCognition } from '@/api/cognition';
+import { getCognition, getCognitionAudit } from '@/api/cognition';
 import type { CognitionDimension } from '@/api/cognition';
 import { getProjectKnowledge } from '@/api/knowledge';
 import type { KnowledgeEntry } from '@/types/knowledge';
@@ -49,6 +49,12 @@ export default function CognitionOverviewPage() {
     queryKey: ['project-knowledge-cognition-overview', projectId],
     queryFn: () => getProjectKnowledge(projectId, { limit: 200 }),
     enabled: !!projectId,
+  });
+  const { data: audit } = useQuery({
+    queryKey: ['project-cognition-audit', projectId],
+    queryFn: () => getCognitionAudit(projectId),
+    enabled: !!projectId,
+    retry: false,
   });
   const { data: entityGroups } = useQuery({
     queryKey: ['project-cognition-entities', projectId],
@@ -145,6 +151,46 @@ export default function CognitionOverviewPage() {
           {dimensions.length === 0 && <span style={{ color: 'var(--color-text-tertiary)', fontSize: 13 }}>暂无维度数据</span>}
         </div>
       </section>
+
+      {audit && (
+        <section style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <h3 style={sectionTitleStyle}>认知质量审计 / 数据就绪检查</h3>
+            <Tag color={audit.ready ? 'green' : audit.failed_checks.length > 0 ? 'red' : 'gold'}>
+              {audit.ready ? '通过' : audit.failed_checks.length > 0 ? '未通过' : '有警告'}
+            </Tag>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
+            {audit.checks.map((check) => (
+              <div
+                key={check.key}
+                style={{
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 8,
+                  padding: 10,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  <strong>{check.label}</strong>
+                  <Tag color={check.status === 'pass' ? 'green' : check.status === 'warn' ? 'gold' : 'red'}>
+                    {check.status}
+                  </Tag>
+                </div>
+                <div style={{ color: 'var(--color-text-tertiary)', marginTop: 4 }}>{check.detail}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, color: 'var(--color-text-secondary)', marginTop: 12 }}>
+            <span>代码模块 {audit.code.code_modules ?? 0}</span>
+            <span>代码依赖 {audit.code.code_dependencies ?? 0}</span>
+            <span>需求关联 {audit.code.requirement_code_links ?? 0}</span>
+            <span>Git 提交 {audit.code.git_commits ?? 0}</span>
+            <span>待复核知识 {audit.knowledge.needs_review ?? 0}</span>
+            <span>证据覆盖 {(audit.knowledge.sourced_or_verified_ratio * 100).toFixed(1)}%</span>
+          </div>
+        </section>
+      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.3fr) minmax(0, 1fr)', gap: 16 }}>
         <section style={cardStyle}>

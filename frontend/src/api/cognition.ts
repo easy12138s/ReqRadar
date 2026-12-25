@@ -105,6 +105,45 @@ export async function getCognition(projectId: string): Promise<CognitionView> {
   return data;
 }
 
+export interface CognitionAuditCheck {
+  key: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface CognitionAuditReport {
+  project_id: string;
+  generated_at: string;
+  ready: boolean;
+  failed_checks: string[];
+  warning_checks: string[];
+  checks: CognitionAuditCheck[];
+  code: Record<string, number>;
+  knowledge: {
+    total: number;
+    by_type: Record<string, number>;
+    by_freshness: Record<string, number>;
+    by_trust: Record<string, number>;
+    needs_review: number;
+    sourced_or_verified_ratio: number;
+    pending_reviews: number;
+  };
+  thresholds: Record<string, number | string>;
+}
+
+export async function getCognitionAudit(projectId: string): Promise<CognitionAuditReport> {
+  const { data } = await client.get<CognitionAuditReport>(`/projects/${projectId}/cognition/audit`);
+  return data;
+}
+
+export async function recomputeGovernance(projectId: string, dryRun = false): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/governance/recompute`, null, {
+    params: { dry_run: dryRun },
+  });
+  return data;
+}
+
 export async function getPortfolio(params?: { limit?: number; offset?: number }): Promise<PortfolioResponse> {
   const { data } = await client.get<PortfolioResponse>('/projects/portfolio', { params });
   return data;

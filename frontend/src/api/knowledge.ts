@@ -365,6 +365,53 @@ export async function processKnowledgeBatches(
   return data;
 }
 
+export async function createKnowledgeNode(
+  projectId: string,
+  body: {
+    entity_type: string;
+    title: string;
+    content?: string;
+    properties?: Record<string, unknown>;
+    tags?: string[];
+    source?: Record<string, unknown>;
+    operation_id?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/nodes`, body);
+  return data;
+}
+
+export async function updateKnowledgeNode(
+  projectId: string,
+  nodeId: string,
+  body: {
+    base_version: number;
+    title?: string;
+    content?: string;
+    properties?: Record<string, unknown>;
+    tags?: string[];
+    source?: Record<string, unknown>;
+    operation_id?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const { data } = await client.put(`/projects/${projectId}/knowledge/nodes/${nodeId}`, body);
+  return data;
+}
+
+export async function createKnowledgeEdge(
+  projectId: string,
+  body: {
+    from_ref: string;
+    to_ref: string;
+    edge_type: string;
+    properties?: Record<string, unknown>;
+    operation_id?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/edges`, body);
+  return data;
+}
+
 export async function verifyKnowledge(
   projectId: string,
   knowledgeId: string,
