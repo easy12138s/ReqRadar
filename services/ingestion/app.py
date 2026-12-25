@@ -81,6 +81,7 @@ class IngestCodeRequest(BaseModel):
     exclude_patterns: list[str] | None = Field(default=None, description="排除 glob")
     max_files: int | None = Field(default=None, description="最大文件数（None 不限制）")
     extract_dependencies: bool = Field(default=True, description="是否提取代码依赖")
+    embed: bool = Field(default=True, description="是否同步生成代码模块向量（大仓/低资源可延迟）")
 
 
 class IngestGitRequest(BaseModel):
@@ -704,18 +705,21 @@ async def ingest_code(
     planned_items: list[dict] = plan["items"]
     module_ids = [str(item["id"]) for item in planned_items]
 
-    # 4. 增量向量化：新行/内容变化/缺失向量/模型签名变化才重算
+    # 4. 增量向量化：新行/内容变化/缺失向量/模型签名变化才重算；
+    # embed=False 时跳过代码向量化，保留既有模块向量，新模块向量留空供后续补建
     current_signature = getattr(vectorizer, "signature", None)
-    vector_items = [
-        item
-        for item in planned_items
-        if (
-            item["row"] is None
-            or item["row"].content_hash != item["module"].content_hash
-            or item["row"].embedding is None
-            or item["row"].embedding_signature != current_signature
-        )
-    ]
+    vector_items = []
+    if req.embed:
+        vector_items = [
+            item
+            for item in planned_items
+            if (
+                item["row"] is None
+                or item["row"].content_hash != item["module"].content_hash
+                or item["row"].embedding is None
+                or item["row"].embedding_signature != current_signature
+            )
+        ]
     vector_results: list[VectorizeResult] = []
     try:
         vector_inputs = [

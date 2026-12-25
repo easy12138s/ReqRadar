@@ -177,6 +177,7 @@ async def _step_index_code(
                 exclude_patterns=spec["exclude_patterns"] or None,
                 max_files=options.get("max_files"),
                 extract_dependencies=bool(options.get("extract_dependencies", True)),
+                embed=bool(options.get("embed_code", True)),
             )
             async with session_factory() as session:
                 response = await ingest_code(

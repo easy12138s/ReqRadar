@@ -243,3 +243,64 @@ async def test_multi_source_build_does_not_stale_other_sources(
     assert {m.file_path.split("/", 1)[0] for m in rows} == {"repo-a", "repo-b"}
     assert all(not m.is_stale for m in rows)
     assert len({m.source_id for m in rows}) == 2
+
+
+class _NoVectorizer:
+    model = "fake-embedding"
+    signature = "fake-signature"
+
+    def vectorize(self, inputs):
+        raise AssertionError("embed_code=false 时不应调用代码向量化")
+
+
+async def test_build_task_can_defer_code_embeddings(
+    runtime_pg, seed_project, tmp_path, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    project_id = await seed_project(factory, name="build-no-embed")
+    repo = tmp_path / "repo"
+    commit = _init_repo(repo)
+    monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("PROJECT_DATA_DIR", str(tmp_path / "data"))
+    async with factory() as session:
+        session.add(
+            ProjectSource(
+                project_id=uuid.UUID(project_id),
+                source_key="demo-repo",
+                source_type="git",
+                location=str(repo),
+                pinned_commit=commit,
+                index_git=False,
+                is_active=True,
+            )
+        )
+        task = await create_cognition_build_task(
+            session,
+            project_id=uuid.UUID(project_id),
+            actor="tester",
+            options={"embed_code": False},
+            idempotency_key="build-no-embed",
+        )
+        await session.commit()
+        task_id = str(task.id)
+
+    result = await execute_build_task(
+        task_id,
+        session_factory=factory,
+        vectorizer=_NoVectorizer(),
+        is_postgres=False,
+        knowledge_client=_FakeKnowledgeClient(str(uuid.uuid4())),
+    )
+    assert result["status"] == "succeeded", result
+    async with factory() as session:
+        modules = list(
+            (
+                await session.execute(
+                    select(CodeModule).where(CodeModule.project_id == uuid.UUID(project_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert modules
+    assert all(m.embedding is None for m in modules)
