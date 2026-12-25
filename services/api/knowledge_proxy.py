@@ -1698,13 +1698,32 @@ def build_release_sync_payload(
     )
     title = str(getattr(release, "title", "") or release_code or f"需求 {external_id}")
     content = str(getattr(release, "content", "") or getattr(release, "title", "") or release_code)
+    context = getattr(release, "context_json", None)
+    context_map = context if isinstance(context, dict) else {}
+    priority = str(context_map.get("priority") or "P2")
+    module = str(context_map.get("module") or "general")
+    source_doc = str(context_map.get("source_doc") or release_code)
+    doc_ref: dict[str, Any] | None = None
+    if context_map.get("doc_ref") and isinstance(context_map["doc_ref"], dict):
+        doc_ref = dict(context_map["doc_ref"])
+    elif context_map.get("raw_context_id") and context_map.get("content_hash"):
+        doc_ref = {
+            "raw_context_id": str(context_map["raw_context_id"]),
+            "content_hash": str(context_map["content_hash"]),
+            "document_id": str(context_map.get("document_id") or document_id),
+            "source_id": str(context_map.get("source_id") or ""),
+        }
+        if context_map.get("relative_path"):
+            doc_ref["section_path"] = str(context_map["relative_path"])
     properties: dict[str, Any] = {
-        "priority": "P2",
-        "module": "general",
+        "priority": priority,
+        "module": module,
         "external_id": external_id,
-        "source_doc": release_code,
+        "source_doc": source_doc,
         "version": version,
     }
+    if context_map.get("requirement_document_id"):
+        properties["source_document_id"] = str(context_map["requirement_document_id"])
     source: dict[str, Any] = {
         "origin": "import",
         "release_id": external_id,
@@ -1712,6 +1731,10 @@ def build_release_sync_payload(
         "source_ref": f"reqradar://releases/{external_id}",
         "created_by": user_id,
     }
+    if doc_ref:
+        source["doc_ref"] = doc_ref
+    if context_map.get("relative_path"):
+        source["source_path"] = str(context_map["relative_path"])
     if supersedes_external_id:
         properties["supersedes_external_id"] = str(supersedes_external_id)
         source["supersedes_external_id"] = str(supersedes_external_id)
@@ -1719,9 +1742,9 @@ def build_release_sync_payload(
         "external_id": external_id,
         "title": title,
         "content": content,
-        "priority": "P2",
-        "module": "general",
-        "source_doc": release_code,
+        "priority": priority,
+        "module": module,
+        "source_doc": source_doc,
         "version": version,
         "tags": ["requirement", "release"],
         "release_id": external_id,
@@ -1729,6 +1752,8 @@ def build_release_sync_payload(
         "source_ref": f"reqradar://releases/{external_id}",
         "requirement_key": requirement_key,
     }
+    if doc_ref:
+        requirement_sync["doc_ref"] = doc_ref
     if supersedes_external_id:
         requirement_sync["supersedes_external_id"] = str(supersedes_external_id)
     return {

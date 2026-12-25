@@ -138,7 +138,7 @@ async def sync_requirement(
         "module": module,
         "external_id": external_id,
     }
-    for key in ("acceptance_criteria", "source_doc", "version"):
+    for key in ("acceptance_criteria", "source_doc", "version", "source_document_id"):
         if requirement.get(key) is not None:
             properties[key] = requirement[key]
 
@@ -155,6 +155,16 @@ async def sync_requirement(
         source["document_id"] = document_id
     if requirement.get("requirement_key"):
         source["requirement_key"] = str(requirement["requirement_key"])
+
+    doc_ref = requirement.get("doc_ref")
+    if isinstance(doc_ref, dict) and doc_ref:
+        source["doc_ref"] = dict(doc_ref)
+    doc_refs = requirement.get("doc_refs")
+    if isinstance(doc_refs, list) and doc_refs:
+        source["doc_refs"] = [dict(item) for item in doc_refs if isinstance(item, dict)]
+    evidence = requirement.get("evidence")
+    if isinstance(evidence, list) and evidence:
+        source["evidence"] = [dict(item) for item in evidence if isinstance(item, dict)]
 
     requirement_key = requirement.get("requirement_key")
     if requirement_key and existing is None:

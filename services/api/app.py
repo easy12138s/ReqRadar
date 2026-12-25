@@ -3440,8 +3440,6 @@ async def publish_release(
     user: CurrentUser,
 ):
     """发布指定版本：状态转为 published。"""
-    from datetime import UTC, datetime
-
     from reqradar.kernel.enums import ReleaseStatus
     from reqradar.kernel.models import RequirementRelease
 
@@ -3456,34 +3454,9 @@ async def publish_release(
     if release.status == ReleaseStatus.PUBLISHED:
         raise HTTPException(status_code=409, detail="该版本已发布")
 
-    previous_result = await session.execute(
-        select(RequirementRelease)
-        .where(
-            RequirementRelease.project_id == release.project_id,
-            RequirementRelease.release_code == release.release_code,
-            RequirementRelease.version < release.version,
-            RequirementRelease.status == ReleaseStatus.PUBLISHED,
-        )
-        .order_by(RequirementRelease.version.desc())
-        .limit(1)
-    )
-    previous_release = previous_result.scalar_one_or_none()
+    from services.api.requirement_archive import publish_requirement_release
 
-    release.status = ReleaseStatus.PUBLISHED
-    release.published_at = datetime.now(UTC)
-    operation_id = f"req-sync:release:{release.id}:v{release.version}"
-    from reqradar.infrastructure.knowledge_outbox import enqueue_outbox
-
-    await enqueue_outbox(
-        session,
-        project_id=release.project_id,
-        operation_id=operation_id,
-        payload=knowledge_proxy.build_release_sync_payload(
-            release,
-            user,
-            supersedes_external_id=str(previous_release.id) if previous_release else None,
-        ),
-    )
+    operation_id = await publish_requirement_release(session, release, user)
     await session.commit()
     await session.refresh(release)
     result = _release_to_dict(release)
@@ -3661,6 +3634,61 @@ async def index_project(
         "indexed_revision": project.indexed_revision,
         "errors": indexing_errors,
     }
+
+
+@app.post("/api/v2/projects/{project_id}/requirements/import/preview")
+async def preview_project_requirement_archive(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    file: UploadFile | None = None,
+):
+    """预览 Markdown 需求归档 zip（不写库，返回文档与版本计划）。"""
+    from uuid import UUID
+
+    from services.api.requirement_archive import preview_archive
+
+    authz.require_project_access(user, project_id, write=True, action="预览需求归档导入")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    if file is None:
+        raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
+    data = await file.read()
+    try:
+        return await preview_archive(session, pid, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/projects/{project_id}/requirements/import", status_code=201)
+async def import_project_requirement_archive(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    file: UploadFile | None = None,
+    publish: bool = Form(default=False),
+):
+    """导入 Markdown 需求归档（经 L0 摄取生成 RequirementDocument/Release，可立即发布投影）。"""
+    from uuid import UUID
+
+    from services.api.requirement_archive import import_archive
+
+    authz.require_project_access(user, project_id, write=True, action="导入需求归档")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    if file is None:
+        raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
+    data = await file.read()
+    try:
+        return await import_archive(session, project_id=pid, user=user, data=data, publish=publish)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/v2/projects/{project_id}/ingest")

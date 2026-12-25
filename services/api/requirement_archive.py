@@ -1,0 +1,355 @@
+"""需求归档（Markdown zip）产品化导入：预览、落库与发布投影。
+
+复用现有 RequirementDocument / RequirementRelease 需求模型与 ingestion 文档摄取链路
+（L0 raw_context/chunks + content_hash），发布继续走 knowledge_outbox/sync_requirement。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import re
+import uuid
+import zipfile
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from reqradar.cognition.tasks import write_operation_audit
+from reqradar.kernel.enums import ReleaseStatus
+from reqradar.kernel.models import RequirementDocument, RequirementRelease
+
+MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
+MAX_DOC_BYTES = 2 * 1024 * 1024
+MAX_DOCS = 500
+_DOC_EXTENSIONS = {".md", ".markdown"}
+
+
+def _safe_rel_path(name: str) -> str:
+    raw = str(name or "").replace("\\", "/").strip()
+    parts: list[str] = []
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError(f"归档包含非法路径: {name}")
+        parts.append(part)
+    if not parts:
+        raise ValueError("归档包含空路径")
+    return "/".join(parts)
+
+
+def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
+    """解析 zip 中的 Markdown 需求文档（跳过 README 与隐藏文件）。"""
+    if not data:
+        raise ValueError("归档文件为空")
+    if len(data) > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"归档过大（上限 {MAX_ARCHIVE_BYTES // 1024 // 1024}MB）")
+    docs: list[dict[str, Any]] = []
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("上传文件不是合法 zip 归档") from exc
+    with zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = _safe_rel_path(info.filename)
+            base = rel.rsplit("/", 1)[-1]
+            if base.startswith("."):
+                continue
+            suffix = os.path.splitext(base)[1].lower()
+            if suffix not in _DOC_EXTENSIONS:
+                continue
+            if base.lower() == "readme.md" or base.lower() == "readme.markdown":
+                continue
+            if info.file_size > MAX_DOC_BYTES:
+                raise ValueError(f"需求文档过大: {rel}")
+            raw = zf.read(info)
+            text = raw.decode("utf-8", errors="replace")
+            release_code = rel[: -len(suffix)]
+            title = _extract_title(text, base[: -len(suffix)])
+            docs.append(
+                {
+                    "relative_path": rel,
+                    "collection": rel.rsplit("/", 1)[0] if "/" in rel else "",
+                    "release_code": release_code,
+                    "title": title,
+                    "content": text,
+                    "content_hash": hashlib.sha256(raw).hexdigest(),
+                    "size_bytes": len(raw),
+                }
+            )
+            if len(docs) > MAX_DOCS:
+                raise ValueError(f"归档需求文档数量过多（上限 {MAX_DOCS}）")
+    docs.sort(key=lambda d: d["relative_path"])
+    if not docs:
+        raise ValueError("归档中未找到可导入的 Markdown 需求文档")
+    return docs
+
+
+def _extract_title(text: str, fallback: str) -> str:
+    for line in text.splitlines()[:40]:
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            title = stripped[2:].strip()
+            if title:
+                return title[:255]
+    return fallback[:255]
+
+
+async def _existing_release_versions(
+    session: AsyncSession, project_id: uuid.UUID, release_codes: list[str]
+) -> dict[str, dict[str, Any]]:
+    if not release_codes:
+        return {}
+    rows = (
+        await session.execute(
+            select(RequirementRelease)
+            .where(
+                RequirementRelease.project_id == project_id,
+                RequirementRelease.release_code.in_(release_codes),
+            )
+            .order_by(RequirementRelease.release_code.asc(), RequirementRelease.version.desc())
+        )
+    ).scalars().all()
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.release_code in result:
+            continue
+        result[row.release_code] = {
+            "version": int(row.version),
+            "content": row.content or "",
+            "status": row.status,
+        }
+    return result
+
+
+async def preview_archive(
+    session: AsyncSession, project_id: uuid.UUID, data: bytes
+) -> dict[str, Any]:
+    docs = parse_requirement_archive(data)
+    existing = await _existing_release_versions(
+        session, project_id, sorted({d["release_code"] for d in docs})
+    )
+    items: list[dict[str, Any]] = []
+    for doc in docs:
+        prev = existing.get(doc["release_code"])
+        same = bool(prev and prev["content"] == doc["content"])
+        current_version = prev["version"] if prev else 0
+        items.append(
+            {
+                "relative_path": doc["relative_path"],
+                "collection": doc["collection"],
+                "release_code": doc["release_code"],
+                "title": doc["title"],
+                "content_hash": doc["content_hash"],
+                "size_bytes": doc["size_bytes"],
+                "preview": doc["content"][:300],
+                "existing_version": current_version,
+                "next_version": current_version if same else current_version + 1,
+                "unchanged": same,
+            }
+        )
+    return {
+        "project_id": str(project_id),
+        "documents": items,
+        "summary": {
+            "total": len(items),
+            "new": sum(1 for i in items if i["existing_version"] == 0),
+            "updated": sum(
+                1 for i in items if i["existing_version"] > 0 and not i["unchanged"]
+            ),
+            "unchanged": sum(1 for i in items if i["unchanged"]),
+        },
+    }
+
+
+async def publish_requirement_release(
+    session: AsyncSession,
+    release: RequirementRelease,
+    user: dict[str, Any] | None,
+) -> str:
+    """发布需求版本并写入 outbox（复用现有投影同步链路，不 commit）。"""
+    from reqradar.infrastructure.knowledge_outbox import enqueue_outbox
+    from services.api import knowledge_proxy
+
+    if release.status == ReleaseStatus.PUBLISHED:
+        raise HTTPException(status_code=409, detail="该版本已发布")
+    previous_release = (
+        await session.execute(
+            select(RequirementRelease)
+            .where(
+                RequirementRelease.project_id == release.project_id,
+                RequirementRelease.release_code == release.release_code,
+                RequirementRelease.version < release.version,
+                RequirementRelease.status == ReleaseStatus.PUBLISHED,
+            )
+            .order_by(RequirementRelease.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    release.status = ReleaseStatus.PUBLISHED
+    release.published_at = datetime.now(UTC)
+    operation_id = f"req-sync:release:{release.id}:v{release.version}"
+    await enqueue_outbox(
+        session,
+        project_id=release.project_id,
+        operation_id=operation_id,
+        payload=knowledge_proxy.build_release_sync_payload(
+            release,
+            user,
+            supersedes_external_id=str(previous_release.id) if previous_release else None,
+        ),
+    )
+    await session.flush()
+    return operation_id
+
+
+async def _ingest_markdown_document(
+    project_id: str,
+    *,
+    release_code: str,
+    content: str,
+) -> dict[str, Any]:
+    ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
+    internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    safe_filename = re.sub(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]+", "__", release_code).strip("_") + ".md"
+    try:
+        async with httpx.AsyncClient(timeout=120) as client:
+            resp = await client.post(
+                f"{ingestion_url}/internal/v2/ingest/document",
+                data={"project_id": project_id},
+                files={"file": (safe_filename, content.encode("utf-8"), "text/markdown")},
+                headers={"X-Internal-API-Key": internal_key},
+            )
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"文档摄取服务不可用: {exc}") from exc
+    if resp.status_code >= 400:
+        raise RuntimeError(f"文档摄取失败: {resp.text[:300]}")
+    return resp.json()
+
+
+async def import_archive(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    user: dict[str, Any],
+    data: bytes,
+    publish: bool = False,
+) -> dict[str, Any]:
+    """导入需求归档：每文档走 ingestion L0 摄取 → RequirementDocument + RequirementRelease。"""
+    docs = parse_requirement_archive(data)
+    user_uuid_raw = (user or {}).get("user_id")
+    try:
+        user_uuid = uuid.UUID(str(user_uuid_raw))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="无法识别当前用户") from exc
+    existing = await _existing_release_versions(
+        session, project_id, sorted({d["release_code"] for d in docs})
+    )
+    items: list[dict[str, Any]] = []
+    for doc in docs:
+        release_code = doc["release_code"]
+        prev = existing.get(release_code)
+        if prev and prev["content"] == doc["content"]:
+            items.append(
+                {
+                    "release_code": release_code,
+                    "relative_path": doc["relative_path"],
+                    "title": doc["title"],
+                    "status": "unchanged",
+                    "version": prev["version"],
+                }
+            )
+            continue
+        version = (prev["version"] if prev else 0) + 1
+        try:
+            ingested = await _ingest_markdown_document(
+                str(project_id), release_code=release_code, content=doc["content"]
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        content_hash = str(ingested.get("content_hash") or doc["content_hash"])
+        raw_context_id = str(ingested.get("raw_context_id") or "")
+        document_identity = str(ingested.get("document_id") or "")
+        source_id = str(ingested.get("source_id") or "")
+        requirement_document = RequirementDocument(
+            project_id=project_id,
+            user_id=user_uuid,
+            title=doc["title"],
+            consolidated_text=doc["content"],
+            source_files=[
+                {
+                    "relative_path": doc["relative_path"],
+                    "release_code": release_code,
+                    "content_hash": content_hash,
+                    "raw_context_id": raw_context_id,
+                    "document_id": document_identity,
+                    "source_id": source_id,
+                    "raw_context_ref": ingested.get("raw_context_id"),
+                }
+            ],
+            status="ready",
+            version=version,
+        )
+        session.add(requirement_document)
+        await session.flush()
+        context_json: dict[str, Any] = {
+            "relative_path": doc["relative_path"],
+            "collection": doc["collection"],
+            "requirement_document_id": requirement_document.id,
+            "raw_context_id": raw_context_id,
+            "document_id": document_identity,
+            "source_id": source_id,
+            "content_hash": content_hash,
+        }
+        release = RequirementRelease(
+            project_id=project_id,
+            user_id=user_uuid,
+            release_code=release_code,
+            version=version,
+            title=doc["title"],
+            content=doc["content"],
+            context_json=context_json,
+            status=ReleaseStatus.DRAFT,
+        )
+        session.add(release)
+        await session.flush()
+        operation_id = None
+        if publish:
+            operation_id = await publish_requirement_release(session, release, user)
+        items.append(
+            {
+                "release_id": release.id,
+                "release_code": release_code,
+                "relative_path": doc["relative_path"],
+                "title": doc["title"],
+                "version": version,
+                "status": "published" if publish else "draft",
+                "requirement_key": f"{release_code}:v{version}",
+                "content_hash": content_hash,
+                "sync_operation_id": operation_id,
+            }
+        )
+    summary = {
+        "total": len(items),
+        "created": sum(1 for i in items if i["status"] != "unchanged"),
+        "unchanged": sum(1 for i in items if i["status"] == "unchanged"),
+        "published": sum(1 for i in items if i["status"] == "published"),
+    }
+    await write_operation_audit(
+        session,
+        project_id=project_id,
+        actor=str(user_uuid),
+        action="import_requirement_archive",
+        target_type="requirement_archive",
+        detail={"summary": summary, "publish": bool(publish)},
+    )
+    await session.commit()
+    return {"project_id": str(project_id), "items": items, "summary": summary}
