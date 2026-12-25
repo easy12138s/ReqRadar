@@ -96,7 +96,7 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
             if len(release_code) > 100 or len(release_code) + 5 > 64:
                 raise ValueError(f"需求标识过长（上限 100，且 requirement_key 需 <=64）: {release_code[:60]}")
             if not release_code:
-                raise ValueError(f"交付路径无法生成需求标识: {rel}")
+                raise ValueError(f"相对路径无法生成需求标识: {rel}")
             if release_code in seen_release_codes:
                 raise ValueError(f"归档内存在重复需求标识: {release_code}")
             seen_release_codes.add(release_code)

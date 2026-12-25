@@ -238,6 +238,9 @@ def upgrade() -> None:
         "git_commits",
         ["project_id", "source_id", "commit_hash"],
     )
+    # 与 V2_P1 索引等价，改名为 ORM 声明名称，避免保留两套冗余索引
+    op.drop_index("idx_git_commits_project", table_name="git_commits")
+    op.drop_index("idx_git_commits_author", table_name="git_commits")
     op.create_index(
         "idx_git_commits_project_committed", "git_commits", ["project_id", "committed_at"]
     )
@@ -294,6 +297,8 @@ def downgrade() -> None:
 
     op.drop_index("idx_git_commits_project_author", table_name="git_commits")
     op.drop_index("idx_git_commits_project_committed", table_name="git_commits")
+    op.create_index("idx_git_commits_project", "git_commits", ["project_id", "committed_at"])
+    op.create_index("idx_git_commits_author", "git_commits", ["project_id", "author"])
     op.drop_constraint(
         "uq_git_commits_project_source_hash", "git_commits", type_="unique"
     )

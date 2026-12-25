@@ -58,6 +58,7 @@ async def create_cognition_build_task(
     idempotency_key: str | None = None,
 ) -> CognitionBuildTask:
     """创建待执行任务与步骤；同项目 idempotency_key 重复时返回已有任务。"""
+    idempotency_key = (str(idempotency_key).strip() if idempotency_key else "") or None
     if idempotency_key:
         existing = (
             await session.execute(
