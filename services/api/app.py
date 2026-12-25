@@ -4011,13 +4011,15 @@ async def get_evaluation_report(
     session: DBSession,
     user: CurrentUser,
     include_holdout: bool = Query(default=False),
-    harness_version: str | None = Query(default=None, description="按运行批次过滤"),
+    harness_version: str | None = Query(
+        default=None, max_length=64, description="按运行批次过滤"
+    ),
 ):
     """按组别聚合评测报告（默认排除 holdout，可按运行批次过滤）。"""
     from uuid import UUID
 
     from reqradar.kernel.models import EvaluationRun, EvaluationTask
-    from services.api.evaluation import aggregate_report
+    from services.api.evaluation import aggregate_report, filter_report_rows
 
     authz.require_project_access(user, project_id, action="查看评测报告")
     can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
@@ -4034,15 +4036,12 @@ async def get_evaluation_report(
             .where(EvaluationRun.project_id == pid)
         )
     ).all()
-    harness_versions = sorted(
-        {str(run.harness_version) for run, _task in rows if run.harness_version}
+    filtered, harness_versions = filter_report_rows(
+        list(rows),
+        can_manage=can_manage,
+        include_holdout=include_holdout,
+        harness_version=harness_version,
     )
-    filtered = [
-        (run, task)
-        for run, task in rows
-        if (task.split != "holdout" or (can_manage and include_holdout))
-        and (not harness_version or run.harness_version == harness_version)
-    ]
     report = aggregate_report(filtered)
     report["project_id"] = project_id
     report["include_holdout"] = bool(include_holdout and can_manage)

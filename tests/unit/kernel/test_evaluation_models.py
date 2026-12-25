@@ -93,3 +93,53 @@ def test_aggregate_report_averages_metrics_by_arm():
     assert report["arms"]["A"]["metrics"]["severe_miss"] == 1.0
     assert report["arms"]["C"]["metrics"] == {"evidence_valid_rate": 0.8, "severe_miss": 0.0}
     assert report["arms"]["C"]["avg_tokens"] == 200
+
+
+def test_filter_report_rows_hides_holdout_versions_from_non_manager():
+    from services.api.evaluation import filter_report_rows
+
+    project_id = uuid.uuid4()
+
+    def _task(split: str) -> EvaluationTask:
+        return EvaluationTask(
+            id=uuid.uuid4(),
+            project_id=project_id,
+            task_key=f"t-{uuid.uuid4().hex[:6]}",
+            category="requirement_change",
+            title="t",
+            prompt="p",
+            split=split,
+            status="locked",
+        )
+
+    def _run(task: EvaluationTask, version: str) -> EvaluationRun:
+        return EvaluationRun(
+            id=uuid.uuid4(),
+            project_id=project_id,
+            task_id=task.id,
+            arm="B",
+            model="m",
+            harness_version=version,
+        )
+
+    dev = _task("dev")
+    holdout = _task("holdout")
+    pairs = [(_run(dev, "harness-v1"), dev), (_run(holdout, "harness-v2"), holdout)]
+    visible, versions = filter_report_rows(
+        pairs, can_manage=False, include_holdout=False
+    )
+    assert versions == ["harness-v1"]
+    assert all(task.split != "holdout" for _run, task in visible)
+    visible_filtered, versions_filtered = filter_report_rows(
+        pairs,
+        can_manage=False,
+        include_holdout=False,
+        harness_version="harness-v2",
+    )
+    assert versions_filtered == ["harness-v1"]
+    assert visible_filtered == []
+    managed, managed_versions = filter_report_rows(
+        pairs, can_manage=True, include_holdout=True
+    )
+    assert managed_versions == ["harness-v1", "harness-v2"]
+    assert len(managed) == 2

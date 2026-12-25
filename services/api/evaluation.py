@@ -52,6 +52,27 @@ def run_to_dict(run: EvaluationRun) -> dict[str, Any]:
     }
 
 
+def filter_report_rows(
+    pairs: list[tuple[EvaluationRun, EvaluationTask]],
+    *,
+    can_manage: bool,
+    include_holdout: bool,
+    harness_version: str | None = None,
+) -> tuple[list[tuple[EvaluationRun, EvaluationTask]], list[str]]:
+    """按 holdout 权限与运行批次过滤报告数据；批次列表只基于可见记录。"""
+    visible = [
+        (run, task)
+        for run, task in pairs
+        if task.split != "holdout" or (can_manage and include_holdout)
+    ]
+    versions = sorted({str(run.harness_version) for run, _task in visible if run.harness_version})
+    if harness_version:
+        visible = [
+            (run, task) for run, task in visible if run.harness_version == harness_version
+        ]
+    return visible, versions
+
+
 def aggregate_report(
     pairs: list[tuple[EvaluationRun, EvaluationTask]],
 ) -> dict[str, Any]:

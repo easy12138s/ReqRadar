@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Checkbox, Input, Modal, Select, Spin, message } from 'antd';
@@ -61,9 +61,13 @@ export default function EvaluationCenterPage() {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [includeHoldout, setIncludeHoldout] = useState(false);
   const [harnessVersion, setHarnessVersion] = useState('');
+  const [harnessVersionProject, setHarnessVersionProject] = useState(projectId);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
+
+  const activeHarnessVersion =
+    harnessVersionProject === projectId ? harnessVersion : '';
 
   const tasksQuery = useQuery({
     queryKey: ['evaluation-tasks', projectId, includeHoldout],
@@ -76,10 +80,40 @@ export default function EvaluationCenterPage() {
     enabled: !!projectId,
   });
   const reportQuery = useQuery({
-    queryKey: ['evaluation-report', projectId, includeHoldout, harnessVersion],
-    queryFn: () => getEvaluationReport(projectId, includeHoldout, harnessVersion || undefined),
+    queryKey: ['evaluation-report', projectId, includeHoldout, activeHarnessVersion],
+    queryFn: () =>
+      getEvaluationReport(projectId, includeHoldout, activeHarnessVersion || undefined),
     enabled: !!projectId,
   });
+  const runs = runsQuery.data?.items ?? [];
+  const harnessVersions = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [...runs.map((run) => run.harness_version), ...(reportQuery.data?.available_harness_versions ?? [])].filter(
+            (version): version is string => Boolean(version),
+          ),
+        ),
+      ),
+    [runs, reportQuery.data?.available_harness_versions],
+  );
+
+  useEffect(() => {
+    if (harnessVersionProject !== projectId) {
+      setHarnessVersion('');
+      setHarnessVersionProject(projectId);
+    }
+  }, [projectId, harnessVersionProject]);
+
+  useEffect(() => {
+    if (
+      activeHarnessVersion &&
+      reportQuery.data &&
+      !harnessVersions.includes(activeHarnessVersion)
+    ) {
+      setHarnessVersion('');
+    }
+  }, [activeHarnessVersion, harnessVersions, reportQuery.data]);
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['evaluation-tasks', projectId] });
@@ -130,18 +164,6 @@ export default function EvaluationCenterPage() {
   });
 
   const tasks = useMemo(() => tasksQuery.data?.items ?? [], [tasksQuery.data]);
-  const runs = runsQuery.data?.items ?? [];
-  const harnessVersions = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          [...runs.map((run) => run.harness_version), ...(reportQuery.data?.available_harness_versions ?? [])].filter(
-            (version): version is string => Boolean(version),
-          ),
-        ),
-      ),
-    [runs, reportQuery.data?.available_harness_versions],
-  );
   const report = reportQuery.data;
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
@@ -251,7 +273,7 @@ export default function EvaluationCenterPage() {
             <Select
               size="small"
               style={{ minWidth: 190 }}
-              value={harnessVersion}
+              value={activeHarnessVersion}
               onChange={(value) => setHarnessVersion(value)}
               options={[
                 { value: '', label: '全部运行批次' },
