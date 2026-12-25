@@ -1360,6 +1360,83 @@ class CognitionBuildStep(Base):
     )
 
 
+class EvaluationTask(Base):
+    """基准评测任务（独立于项目知识库，禁止进入检索/图谱/MCP）。"""
+
+    __tablename__ = "evaluation_task"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    task_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(16), server_default="medium", nullable=False)
+    split: Mapped[str] = mapped_column(String(16), server_default="dev", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), server_default="draft", nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    repo_scope: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    snapshot_ref: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    source_provenance: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    gold_items: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    negative_examples: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    rubric: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    exclusion_list: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "task_key", name="uq_evaluation_task_key"),
+        CheckConstraint(
+            "split IN ('dev', 'holdout')", name="ck_evaluation_task_split"
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'reviewed', 'locked')", name="ck_evaluation_task_status"
+        ),
+        Index("ix_evaluation_task_project_split", "project_id", "split"),
+    )
+
+
+class EvaluationRun(Base):
+    """基准评测运行记录（A/B/C 组、答案、trace、评分）。"""
+
+    __tablename__ = "evaluation_run"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("evaluation_task.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    arm: Mapped[str] = mapped_column(String(8), nullable=False)
+    repeat_index: Mapped[int] = mapped_column(Integer, server_default="1", nullable=False)
+    status: Mapped[str] = mapped_column(String(16), server_default="succeeded", nullable=False)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    harness_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    config: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    output: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    trace: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    tokens: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    score: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("arm IN ('A', 'B', 'C')", name="ck_evaluation_run_arm"),
+        Index("ix_evaluation_run_project_arm", "project_id", "arm"),
+    )
+
+
 class OperationAuditLog(Base):
     """项目操作审计（append-only）— 覆盖数据源/构建/导入/评测等非知识域操作。"""
 

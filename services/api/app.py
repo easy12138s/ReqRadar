@@ -212,6 +212,42 @@ class CognitionBuildTaskRequest(BaseModel):
     trigger: str = Field(default="manual", description="触发来源")
 
 
+class EvaluationTaskRequest(BaseModel):
+    """评测任务创建/更新请求。"""
+
+    task_key: str = Field(description="任务唯一键")
+    category: str = Field(description="类别")
+    title: str = Field(description="标题")
+    prompt: str = Field(description="变更任务题面（禁止泄露答案路径/commit）")
+    difficulty: str = Field(default="medium")
+    split: str = Field(default="dev", description="dev / holdout")
+    status: str = Field(default="draft", description="draft / reviewed / locked")
+    repo_scope: list[str] = Field(default_factory=list)
+    snapshot_ref: dict = Field(default_factory=dict)
+    source_provenance: dict = Field(default_factory=dict)
+    gold_items: list[dict] = Field(default_factory=list)
+    negative_examples: list[dict] = Field(default_factory=list)
+    rubric: dict = Field(default_factory=dict)
+    exclusion_list: list[str] = Field(default_factory=list)
+
+
+class EvaluationRunRequest(BaseModel):
+    """评测运行记录请求。"""
+
+    task_id: str = Field(description="评测任务 ID")
+    arm: str = Field(description="组别 A/B/C")
+    repeat_index: int = Field(default=1, ge=1)
+    status: str = Field(default="succeeded")
+    model: str | None = None
+    harness_version: str | None = None
+    config: dict = Field(default_factory=dict)
+    output: dict = Field(default_factory=dict)
+    trace: dict = Field(default_factory=dict)
+    tokens: int = Field(default=0, ge=0)
+    duration_ms: int = Field(default=0, ge=0)
+    score: dict = Field(default_factory=dict)
+
+
 class ProjectResponse(BaseModel):
     """项目响应。"""
 
@@ -3257,6 +3293,364 @@ async def cancel_cognition_build_task_api(
     )
     await session.commit()
     return task_to_dict(task, steps)
+
+
+@app.get("/api/v2/projects/{project_id}/evaluation/tasks")
+async def list_evaluation_tasks(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    include_holdout: bool = Query(default=False),
+    category: str | None = Query(default=None),
+    split: str | None = Query(default=None),
+    limit: int = 100,
+    offset: int = 0,
+):
+    """列出评测任务（默认隐藏 holdout，仅 manage 可显式包含）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationTask
+    from services.api.evaluation import task_to_dict
+
+    authz.require_project_access(user, project_id, action="查看评测任务")
+    can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
+    if include_holdout and not can_manage:
+        raise HTTPException(status_code=403, detail="仅项目管理者可查看 holdout 评测任务")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    clauses = [EvaluationTask.project_id == pid]
+    if category:
+        clauses.append(EvaluationTask.category == category)
+    if split:
+        clauses.append(EvaluationTask.split == split)
+    if not can_manage or not include_holdout:
+        clauses.append(EvaluationTask.split == "dev")
+    rows = list(
+        (
+            await session.execute(
+                select(EvaluationTask)
+                .where(*clauses)
+                .order_by(EvaluationTask.created_at.asc())
+                .limit(max(1, min(int(limit), 200)))
+                .offset(max(0, int(offset)))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {"items": [task_to_dict(t) for t in rows], "include_holdout": bool(include_holdout)}
+
+
+@app.post("/api/v2/projects/{project_id}/evaluation/tasks", status_code=201)
+async def create_evaluation_task(
+    project_id: str,
+    req: EvaluationTaskRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """创建评测任务与金标定义（独立于知识库）。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import EvaluationTask, Project
+    from services.api.evaluation import task_to_dict
+
+    authz.require_project_access(user, project_id, manage=True, action="创建评测任务")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
+    if req.split not in {"dev", "holdout"}:
+        raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
+    if req.status not in {"draft", "reviewed", "locked"}:
+        raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed/locked")
+    existing = (
+        await session.execute(
+            select(EvaluationTask).where(
+                EvaluationTask.project_id == pid, EvaluationTask.task_key == req.task_key
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"评测任务 {req.task_key} 已存在")
+    task = EvaluationTask(
+        project_id=pid,
+        task_key=req.task_key,
+        category=req.category,
+        difficulty=req.difficulty,
+        split=req.split,
+        status=req.status,
+        title=req.title,
+        prompt=req.prompt,
+        repo_scope=list(req.repo_scope or []),
+        snapshot_ref=dict(req.snapshot_ref or {}),
+        source_provenance=dict(req.source_provenance or {}),
+        gold_items=list(req.gold_items or []),
+        negative_examples=list(req.negative_examples or []),
+        rubric=dict(req.rubric or {}),
+        exclusion_list=list(req.exclusion_list or []),
+        created_by=str(user.get("user_id") or user.get("username") or "unknown"),
+    )
+    session.add(task)
+    await session.flush()
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=task.created_by,
+        action="create_evaluation_task",
+        target_type="evaluation_task",
+        target_id=str(task.id),
+        detail={"task_key": task.task_key, "split": task.split, "category": task.category},
+    )
+    await session.commit()
+    await session.refresh(task)
+    return task_to_dict(task)
+
+
+@app.put("/api/v2/projects/{project_id}/evaluation/tasks/{task_id}")
+async def update_evaluation_task(
+    project_id: str,
+    task_id: str,
+    req: EvaluationTaskRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """更新评测任务（locked 任务不可修改）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationTask
+    from services.api.evaluation import task_to_dict
+
+    authz.require_project_access(user, project_id, manage=True, action="更新评测任务")
+    try:
+        pid = UUID(project_id)
+        tid = UUID(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或任务 ID") from exc
+    task = (
+        await session.execute(
+            select(EvaluationTask).where(
+                EvaluationTask.project_id == pid, EvaluationTask.id == tid
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="评测任务不存在")
+    if task.status == "locked":
+        raise HTTPException(status_code=409, detail="评测任务已锁定，不可修改")
+    for key in (
+        "category",
+        "difficulty",
+        "split",
+        "status",
+        "title",
+        "prompt",
+        "repo_scope",
+        "snapshot_ref",
+        "source_provenance",
+        "gold_items",
+        "negative_examples",
+        "rubric",
+        "exclusion_list",
+    ):
+        setattr(task, key, getattr(req, key))
+    task.updated_at = datetime.now(UTC)
+    await session.commit()
+    await session.refresh(task)
+    return task_to_dict(task)
+
+
+@app.post("/api/v2/projects/{project_id}/evaluation/tasks/{task_id}/lock")
+async def lock_evaluation_task(
+    project_id: str,
+    task_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """锁定评测任务与金标（锁定后不可再修改）。"""
+    from uuid import UUID
+
+    from reqradar.cognition.tasks import write_operation_audit
+    from reqradar.kernel.models import EvaluationTask
+    from services.api.evaluation import task_to_dict
+
+    authz.require_project_access(user, project_id, manage=True, action="锁定评测任务")
+    try:
+        pid = UUID(project_id)
+        tid = UUID(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或任务 ID") from exc
+    task = (
+        await session.execute(
+            select(EvaluationTask).where(
+                EvaluationTask.project_id == pid, EvaluationTask.id == tid
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="评测任务不存在")
+    task.status = "locked"
+    task.updated_at = datetime.now(UTC)
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="lock_evaluation_task",
+        target_type="evaluation_task",
+        target_id=str(tid),
+        detail={"task_key": task.task_key, "split": task.split},
+    )
+    await session.commit()
+    await session.refresh(task)
+    return task_to_dict(task)
+
+
+@app.post("/api/v2/projects/{project_id}/evaluation/runs", status_code=201)
+async def create_evaluation_run(
+    project_id: str,
+    req: EvaluationRunRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """登记评测运行记录（A/B/C 答案、trace、评分），不写入知识库。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationRun, EvaluationTask
+    from services.api.evaluation import run_to_dict
+
+    authz.require_project_access(user, project_id, write=True, action="登记评测运行")
+    try:
+        pid = UUID(project_id)
+        tid = UUID(req.task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目或任务 ID") from exc
+    if req.arm not in {"A", "B", "C"}:
+        raise HTTPException(status_code=400, detail="arm 仅支持 A/B/C")
+    task = (
+        await session.execute(
+            select(EvaluationTask).where(
+                EvaluationTask.project_id == pid, EvaluationTask.id == tid
+            )
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise HTTPException(status_code=404, detail="评测任务不存在")
+    if task.split == "holdout":
+        authz.require_project_access(user, project_id, manage=True, action="登记 holdout 评测运行")
+    run = EvaluationRun(
+        project_id=pid,
+        task_id=tid,
+        arm=req.arm,
+        repeat_index=req.repeat_index,
+        status=req.status,
+        model=req.model,
+        harness_version=req.harness_version,
+        config=dict(req.config or {}),
+        output=dict(req.output or {}),
+        trace=dict(req.trace or {}),
+        tokens=req.tokens,
+        duration_ms=req.duration_ms,
+        score=dict(req.score or {}),
+        created_by=str(user.get("user_id") or user.get("username") or "unknown"),
+    )
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+    return run_to_dict(run)
+
+
+@app.get("/api/v2/projects/{project_id}/evaluation/runs")
+async def list_evaluation_runs(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    task_id: str | None = Query(default=None),
+    arm: str | None = Query(default=None),
+    limit: int = 100,
+    offset: int = 0,
+):
+    """列出评测运行记录（holdout 运行仅 manage 可见）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationRun, EvaluationTask
+    from services.api.evaluation import run_to_dict
+
+    authz.require_project_access(user, project_id, action="查看评测运行")
+    can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    clauses = [EvaluationRun.project_id == pid]
+    if task_id:
+        try:
+            clauses.append(EvaluationRun.task_id == UUID(task_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的 task_id") from exc
+    if arm:
+        if arm not in {"A", "B", "C"}:
+            raise HTTPException(status_code=400, detail="arm 仅支持 A/B/C")
+        clauses.append(EvaluationRun.arm == arm)
+    rows = (
+        await session.execute(
+            select(EvaluationRun, EvaluationTask)
+            .join(EvaluationTask, EvaluationRun.task_id == EvaluationTask.id)
+            .where(*clauses)
+            .order_by(EvaluationRun.created_at.desc())
+            .limit(max(1, min(int(limit), 500)))
+            .offset(max(0, int(offset)))
+        )
+    ).all()
+    items = [
+        run_to_dict(run)
+        for run, task in rows
+        if can_manage or task.split != "holdout"
+    ]
+    return {"items": items, "limit": max(1, min(int(limit), 500)), "offset": max(0, int(offset))}
+
+
+@app.get("/api/v2/projects/{project_id}/evaluation/report")
+async def get_evaluation_report(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    include_holdout: bool = Query(default=False),
+):
+    """按组别聚合评测报告（默认排除 holdout）。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import EvaluationRun, EvaluationTask
+    from services.api.evaluation import aggregate_report
+
+    authz.require_project_access(user, project_id, action="查看评测报告")
+    can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
+    if include_holdout and not can_manage:
+        raise HTTPException(status_code=403, detail="仅项目管理者可查看 holdout 报告")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    rows = (
+        await session.execute(
+            select(EvaluationRun, EvaluationTask)
+            .join(EvaluationTask, EvaluationRun.task_id == EvaluationTask.id)
+            .where(EvaluationRun.project_id == pid)
+        )
+    ).all()
+    filtered = [
+        (run, task)
+        for run, task in rows
+        if task.split != "holdout" or (can_manage and include_holdout)
+    ]
+    report = aggregate_report(filtered)
+    report["project_id"] = project_id
+    report["include_holdout"] = bool(include_holdout and can_manage)
+    return report
 
 
 @app.delete("/api/v2/projects/{project_id}", status_code=204)

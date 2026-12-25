@@ -11,6 +11,8 @@ from reqradar.kernel.models import (
     CognitionBuildTask,
     CognitiveSession,
     DimensionResult,
+    EvaluationRun,
+    EvaluationTask,
     Event,
     EvidenceRecord,
     EvidenceRelation,
@@ -60,6 +62,8 @@ class TestModelMapping:
             ProjectSource,
             CognitionBuildTask,
             CognitionBuildStep,
+            EvaluationTask,
+            EvaluationRun,
             OperationAuditLog,
             RevokedToken,
             UserConfig,
@@ -123,6 +127,8 @@ class TestModelMapping:
             "cognition_build_task",
             "cognition_build_step",
             "operation_audit_log",
+            "evaluation_task",
+            "evaluation_run",
         }
         actual_tables = set(Base.metadata.tables.keys())
         assert expected_tables.issubset(actual_tables), (
@@ -130,7 +136,7 @@ class TestModelMapping:
         )
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 41
+        assert len(Base.metadata.tables) == 43
 
 
 class TestUserModel:
