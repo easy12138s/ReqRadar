@@ -4011,8 +4011,9 @@ async def get_evaluation_report(
     session: DBSession,
     user: CurrentUser,
     include_holdout: bool = Query(default=False),
+    harness_version: str | None = Query(default=None, description="按运行批次过滤"),
 ):
-    """按组别聚合评测报告（默认排除 holdout）。"""
+    """按组别聚合评测报告（默认排除 holdout，可按运行批次过滤）。"""
     from uuid import UUID
 
     from reqradar.kernel.models import EvaluationRun, EvaluationTask
@@ -4033,14 +4034,20 @@ async def get_evaluation_report(
             .where(EvaluationRun.project_id == pid)
         )
     ).all()
+    harness_versions = sorted(
+        {str(run.harness_version) for run, _task in rows if run.harness_version}
+    )
     filtered = [
         (run, task)
         for run, task in rows
-        if task.split != "holdout" or (can_manage and include_holdout)
+        if (task.split != "holdout" or (can_manage and include_holdout))
+        and (not harness_version or run.harness_version == harness_version)
     ]
     report = aggregate_report(filtered)
     report["project_id"] = project_id
     report["include_holdout"] = bool(include_holdout and can_manage)
+    report["harness_version"] = harness_version or None
+    report["available_harness_versions"] = harness_versions
     return report
 
 

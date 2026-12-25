@@ -73,6 +73,8 @@ export interface EvaluationReport {
   project_id: string;
   total_runs: number;
   include_holdout: boolean;
+  harness_version?: string | null;
+  available_harness_versions?: string[];
   arms: Record<
     'A' | 'B' | 'C',
     {
@@ -165,9 +167,13 @@ export async function createEvaluationRun(
 export async function getEvaluationReport(
   projectId: string,
   includeHoldout = false,
+  harnessVersion?: string,
 ): Promise<EvaluationReport> {
   const { data } = await client.get(`/projects/${projectId}/evaluation/report`, {
-    params: { include_holdout: includeHoldout },
+    params: {
+      include_holdout: includeHoldout,
+      ...(harnessVersion ? { harness_version: harnessVersion } : {}),
+    },
   });
   return data;
 }

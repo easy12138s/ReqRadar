@@ -129,7 +129,7 @@ def score_output(task: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]
                 layer_matched_claims.setdefault(layer, set()).add(c_idx)
                 break
 
-    for c_idx, claim in enumerate(valid_claims):
+    for claim in valid_claims:
         layer = str(claim.get("layer") or "unknown")
         layer_claim[layer] = layer_claim.get(layer, 0) + 1
         layer_claim_counts[layer] = layer_claim_counts.get(layer, 0) + 1

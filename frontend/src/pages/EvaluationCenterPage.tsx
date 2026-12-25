@@ -60,6 +60,7 @@ export default function EvaluationCenterPage() {
   const capabilities = getProjectCapabilities(user, projectId);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [includeHoldout, setIncludeHoldout] = useState(false);
+  const [harnessVersion, setHarnessVersion] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
@@ -71,12 +72,12 @@ export default function EvaluationCenterPage() {
   });
   const runsQuery = useQuery({
     queryKey: ['evaluation-runs', projectId],
-    queryFn: () => listEvaluationRuns(projectId, { limit: 100 }),
+    queryFn: () => listEvaluationRuns(projectId, { limit: 500 }),
     enabled: !!projectId,
   });
   const reportQuery = useQuery({
-    queryKey: ['evaluation-report', projectId, includeHoldout],
-    queryFn: () => getEvaluationReport(projectId, includeHoldout),
+    queryKey: ['evaluation-report', projectId, includeHoldout, harnessVersion],
+    queryFn: () => getEvaluationReport(projectId, includeHoldout, harnessVersion || undefined),
     enabled: !!projectId,
   });
 
@@ -130,6 +131,17 @@ export default function EvaluationCenterPage() {
 
   const tasks = useMemo(() => tasksQuery.data?.items ?? [], [tasksQuery.data]);
   const runs = runsQuery.data?.items ?? [];
+  const harnessVersions = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [...runs.map((run) => run.harness_version), ...(reportQuery.data?.available_harness_versions ?? [])].filter(
+            (version): version is string => Boolean(version),
+          ),
+        ),
+      ),
+    [runs, reportQuery.data?.available_harness_versions],
+  );
   const report = reportQuery.data;
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
@@ -235,6 +247,18 @@ export default function EvaluationCenterPage() {
           >
             包含 holdout（需管理权限）
           </Checkbox>
+          {harnessVersions.length > 0 && (
+            <Select
+              size="small"
+              style={{ minWidth: 190 }}
+              value={harnessVersion}
+              onChange={(value) => setHarnessVersion(value)}
+              options={[
+                { value: '', label: '全部运行批次' },
+                ...harnessVersions.map((version) => ({ value: version, label: version })),
+              ]}
+            />
+          )}
           {capabilities.canManage && (
             <>
               <Button variant="ghost" size="small" onClick={() => void handleExport()}>
