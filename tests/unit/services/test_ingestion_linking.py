@@ -190,3 +190,65 @@ async def test_ingest_code_migrates_legacy_paths_and_is_idempotent(
         )
     assert len(rows_again) == len(parsed)
     assert {row.id for row in rows_again} == ids_after_first
+
+
+async def test_ingest_code_deferred_embedding_invalidates_changed_vectors(
+    runtime_pg, seed_project, tmp_path
+):
+    from services.ingestion.app import IngestCodeRequest, ingest_code
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="code-defer-embed")
+    repo = tmp_path / "repo"
+    source_file = repo / "services" / "billing.py"
+    source_file.parent.mkdir(parents=True)
+    source_file.write_text("def calc():\n    return 1\n", encoding="utf-8")
+
+    async def _ingest(embed: bool):
+        request = IngestCodeRequest(project_id=pid, repo_path=str(repo), embed=embed)
+        async with factory() as session:
+            await ingest_code(request, session, _FakeIngestRequest())
+
+    async def _calc_row():
+        async with factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(CodeModule).where(
+                            CodeModule.project_id == uuid.UUID(pid),
+                            CodeModule.short_name == "calc",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(rows) == 1
+        return rows[0]
+
+    await _ingest(True)
+    first = await _calc_row()
+    first_hash = first.content_hash
+    assert first.embedding is not None
+
+    # 内容未变化时 embed=False 保留已有向量
+    await _ingest(False)
+    unchanged = await _calc_row()
+    assert unchanged.id == first.id
+    assert unchanged.embedding is not None
+
+    # 内容变化且 embed=False：旧向量失效，等待后续 embed=True 重算
+    source_file.write_text("def calc():\n    return 2\n", encoding="utf-8")
+    await _ingest(False)
+    changed = await _calc_row()
+    assert changed.id == first.id
+    assert changed.content_hash != first_hash
+    assert changed.embedding is None
+    assert changed.embedding_model is None
+    assert changed.embedding_signature is None
+
+    # 再以 embed=True 运行会重新向量化
+    await _ingest(True)
+    recomputed = await _calc_row()
+    assert recomputed.embedding is not None
+    assert recomputed.embedding_signature == "fake-signature"

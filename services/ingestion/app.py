@@ -67,6 +67,24 @@ async def _apply_pg_vectors(
         )
 
 
+async def _clear_pg_vectors(
+    session: AsyncSession,
+    request: Request,
+    table: str,
+    row_ids: set[UUID],
+) -> None:
+    """PostgreSQL 专用：清理失效 embedding_vector，避免旧向量继续被召回。"""
+    if not row_ids or not getattr(request.app.state, "is_postgres", False):
+        return
+    from sqlalchemy import text
+
+    for row_id in row_ids:
+        await session.execute(
+            text(f"UPDATE {table} SET embedding_vector = NULL WHERE id = :id"),
+            {"id": row_id},
+        )
+
+
 # ── Pydantic 模型 ───────────────────────────────────────────────────────
 
 
@@ -519,24 +537,24 @@ async def ingest_document(
     # 5. 向量化（失败时降级，embedding 留空，后续可补索引；embed=False 支持批量导入延迟向量）
     chunk_ids: list[str] = []
     vector_results: list[VectorizeResult] = []
-    try:
-        vector_inputs = [
-            VectorizeInput(
-                id=str(uuid4()),
-                content=cd.content,
-                metadata={
-                    "project_id": str(project_uuid),
-                    "chunk_type": cd.chunk_type,
-                    "section_path": cd.section_path or "",
-                },
-            )
-            for cd in chunk_datas
-        ]
-        if embed:
+    if embed:
+        try:
+            vector_inputs = [
+                VectorizeInput(
+                    id=str(uuid4()),
+                    content=cd.content,
+                    metadata={
+                        "project_id": str(project_uuid),
+                        "chunk_type": cd.chunk_type,
+                        "section_path": cd.section_path or "",
+                    },
+                )
+                for cd in chunk_datas
+            ]
             vector_results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
             chunk_ids = [vr.id for vr in vector_results]
-    except Exception as e:
-        logger.warning("向量化失败（降级跳过）: %s", e)
+        except Exception as e:
+            logger.warning("向量化失败（降级跳过）: %s", e)
 
     # 6. 写入 chunks 表（embedding JSON + PG embedding_vector + profile 元数据）
     vec_map = {vr.id: vr.vector for vr in vector_results}
@@ -751,12 +769,14 @@ async def ingest_code(
     model_name = vectorizer.model if vector_inputs else None
     signature = vectorizer.signature if vector_inputs else None
     created_module_ids: set[UUID] = set()
+    cleared_vector_ids: set[UUID] = set()
     now = datetime.now(UTC)
     for item in planned_items:
         m = item["module"]
         module_uuid = item["id"]
         vec = vec_map.get(str(module_uuid))
         code_mod = item["row"]
+        content_changed = code_mod is not None and code_mod.content_hash != m.content_hash
         if code_mod is None:
             code_mod = CodeModule(id=module_uuid, project_id=project_uuid)
             session.add(code_mod)
@@ -769,18 +789,20 @@ async def ingest_code(
         code_mod.line_end = m.line_end
         code_mod.signature = m.signature
         code_mod.docstring = m.docstring
-        code_mod.content_hash = m.content_hash
         if module_uuid in vectorized_ids:
             code_mod.embedding = (
                 {"v": vec, "model": model_name, "signature": signature} if vec else None
             )
             code_mod.embedding_model = model_name if vec else None
             code_mod.embedding_signature = signature if vec else None
-        elif module_uuid in attempted_vector_ids:
-            # 需要重算但本次嵌入失败/部分返回：清空旧向量，确保下次重试不会绑错内容
+        elif module_uuid in attempted_vector_ids or (not req.embed and content_changed):
+            # 需要重算但本次嵌入失败/部分返回，或延迟向量化时内容已变化：
+            # 清空旧向量，确保旧向量不再被召回且下次 embed=True 会重新计算
             code_mod.embedding = None
             code_mod.embedding_model = None
             code_mod.embedding_signature = None
+            cleared_vector_ids.add(module_uuid)
+        code_mod.content_hash = m.content_hash
         code_mod.is_stale = False
         code_mod.updated_at = now
         created_module_ids.add(module_uuid)
@@ -819,6 +841,7 @@ async def ingest_code(
             if str(item["id"]) in vec_map
         },
     )
+    await _clear_pg_vectors(session, request, "code_modules", cleared_vector_ids)
 
     dependency_stats: dict = {}
     if req.extract_dependencies:

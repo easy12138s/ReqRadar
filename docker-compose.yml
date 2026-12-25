@@ -429,6 +429,8 @@ services:
       - DATABASE_URL=postgresql+asyncpg://reqradar:reqradar_dev@postgres:5432/reqradar
       - L0_STORAGE_PATH=/app/data/l0
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:-dev-internal-key}
+      - KNOWLEDGE_SERVICE_URL=http://knowledge-service:8006
+      - KNOWLEDGE_SERVICE_CREDENTIALS=${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
       - EMBEDDING_SERVICE_URL=http://embedding:8001
       - EMBEDDING_HOST=embedding
       - EMBEDDING_PORT=8001

@@ -642,7 +642,9 @@ def test_requirement_sync_payload_matches_schema():
                 "content_hash": "hash-99",
                 "document_id": "doc-99",
                 "source_id": "doc:source-99",
-            }
+            },
+            "doc_refs": [{"raw_context_id": "rc-100", "content_hash": "hash-100"}],
+            "evidence": [{"evidence_id": "ev-1", "kind": "requirement_doc"}],
         },
     )
     payload = build_release_sync_payload(release, USER)
@@ -656,6 +658,11 @@ def test_requirement_sync_payload_matches_schema():
     assert parsed.requirement_key == "REL-009:v2"
     assert parsed.doc_ref is not None
     assert parsed.doc_ref["raw_context_id"] == "rc-99"
+    assert parsed.doc_refs == [{"raw_context_id": "rc-100", "content_hash": "hash-100"}]
+    assert parsed.evidence == [{"evidence_id": "ev-1", "kind": "requirement_doc"}]
+    item_source = payload["items"][0]["payload"]["source"]
+    assert item_source["doc_refs"] == parsed.doc_refs
+    assert item_source["evidence"] == parsed.evidence
 
 
 def test_principal_lax_mode_and_unowned_denied():

@@ -253,7 +253,7 @@ async def _ingest_markdown_document(
         async with httpx.AsyncClient(timeout=120) as client:
             resp = await client.post(
                 f"{ingestion_url}/internal/v2/ingest/document",
-                data={"project_id": project_id, "embed": "false"},
+                data={"project_id": project_id},
                 files={"file": (safe_filename, content.encode("utf-8"), "text/markdown")},
                 headers={"X-Internal-API-Key": internal_key},
             )

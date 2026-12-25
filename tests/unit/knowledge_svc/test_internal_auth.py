@@ -223,9 +223,14 @@ def test_credentials_configured_vs_derived(settings):
     assert derived and derived != "api-secret"
 
 
-def test_default_trusted_services_include_ingestion_worker():
-    settings = Settings()
+def test_default_trusted_services_include_ingestion_worker(monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_TRUSTED_SERVICES", raising=False)
+    settings = Settings(_env_file=None)
     assert "ingestion-service" in settings.KNOWLEDGE_TRUSTED_SERVICES
+    p = _principal("ingestion-service")
+    headers = _headers(p, settings)
+    out = _verify(headers, settings)
+    assert out.caller_service == "ingestion-service"
 
 
 def test_sign_json_request_helper(settings):

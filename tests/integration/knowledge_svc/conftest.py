@@ -128,11 +128,13 @@ def settings(test_dsn):
             "api-service": "api-secret",
             "cognitive-rt": "cognitive-secret",
             "integration-service": "integration-secret",
+            "ingestion-service": "ingestion-secret",
         },
         KNOWLEDGE_TRUSTED_SERVICES=[
             "api-service",
             "cognitive-rt",
             "integration-service",
+            "ingestion-service",
         ],
     )
 

@@ -1824,6 +1824,16 @@ def build_release_sync_payload(
         }
         if context_map.get("relative_path"):
             doc_ref["section_path"] = str(context_map["relative_path"])
+    doc_refs = [
+        dict(item)
+        for item in (context_map.get("doc_refs") or [])
+        if isinstance(item, dict)
+    ]
+    evidence = [
+        dict(item)
+        for item in (context_map.get("evidence") or [])
+        if isinstance(item, dict)
+    ]
     properties: dict[str, Any] = {
         "priority": priority,
         "module": module,
@@ -1842,6 +1852,10 @@ def build_release_sync_payload(
     }
     if doc_ref:
         source["doc_ref"] = doc_ref
+    if doc_refs:
+        source["doc_refs"] = doc_refs
+    if evidence:
+        source["evidence"] = evidence
     if context_map.get("relative_path"):
         source["source_path"] = str(context_map["relative_path"])
     if supersedes_external_id:
@@ -1863,6 +1877,10 @@ def build_release_sync_payload(
     }
     if doc_ref:
         requirement_sync["doc_ref"] = doc_ref
+    if doc_refs:
+        requirement_sync["doc_refs"] = doc_refs
+    if evidence:
+        requirement_sync["evidence"] = evidence
     if supersedes_external_id:
         requirement_sync["supersedes_external_id"] = str(supersedes_external_id)
     return {

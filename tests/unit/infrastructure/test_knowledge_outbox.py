@@ -180,6 +180,54 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
 
 
 @pytest.mark.asyncio
+async def test_deliver_requirement_sync_fallback_preserves_evidence(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory)
+    payload = {
+        "batch_type": "sync_requirement",
+        "items": [
+            {
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "Requirement",
+                "payload": {
+                    "title": "旧格式需求",
+                    "content": "需求正文",
+                    "properties": {
+                        "external_id": "77",
+                        "priority": "P1",
+                        "module": "billing",
+                        "version": "1",
+                    },
+                    "tags": ["requirement"],
+                    "requirement_key": "REL-77:v1",
+                    "source": {
+                        "origin": "import",
+                        "release_id": "77",
+                        "document_id": "REL-77",
+                        "source_ref": "reqradar://releases/77",
+                        "doc_ref": {"raw_context_id": "rc-77", "content_hash": "hash-77"},
+                        "doc_refs": [{"raw_context_id": "rc-78", "content_hash": "hash-78"}],
+                        "evidence": [{"evidence_id": "ev-77", "kind": "requirement_doc"}],
+                    },
+                },
+            }
+        ],
+    }
+    async with factory() as session:
+        await enqueue_outbox(session, project_id=pid, operation_id="req-sync:77", payload=payload)
+        await session.commit()
+    client = FakeSubmitClient()
+    item = await claim_pending_item(factory)
+    result = await deliver_item(factory, item, client)
+    assert result["status"] == "delivered"
+    requirement = client.sync_calls[0]["requirement"]
+    assert requirement["doc_ref"]["raw_context_id"] == "rc-77"
+    assert requirement["doc_refs"][0]["raw_context_id"] == "rc-78"
+    assert requirement["evidence"][0]["evidence_id"] == "ev-77"
+
+
+@pytest.mark.asyncio
 async def test_deliver_success_and_failure_dead_letter_requeue(runtime_pg, seed_project):
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory)
