@@ -25,6 +25,7 @@ from services.integration.mcp_format import (
     MAX_TOP_K,
     clamp_limit,
     clamp_top_k,
+    code_module_item,
     compact_batch,
     compact_conflict_hint,
     count_items,
@@ -1134,14 +1135,28 @@ def register_tools(
             code_modules: list[dict[str, Any]] = []
             if db_session_factory is not None:
                 try:
+                    code_query = task_text
+                    extra_terms = [*files_list[:5], *module_names[:5]]
+                    if extra_terms:
+                        code_query = f"{code_query} {' '.join(extra_terms)}"
                     code_result = await asyncio.to_thread(
                         mcp_project_data.search_code_modules,
                         db_session_factory,
                         effective,
-                        task_text,
+                        code_query,
                         limit=10,
                     )
-                    code_modules = list(code_result.get("items") or [])
+                    code_modules = [
+                        code_module_item(item, level)
+                        for item in (code_result.get("items") or [])
+                        if isinstance(item, dict)
+                    ]
+                    if code_result.get("truncated"):
+                        warnings.append(
+                            "code_module_candidates_truncated: 候选超过上限，已按相关度取前若干项"
+                        )
+                    if code_result.get("dependencies_truncated"):
+                        warnings.append("code_module_dependencies_truncated")
                 except Exception as exc:  # noqa: BLE001 - 代码检索失败降级不阻断任务上下文
                     warnings.append(f"code_module_search_failed: {type(exc).__name__}")
             if not code_modules:
@@ -1203,7 +1218,21 @@ def register_tools(
                 "unknown": unknown,
                 "warnings": warnings,
             }
-            payload = enforce_budget(payload, max_chars=max_chars)
+            payload = enforce_budget(
+                payload,
+                max_chars=max_chars,
+                shrink_keys=(
+                    "evidence",
+                    "pitfalls",
+                    "solutions",
+                    "design_intents",
+                    "code_snippets",
+                    "rules",
+                    "modules",
+                    "requirements",
+                    "code_modules",
+                ),
+            )
             if isinstance(payload, dict) and payload.get("budget_truncated"):
                 merged_warnings = list(payload.get("warnings") or [])
                 if "response_budget_truncated" not in " ".join(map(str, merged_warnings)):

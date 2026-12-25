@@ -268,6 +268,88 @@ async def test_get_task_context_queries_dev_assets_and_surfaces_warnings():
 
 
 @pytest.mark.asyncio
+async def test_get_task_context_includes_budgeted_code_modules(monkeypatch):
+    from services.integration import mcp_project_data
+    from services.integration.mcp_format import json_size
+
+    captured: dict[str, object] = {}
+
+    def fake_search(factory, project_id, query, *, limit=10):
+        captured["query"] = query
+        captured["limit"] = limit
+        items = []
+        for idx in range(10):
+            items.append(
+                {
+                    "code_module_id": f"m-{idx}",
+                    "module_type": "class",
+                    "qualified_name": f"billing.Service{idx}",
+                    "short_name": f"Service{idx}",
+                    "file_path": f"repo/billing/service_{idx}.py",
+                    "line_start": idx + 1,
+                    "line_end": idx + 10,
+                    "signature": "def " + "x" * 400,
+                    "docstring": "说明" * 200,
+                    "score": 10.0 - idx,
+                    "dependencies": [
+                        {
+                            "direction": "outgoing",
+                            "dep_type": "call",
+                            "qualified_name": f"billing.Dep{idx}_{d}",
+                            "file_path": f"repo/billing/dep_{idx}_{d}.py",
+                        }
+                        for d in range(4)
+                    ],
+                }
+            )
+        return {
+            "items": items,
+            "query_terms": ["Service"],
+            "candidate_count": 1200,
+            "truncated": True,
+            "dependencies_truncated": True,
+        }
+
+    monkeypatch.setattr(mcp_project_data, "search_code_modules", fake_search)
+    tools, _client, _ = _register(db_factory=object())
+    tokens = _ctx()
+    try:
+        result = await tools["get_task_context"](
+            task="实现医保限价",
+            files=["billing/service_1.py"],
+            modules=["billing"],
+            budget_tokens=1200,
+            detail_level="standard",
+        )
+        assert isinstance(captured["query"], str)
+        assert "billing/service_1.py" in captured["query"]
+        assert "billing" in captured["query"]
+        assert result["code_modules"]
+        assert json_size(result) <= 4800
+        warnings = result.get("warnings") or []
+        assert any("code_module_candidates_truncated" in str(w) for w in warnings)
+        assert any("code_module_dependencies_truncated" in str(w) for w in warnings)
+
+        summary = await tools["get_task_context"](
+            task="实现医保限价",
+            budget_tokens=1200,
+            detail_level="summary",
+        )
+        assert summary["code_modules"]
+        first_summary = summary["code_modules"][0]
+        assert set(first_summary) <= {
+            "code_module_id",
+            "qualified_name",
+            "file_path",
+            "score",
+        }
+        assert "signature" not in first_summary
+        assert "dependencies" not in first_summary
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
 async def test_get_knowledge_context_center_includes_evidence_and_code_refs():
     class RichNodeClient(FakeServiceClient):
         async def get_knowledge_node(self, principal, node_id):

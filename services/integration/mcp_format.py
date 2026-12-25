@@ -307,6 +307,48 @@ def _compact_source(source: Any) -> dict[str, Any]:
     return out
 
 
+def code_module_item(item: dict[str, Any], detail_level: str = "standard") -> dict[str, Any]:
+    """按 detail_level 输出代码模块条目（词法检索结果）。"""
+    level = normalize_detail_level(detail_level)
+    out: dict[str, Any] = {
+        "code_module_id": item.get("code_module_id"),
+        "qualified_name": item.get("qualified_name"),
+        "file_path": item.get("file_path"),
+    }
+    if level == "summary":
+        if item.get("score") is not None:
+            out["score"] = item.get("score")
+        return out
+    for key in ("module_type", "short_name", "line_start", "line_end", "score"):
+        if item.get(key) is not None:
+            out[key] = item.get(key)
+    text_limit = 240 if level == "standard" else 1200
+    signature = str(item.get("signature") or "").strip()
+    if signature:
+        out["signature"] = _truncate(signature, text_limit)
+    docstring = str(item.get("docstring") or "").strip()
+    if docstring:
+        out["docstring"] = _truncate(docstring, text_limit)
+    deps_raw = item.get("dependencies")
+    if isinstance(deps_raw, list) and deps_raw:
+        dep_limit = 4 if level == "standard" else 8
+        deps: list[dict[str, Any]] = []
+        for dep in deps_raw[:dep_limit]:
+            if not isinstance(dep, dict):
+                continue
+            deps.append(
+                {
+                    "direction": dep.get("direction"),
+                    "dep_type": dep.get("dep_type"),
+                    "qualified_name": dep.get("qualified_name"),
+                    "file_path": dep.get("file_path"),
+                }
+            )
+        if deps:
+            out["dependencies"] = deps
+    return out
+
+
 def count_items(payload: Any) -> int:
     if isinstance(payload, dict):
         for key in ("items", "batches", "entries", "events"):
@@ -338,8 +380,35 @@ def _truncate_strings(obj: Any, limit: int) -> Any:
     return obj
 
 
-def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
-    """确保响应不超过字符预算；截断时显式标记 truncated/omitted_count。"""
+def _trim_code_dependencies(result: dict[str, Any], budget: int) -> bool:
+    changed = False
+    while json_size(result) > budget:
+        popped = False
+        for mod in reversed(result.get("code_modules") or []):
+            if isinstance(mod, dict):
+                deps = mod.get("dependencies")
+                if isinstance(deps, list) and deps:
+                    deps.pop()
+                    popped = True
+                    changed = True
+                    if json_size(result) <= budget:
+                        break
+        if not popped:
+            break
+    return changed
+
+
+def enforce_budget(
+    payload: Any,
+    *,
+    max_chars: int | None = None,
+    shrink_keys: tuple[str, ...] = (),
+) -> Any:
+    """确保响应不超过字符预算；截断时显式标记 truncated/omitted_count。
+
+    shrink_keys 用于非分页结构（如 get_task_context）：按给定顺序收缩顶层列表，
+    并在收缩 code_modules 前先逐条移除其 dependencies，避免列表结构撑破预算。
+    """
     budget = max_chars or response_budget_chars()
     if json_size(payload) <= budget:
         return payload
@@ -378,7 +447,48 @@ def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
         if json_size(result) <= budget:
             return result
 
+    if isinstance(result, dict) and shrink_keys:
+        changed = False
+        for key in shrink_keys:
+            value = result.get(key)
+            if key == "code_modules" and isinstance(value, list):
+                changed = _trim_code_dependencies(result, budget) or changed
+                while value and json_size(result) > budget:
+                    value.pop()
+                    changed = True
+                continue
+            if key == "modules" and isinstance(value, list):
+                while json_size(result) > budget:
+                    popped_inner = False
+                    for entry in reversed(value):
+                        if not isinstance(entry, dict):
+                            continue
+                        inner = entry.get("code_modules")
+                        if isinstance(inner, list) and inner:
+                            inner.pop()
+                            changed = True
+                            popped_inner = True
+                            if json_size(result) <= budget:
+                                break
+                    if not popped_inner:
+                        break
+                while value and json_size(result) > budget:
+                    value.pop()
+                    changed = True
+                continue
+            if not isinstance(value, list):
+                continue
+            while value and json_size(result) > budget:
+                value.pop()
+                changed = True
+        if changed:
+            result["truncated"] = True
+            result["budget_truncated"] = True
+        if json_size(result) <= budget:
+            return result
+
     # 仍超预算（例如单条 full 内容很长）：逐级截断字符串字段
+    shrunk: Any = result
     for limit in (4000, 2000, 1000, 500, 240, 120):
         shrunk = _truncate_strings(result, limit)
         if isinstance(shrunk, dict):
@@ -386,6 +496,22 @@ def enforce_budget(payload: Any, *, max_chars: int | None = None) -> Any:
             shrunk["budget_truncated"] = True
         if json_size(shrunk) <= budget:
             return shrunk
+    if isinstance(shrunk, dict):
+        minimal = dict(shrunk)
+        for key in shrink_keys:
+            if isinstance(minimal.get(key), list):
+                minimal[key] = []
+        if json_size(minimal) <= budget:
+            return minimal
+        for key in sorted(
+            list(minimal.keys()), key=lambda item_key: json_size(minimal.get(item_key)), reverse=True
+        ):
+            if key in {"truncated", "budget_truncated"}:
+                continue
+            if json_size(minimal) <= budget:
+                break
+            minimal.pop(key, None)
+        return minimal
     return shrunk
 
 

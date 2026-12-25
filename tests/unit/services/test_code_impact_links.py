@@ -169,3 +169,134 @@ async def test_search_code_modules_returns_ranked_modules_and_dependencies(
         for dep in first.get("dependencies", [])
     )
     assert all(item["short_name"] != "helper" for item in result["items"])
+
+
+async def test_search_code_modules_escapes_wildcards_isolates_projects_and_skips_stale(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="code-search-escape")
+    other_project_id = await seed_project(factory, name="code-search-other")
+    pid = uuid.UUID(project_id)
+    other_pid = uuid.UUID(other_project_id)
+    target_id = uuid.uuid4()
+    stale_id = uuid.uuid4()
+    wildcard_id = uuid.uuid4()
+    other_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                id=target_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.abc_def",
+                short_name="abc_def",
+                file_path="repo/abc_def.py",
+                line_start=1,
+                line_end=20,
+                signature="class abc_def",
+                docstring="match exact underscore",
+            )
+        )
+        session.add(
+            CodeModule(
+                id=stale_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.StaleHelper",
+                short_name="StaleHelper",
+                file_path="repo/stale.py",
+                line_start=1,
+                line_end=5,
+                is_stale=True,
+            )
+        )
+        session.add(
+            CodeModule(
+                id=wildcard_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.abcXdef",
+                short_name="abcXdef",
+                file_path="repo/abcXdef.py",
+                line_start=1,
+                line_end=10,
+                signature="class abcXdef",
+                docstring="wildcard decoy",
+            )
+        )
+        session.add(
+            CodeModule(
+                id=other_id,
+                project_id=other_pid,
+                module_type="class",
+                qualified_name="billing.abc_def",
+                short_name="abc_def",
+                file_path="other/abc_def.py",
+                line_start=1,
+                line_end=20,
+                signature="class abc_def",
+                docstring="other project",
+            )
+        )
+        await session.flush()
+        session.add(
+            CodeDependency(
+                project_id=pid,
+                source_module_id=target_id,
+                target_module_id=stale_id,
+                dep_type="call",
+                confidence=0.8,
+                evidence={},
+            )
+        )
+        await session.commit()
+
+    result = search_code_modules(sync_factory, project_id, "abc_def", limit=10)
+    names = [item["short_name"] for item in result["items"]]
+    assert "abc_def" in names
+    assert "abcXdef" not in names
+    assert len(names) == 1
+    assert other_id not in {uuid.UUID(item["code_module_id"]) for item in result["items"]}
+    first = result["items"][0]
+    assert all(
+        dep["qualified_name"] != "billing.StaleHelper"
+        for dep in first.get("dependencies", [])
+    )
+
+
+async def test_search_code_modules_orders_by_relevance_and_reports_truncation(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="code-search-trunc")
+    pid = uuid.UUID(project_id)
+    async with factory() as session:
+        for name, docstring in (
+            ("LimitPriceService", "医保限价"),
+            ("OtherService", "调用 LimitPriceService"),
+            ("Helper", "辅助"),
+        ):
+            session.add(
+                CodeModule(
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name=f"billing.{name}",
+                    short_name=name,
+                    file_path=f"repo/{name}.py",
+                    line_start=1,
+                    line_end=10,
+                    signature=f"class {name}",
+                    docstring=docstring,
+                )
+            )
+        await session.commit()
+
+    result = search_code_modules(
+        sync_factory, project_id, "LimitPriceService", limit=1, max_candidates=2
+    )
+    assert result["truncated"] is True
+    assert result["candidate_count"] == 2
+    assert result["items"][0]["short_name"] == "LimitPriceService"

@@ -189,6 +189,42 @@ class TestOutputContract:
         assert limited["omitted_count"] == 20 - len(limited["items"])
         assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1500
 
+    def test_budget_shrinks_context_lists_and_code_dependencies(self):
+        payload = {
+            "project_id": "p1",
+            "warnings": [],
+            "requirements": [{"id": f"r{i}", "summary": "x" * 300} for i in range(5)],
+            "code_snippets": [{"id": "s1", "summary": "y" * 300}],
+            "code_modules": [
+                {
+                    "code_module_id": f"m{i}",
+                    "qualified_name": f"Service{i}",
+                    "file_path": f"repo/service_{i}.py",
+                    "signature": "x" * 300,
+                    "docstring": "y" * 300,
+                    "dependencies": [
+                        {
+                            "direction": "call",
+                            "qualified_name": f"Dep{i}_{d}",
+                            "file_path": f"repo/dep_{i}_{d}.py",
+                        }
+                        for d in range(4)
+                    ],
+                }
+                for i in range(8)
+            ],
+        }
+        limited = enforce_budget(
+            payload,
+            max_chars=1800,
+            shrink_keys=("code_snippets", "requirements", "code_modules"),
+        )
+        assert limited["budget_truncated"] is True
+        assert limited["truncated"] is True
+        assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1800
+        assert len(limited["code_snippets"]) == 0
+        assert limited["code_modules"]
+
     def test_summary_preview_and_references_normalization(self):
         requirement = {
             "node_id": "req-1",

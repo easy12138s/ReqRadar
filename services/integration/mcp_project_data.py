@@ -10,7 +10,7 @@ import re
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, literal, or_, select
 
 from reqradar.kernel.models import (
     Chunk,
@@ -242,7 +242,12 @@ _CODE_SEARCH_STOP = frozenset(
         "优化", "修复", "统一", "兼容", "默认", "当前", "以及", "或者", "其中", "进行",
         "提供", "使用", "要求", "测试", "代码", "逻辑", "场景", "文件", "路径", "项目",
         "服务", "字段", "方法", "配置", "记录", "状态", "流程", "操作", "查询", "返回",
-        "内容", "类型", "列表", "信息", "详情", "页面", "用户", "请", "并", "和", "与",
+        "内容", "类型", "列表", "信息", "详情", "页面", "用户",
+        "the", "and", "for", "with", "from", "this", "that", "into", "when", "then",
+        "should", "would", "could", "have", "has", "not", "are", "was", "were", "will",
+        "can", "use", "used", "using", "new", "old", "api", "code", "file", "line",
+        "function", "class", "def", "return", "import", "todo", "fix", "bug", "test",
+        "add", "update", "delete", "create", "get", "set", "all", "any",
     }
 )
 
@@ -314,11 +319,24 @@ def search_code_modules(
     """
     pid = _safe_uuid(project_id)
     if pid is None or sync_factory is None:
-        return {"items": [], "query_terms": [], "candidate_count": 0, "truncated": False}
+        return {
+            "items": [],
+            "query_terms": [],
+            "candidate_count": 0,
+            "truncated": False,
+            "dependencies_truncated": False,
+        }
     terms = extract_code_search_terms(query)
     if not terms:
-        return {"items": [], "query_terms": [], "candidate_count": 0, "truncated": False}
+        return {
+            "items": [],
+            "query_terms": [],
+            "candidate_count": 0,
+            "truncated": False,
+            "dependencies_truncated": False,
+        }
     clauses = []
+    db_score = literal(0)
     for term in terms:
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -331,6 +349,15 @@ def search_code_modules(
                 CodeModule.docstring.ilike(pattern, escape="\\"),
             ]
         )
+        # 数据库侧先按字段权重粗排，避免任意子集截断把高相关模块漏掉。
+        db_score = (
+            db_score
+            + case((CodeModule.short_name.ilike(pattern, escape="\\"), 40), else_=0)
+            + case((CodeModule.qualified_name.ilike(pattern, escape="\\"), 35), else_=0)
+            + case((CodeModule.file_path.ilike(pattern, escape="\\"), 20), else_=0)
+            + case((CodeModule.signature.ilike(pattern, escape="\\"), 15), else_=0)
+            + case((CodeModule.docstring.ilike(pattern, escape="\\"), 10), else_=0)
+        )
     effective_limit = max(1, min(int(limit), 50))
     with sync_factory() as session:
         rows = (
@@ -340,6 +367,12 @@ def search_code_modules(
                     CodeModule.project_id == pid,
                     CodeModule.is_stale.is_(False),
                     or_(*clauses),
+                )
+                .order_by(
+                    db_score.desc(),
+                    CodeModule.file_path.asc(),
+                    CodeModule.line_start.asc(),
+                    CodeModule.id.asc(),
                 )
                 .limit(max(1, int(max_candidates)))
             )
@@ -362,6 +395,7 @@ def search_code_modules(
         top = [module for _score, module in scored[:effective_limit]]
         mod_by_id = {module.id: module for module in rows}
         dep_summary: dict[UUID, list[dict[str, Any]]] = {}
+        dependencies_truncated = False
         if include_dependencies and top:
             top_ids = {module.id for module in top}
             deps = (
@@ -375,11 +409,18 @@ def search_code_modules(
                             CodeDependency.target_module_id.in_(top_ids),
                         ),
                     )
+                    .order_by(
+                        CodeDependency.source_module_id.asc(),
+                        CodeDependency.target_module_id.asc(),
+                        CodeDependency.dep_type.asc(),
+                        CodeDependency.id.asc(),
+                    )
                     .limit(400)
                 )
                 .scalars()
                 .all()
             )
+            dependencies_truncated = len(deps) >= 400
             missing_ids = {
                 mid
                 for dep in deps
@@ -391,6 +432,7 @@ def search_code_modules(
                     session.execute(
                         select(CodeModule).where(
                             CodeModule.project_id == pid,
+                            CodeModule.is_stale.is_(False),
                             CodeModule.id.in_(missing_ids),
                         )
                     )
@@ -441,7 +483,8 @@ def search_code_modules(
             "items": items,
             "query_terms": terms,
             "candidate_count": len(rows),
-            "truncated": len(rows) >= max_candidates,
+            "truncated": len(rows) >= max(1, int(max_candidates)),
+            "dependencies_truncated": dependencies_truncated,
         }
 
 
