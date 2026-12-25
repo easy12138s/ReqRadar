@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import uuid
 
-from reqradar.kernel.models import CodeModule, RequirementCodeLink
-from services.integration.mcp_project_data import read_code_impact
+from reqradar.kernel.models import CodeDependency, CodeModule, RequirementCodeLink
+from services.integration.mcp_project_data import (
+    extract_code_search_terms,
+    read_code_impact,
+    search_code_modules,
+)
 
 
 async def test_read_code_impact_uses_requirement_node_links(runtime_pg, seed_project):
@@ -80,3 +84,88 @@ async def test_read_code_impact_uses_requirement_node_links(runtime_pg, seed_pro
         limit=50,
     )
     assert result_low["direct"][0]["classification"] == "candidate"
+
+
+def test_extract_code_search_terms_prefers_ascii_and_cjk_ngrams():
+    terms = extract_code_search_terms("医保限价助手 LimitPriceService 3505 规则")
+    assert "LimitPriceService" in terms
+    assert "3505" in terms
+    assert any("限价" in term for term in terms)
+    assert len(terms) <= 22
+
+
+async def test_search_code_modules_returns_ranked_modules_and_dependencies(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="code-search")
+    pid = uuid.UUID(project_id)
+    service_id = uuid.uuid4()
+    view_id = uuid.uuid4()
+    async with factory() as session:
+        session.add_all(
+            [
+                CodeModule(
+                    id=service_id,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.LimitPriceService",
+                    short_name="LimitPriceService",
+                    file_path="his-back-outpatient-service/billing/limit_service.py",
+                    line_start=1,
+                    line_end=80,
+                    signature="class LimitPriceService",
+                    docstring="医保限价助手：按机构规则计算挂网价与医保限价减免",
+                ),
+                CodeModule(
+                    id=view_id,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.ChargeViewSet",
+                    short_name="ChargeViewSet",
+                    file_path="his-back-outpatient-service/billing/views.py",
+                    line_start=10,
+                    line_end=60,
+                    signature="class ChargeViewSet",
+                    docstring="门诊收费与退费",
+                ),
+                CodeModule(
+                    id=uuid.uuid4(),
+                    project_id=pid,
+                    module_type="function",
+                    qualified_name="unrelated.helper",
+                    short_name="helper",
+                    file_path="other/helper.py",
+                    line_start=1,
+                    line_end=5,
+                    signature="def helper()",
+                    docstring="无关模块",
+                ),
+            ]
+        )
+        await session.flush()
+        session.add(
+            CodeDependency(
+                project_id=pid,
+                source_module_id=view_id,
+                target_module_id=service_id,
+                dep_type="call",
+                confidence=0.8,
+                evidence={},
+            )
+        )
+        await session.commit()
+
+    result = search_code_modules(
+        sync_factory, project_id, "医保限价助手 LimitPriceService", limit=5
+    )
+    assert result["items"]
+    first = result["items"][0]
+    assert first["short_name"] == "LimitPriceService"
+    assert first["file_path"].endswith("limit_service.py")
+    assert any(
+        dep["direction"] == "incoming" and dep["qualified_name"] == "billing.ChargeViewSet"
+        for dep in first.get("dependencies", [])
+    )
+    assert all(item["short_name"] != "helper" for item in result["items"])

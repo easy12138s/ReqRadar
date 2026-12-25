@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from uuid import UUID
 
@@ -230,6 +231,218 @@ def read_code_modules_by_prefixes(
             for m in rows
         ]
     return {"items": items, "total": total, "truncated": total > len(items)}
+
+
+_CODE_ASCII_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|[0-9]{2,8}")
+_CODE_CJK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_CODE_SEARCH_STOP = frozenset(
+    {
+        "需要", "实现", "新增", "修改", "支持", "处理", "相关", "功能", "问题", "系统",
+        "业务", "数据", "模块", "接口", "文档", "规则", "校验", "范围", "影响", "分析",
+        "优化", "修复", "统一", "兼容", "默认", "当前", "以及", "或者", "其中", "进行",
+        "提供", "使用", "要求", "测试", "代码", "逻辑", "场景", "文件", "路径", "项目",
+        "服务", "字段", "方法", "配置", "记录", "状态", "流程", "操作", "查询", "返回",
+        "内容", "类型", "列表", "信息", "详情", "页面", "用户", "请", "并", "和", "与",
+    }
+)
+
+
+def extract_code_search_terms(query: str, *, max_terms: int = 22) -> list[str]:
+    """从自然语言任务中提取代码检索词（ASCII 标识符/编号 + 中文 n-gram）。"""
+    text = str(query or "")
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def add(term: str) -> None:
+        value = term.strip()
+        if len(value) < 2:
+            return
+        lower = value.lower()
+        if lower in _CODE_SEARCH_STOP or lower in seen or len(terms) >= max_terms:
+            return
+        seen.add(lower)
+        terms.append(value)
+
+    for token in _CODE_ASCII_RE.findall(text):
+        add(token)
+    for run in _CODE_CJK_RE.findall(text):
+        if len(run) <= 6:
+            add(run)
+        for n in (4, 3, 2):
+            if len(terms) >= max_terms:
+                break
+            for idx in range(max(0, len(run) - n + 1)):
+                add(run[idx : idx + n])
+                if len(terms) >= max_terms:
+                    break
+    return terms
+
+
+def _score_code_module(module: CodeModule, terms: list[str]) -> float:
+    fields = (
+        (module.short_name or "", 4.0),
+        (module.qualified_name or "", 3.5),
+        (module.file_path or "", 2.0),
+        (module.signature or "", 1.5),
+        (module.docstring or "", 1.0),
+    )
+    lowered = [(value.lower(), weight) for value, weight in fields if value]
+    score = 0.0
+    for term in terms:
+        token = term.lower()
+        specificity = len(token) * (1.2 if token.isascii() else 1.0)
+        for value, weight in lowered:
+            count = value.count(token)
+            if count:
+                score += weight * min(count, 4) * specificity
+    return score
+
+
+def search_code_modules(
+    sync_factory: Any,
+    project_id: str,
+    query: str,
+    *,
+    limit: int = 12,
+    include_dependencies: bool = True,
+    max_candidates: int = 1200,
+) -> dict[str, Any]:
+    """按任务文本词法检索非 stale CodeModule，并附带一跳代码依赖摘要。
+
+    用于 MCP get_task_context 补齐 L1 代码模块上下文（文件路径/symbol/签名/
+    docstring 与依赖），不依赖 CodeSnippet 知识节点或向量可用性。
+    """
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None:
+        return {"items": [], "query_terms": [], "candidate_count": 0, "truncated": False}
+    terms = extract_code_search_terms(query)
+    if not terms:
+        return {"items": [], "query_terms": [], "candidate_count": 0, "truncated": False}
+    clauses = []
+    for term in terms:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        clauses.extend(
+            [
+                CodeModule.short_name.ilike(pattern, escape="\\"),
+                CodeModule.qualified_name.ilike(pattern, escape="\\"),
+                CodeModule.file_path.ilike(pattern, escape="\\"),
+                CodeModule.signature.ilike(pattern, escape="\\"),
+                CodeModule.docstring.ilike(pattern, escape="\\"),
+            ]
+        )
+    effective_limit = max(1, min(int(limit), 50))
+    with sync_factory() as session:
+        rows = (
+            session.execute(
+                select(CodeModule)
+                .where(
+                    CodeModule.project_id == pid,
+                    CodeModule.is_stale.is_(False),
+                    or_(*clauses),
+                )
+                .limit(max(1, int(max_candidates)))
+            )
+            .scalars()
+            .all()
+        )
+        scored: list[tuple[float, CodeModule]] = []
+        for module in rows:
+            score = _score_code_module(module, terms)
+            if score > 0:
+                scored.append((score, module))
+        scored.sort(
+            key=lambda pair: (
+                -pair[0],
+                pair[1].file_path or "",
+                pair[1].line_start or 0,
+                str(pair[1].id),
+            )
+        )
+        top = [module for _score, module in scored[:effective_limit]]
+        mod_by_id = {module.id: module for module in rows}
+        dep_summary: dict[UUID, list[dict[str, Any]]] = {}
+        if include_dependencies and top:
+            top_ids = {module.id for module in top}
+            deps = (
+                session.execute(
+                    select(CodeDependency)
+                    .where(
+                        CodeDependency.project_id == pid,
+                        CodeDependency.is_stale.is_(False),
+                        or_(
+                            CodeDependency.source_module_id.in_(top_ids),
+                            CodeDependency.target_module_id.in_(top_ids),
+                        ),
+                    )
+                    .limit(400)
+                )
+                .scalars()
+                .all()
+            )
+            missing_ids = {
+                mid
+                for dep in deps
+                for mid in (dep.source_module_id, dep.target_module_id)
+                if mid not in mod_by_id
+            }
+            if missing_ids:
+                for extra in (
+                    session.execute(
+                        select(CodeModule).where(
+                            CodeModule.project_id == pid,
+                            CodeModule.id.in_(missing_ids),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                ):
+                    mod_by_id[extra.id] = extra
+            for dep in deps:
+                source = mod_by_id.get(dep.source_module_id)
+                target = mod_by_id.get(dep.target_module_id)
+                if dep.source_module_id in top_ids and target is not None:
+                    dep_summary.setdefault(dep.source_module_id, []).append(
+                        {
+                            "direction": "outgoing",
+                            "dep_type": dep.dep_type,
+                            "qualified_name": target.qualified_name,
+                            "file_path": target.file_path,
+                        }
+                    )
+                if dep.target_module_id in top_ids and source is not None:
+                    dep_summary.setdefault(dep.target_module_id, []).append(
+                        {
+                            "direction": "incoming",
+                            "dep_type": dep.dep_type,
+                            "qualified_name": source.qualified_name,
+                            "file_path": source.file_path,
+                        }
+                    )
+        items: list[dict[str, Any]] = []
+        for score, module in ((s, m) for s, m in scored[:effective_limit]):
+            item: dict[str, Any] = {
+                "code_module_id": str(module.id),
+                "module_type": module.module_type,
+                "qualified_name": module.qualified_name,
+                "short_name": module.short_name,
+                "file_path": module.file_path,
+                "line_start": module.line_start,
+                "line_end": module.line_end,
+                "signature": (module.signature or "")[:500] or None,
+                "docstring": (module.docstring or "")[:500] or None,
+                "score": round(score, 4),
+            }
+            deps_for_module = dep_summary.get(module.id, [])
+            if deps_for_module:
+                item["dependencies"] = deps_for_module[:8]
+            items.append(item)
+        return {
+            "items": items,
+            "query_terms": terms,
+            "candidate_count": len(rows),
+            "truncated": len(rows) >= max_candidates,
+        }
 
 
 def read_code_impact(

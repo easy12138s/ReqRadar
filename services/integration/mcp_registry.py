@@ -154,8 +154,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="context",
         description=(
             "按任务组装项目认知上下文：项目认知摘要 → 命中业务模块（含代码引用）→ 相关需求 → "
-            "约束/决策/风险 → 设计意图/实现方案/踩坑 → CodeSnippet → 证据与 freshness；"
-            "无匹配项列入 unknown 列表。"
+            "约束/决策/风险 → 设计意图/实现方案/踩坑 → CodeSnippet → 代码模块/依赖词法检索 → "
+            "证据与 freshness；无匹配项列入 unknown 列表。"
         ),
         scopes=("read",),
         examples=(

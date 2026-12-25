@@ -162,6 +162,7 @@ async def test_get_task_context_returns_structured_sections_and_unknown():
             "solutions",
             "pitfalls",
             "code_snippets",
+            "code_modules",
             "evidence",
             "freshness",
             "unknown",

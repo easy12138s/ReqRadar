@@ -1131,6 +1131,21 @@ def register_tools(
                     warnings.append(f"files_not_matched: {files_list[:5]}")
             if not snippets:
                 unknown.append("code_snippets")
+            code_modules: list[dict[str, Any]] = []
+            if db_session_factory is not None:
+                try:
+                    code_result = await asyncio.to_thread(
+                        mcp_project_data.search_code_modules,
+                        db_session_factory,
+                        effective,
+                        task_text,
+                        limit=10,
+                    )
+                    code_modules = list(code_result.get("items") or [])
+                except Exception as exc:  # noqa: BLE001 - 代码检索失败降级不阻断任务上下文
+                    warnings.append(f"code_module_search_failed: {type(exc).__name__}")
+            if not code_modules:
+                unknown.append("code_modules")
             if budget_tokens is not None and int(budget_tokens) * 4 > response_budget_chars():
                 warnings.append(
                     f"budget_tokens_capped: requested_chars={int(budget_tokens) * 4} "
@@ -1178,6 +1193,7 @@ def register_tools(
                 "solutions": solutions,
                 "pitfalls": pitfalls,
                 "code_snippets": snippets,
+                "code_modules": code_modules,
                 "evidence": evidence,
                 "freshness": {
                     "active_count": active_count,
@@ -1210,7 +1226,8 @@ def register_tools(
                 + len(payload.get("design_intents") or [])
                 + len(payload.get("solutions") or [])
                 + len(payload.get("pitfalls") or [])
-                + len(payload.get("code_snippets") or []),
+                + len(payload.get("code_snippets") or [])
+                + len(payload.get("code_modules") or []),
             )
         except Exception as exc:  # noqa: BLE001
             return _failure(
