@@ -18,6 +18,7 @@ from reqradar.kernel.models import (
     CodeModule,
     GitCommit,
     Project,
+    ProjectSource,
     RequirementCodeLink,
     RequirementRelease,
 )
@@ -109,6 +110,34 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
         latest_commit_hash = latest_commit.commit_hash if latest_commit else None
         indexed_revision = getattr(project, "indexed_revision", None) or None
         status = str(project.status or "unknown").lower()
+        source_rows = list(
+            session.execute(
+                select(ProjectSource).where(
+                    ProjectSource.project_id == pid,
+                    ProjectSource.is_active.is_(True),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        source_drift = False
+        recorded_revisions = metadata.get("source_revisions")
+        if not isinstance(recorded_revisions, dict):
+            recorded_revisions = {}
+        for src in source_rows:
+            current = str(
+                getattr(src, "last_indexed_commit", None)
+                or getattr(src, "pinned_commit", None)
+                or ""
+            )
+            recorded = str(
+                recorded_revisions.get(f"repo:{pid}:{src.source_key}")
+                or recorded_revisions.get(src.source_key)
+                or ""
+            )
+            if recorded and current and recorded != current:
+                source_drift = True
+                break
 
         if status in {"indexing", "creating"}:
             index_status = "indexing"
@@ -117,7 +146,13 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
         elif project.indexed_at is None:
             index_status = "unknown"
         elif (
-            (latest_commit_hash and indexed_revision and latest_commit_hash != indexed_revision)
+            source_drift
+            or (
+                not source_rows
+                and latest_commit_hash
+                and indexed_revision
+                and latest_commit_hash != indexed_revision
+            )
             or chunk_stale > 0
             or code_stale > 0
         ):
@@ -195,8 +230,11 @@ def read_code_modules_by_prefixes(
     clauses = [CodeModule.project_id == pid, CodeModule.is_stale.is_(False)]
     path_clauses = []
     for prefix in normalized:
+        # 兼容多仓库 file_path 带 <source_key>/ 前缀与未带前缀的 code_refs 路径。
         path_clauses.append(CodeModule.file_path == prefix)
         path_clauses.append(CodeModule.file_path.startswith(f"{prefix}/", autoescape=True))
+        path_clauses.append(CodeModule.file_path.like(f"%/{prefix}", escape="\\"))
+        path_clauses.append(CodeModule.file_path.like(f"%/{prefix}/%", escape="\\"))
     effective_limit = max(1, min(int(limit), 200))
     with sync_factory() as session:
         total = int(

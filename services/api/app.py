@@ -1433,12 +1433,13 @@ async def _enrich_code_ref_revisions(
         source_by_id = {
             f"repo:{project_id}:{src.source_key}": src for src in source_rows
         }
+        legacy_source_id = f"repo:{project_id}"
         for ref in refs:
             if not isinstance(ref, dict):
                 continue
             source_id = str(ref.get("source_id") or "")
-            if not source_id:
-                file_path = str(ref.get("file_path") or "").lstrip("/")
+            file_path = str(ref.get("file_path") or "").lstrip("/")
+            if not source_id or source_id == legacy_source_id:
                 matched = next(
                     (
                         src
@@ -1449,14 +1450,16 @@ async def _enrich_code_ref_revisions(
                 )
                 if matched is not None:
                     source_id = f"repo:{project_id}:{matched.source_key}"
-                else:
-                    source_id = f"repo:{project_id}"
+                elif not source_id:
+                    source_id = legacy_source_id
                 ref["source_id"] = source_id
             src = source_by_id.get(source_id)
             if not ref.get("repo_revision"):
-                if src is not None and (src.last_indexed_commit or src.pinned_commit):
-                    ref["repo_revision"] = str(src.last_indexed_commit or src.pinned_commit)
-                elif revision and (src is not None or source_id == f"repo:{project_id}"):
+                if src is not None:
+                    commit = src.last_indexed_commit or src.pinned_commit
+                    if commit:
+                        ref["repo_revision"] = str(commit)
+                elif revision and source_id == legacy_source_id:
                     ref["repo_revision"] = str(revision)
     except Exception as exc:  # noqa: BLE001 - 补全失败降级，不阻断候选提交
         logger.debug("enrich code_ref revision skipped: project=%s error=%s", project_id, exc)
@@ -3193,6 +3196,7 @@ async def update_project_source(
             raise HTTPException(status_code=400, detail="location 不能为空")
         if "***@" in location_value or "***" in location_value:
             raise HTTPException(status_code=400, detail="不能回写脱敏后的数据源地址")
+    was_active = bool(source.is_active)
     index_identity_changed = any(
         key in patch and patch.get(key) != getattr(source, key)
         for key in ("location", "branch", "pinned_commit")
@@ -3203,9 +3207,10 @@ async def update_project_source(
     for key, value in patch.items():
         setattr(source, key, value)
     source.updated_at = datetime.now(UTC)
+    deactivated = was_active and not bool(source.is_active)
     stale_counts = {"code_modules": 0, "git_commits": 0}
     source_key = source.source_key
-    if index_identity_changed:
+    if index_identity_changed or deactivated:
         source.last_indexed_commit = None
         source.last_indexed_at = None
         stale_counts = await _mark_source_data_stale(session, pid, source.id)
@@ -3236,7 +3241,7 @@ async def update_project_source(
     )
     await session.commit()
     await session.refresh(source)
-    if index_identity_changed:
+    if index_identity_changed or deactivated:
         await knowledge_proxy.reconcile_source_freshness(
             user, project_id, {f"repo:{project_id}:{source_key}": "__stale__"}
         )
@@ -3675,8 +3680,12 @@ async def update_evaluation_task(
         raise HTTPException(status_code=400, detail=f"category 非法: {req.category}")
     if req.split not in {"dev", "holdout"}:
         raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
-    if req.status not in {"draft", "reviewed", "locked"}:
-        raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed/locked")
+    patch = req.model_dump(exclude_unset=True)
+    patch.pop("task_key", None)
+    if patch.get("status") == "locked":
+        raise HTTPException(status_code=400, detail="请使用锁定接口锁定评测任务")
+    if "status" in patch and patch["status"] not in {"draft", "reviewed"}:
+        raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed，锁定请用 /lock")
     for key in (
         "category",
         "difficulty",
@@ -3692,8 +3701,20 @@ async def update_evaluation_task(
         "rubric",
         "exclusion_list",
     ):
-        setattr(task, key, getattr(req, key))
+        if key in patch:
+            setattr(task, key, patch[key])
     task.updated_at = datetime.now(UTC)
+    from reqradar.cognition.tasks import write_operation_audit
+
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        action="update_evaluation_task",
+        target_type="evaluation_task",
+        target_id=str(task.id),
+        detail={"task_key": task.task_key, "fields": sorted(patch.keys())},
+    )
     await session.commit()
     await session.refresh(task)
     return task_to_dict(task)
@@ -3929,12 +3950,16 @@ async def create_evaluation_run(
     from reqradar.evaluation.protocol import score_output
 
     output_payload = dict(req.output or {})
-    if "claims" in output_payload:
-        score_payload = score_output(
-            {"gold_items": list(task.gold_items or [])}, output_payload
-        )
-    else:
-        score_payload = dict(req.score or {})
+    # 评分始终由服务端按任务金标与输出正文确定性计算，不接受调用方自带 score 覆盖。
+    score_payload = score_output(
+        {
+            "gold_items": list(task.gold_items or []),
+            "negative_examples": list(task.negative_examples or []),
+            "exclusion_list": list(task.exclusion_list or []),
+            "rubric": dict(task.rubric or {}),
+        },
+        output_payload,
+    )
     run = EvaluationRun(
         project_id=pid,
         task_id=tid,
@@ -3952,6 +3977,24 @@ async def create_evaluation_run(
         created_by=str(user.get("user_id") or user.get("username") or "unknown"),
     )
     session.add(run)
+    await session.flush()
+    from reqradar.cognition.tasks import write_operation_audit
+
+    await write_operation_audit(
+        session,
+        project_id=pid,
+        actor=run.created_by,
+        action="create_evaluation_run",
+        target_type="evaluation_run",
+        target_id=str(run.id),
+        detail={
+            "task_id": str(tid),
+            "arm": run.arm,
+            "status": run.status,
+            "model": run.model,
+            "harness_version": run.harness_version,
+        },
+    )
     await session.commit()
     await session.refresh(run)
     return run_to_dict(run)
@@ -4472,16 +4515,18 @@ async def preview_project_requirement_archive(
     """预览 Markdown 需求归档 zip（不写库，返回文档与版本计划）。"""
     from uuid import UUID
 
-    from services.api.requirement_archive import preview_archive
+    from services.api.requirement_archive import MAX_ARCHIVE_BYTES, preview_archive
 
-    authz.require_project_access(user, project_id, write=True, action="预览需求归档导入")
+    authz.require_project_access(user, project_id, manage=True, action="预览需求归档导入")
     try:
         pid = UUID(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
     if file is None:
         raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
-    data = await file.read()
+    data = await file.read(MAX_ARCHIVE_BYTES + 1)
+    if len(data) > MAX_ARCHIVE_BYTES:
+        raise HTTPException(status_code=413, detail="归档过大（上限 20MB）")
     try:
         return await preview_archive(session, pid, data)
     except ValueError as exc:
@@ -4499,22 +4544,67 @@ async def import_project_requirement_archive(
     """导入 Markdown 需求归档（经 L0 摄取生成 RequirementDocument/Release，可立即发布投影）。"""
     from uuid import UUID
 
-    from services.api.requirement_archive import import_archive
+    from reqradar.kernel.models import RawContext
+    from services.api.requirement_archive import (
+        MAX_ARCHIVE_BYTES,
+        archive_document_filename,
+        import_archive,
+    )
 
-    authz.require_project_access(user, project_id, write=True, action="导入需求归档")
+    authz.require_project_access(user, project_id, manage=True, action="导入需求归档")
     try:
         pid = UUID(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
     if file is None:
         raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
-    data = await file.read()
+    data = await file.read(MAX_ARCHIVE_BYTES + 1)
+    if len(data) > MAX_ARCHIVE_BYTES:
+        raise HTTPException(status_code=413, detail="归档过大（上限 20MB）")
     try:
-        return await import_archive(session, project_id=pid, user=user, data=data, publish=publish)
+        result = await import_archive(
+            session, project_id=pid, user=user, data=data, publish=publish
+        )
     except HTTPException:
         raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    source_revisions: dict[str, str] = {}
+    for item in result.get("items") or []:
+        content_hash = str(item.get("content_hash") or "")
+        if not content_hash:
+            continue
+        raw_context_id = str(item.get("raw_context_id") or "")
+        document_id = str(item.get("document_id") or "")
+        stable_source_id = str(item.get("source_id") or (f"doc:{document_id}" if document_id else ""))
+        if stable_source_id:
+            source_revisions[stable_source_id] = content_hash
+        if raw_context_id:
+            source_revisions[f"doc:{raw_context_id}"] = content_hash
+        release_code = str(item.get("release_code") or "")
+        if release_code:
+            safe_filename = archive_document_filename(release_code)
+            rows = (
+                await session.execute(
+                    select(RawContext.id).where(
+                        RawContext.project_id == pid,
+                        RawContext.type == "document",
+                        RawContext.original_filename == safe_filename,
+                    )
+                )
+            ).scalars().all()
+            for row_id in rows:
+                source_revisions[f"doc:{row_id}"] = content_hash
+    if source_revisions:
+        try:
+            await knowledge_proxy.reconcile_source_freshness(user, project_id, source_revisions)
+        except Exception as reconcile_exc:  # noqa: BLE001 - best-effort
+            logger.warning(
+                "requirement archive reconcile freshness failed: project=%s error=%s",
+                project_id,
+                reconcile_exc,
+            )
+    return result
 
 
 @app.post("/api/v2/projects/{project_id}/ingest")

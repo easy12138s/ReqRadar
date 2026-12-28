@@ -51,6 +51,12 @@ def _safe_rel_path(name: str) -> str:
     return "/".join(parts)
 
 
+def archive_document_filename(release_code: str) -> str:
+    slug = re.sub(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]+", "__", release_code).strip("_")[:80] or "requirement"
+    digest = hashlib.sha256(release_code.encode("utf-8")).hexdigest()[:10]
+    return f"{slug}__{digest}.md"
+
+
 def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
     """解析 zip 中的 Markdown 需求文档（跳过 README 与隐藏文件）。"""
     if not data:
@@ -95,8 +101,10 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
                 raise ValueError(f"需求文档过大: {rel}")
             text = raw.decode("utf-8", errors="replace")
             release_code = rel[: -len(suffix)].strip("/")
-            if len(release_code) > 100 or len(release_code) + 5 > 64:
-                raise ValueError(f"需求标识过长（上限 100，且 requirement_key 需 <=64）: {release_code[:60]}")
+            if len(release_code) > 59:
+                raise ValueError(
+                    f"需求标识过长（release_code 上限 59 字符，requirement_key 需 <=64）: {release_code[:60]}"
+                )
             if not release_code:
                 raise ValueError(f"相对路径无法生成需求标识: {rel}")
             if release_code in seen_release_codes:
@@ -248,9 +256,7 @@ async def _ingest_markdown_document(
 ) -> dict[str, Any]:
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-    slug = re.sub(r"[^0-9A-Za-z_.\-\u4e00-\u9fff]+", "__", release_code).strip("_")[:80] or "requirement"
-    digest = hashlib.sha256(release_code.encode("utf-8")).hexdigest()[:10]
-    safe_filename = f"{slug}__{digest}.md"
+    safe_filename = archive_document_filename(release_code)
     try:
         async with httpx.AsyncClient(timeout=120) as client:
             resp = await client.post(
@@ -298,11 +304,11 @@ async def _cleanup_l0_documents(
                     f"L0 清理部分文件失败: {failed_files[:3]}"
                 )
                 logger.warning(
-                    "需求归档补偿清理返回文件删除失败: project=%s failed=%s",
+                    "需求归档补偿清理返回文件删除失败，将在后续尝试重试: project=%s failed=%s",
                     project_id,
                     failed_files[:5],
                 )
-                return
+                continue
             last_error = RuntimeError(f"L0 清理失败: HTTP {resp.status_code} {resp.text[:200]}")
         except Exception as exc:  # noqa: BLE001 - 补偿清理失败只记录，不覆盖原始失败原因
             last_error = exc
@@ -426,6 +432,9 @@ async def import_archive(
                     "status": "published" if publish else "draft",
                     "requirement_key": f"{release_code}:v{version}",
                     "content_hash": content_hash,
+                    "raw_context_id": raw_context_id,
+                    "document_id": document_identity,
+                    "source_id": source_id,
                     "sync_operation_id": operation_id,
                 }
             )

@@ -8,6 +8,7 @@ from reqradar.kernel.models import CodeDependency, CodeModule, RequirementCodeLi
 from services.integration.mcp_project_data import (
     extract_code_search_terms,
     read_code_impact,
+    read_code_modules_by_prefixes,
     search_code_modules,
 )
 
@@ -84,6 +85,33 @@ async def test_read_code_impact_uses_requirement_node_links(runtime_pg, seed_pro
         limit=50,
     )
     assert result_low["direct"][0]["classification"] == "candidate"
+
+
+async def test_read_code_modules_by_prefixes_matches_prefixed_file_paths(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="module-prefix")
+    pid = uuid.UUID(project_id)
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                project_id=pid,
+                module_type="class",
+                qualified_name="views.ChargeViewSet",
+                short_name="ChargeViewSet",
+                file_path="outpatient-service/application/charge/views.py",
+                line_start=1,
+                line_end=20,
+            )
+        )
+        await session.commit()
+    result = read_code_modules_by_prefixes(
+        sync_factory, project_id, ["application/charge"], limit=10
+    )
+    assert result["total"] == 1
+    assert result["items"][0]["short_name"] == "ChargeViewSet"
 
 
 def test_extract_code_search_terms_prefers_ascii_and_cjk_ngrams():

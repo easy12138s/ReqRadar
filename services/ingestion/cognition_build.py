@@ -216,6 +216,19 @@ def _worker_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
+def _tree_revision(root: Path) -> str:
+    """为本地/上传等无 Git commit 的数据源生成稳定的目录树版本号。"""
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(p for p in root.rglob("*") if p.is_file()):
+            stat = path.stat()
+            rel = path.relative_to(root).as_posix()
+            digest.update(f"{rel}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+    except OSError:
+        return f"tree:{uuid.uuid4().hex}"
+    return f"tree:{digest.hexdigest()[:40]}"
+
+
 def _fake_request(vectorizer: Any, is_postgres: bool) -> Any:
     return SimpleNamespace(
         app=SimpleNamespace(
@@ -355,10 +368,13 @@ async def _step_index_code(
                     response = await ingest_code(
                         req, session, _fake_request(vectorizer, is_postgres)
                     )
+                source_commit = materialized["commit"] or _tree_revision(
+                    Path(materialized["work_dir"])
+                )
                 per_source.append(
                     {
                         "source_key": spec["source_key"],
-                        "commit": materialized["commit"],
+                        "commit": source_commit,
                         "items": response.items_count,
                         "stats": response.stats or {},
                         "dependencies": response.dependencies or {},
@@ -503,18 +519,23 @@ async def _step_build_links(
         knowledge_client, principal, str(project_id), "ModuleProfile"
     )
     async with session_factory() as session:
-        modules = list(
+        all_sources = list(
             (
                 await session.execute(
-                    select(CodeModule).where(
-                        CodeModule.project_id == project_id,
-                        CodeModule.is_stale.is_(False),
-                    )
+                    select(ProjectSource).where(ProjectSource.project_id == project_id)
                 )
             )
             .scalars()
             .all()
         )
+        active_source_ids = [src.id for src in all_sources if src.is_active]
+        module_stmt = select(CodeModule).where(
+            CodeModule.project_id == project_id,
+            CodeModule.is_stale.is_(False),
+        )
+        if all_sources:
+            module_stmt = module_stmt.where(CodeModule.source_id.in_(active_source_ids))
+        modules = list((await session.execute(module_stmt)).scalars().all())
         module_dicts = [
             {
                 "id": str(m.id),
@@ -667,7 +688,7 @@ async def execute_build_task(
                 task.lease_expires_at is not None and task.lease_expires_at > now
             ):
                 return {"task_id": str(tid), "status": "lost_lease"}
-        lease_owner = task.lease_owner or _worker_id()
+        lease_owner = _worker_id()
         task.status = "running"
         task.error = None
         task.lease_owner = lease_owner
@@ -906,17 +927,44 @@ async def execute_build_task(
                 return {"task_id": str(tid), "status": state}
             assert task is not None
             project = await session.get(Project, project_uuid)
-            source_rows = list(
+            all_source_rows = list(
                 (
                     await session.execute(
-                        select(ProjectSource).where(
-                            ProjectSource.project_id == project_uuid,
-                            ProjectSource.is_active.is_(True),
-                        )
+                        select(ProjectSource).where(ProjectSource.project_id == project_uuid)
                     )
                 )
                 .scalars()
                 .all()
+            )
+            source_rows = [src for src in all_source_rows if src.is_active]
+            inactive_source_ids = [src.id for src in all_source_rows if not src.is_active]
+            stale_source_condition = CodeModule.source_id.is_(None)
+            if inactive_source_ids:
+                stale_source_condition = stale_source_condition | CodeModule.source_id.in_(
+                    inactive_source_ids
+                )
+            await session.execute(
+                update(CodeModule)
+                .where(
+                    CodeModule.project_id == project_uuid,
+                    CodeModule.is_stale.is_(False),
+                    stale_source_condition,
+                )
+                .values(is_stale=True, updated_at=datetime.now(UTC))
+            )
+            git_stale_condition = GitCommit.source_id.is_(None)
+            if inactive_source_ids:
+                git_stale_condition = git_stale_condition | GitCommit.source_id.in_(
+                    inactive_source_ids
+                )
+            await session.execute(
+                update(GitCommit)
+                .where(
+                    GitCommit.project_id == project_uuid,
+                    GitCommit.is_stale.is_(False),
+                    git_stale_condition,
+                )
+                .values(is_stale=True)
             )
             source_revisions = {
                 f"repo:{project_uuid}:{src.source_key}": str(
@@ -974,9 +1022,36 @@ async def execute_build_task(
                 await client.reconcile_freshness(
                     principal, str(project_uuid), source_revisions
                 )
+                try:
+                    await client.create_watermark(
+                        principal,
+                        str(project_uuid),
+                        label=f"cognition_build:{combined[:16]}",
+                        source_revisions=source_revisions,
+                        indexed_revision=combined,
+                    )
+                except Exception as wm_exc:  # noqa: BLE001 - 水位失败不阻断任务完成
+                    logger.warning("cognition build create watermark failed: %s", wm_exc)
             except Exception as exc:  # noqa: BLE001 - freshness 同步失败不阻断任务完成
                 logger.warning("cognition build reconcile freshness failed: %s", exc)
         return {"task_id": str(tid), "status": "succeeded", "stats": aggregated}
+    except asyncio.CancelledError:
+        # worker 关闭/外层取消时释放租约，避免重启后等待 1 小时租约过期。
+        try:
+            async with session_factory() as session:
+                task = await _lock_task(session, tid)
+                if task is not None and task.status == "running" and task.lease_owner == lease_owner:
+                    task.status = "pending"
+                    task.lease_owner = None
+                    task.lease_expires_at = None
+                    task.current_step = None
+                    task.updated_at = datetime.now(UTC)
+                    await session.commit()
+                else:
+                    await session.rollback()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("cognition build cancel release lease failed: %s", exc)
+        raise
     finally:
         if own_client:
             await client.close()
