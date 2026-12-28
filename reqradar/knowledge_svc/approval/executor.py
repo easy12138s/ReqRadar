@@ -444,12 +444,17 @@ async def _execute_node_update(
     before_content = before.content
     before_properties = dict(before.properties or {})
     incoming_source = payload.get("source")
-    merged_source: dict[str, Any] | None = None
-    if isinstance(incoming_source, dict):
-        merged_source = dict(before.source or {})
-        for key, value in incoming_source.items():
-            if value is not None:
-                merged_source[key] = value
+    if payload.get("_source_merged") is True:
+        merged_source: dict[str, Any] | None = (
+            dict(incoming_source) if isinstance(incoming_source, dict) else None
+        )
+    elif isinstance(incoming_source, dict):
+        # 兼容修复前入队的历史批次：保留提交时显式字段，仅补齐缺失的既有 source 字段。
+        merged_source = dict(incoming_source)
+        for key, value in (before.source or {}).items():
+            merged_source.setdefault(key, value)
+    else:
+        merged_source = None
     node = await update_node(
         session,
         graph_store=graph_store,

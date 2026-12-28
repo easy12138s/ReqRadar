@@ -2200,6 +2200,7 @@ def test_source_evidence_snapshot_persists_with_node(client, settings, project_i
     assert entry["session_id"] == "session-deleted-later"
     assert len(entry["excerpt"]) == 500
     assert "unexpected" not in entry
+    original_origin = source.get("origin")
 
     update = _call(
         client,
@@ -2234,7 +2235,7 @@ def test_source_evidence_snapshot_persists_with_node(client, settings, project_i
     assert updated_source["evidence_id"] == "ev-001"
     assert updated_source["source_ref"] == "evidence:ev-001"
     assert len(updated_source["evidence"]) == 1
-    assert updated_source["origin"] == "user"
+    assert updated_source["origin"] == original_origin
 
 
 def test_code_ref_validation_and_persistence(client, settings, project_id):

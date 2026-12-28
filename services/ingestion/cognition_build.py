@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognition.tasks import touch_task_step, write_operation_audit
@@ -661,6 +661,33 @@ async def _step_audit(
     return counts, [], 0, 0
 
 
+async def _release_task_lease(
+    session_factory: Any, tid: uuid.UUID, lease_owner: str
+) -> None:
+    try:
+        async with session_factory() as session:
+            task = await _lock_task(session, tid)
+            if task is not None and task.status == "running" and task.lease_owner == lease_owner:
+                task.status = "pending"
+                task.lease_owner = None
+                task.lease_expires_at = None
+                task.current_step = None
+                task.updated_at = datetime.now(UTC)
+                await session.execute(
+                    update(CognitionBuildStep)
+                    .where(
+                        CognitionBuildStep.task_id == tid,
+                        CognitionBuildStep.status == "running",
+                    )
+                    .values(status="pending")
+                )
+                await session.commit()
+            else:
+                await session.rollback()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cognition build cancel release lease failed: %s", exc)
+
+
 async def execute_build_task(
     task_id: str | uuid.UUID,
     *,
@@ -676,30 +703,34 @@ async def execute_build_task(
     )
 
     tid = uuid.UUID(str(task_id))
-    async with session_factory() as session:
-        task = await session.get(CognitionBuildTask, tid)
-        if task is None:
-            raise ValueError(f"认知构建任务不存在: {task_id}")
-        if task.status == "cancelled":
-            return {"task_id": str(tid), "status": "cancelled"}
-        now = datetime.now(UTC)
-        if task.status == "running":
-            if task.lease_owner not in (None, _worker_id()) and (
-                task.lease_expires_at is not None and task.lease_expires_at > now
-            ):
-                return {"task_id": str(tid), "status": "lost_lease"}
-        lease_owner = _worker_id()
-        task.status = "running"
-        task.error = None
-        task.lease_owner = lease_owner
-        task.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-        if task.started_at is None:
-            task.started_at = now
-        task.updated_at = now
-        project_id = task.project_id
-        actor = task.actor or "system:cognition-build"
-        options = dict(task.options or {})
-        await session.commit()
+    lease_owner = _worker_id()
+    try:
+        async with session_factory() as session:
+            task = await session.get(CognitionBuildTask, tid)
+            if task is None:
+                raise ValueError(f"认知构建任务不存在: {task_id}")
+            if task.status == "cancelled":
+                return {"task_id": str(tid), "status": "cancelled"}
+            now = datetime.now(UTC)
+            if task.status == "running":
+                if task.lease_owner not in (None, lease_owner) and (
+                    task.lease_expires_at is not None and task.lease_expires_at > now
+                ):
+                    return {"task_id": str(tid), "status": "lost_lease"}
+            task.status = "running"
+            task.error = None
+            task.lease_owner = lease_owner
+            task.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+            if task.started_at is None:
+                task.started_at = now
+            task.updated_at = now
+            project_id = task.project_id
+            actor = task.actor or "system:cognition-build"
+            options = dict(task.options or {})
+            await session.commit()
+    except asyncio.CancelledError:
+        await asyncio.shield(_release_task_lease(session_factory, tid, lease_owner))
+        raise
 
     client = knowledge_client or KnowledgeServiceClient(service_id="ingestion-service")
     own_client = knowledge_client is None
@@ -938,34 +969,64 @@ async def execute_build_task(
             )
             source_rows = [src for src in all_source_rows if src.is_active]
             inactive_source_ids = [src.id for src in all_source_rows if not src.is_active]
-            stale_source_condition = CodeModule.source_id.is_(None)
-            if inactive_source_ids:
-                stale_source_condition = stale_source_condition | CodeModule.source_id.in_(
-                    inactive_source_ids
+            if all_source_rows:
+                stale_source_condition = CodeModule.source_id.is_(None)
+                if inactive_source_ids:
+                    stale_source_condition = stale_source_condition | CodeModule.source_id.in_(
+                        inactive_source_ids
+                    )
+                stale_module_ids = list(
+                    (
+                        await session.execute(
+                            select(CodeModule.id).where(
+                                CodeModule.project_id == project_uuid,
+                                CodeModule.is_stale.is_(False),
+                                stale_source_condition,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
                 )
-            await session.execute(
-                update(CodeModule)
-                .where(
-                    CodeModule.project_id == project_uuid,
-                    CodeModule.is_stale.is_(False),
-                    stale_source_condition,
+                if stale_module_ids:
+                    await session.execute(
+                        update(RequirementCodeLink)
+                        .where(RequirementCodeLink.code_module_id.in_(stale_module_ids))
+                        .values(is_stale=True)
+                    )
+                    await session.execute(
+                        update(CodeDependency)
+                        .where(
+                            or_(
+                                CodeDependency.source_module_id.in_(stale_module_ids),
+                                CodeDependency.target_module_id.in_(stale_module_ids),
+                            )
+                        )
+                        .values(is_stale=True)
+                    )
+                await session.execute(
+                    update(CodeModule)
+                    .where(
+                        CodeModule.project_id == project_uuid,
+                        CodeModule.is_stale.is_(False),
+                        stale_source_condition,
+                    )
+                    .values(is_stale=True, updated_at=datetime.now(UTC))
                 )
-                .values(is_stale=True, updated_at=datetime.now(UTC))
-            )
-            git_stale_condition = GitCommit.source_id.is_(None)
-            if inactive_source_ids:
-                git_stale_condition = git_stale_condition | GitCommit.source_id.in_(
-                    inactive_source_ids
+                git_stale_condition = GitCommit.source_id.is_(None)
+                if inactive_source_ids:
+                    git_stale_condition = git_stale_condition | GitCommit.source_id.in_(
+                        inactive_source_ids
+                    )
+                await session.execute(
+                    update(GitCommit)
+                    .where(
+                        GitCommit.project_id == project_uuid,
+                        GitCommit.is_stale.is_(False),
+                        git_stale_condition,
+                    )
+                    .values(is_stale=True)
                 )
-            await session.execute(
-                update(GitCommit)
-                .where(
-                    GitCommit.project_id == project_uuid,
-                    GitCommit.is_stale.is_(False),
-                    git_stale_condition,
-                )
-                .values(is_stale=True)
-            )
             source_revisions = {
                 f"repo:{project_uuid}:{src.source_key}": str(
                     src.last_indexed_commit or src.pinned_commit
@@ -1013,44 +1074,31 @@ async def execute_build_task(
             )
             await session.commit()
         if source_revisions:
+            principal = build_service_principal(
+                actor_id="system:cognition-build",
+                project_id=project_uuid,
+                caller_service=client.service_id,
+            )
             try:
-                principal = build_service_principal(
-                    actor_id="system:cognition-build",
-                    project_id=project_uuid,
-                    caller_service=client.service_id,
+                await client.create_watermark(
+                    principal,
+                    str(project_uuid),
+                    label=f"cognition_build:{combined[:16]}",
+                    source_revisions=source_revisions,
+                    indexed_revision=combined,
                 )
+            except Exception as wm_exc:  # noqa: BLE001 - 水位失败不阻断任务完成
+                logger.warning("cognition build create watermark failed: %s", wm_exc)
+            try:
                 await client.reconcile_freshness(
                     principal, str(project_uuid), source_revisions
                 )
-                try:
-                    await client.create_watermark(
-                        principal,
-                        str(project_uuid),
-                        label=f"cognition_build:{combined[:16]}",
-                        source_revisions=source_revisions,
-                        indexed_revision=combined,
-                    )
-                except Exception as wm_exc:  # noqa: BLE001 - 水位失败不阻断任务完成
-                    logger.warning("cognition build create watermark failed: %s", wm_exc)
             except Exception as exc:  # noqa: BLE001 - freshness 同步失败不阻断任务完成
                 logger.warning("cognition build reconcile freshness failed: %s", exc)
         return {"task_id": str(tid), "status": "succeeded", "stats": aggregated}
     except asyncio.CancelledError:
         # worker 关闭/外层取消时释放租约，避免重启后等待 1 小时租约过期。
-        try:
-            async with session_factory() as session:
-                task = await _lock_task(session, tid)
-                if task is not None and task.status == "running" and task.lease_owner == lease_owner:
-                    task.status = "pending"
-                    task.lease_owner = None
-                    task.lease_expires_at = None
-                    task.current_step = None
-                    task.updated_at = datetime.now(UTC)
-                    await session.commit()
-                else:
-                    await session.rollback()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("cognition build cancel release lease failed: %s", exc)
+        await asyncio.shield(_release_task_lease(session_factory, tid, lease_owner))
         raise
     finally:
         if own_client:

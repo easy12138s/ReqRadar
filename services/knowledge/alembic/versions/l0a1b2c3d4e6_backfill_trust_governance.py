@@ -17,8 +17,22 @@ down_revision: Union[str, None] = "k9f1a2b3c4d5"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-_EXPR = """
+_HUMAN_VERIFIED = """
+(
+  quality->'human_verified' = 'true'::jsonb
+  AND (
+    COALESCE(source->>'origin', '') <> 'import'
+    OR CASE
+         WHEN COALESCE(quality->>'verification_count', '') ~ '^[0-9]+$'
+         THEN (quality->>'verification_count')::int ELSE 0 END > 0
+    OR btrim(COALESCE(quality->>'last_verified_by', '')) <> ''
+  )
+)
+"""
+
+_EXPR = f"""
 CASE
+  WHEN {_HUMAN_VERIFIED} THEN 'human_confirmed'
   WHEN source->>'origin' = 'user' THEN 'human_confirmed'
   WHEN source->>'origin' IN ('import', 'approved-pipeline') THEN 'document_fact'
   WHEN source->>'origin' = 'scan' THEN 'code_fact'
@@ -26,37 +40,41 @@ CASE
 END
 """
 
-_HUMAN_VERIFIED = """
-CASE
-  WHEN COALESCE((quality->>'human_verified')::boolean, false)
-   AND (
-     COALESCE(source->>'origin', '') <> 'import'
-     OR CASE
-          WHEN COALESCE(quality->>'verification_count', '') ~ '^[0-9]+$'
-          THEN (quality->>'verification_count')::int ELSE 0 END > 0
-     OR COALESCE(quality->>'last_verified_by', '') <> ''
-   )
-  THEN true ELSE false
-END
-"""
-
 _HAS_EVIDENCE = """
 (
   (jsonb_typeof(COALESCE(source->'evidence', 'null'::jsonb)) = 'array'
-   AND jsonb_array_length(COALESCE(source->'evidence', '[]'::jsonb)) > 0)
-  OR (jsonb_typeof(COALESCE(source->'evidence', 'null'::jsonb)) IS NOT NULL
-      AND jsonb_typeof(COALESCE(source->'evidence', 'null'::jsonb)) <> 'array'
+   AND EXISTS (
+     SELECT 1
+     FROM jsonb_array_elements(
+       CASE WHEN jsonb_typeof(COALESCE(source->'evidence', 'null'::jsonb)) = 'array'
+            THEN source->'evidence' ELSE '[]'::jsonb END
+     ) AS ev
+     WHERE jsonb_typeof(ev) = 'object' AND ev <> '{}'::jsonb
+   ))
+  OR (jsonb_typeof(COALESCE(source->'evidence', 'null'::jsonb)) NOT IN ('array', 'null')
       AND COALESCE(source->'evidence', 'null'::jsonb)
-          NOT IN ('null'::jsonb, '""'::jsonb, '{}'::jsonb, '[]'::jsonb))
+          NOT IN ('null'::jsonb, '""'::jsonb, '{}'::jsonb))
   OR (jsonb_typeof(COALESCE(source->'code_ref', 'null'::jsonb)) = 'object'
       AND COALESCE(source->'code_ref', '{}'::jsonb) <> '{}'::jsonb)
   OR (jsonb_typeof(COALESCE(source->'code_refs', 'null'::jsonb)) = 'array'
-      AND jsonb_array_length(COALESCE(source->'code_refs', '[]'::jsonb)) > 0)
+      AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(COALESCE(source->'code_refs', 'null'::jsonb)) = 'array'
+               THEN source->'code_refs' ELSE '[]'::jsonb END
+        ) AS cr
+        WHERE jsonb_typeof(cr) = 'object' AND cr <> '{}'::jsonb
+      ))
   OR (jsonb_typeof(COALESCE(source->'doc_ref', 'null'::jsonb)) = 'object'
       AND COALESCE(source->'doc_ref', '{}'::jsonb) <> '{}'::jsonb)
   OR (jsonb_typeof(COALESCE(source->'doc_refs', 'null'::jsonb)) = 'array'
-      AND jsonb_array_length(COALESCE(source->'doc_refs', '[]'::jsonb)) > 0)
-  OR COALESCE(NULLIF(source->>'evidence_id', ''), '') <> ''
+      AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(COALESCE(source->'doc_refs', 'null'::jsonb)) = 'array'
+               THEN source->'doc_refs' ELSE '[]'::jsonb END
+        ) AS dr
+        WHERE jsonb_typeof(dr) = 'object' AND dr <> '{}'::jsonb
+      ))
+  OR btrim(COALESCE(source->>'evidence_id', '')) <> ''
 )
 """
 
@@ -115,6 +133,20 @@ def _backfill(table: str, *, with_node_type: bool = False) -> None:
             END
         FROM computed AS c
         WHERE n.id = c.id
+          AND (
+            n.provenance_type IS DISTINCT FROM c.provenance_type
+            OR n.impact_level IS DISTINCT FROM c.impact_level
+            OR n.trust_level IS DISTINCT FROM (
+              CASE
+                WHEN c.human_verified THEN 'verified'
+                WHEN c.impact_level IN ('important', 'critical')
+                     AND NOT c.has_evidence THEN 'needs_review'
+                WHEN c.provenance_type IN ('code_fact', 'document_fact')
+                     AND c.has_evidence THEN 'sourced'
+                ELSE 'candidate'
+              END
+            )
+          )
         """
     )
 

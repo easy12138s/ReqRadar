@@ -242,6 +242,25 @@ class EvaluationTaskRequest(BaseModel):
     exclusion_list: list[str] = Field(default_factory=list)
 
 
+class EvaluationTaskUpdateRequest(BaseModel):
+    """评测任务部分更新请求：只更新显式提交的字段。"""
+
+    task_key: str | None = None
+    category: str | None = None
+    title: str | None = None
+    prompt: str | None = None
+    difficulty: str | None = None
+    split: str | None = None
+    status: str | None = None
+    repo_scope: list[str] | None = None
+    snapshot_ref: dict | None = None
+    source_provenance: dict | None = None
+    gold_items: list[dict] | None = None
+    negative_examples: list[dict] | None = None
+    rubric: dict | None = None
+    exclusion_list: list[str] | None = None
+
+
 class EvaluationPackRequest(BaseModel):
     """评测任务包导入请求。"""
 
@@ -1437,8 +1456,10 @@ async def _enrich_code_ref_revisions(
         for ref in refs:
             if not isinstance(ref, dict):
                 continue
-            source_id = str(ref.get("source_id") or "")
+            original_source_id = str(ref.get("source_id") or "")
+            source_id = original_source_id
             file_path = str(ref.get("file_path") or "").lstrip("/")
+            remapped = False
             if not source_id or source_id == legacy_source_id:
                 matched = next(
                     (
@@ -1450,13 +1471,18 @@ async def _enrich_code_ref_revisions(
                 )
                 if matched is not None:
                     source_id = f"repo:{project_id}:{matched.source_key}"
+                    remapped = source_id != original_source_id
                 elif not source_id:
                     source_id = legacy_source_id
                 ref["source_id"] = source_id
             src = source_by_id.get(source_id)
-            if not ref.get("repo_revision"):
+            recorded_revision = str(ref.get("repo_revision") or "")
+            if remapped and recorded_revision and revision and recorded_revision == str(revision):
+                ref.pop("repo_revision", None)
+                recorded_revision = ""
+            if not recorded_revision:
                 if src is not None:
-                    commit = src.last_indexed_commit or src.pinned_commit
+                    commit = src.last_indexed_commit
                     if commit:
                         ref["repo_revision"] = str(commit)
                 elif revision and source_id == legacy_source_id:
@@ -3647,13 +3673,14 @@ async def create_evaluation_task(
 async def update_evaluation_task(
     project_id: str,
     task_id: str,
-    req: EvaluationTaskRequest,
+    req: EvaluationTaskUpdateRequest,
     session: DBSession,
     user: CurrentUser,
 ):
-    """更新评测任务（locked 任务不可修改）。"""
+    """更新评测任务（locked 任务不可修改；仅更新显式提交字段）。"""
     from uuid import UUID
 
+    from reqradar.cognition.tasks import write_operation_audit
     from reqradar.kernel.models import EvaluationTask
     from services.api.evaluation import task_to_dict
 
@@ -3672,21 +3699,27 @@ async def update_evaluation_task(
     ).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="评测任务不存在")
-    from reqradar.evaluation.protocol import TASK_CATEGORIES
-
     if task.status == "locked":
         raise HTTPException(status_code=409, detail="评测任务已锁定，不可修改")
-    if req.category not in TASK_CATEGORIES:
-        raise HTTPException(status_code=400, detail=f"category 非法: {req.category}")
-    if req.split not in {"dev", "holdout"}:
+    from reqradar.evaluation.protocol import TASK_CATEGORIES
+
+    patch = {
+        key: value
+        for key, value in req.model_dump(exclude_unset=True).items()
+        if key != "task_key"
+    }
+    if any(value is None for value in patch.values()):
+        raise HTTPException(status_code=400, detail="更新字段不能为 null")
+    if "category" in patch and patch["category"] not in TASK_CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"category 非法: {patch['category']}")
+    if "split" in patch and patch["split"] not in {"dev", "holdout"}:
         raise HTTPException(status_code=400, detail="split 仅支持 dev/holdout")
-    patch = req.model_dump(exclude_unset=True)
-    patch.pop("task_key", None)
-    if patch.get("status") == "locked":
-        raise HTTPException(status_code=400, detail="请使用锁定接口锁定评测任务")
-    if "status" in patch and patch["status"] not in {"draft", "reviewed"}:
-        raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed，锁定请用 /lock")
-    for key in (
+    if "status" in patch:
+        if patch["status"] == "locked":
+            raise HTTPException(status_code=400, detail="请使用锁定接口锁定评测任务")
+        if patch["status"] not in {"draft", "reviewed"}:
+            raise HTTPException(status_code=400, detail="status 仅支持 draft/reviewed，锁定请用 /lock")
+    allowed_keys = (
         "category",
         "difficulty",
         "split",
@@ -3700,12 +3733,16 @@ async def update_evaluation_task(
         "negative_examples",
         "rubric",
         "exclusion_list",
-    ):
-        if key in patch:
-            setattr(task, key, patch[key])
+    )
+    before_summary: dict[str, str] = {}
+    after_summary: dict[str, str] = {}
+    for key in allowed_keys:
+        if key not in patch:
+            continue
+        before_summary[key] = str(getattr(task, key))[:300]
+        setattr(task, key, patch[key])
+        after_summary[key] = str(getattr(task, key))[:300]
     task.updated_at = datetime.now(UTC)
-    from reqradar.cognition.tasks import write_operation_audit
-
     await write_operation_audit(
         session,
         project_id=pid,
@@ -3713,7 +3750,12 @@ async def update_evaluation_task(
         action="update_evaluation_task",
         target_type="evaluation_task",
         target_id=str(task.id),
-        detail={"task_key": task.task_key, "fields": sorted(patch.keys())},
+        detail={
+            "task_key": task.task_key,
+            "fields": sorted(before_summary.keys()),
+            "before": before_summary,
+            "after": after_summary,
+        },
     )
     await session.commit()
     await session.refresh(task)

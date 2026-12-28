@@ -120,7 +120,7 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
             .scalars()
             .all()
         )
-        source_drift = False
+        source_drift = status == "stale" or metadata.get("status") == "partial"
         recorded_revisions = metadata.get("source_revisions")
         if not isinstance(recorded_revisions, dict):
             recorded_revisions = {}
@@ -135,7 +135,12 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
                 or recorded_revisions.get(src.source_key)
                 or ""
             )
-            if recorded and current and recorded != current:
+            if (
+                not recorded
+                or not current
+                or getattr(src, "last_indexed_at", None) is None
+                or (recorded and current and recorded != current)
+            ):
                 source_drift = True
                 break
 
@@ -231,10 +236,13 @@ def read_code_modules_by_prefixes(
     path_clauses = []
     for prefix in normalized:
         # 兼容多仓库 file_path 带 <source_key>/ 前缀与未带前缀的 code_refs 路径。
+        escaped_prefix = (
+            prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
         path_clauses.append(CodeModule.file_path == prefix)
         path_clauses.append(CodeModule.file_path.startswith(f"{prefix}/", autoescape=True))
-        path_clauses.append(CodeModule.file_path.like(f"%/{prefix}", escape="\\"))
-        path_clauses.append(CodeModule.file_path.like(f"%/{prefix}/%", escape="\\"))
+        path_clauses.append(CodeModule.file_path.like(f"%/{escaped_prefix}", escape="\\"))
+        path_clauses.append(CodeModule.file_path.like(f"%/{escaped_prefix}/%", escape="\\"))
     effective_limit = max(1, min(int(limit), 200))
     with sync_factory() as session:
         total = int(

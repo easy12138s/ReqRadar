@@ -150,11 +150,19 @@ def _prepare_items(
         elif item_type == "node" and action == "update":
             if "project_id" in payload:
                 raise UserInputError(f"items[{idx}] 不允许通过 update 变更节点归属项目")
-            source = dict(payload.get("source") or {})
-            source["origin"] = forced_origin
-            source["project_id"] = str(project_id)
-            source["created_by"] = principal.actor_id
-            payload["source"] = normalize_source(source)
+            if batch_type == "sync_requirement":
+                source = dict(payload.get("source") or {})
+                source["origin"] = forced_origin
+                source["project_id"] = str(project_id)
+                source["created_by"] = principal.actor_id
+                payload["source"] = normalize_source(source)
+            elif "source" in payload and payload.get("source") is not None:
+                incoming_source = payload.get("source")
+                if not isinstance(incoming_source, dict):
+                    raise UserInputError(f"items[{idx}].payload.source 必须为对象")
+                payload["source"] = normalize_source(dict(incoming_source))
+            else:
+                payload.pop("source", None)
         elif item_type == "edge" and action == "create":
             for ref_key in ("from_ref", "to_ref"):
                 raw_ref = payload.get(ref_key)
@@ -173,8 +181,27 @@ async def _merge_update_sources(
     session: AsyncSession,
     project_id: uuid.UUID,
     prepared: list[dict[str, Any]],
+    *,
+    batch_type: str,
 ) -> None:
-    """update 候选以目标节点现有 source 为基线合并，保留 evidence/code_refs/doc_refs。"""
+    """update 候选以目标节点现有 source 为基线合并，保留 evidence/code_refs/doc_refs。
+
+    sync_requirement 是权威投影同步，采用整体替换语义，不继承旧 doc_ref/evidence，
+    避免新版本缺少文档引用时仍残留旧引用导致误判 stale。
+    """
+    update_items = [
+        item
+        for item in prepared
+        if item.get("item_type") == "node" and item.get("action") == "update"
+    ]
+    if not update_items:
+        return
+    if batch_type == "sync_requirement":
+        for item in update_items:
+            payload = item.get("payload")
+            if isinstance(payload, dict):
+                payload["_source_merged"] = True
+        return
     update_ids = [
         nid
         for nid in (
@@ -206,13 +233,15 @@ async def _merge_update_sources(
             continue
         existing_source = dict(node.source or {})
         incoming_source = payload.get("source")
-        if not isinstance(incoming_source, dict):
-            continue
-        merged = dict(existing_source)
-        for key, value in incoming_source.items():
-            if value is not None:
-                merged[key] = value
-        payload["source"] = normalize_source(merged)
+        if isinstance(incoming_source, dict):
+            merged = dict(existing_source)
+            for key, value in incoming_source.items():
+                if value is not None:
+                    merged[key] = value
+            payload["source"] = merged
+        else:
+            payload.pop("source", None)
+        payload["_source_merged"] = True
 
 
 def _parse_uuid(value: Any) -> uuid.UUID | None:
@@ -442,7 +471,7 @@ async def submit_knowledge(
         )
 
     prepared = _prepare_items(principal, project_id, items, batch_type=batch_type)
-    await _merge_update_sources(session, project_id, prepared)
+    await _merge_update_sources(session, project_id, prepared, batch_type=batch_type)
     update_types = await _validate_project_refs(session, project_id, prepared)
     if update_types:
         policy.require_submit(principal, project_id, batch_type, update_types)

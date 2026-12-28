@@ -127,6 +127,10 @@ def build_requirement_links(
             candidate_refs.extend(source["code_refs"])
         if isinstance(source.get("code_ref"), dict):
             candidate_refs.append(source["code_ref"])
+        used_code_refs = any(
+            isinstance(ref, dict) and str(ref.get("file_path") or "").strip()
+            for ref in candidate_refs
+        )
         for ref in candidate_refs:
             if isinstance(ref, dict) and ref.get("file_path"):
                 raw_paths.append(str(ref["file_path"]))
@@ -161,7 +165,7 @@ def build_requirement_links(
                         ),
                         "module_name": props.get("module_name"),
                         "paths": paths,
-                        "paths_source": "code_refs" if candidate_refs else "properties.paths",
+                        "paths_source": "code_refs" if used_code_refs else "properties.paths",
                         "file_path": fp,
                         "matched_requirement_key": rel,
                     },
