@@ -480,8 +480,8 @@ def search_code_modules(
                 "file_path": module.file_path,
                 "line_start": module.line_start,
                 "line_end": module.line_end,
-                "signature": (module.signature or "")[:500] or None,
-                "docstring": (module.docstring or "")[:500] or None,
+                "signature": (module.signature or "")[:1200] or None,
+                "docstring": (module.docstring or "")[:1200] or None,
                 "score": round(score, 4),
             }
             deps_for_module = dep_summary.get(module.id, [])

@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from reqradar.kernel.models import MCPAccessKey, MCPToolCall
 from services.integration.mcp_audit import AuditLog, sanitize_arguments
 from services.integration.mcp_format import (
+    code_module_item,
     compact_batch,
     enforce_budget,
     error_payload,
@@ -224,6 +225,38 @@ class TestOutputContract:
         assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1800
         assert len(limited["code_snippets"]) == 0
         assert limited["code_modules"]
+
+    def test_code_module_item_levels_expand_and_truncate_fields(self):
+        raw = {
+            "code_module_id": "m1",
+            "module_type": "class",
+            "qualified_name": "billing.LimitPriceService",
+            "short_name": "LimitPriceService",
+            "file_path": "billing/limit_service.py",
+            "line_start": 10,
+            "line_end": 80,
+            "signature": "class LimitPriceService: " + "x" * 600,
+            "docstring": "说明" * 500,
+            "score": 12.5,
+            "dependencies": [
+                {
+                    "direction": "outgoing",
+                    "dep_type": "call",
+                    "qualified_name": f"billing.Dep{i}",
+                    "file_path": f"billing/dep_{i}.py",
+                }
+                for i in range(8)
+            ],
+        }
+        summary = code_module_item(raw, "summary")
+        assert set(summary) == {"code_module_id", "qualified_name", "file_path", "score"}
+        standard = code_module_item(raw, "standard")
+        assert len(standard["signature"]) <= 241
+        assert len(standard["docstring"]) <= 241
+        assert len(standard["dependencies"]) == 4
+        full = code_module_item(raw, "full")
+        assert len(full["signature"]) > 241
+        assert len(full["dependencies"]) == 8
 
     def test_budget_minimal_fallback_keeps_context_contract_keys(self):
         payload = {
