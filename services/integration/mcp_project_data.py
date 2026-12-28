@@ -211,6 +211,41 @@ def read_project_snapshot(sync_factory: Any, project_id: str) -> dict[str, Any] 
         }
 
 
+def read_source_revisions(sync_factory: Any, project_id: str) -> dict[str, str]:
+    """轻量读取项目 source revisions（index_metadata + 活跃 ProjectSource）。"""
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None:
+        return {}
+    with sync_factory() as session:
+        project = session.get(Project, pid)
+        if project is None:
+            return {}
+        revisions: dict[str, str] = {}
+        metadata = project.index_metadata if isinstance(project.index_metadata, dict) else {}
+        raw_recorded = metadata.get("source_revisions")
+        if isinstance(raw_recorded, dict):
+            for key, value in raw_recorded.items():
+                if str(key).strip() and value not in (None, ""):
+                    revisions[str(key)] = str(value)
+        source_rows = (
+            session.execute(
+                select(ProjectSource).where(
+                    ProjectSource.project_id == pid,
+                    ProjectSource.is_active.is_(True),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for src in source_rows:
+            revision = src.last_indexed_commit or src.pinned_commit
+            if revision:
+                revisions.setdefault(f"repo:{pid}:{src.source_key}", str(revision))
+        if not source_rows and project.indexed_revision:
+            revisions.setdefault(f"repo:{pid}", str(project.indexed_revision))
+        return revisions
+
+
 def read_code_modules_by_prefixes(
     sync_factory: Any,
     project_id: str,
@@ -543,6 +578,274 @@ def search_code_modules(
         }
 
 
+_LEGACY_LINK_GENERIC_TOKENS = frozenset(
+    {
+        "list",
+        "get",
+        "set",
+        "all",
+        "any",
+        "view",
+        "views",
+        "update",
+        "create",
+        "delete",
+        "query",
+        "fetch",
+        "index",
+        "model",
+        "module",
+        "serializer",
+        "service",
+        "tests",
+        "test",
+        "error",
+        "request",
+        "response",
+        "return",
+        "object",
+        "value",
+        "values",
+        "string",
+        "none",
+        "true",
+        "false",
+        "self",
+        "class",
+        "function",
+        "import",
+        "const",
+        "outpatient",
+    }
+)
+_LEGACY_EVIDENCE_TOKEN_RE = re.compile(r"标识符[:：]\s*([A-Za-z_][A-Za-z0-9_]*)")
+_LEGACY_IDENTIFIER_MIN_LEN = 6
+
+
+def _normalize_changed_paths(file_paths: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for raw in file_paths:
+        value = str(raw or "").strip().replace("\\", "/")
+        while value.startswith("./"):
+            value = value[2:]
+        value = value.strip("/")
+        if value and value not in normalized:
+            normalized.append(value)
+    return normalized
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _module_impact_item(
+    module: CodeModule,
+    *,
+    relation: str,
+    source: str,
+    classification: str,
+    confidence: float,
+    evidence: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "code_module_id": str(module.id),
+        "module_type": module.module_type,
+        "qualified_name": module.qualified_name,
+        "short_name": module.short_name,
+        "file_path": module.file_path,
+        "line_start": module.line_start,
+        "line_end": module.line_end,
+        "relation": relation,
+        "source": source,
+        "classification": classification,
+        "confidence": confidence,
+        "evidence": evidence,
+    }
+    if extra:
+        item.update(extra)
+    return item
+
+
+def _is_legacy_link(link: RequirementCodeLink) -> bool:
+    return link.requirement_node_id is None and not link.requirement_key
+
+
+def _link_classification(link: RequirementCodeLink) -> str:
+    if _is_legacy_link(link):
+        return "candidate"
+    confidence = float(link.confidence or 0.5)
+    if confidence >= 0.85:
+        return "confirmed"
+    if confidence >= 0.65:
+        return "derived"
+    return "candidate"
+
+
+def _legacy_evidence_generic(link: RequirementCodeLink) -> bool:
+    evidence_json = link.evidence_json if isinstance(link.evidence_json, dict) else {}
+    token = str(evidence_json.get("token") or "").strip().lower()
+    if not token and link.evidence:
+        match = _LEGACY_EVIDENCE_TOKEN_RE.search(link.evidence)
+        if match:
+            token = match.group(1).strip().lower()
+    return bool(token and token in _LEGACY_LINK_GENERIC_TOKENS)
+
+
+def _split_requirement_identifiers(
+    identifiers: list[str],
+) -> tuple[list[UUID], list[str]]:
+    uuid_ids: list[UUID] = []
+    text_ids: list[str] = []
+    for raw in identifiers:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        parsed = _safe_uuid(value)
+        if parsed is not None:
+            if parsed not in uuid_ids:
+                uuid_ids.append(parsed)
+        elif value not in text_ids:
+            text_ids.append(value)
+    return uuid_ids, text_ids
+
+
+def _load_modules_by_ids(
+    session: Any, project_id: UUID, module_ids: set[UUID], cache: dict[UUID, CodeModule]
+) -> None:
+    missing = [mid for mid in module_ids if mid not in cache]
+    if not missing:
+        return
+    for module in (
+        session.execute(
+            select(CodeModule).where(
+                CodeModule.project_id == project_id,
+                CodeModule.is_stale.is_(False),
+                CodeModule.id.in_(missing),
+            )
+        )
+        .scalars()
+        .all()
+    ):
+        cache[module.id] = module
+
+
+def _query_new_requirement_links(
+    session: Any,
+    project_id: UUID,
+    identifiers: list[str],
+    *,
+    limit: int = 1000,
+) -> list[RequirementCodeLink]:
+    uuid_ids, text_ids = _split_requirement_identifiers(identifiers)
+    conditions = []
+    if uuid_ids:
+        conditions.append(RequirementCodeLink.requirement_node_id.in_(uuid_ids))
+    if text_ids:
+        conditions.append(RequirementCodeLink.requirement_key.in_(text_ids))
+    if not conditions:
+        return []
+    return list(
+        session.execute(
+            select(RequirementCodeLink)
+            .where(
+                RequirementCodeLink.project_id == project_id,
+                RequirementCodeLink.is_stale.is_(False),
+                RequirementCodeLink.code_module_id.is_not(None),
+                or_(RequirementCodeLink.requirement_node_id.is_not(None), RequirementCodeLink.requirement_key.is_not(None)),
+                or_(*conditions),
+            )
+            .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
+            .limit(limit)
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _legacy_match_identifiers(identifiers: list[str]) -> list[str]:
+    values: list[str] = []
+    for raw in identifiers:
+        value = str(raw or "").strip()
+        if len(value) < _LEGACY_IDENTIFIER_MIN_LEN:
+            continue
+        if value.isdigit():
+            # 纯数字 release/external id（如 "16"）极易命中任意文本，不作为旧链路匹配依据。
+            continue
+        if value.lower() in _LEGACY_LINK_GENERIC_TOKENS:
+            continue
+        if value not in values:
+            values.append(value)
+    return values
+
+
+def _query_legacy_requirement_links(
+    session: Any,
+    project_id: UUID,
+    identifiers: list[str],
+    *,
+    limit: int = 50,
+) -> tuple[list[tuple[RequirementCodeLink, Chunk]], int]:
+    """返回 (截断后的 legacy 行, 过滤后命中总数估计)。"""
+    match_ids = _legacy_match_identifiers(identifiers)
+    if not match_ids:
+        return [], 0
+    content_clauses = [
+        Chunk.content.ilike(f"%{_escape_like(ident)}%", escape="\\")
+        for ident in match_ids[:8]
+    ]
+    fetch_limit = max(limit * 4, 100)
+    rows = list(
+        session.execute(
+            select(RequirementCodeLink, Chunk)
+            .join(Chunk, RequirementCodeLink.chunk_id == Chunk.id)
+            .where(
+                RequirementCodeLink.project_id == project_id,
+                RequirementCodeLink.is_stale.is_(False),
+                RequirementCodeLink.code_module_id.is_not(None),
+                RequirementCodeLink.requirement_node_id.is_(None),
+                RequirementCodeLink.requirement_key.is_(None),
+                Chunk.project_id == project_id,
+                Chunk.is_stale.is_(False),
+                or_(*content_clauses),
+            )
+            .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
+            .limit(fetch_limit + 1)
+        ).all()
+    )
+    sql_truncated = len(rows) > fetch_limit
+    filtered: list[tuple[RequirementCodeLink, Chunk]] = []
+    for link, chunk in rows[:fetch_limit]:
+        if _legacy_evidence_generic(link):
+            continue
+        filtered.append((link, chunk))
+    total = len(filtered) + (1 if sql_truncated else 0)
+    return filtered[:limit], total
+
+
+def _legacy_link_item(
+    link: RequirementCodeLink,
+    module: CodeModule,
+    matched: str,
+) -> dict[str, Any]:
+    evidence_text = link.evidence or f"chunk 命中需求标识: {matched}"
+    return _module_impact_item(
+        module,
+        relation=f"requirement_code_link:{link.link_type}",
+        source="requirement_code_links_legacy",
+        classification="candidate",
+        confidence=float(link.confidence or 0.5),
+        evidence=evidence_text,
+        extra={
+            "legacy": True,
+            "link_type": link.link_type,
+            "evidence_detail": dict(link.evidence_json or {}),
+            "requirement_node_id": None,
+            "requirement_key": None,
+        },
+    )
+
+
 def read_code_impact(
     sync_factory: Any,
     project_id: str,
@@ -551,94 +854,309 @@ def read_code_impact(
     requirement_identifiers: list[str],
     depth: int = 1,
     limit: int = 50,
+    legacy_limit: int = 30,
 ) -> dict[str, Any]:
     """基于 RequirementCodeLink 与 CodeDependency 计算直接/间接代码影响。
 
-    - 直接代码：知识图谱 CodeSnippet.file_path 精确映射的 CodeModule，
-      以及 RequirementCodeLink 中 chunk 内容命中需求标识的关联模块。
-    - 间接代码：沿 CodeDependency 双向扩展（dependents / dependencies），
-      每项带来源路径与方向。
+    - 直接代码：变更/引用文件精确匹配的 CodeModule，以及新模型
+      RequirementCodeLink（requirement_node_id/requirement_key 非空）匹配的模块；
+      置信度分级由链路置信度决定（>=0.85 confirmed，>=0.65 derived，其余 candidate）。
+    - 旧链路兼容：仅 chunk 词面匹配的 legacy 链不放 direct，单独进入 legacy，
+      固定为 candidate，并过滤通用标识符/短数字命中，避免噪声污染影响面。
+    - 间接代码：沿 CodeDependency 双向 BFS 扩展，逐层按 frontier 查询。
     """
     pid = _safe_uuid(project_id)
     if pid is None or sync_factory is None:
-        return {"direct": [], "indirect": [], "warnings": []}
+        return {
+            "direct": [],
+            "indirect": [],
+            "legacy": [],
+            "warnings": [],
+            "truncated": False,
+        }
     warnings: list[str] = []
-    normalized_paths = sorted({str(p).strip() for p in file_paths if str(p).strip()})
+    normalized_paths = _normalize_changed_paths(file_paths)
     identifiers = [str(v).strip() for v in requirement_identifiers if str(v).strip()]
+    module_cache: dict[UUID, CodeModule] = {}
+    direct_map: dict[UUID, dict[str, Any]] = {}
+    legacy_items: list[dict[str, Any]] = []
+    truncated = False
 
     with sync_factory() as session:
-        modules = {
-            m.id: m
-            for m in session.execute(
-                select(CodeModule).where(
-                    CodeModule.project_id == pid, CodeModule.is_stale.is_(False)
+        if normalized_paths:
+            path_clauses = []
+            for path in normalized_paths:
+                escaped = _escape_like(path)
+                path_clauses.append(CodeModule.file_path == path)
+                path_clauses.append(
+                    CodeModule.file_path.like(f"%/{escaped}", escape="\\")
                 )
+            path_limit = 1000
+            path_rows = (
+                session.execute(
+                    select(CodeModule)
+                    .where(
+                        CodeModule.project_id == pid,
+                        CodeModule.is_stale.is_(False),
+                        or_(*path_clauses),
+                    )
+                    .order_by(CodeModule.file_path.asc(), CodeModule.line_start.asc())
+                    .limit(path_limit + 1)
+                )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        }
-        direct_map: dict[UUID, dict[str, Any]] = {}
+            if len(path_rows) > path_limit:
+                truncated = True
+            for module in path_rows[:path_limit]:
+                module_cache[module.id] = module
+                direct_map[module.id] = _module_impact_item(
+                    module,
+                    relation="changed_file_path_match",
+                    source="code_modules",
+                    classification="confirmed",
+                    confidence=0.95,
+                    evidence=f"CodeModule.file_path 与变更/引用文件匹配: {module.file_path}",
+                    extra={"changed_file_match": True, "legacy": False},
+                )
 
-        if normalized_paths and modules:
-            path_matches = []
-            for module in modules.values():
-                for path in normalized_paths:
-                    if module.file_path == path or module.file_path.endswith(
-                        "/" + path.lstrip("./")
-                    ):
-                        path_matches.append(module)
-                        break
-            for module in path_matches:
-                direct_map[module.id] = {
-                    "code_module_id": str(module.id),
-                    "module_type": module.module_type,
-                    "qualified_name": module.qualified_name,
-                    "short_name": module.short_name,
-                    "file_path": module.file_path,
-                    "line_start": module.line_start,
-                    "line_end": module.line_end,
-                    "relation": "knowledge_file_path_match",
-                    "source": "knowledge_graph+code_modules",
-                    "classification": "confirmed",
-                    "confidence": 0.9,
-                    "evidence": "CodeSnippet.file_path 与 CodeModule.file_path 精确匹配",
-                }
-
+        new_links: list[RequirementCodeLink] = []
         if identifiers:
-            identifier_set = {str(ident) for ident in identifiers}
-            links = session.execute(
-                select(RequirementCodeLink, Chunk)
-                .outerjoin(Chunk, RequirementCodeLink.chunk_id == Chunk.id)
-                .where(
-                    RequirementCodeLink.project_id == pid,
-                    RequirementCodeLink.is_stale.is_(False),
+            new_links = _query_new_requirement_links(session, pid, identifiers)
+            if len(new_links) >= 1000:
+                truncated = True
+            _load_modules_by_ids(
+                session, pid, {link.code_module_id for link in new_links if link.code_module_id}, module_cache
+            )
+            for link in new_links:
+                module = module_cache.get(link.code_module_id) if link.code_module_id else None
+                if module is None:
+                    continue
+                matched = (
+                    str(link.requirement_node_id)
+                    if link.requirement_node_id and str(link.requirement_node_id) in identifiers
+                    else link.requirement_key
                 )
-                .limit(2000)
-            ).all()
-            for link, chunk in links:
-                if link.code_module_id is None or link.code_module_id not in modules:
-                    continue
-                matched: str | None = None
-                evidence_text = link.evidence or ""
-                # 新模型：Requirement 知识节点直接关联，不再依赖 chunk
-                if link.requirement_node_id is not None and str(link.requirement_node_id) in identifier_set:
-                    matched = str(link.requirement_node_id)
-                elif link.requirement_key and str(link.requirement_key) in identifier_set:
-                    matched = str(link.requirement_key)
-                elif chunk is not None:
-                    content = chunk.content or ""
-                    matched = next((ident for ident in identifiers if ident in content), None)
-                    if matched is not None and not evidence_text:
-                        evidence_text = f"chunk 命中需求标识: {matched}"
-                if matched is None:
-                    continue
-                module = modules[link.code_module_id]
+                item = _module_impact_item(
+                    module,
+                    relation=f"requirement_code_link:{link.link_type}",
+                    source="requirement_code_links",
+                    classification=_link_classification(link),
+                    confidence=float(link.confidence or 0.5),
+                    evidence=link.evidence or f"需求关联命中: {matched or link.link_type}",
+                    extra={
+                        "legacy": False,
+                        "link_type": link.link_type,
+                        "evidence_detail": dict(link.evidence_json or {}),
+                        "requirement_node_id": (
+                            str(link.requirement_node_id) if link.requirement_node_id else None
+                        ),
+                        "requirement_key": link.requirement_key,
+                    },
+                )
                 existing = direct_map.get(module.id)
-                confidence = float(link.confidence or 0.5)
-                classification = (
-                    "confirmed" if confidence >= 0.85 else "derived" if confidence >= 0.65 else "candidate"
+                if existing is None or item["confidence"] > existing["confidence"]:
+                    direct_map[module.id] = item
+
+            legacy_rows, legacy_total_count = _query_legacy_requirement_links(
+                session, pid, identifiers, limit=legacy_limit
+            )
+            _load_modules_by_ids(
+                session,
+                pid,
+                {link.code_module_id for link, _chunk in legacy_rows if link.code_module_id},
+                module_cache,
+            )
+            seen_legacy: set[tuple[UUID, str]] = set()
+            for link, chunk in legacy_rows:
+                module = module_cache.get(link.code_module_id) if link.code_module_id else None
+                if module is None:
+                    continue
+                key = (module.id, link.link_type)
+                if key in seen_legacy:
+                    continue
+                seen_legacy.add(key)
+                content = chunk.content or ""
+                matched = next((ident for ident in identifiers if ident in content), "") or "chunk"
+                legacy_items.append(_legacy_link_item(link, module, matched))
+            if legacy_total_count > len(legacy_items):
+                truncated = True
+            if not direct_map and not legacy_items:
+                warnings.append("未匹配到当前需求标识或代码模块的 requirement_code_links")
+
+        legacy_total = 0
+        if identifiers:
+            legacy_total = legacy_total_count
+        indirect_map: dict[UUID, dict[str, Any]] = {}
+        if direct_map and depth > 0:
+            visited = set(direct_map)
+            current_paths: dict[UUID, list[str]] = {mid: [] for mid in direct_map}
+            current_level = set(direct_map)
+            overflow = False
+            for cur_depth in range(1, max(0, depth) + 1):
+                if not current_level or overflow:
+                    break
+                deps = (
+                    session.execute(
+                        select(CodeDependency)
+                        .where(
+                            CodeDependency.project_id == pid,
+                            CodeDependency.is_stale.is_(False),
+                            or_(
+                                CodeDependency.source_module_id.in_(current_level),
+                                CodeDependency.target_module_id.in_(current_level),
+                            ),
+                        )
+                        .limit(2000)
+                    )
+                    .scalars()
+                    .all()
                 )
-                item = {
+                next_level: set[UUID] = set()
+                # 预取依赖关系另一端模块，避免全量加载项目 CodeModule。
+                neighbor_ids = {
+                    dep.target_module_id
+                    for dep in deps
+                    if dep.source_module_id in current_level
+                } | {
+                    dep.source_module_id
+                    for dep in deps
+                    if dep.target_module_id in current_level
+                }
+                _load_modules_by_ids(session, pid, neighbor_ids, module_cache)
+                for dep in deps:
+                    source_id = dep.source_module_id
+                    target_id = dep.target_module_id
+                    if source_id in current_level and target_id not in visited:
+                        if len(indirect_map) >= limit:
+                            overflow = True
+                            break
+                        module = module_cache.get(target_id)
+                        current_module = module_cache.get(source_id)
+                        if module is None or current_module is None:
+                            continue
+                        visited.add(target_id)
+                        next_level.add(target_id)
+                        path_edges = current_paths.get(source_id, [])
+                        new_path = [
+                            *path_edges,
+                            f"{current_module.short_name} -[{dep.dep_type}]-> {module.short_name}",
+                        ]
+                        current_paths[target_id] = new_path
+                        indirect_map[target_id] = _module_impact_item(
+                            module,
+                            relation=f"depends_on:{dep.dep_type}",
+                            source="code_dependencies",
+                            classification="derived",
+                            confidence=0.7,
+                            evidence=f"CodeModule 依赖关系: {dep.dep_type}",
+                            extra={
+                                "direction": "dependency",
+                                "depth": cur_depth,
+                                "path": new_path,
+                                "legacy": False,
+                            },
+                        )
+                    if target_id in current_level and source_id not in visited:
+                        if len(indirect_map) >= limit:
+                            overflow = True
+                            break
+                        module = module_cache.get(source_id)
+                        current_module = module_cache.get(target_id)
+                        if module is None or current_module is None:
+                            continue
+                        visited.add(source_id)
+                        next_level.add(source_id)
+                        path_edges = current_paths.get(target_id, [])
+                        new_path = [
+                            *path_edges,
+                            f"{module.short_name} -[{dep.dep_type}]-> {current_module.short_name}",
+                        ]
+                        current_paths[source_id] = new_path
+                        indirect_map[source_id] = _module_impact_item(
+                            module,
+                            relation=f"depended_by:{dep.dep_type}",
+                            source="code_dependencies",
+                            classification="derived",
+                            confidence=0.65,
+                            evidence=f"CodeModule 被依赖关系: {dep.dep_type}",
+                            extra={
+                                "direction": "dependent",
+                                "depth": cur_depth,
+                                "path": new_path,
+                                "legacy": False,
+                            },
+                        )
+                current_level = next_level
+            if overflow:
+                truncated = True
+
+        direct_items = sorted(
+            direct_map.values(),
+            key=lambda item: (
+                -float(item.get("confidence") or 0.0),
+                str(item.get("file_path") or ""),
+                str(item.get("code_module_id") or ""),
+            ),
+        )
+        indirect_items = list(indirect_map.values())
+        if len(direct_items) > limit:
+            direct_items = direct_items[:limit]
+            truncated = True
+        return {
+            "direct": direct_items,
+            "indirect": indirect_items[:limit],
+            "legacy": legacy_items[:legacy_limit],
+            "legacy_total": legacy_total,
+            "warnings": warnings,
+            "truncated": truncated,
+        }
+
+
+def read_requirement_code_context(
+    sync_factory: Any,
+    project_id: str,
+    identifiers: list[str],
+    *,
+    limit: int = 20,
+    include_legacy: bool = False,
+) -> dict[str, Any]:
+    """读取需求节点关联的 CodeModule 上下文（新模型优先，legacy 可选兜底）。"""
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None:
+        return {"items": [], "total": 0, "truncated": False, "legacy_total": 0}
+    clean_ids = [str(v).strip() for v in identifiers if str(v).strip()]
+    if not clean_ids:
+        return {"items": [], "total": 0, "truncated": False, "legacy_total": 0}
+    with sync_factory() as session:
+        module_cache: dict[UUID, CodeModule] = {}
+        links = _query_new_requirement_links(session, pid, clean_ids, limit=200)
+        _load_modules_by_ids(
+            session,
+            pid,
+            {link.code_module_id for link in links if link.code_module_id},
+            module_cache,
+        )
+        items: list[dict[str, Any]] = []
+        seen: set[tuple[UUID, str]] = set()
+        for link in links:
+            module = module_cache.get(link.code_module_id) if link.code_module_id else None
+            if module is None:
+                continue
+            key = (module.id, link.link_type)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(
+                {
+                    "id": str(module.id),
+                    "node_type": "CodeModule",
+                    "title": module.qualified_name or module.short_name or module.file_path,
+                    "summary": (
+                        f"{module.module_type} {module.qualified_name or module.short_name or ''}"
+                        f" @ {module.file_path}"
+                        f":{module.line_start or ''}-{module.line_end or ''}"
+                    ).strip(),
                     "code_module_id": str(module.id),
                     "module_type": module.module_type,
                     "qualified_name": module.qualified_name,
@@ -647,103 +1165,146 @@ def read_code_impact(
                     "line_start": module.line_start,
                     "line_end": module.line_end,
                     "relation": f"requirement_code_link:{link.link_type}",
+                    "link_type": link.link_type,
+                    "confidence": float(link.confidence or 0.5),
+                    "classification": _link_classification(link),
+                    "legacy": False,
                     "source": "requirement_code_links",
-                    "classification": classification,
-                    "confidence": confidence,
-                    "evidence": evidence_text or f"需求关联命中: {matched}",
+                    "evidence": link.evidence or "",
                     "evidence_detail": dict(link.evidence_json or {}),
                     "requirement_node_id": (
                         str(link.requirement_node_id) if link.requirement_node_id else None
                     ),
                     "requirement_key": link.requirement_key,
                 }
-                if existing is None or item["confidence"] > existing["confidence"]:
-                    direct_map[module.id] = item
-            if not direct_map and links:
-                warnings.append("存在 requirement_code_links，但未匹配到当前需求标识或代码模块")
-
-        indirect_map: dict[UUID, dict[str, Any]] = {}
-        if direct_map and depth > 0:
-            deps = (
-                session.execute(
-                    select(CodeDependency).where(
-                        CodeDependency.project_id == pid,
-                        CodeDependency.is_stale.is_(False),
-                    )
-                )
-                .scalars()
-                .all()
             )
-            outgoing: dict[UUID, list[CodeDependency]] = {}
-            incoming: dict[UUID, list[CodeDependency]] = {}
-            for dep in deps:
-                outgoing.setdefault(dep.source_module_id, []).append(dep)
-                incoming.setdefault(dep.target_module_id, []).append(dep)
-
-            frontier: list[tuple[UUID, int, list[str]]] = [(mid, 0, []) for mid in direct_map]
-            visited = set(direct_map)
-            while frontier and len(indirect_map) < limit:
-                current, cur_depth, path_edges = frontier.pop(0)
-                if cur_depth >= depth:
+        items.sort(
+            key=lambda item: (
+                -float(item.get("confidence") or 0.0),
+                str(item.get("file_path") or ""),
+                str(item.get("code_module_id") or ""),
+                str(item.get("link_type") or ""),
+            )
+        )
+        legacy_rows: list[tuple[RequirementCodeLink, Chunk]] = []
+        legacy_total = 0
+        if include_legacy and not items:
+            legacy_rows, legacy_total = _query_legacy_requirement_links(
+                session, pid, clean_ids, limit=5
+            )
+        if legacy_rows:
+            _load_modules_by_ids(
+                session,
+                pid,
+                {link.code_module_id for link, _chunk in legacy_rows if link.code_module_id},
+                module_cache,
+            )
+            for link, chunk in legacy_rows:
+                module = module_cache.get(link.code_module_id) if link.code_module_id else None
+                if module is None:
                     continue
-                for dep in outgoing.get(current, []):
-                    target = dep.target_module_id
-                    if target in visited or target not in modules:
-                        continue
-                    visited.add(target)
-                    module = modules[target]
-                    new_path = [
-                        *path_edges,
-                        f"{modules[current].short_name} -[{dep.dep_type}]-> {module.short_name}",
-                    ]
-                    indirect_map[target] = {
+                content = chunk.content or ""
+                matched = next((ident for ident in clean_ids if ident in content), "") or "chunk"
+                items.append(
+                    _legacy_link_item(link, module, matched)
+                    | {
+                        "id": str(module.id),
+                        "node_type": "CodeModule",
+                        "title": module.qualified_name or module.short_name or module.file_path,
+                        "summary": (
+                            f"{module.module_type} {module.qualified_name or module.short_name or ''}"
+                            f" @ {module.file_path}"
+                        ).strip(),
                         "code_module_id": str(module.id),
                         "module_type": module.module_type,
                         "qualified_name": module.qualified_name,
                         "short_name": module.short_name,
                         "file_path": module.file_path,
-                        "relation": f"depends_on:{dep.dep_type}",
-                        "direction": "dependency",
-                        "depth": cur_depth + 1,
-                        "path": new_path,
-                        "source": "code_dependencies",
-                        "classification": "derived",
-                        "confidence": 0.7,
-                        "evidence": f"CodeModule 依赖关系: {dep.dep_type}",
+                        "line_start": module.line_start,
+                        "line_end": module.line_end,
+                        "link_type": link.link_type,
                     }
-                    frontier.append((target, cur_depth + 1, new_path))
-                for dep in incoming.get(current, []):
-                    source_id = dep.source_module_id
-                    if source_id in visited or source_id not in modules:
-                        continue
-                    visited.add(source_id)
-                    module = modules[source_id]
-                    new_path = [
-                        *path_edges,
-                        f"{module.short_name} -[{dep.dep_type}]-> {modules[current].short_name}",
-                    ]
-                    indirect_map[source_id] = {
-                        "code_module_id": str(module.id),
-                        "module_type": module.module_type,
-                        "qualified_name": module.qualified_name,
-                        "short_name": module.short_name,
-                        "file_path": module.file_path,
-                        "relation": f"depended_by:{dep.dep_type}",
-                        "direction": "dependent",
-                        "depth": cur_depth + 1,
-                        "path": new_path,
-                        "source": "code_dependencies",
-                        "classification": "derived",
-                        "confidence": 0.65,
-                        "evidence": f"CodeModule 被依赖关系: {dep.dep_type}",
-                    }
-                    frontier.append((source_id, cur_depth + 1, new_path))
-                if len(indirect_map) >= limit:
-                    break
-
+                )
+        total = len(items)
         return {
-            "direct": list(direct_map.values())[:limit],
-            "indirect": list(indirect_map.values())[:limit],
-            "warnings": warnings,
-            "truncated": len(indirect_map) >= limit,
+            "items": items[:limit],
+            "total": total,
+            "truncated": total > limit,
+            "legacy_total": legacy_total,
+        }
+
+
+def read_requirement_links_for_modules(
+    sync_factory: Any,
+    project_id: str,
+    module_ids: list[str],
+    *,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """按受影响 CodeModule 反查需求标识（变更文件模式下的需求影响）。"""
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None or not module_ids:
+        return {"items": [], "total": 0, "truncated": False, "fetched_links": 0}
+    uuids = [mid for mid in (_safe_uuid(value) for value in module_ids) if mid is not None]
+    if not uuids:
+        return {"items": [], "total": 0, "truncated": False, "fetched_links": 0}
+    fetch_limit = max(limit * 4, 200)
+    with sync_factory() as session:
+        raw_rows = (
+            session.execute(
+                select(RequirementCodeLink)
+                .where(
+                    RequirementCodeLink.project_id == pid,
+                    RequirementCodeLink.is_stale.is_(False),
+                    RequirementCodeLink.code_module_id.in_(uuids),
+                    or_(
+                        RequirementCodeLink.requirement_node_id.is_not(None),
+                        RequirementCodeLink.requirement_key.is_not(None),
+                    ),
+                )
+                .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
+                .limit(fetch_limit + 1)
+            )
+            .scalars()
+            .all()
+        )
+        sql_truncated = len(raw_rows) > fetch_limit
+        links = list(raw_rows[:fetch_limit])
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        truncated = sql_truncated
+        for link in links:
+            req_id = (
+                str(link.requirement_node_id)
+                if link.requirement_node_id is not None
+                else str(link.requirement_key or "")
+            )
+            if not req_id or req_id in seen:
+                continue
+            if len(items) >= limit:
+                truncated = True
+                break
+            seen.add(req_id)
+            items.append(
+                {
+                    "id": req_id,
+                    "node_id": str(link.requirement_node_id) if link.requirement_node_id else None,
+                    "node_type": "Requirement",
+                    "title": link.requirement_key or str(link.requirement_node_id or ""),
+                    "requirement_key": link.requirement_key,
+                    "code_module_id": str(link.code_module_id) if link.code_module_id else None,
+                    "link_type": link.link_type,
+                    "confidence": float(link.confidence or 0.5),
+                    "classification": _link_classification(link),
+                    "legacy": False,
+                    "source": "requirement_code_links",
+                    "evidence": link.evidence or "",
+                    "evidence_detail": dict(link.evidence_json or {}),
+                }
+            )
+        return {
+            "items": items,
+            "total": len(items),
+            "fetched_links": len(links),
+            "truncated": truncated,
         }

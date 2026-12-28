@@ -178,6 +178,22 @@ async def test_get_task_context_returns_structured_sections_and_unknown():
 @pytest.mark.asyncio
 async def test_get_task_context_queries_dev_assets_and_surfaces_warnings():
     class DevAssetClient(FakeServiceClient):
+        async def get_project_cognition(
+            self, principal, project_id, *, level="summary", dimension=None
+        ):
+            data = await super().get_project_cognition(
+                principal, project_id, level=level, dimension=dimension
+            )
+            data = dict(data)
+            data["by_type"] = {
+                **dict(data.get("by_type") or {}),
+                "DesignIntent": 1,
+                "Solution": 1,
+                "Pitfall": 1,
+                "CodeSnippet": 1,
+            }
+            return data
+
         async def query_knowledge(self, project_id, query, **kwargs):
             types = kwargs.get("knowledge_types") or []
             self.calls.append(("query", project_id, types, query))
@@ -481,6 +497,10 @@ async def test_get_project_info_includes_cognition_summary(runtime_pg, seed_proj
             "dimensions_ready",
             "attention_count",
         }
-        assert result["cognition"]["profile_status"] == "missing"
+        # 统一口径：直接复用 Project Cognition 读模型，而非由 stats 独立重算
+        assert result["cognition"]["profile_status"] == "present"
+        assert result["cognition"]["dimensions_ready"] == 2
+        assert result["cognition"]["attention_count"] == 0
+        assert result["cognition"]["index_status"] == result["index_status"]
     finally:
         reset_mcp_context(tokens)

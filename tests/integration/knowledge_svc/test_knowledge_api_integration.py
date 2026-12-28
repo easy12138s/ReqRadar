@@ -232,6 +232,59 @@ def test_submit_approve_async_embed_search_audit_flow(client, settings, project_
     assert any(item["node_id"] == node_id for item in listed.json()["items"])
 
 
+def test_batch_lookup_by_operation_and_detail_created(client, settings, project_id):
+    pm = _principal(project_id)
+    op_id = f"op-lookup-{uuid.uuid4()}"
+    submitted = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="Glossary",
+        title="限价",
+        content="药品价格上限",
+        properties={"term": "限价", "definition": "药品价格上限"},
+        operation_id=op_id,
+    )
+    assert submitted.status_code == 200, submitted.text
+    batch_id = submitted.json()["batch_id"]
+    lookup = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/batches/by-operation/{op_id}",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert lookup.status_code == 200, lookup.text
+    lookup_data = lookup.json()
+    assert lookup_data["batch_id"] == batch_id
+    assert lookup_data["operation_id"] == op_id
+    assert lookup_data["items"][0]["payload"]["title"] == "限价"
+    assert lookup_data["items"][0]["diff"]["kind"] == "create"
+    assert lookup_data["created"] == []
+
+    approved = _approve(client, settings, pm, batch_id)
+    assert approved.status_code == 200, approved.text
+    detail = _call(client, settings, "GET", f"{BASE}/batches/{batch_id}", pm)
+    assert detail.status_code == 200
+    detail_data = detail.json()
+    assert len(detail_data["created"]) == 1
+    assert detail_data["created"][0]["title"] == "限价"
+    assert detail_data["edges_created"] == 0
+
+    missing = _call(
+        client,
+        settings,
+        "GET",
+        f"{BASE}/batches/by-operation/op-does-not-exist",
+        pm,
+        params={"project_id": str(project_id)},
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "BATCH_NOT_FOUND"
+
+
 def test_internal_auth_forgery_and_cross_project_denied(client, settings, project_id):
     # 裸 Principal 头不可信
     resp = client.get(
@@ -2333,6 +2386,116 @@ def test_code_ref_validation_and_persistence(client, settings, project_id):
     assert source["code_ref"]["symbol_kind"] == "function"
     assert len(source["code_refs"]) == 2
     assert source["code_refs"][0]["line_start"] == 10
+
+
+def test_update_source_merges_evidence_and_ignores_spoofed_metadata(
+    client, settings, project_id
+):
+    pm = _principal(project_id)
+    code_ref = {
+        "source_id": f"repo:{project_id}",
+        "repo_revision": "abc123",
+        "file_path": "billing/limit.py",
+        "qualified_name": "LimitPriceService.calc",
+        "symbol_kind": "function",
+        "line_start": 10,
+        "line_end": 20,
+    }
+    doc_ref = {
+        "raw_context_id": str(uuid.uuid4()),
+        "content_hash": "hash-limit",
+        "section_path": "2.1 限价规则",
+    }
+    evidence = [
+        {
+            "evidence_id": "ev-1",
+            "kind": "session_evidence",
+            "source_uri": "billing/limit.py",
+            "excerpt": "限价规则证据",
+        }
+    ]
+    submitted = _submit_node(
+        client,
+        settings,
+        pm,
+        project_id,
+        entity_type="CodeSnippet",
+        title="限价计算",
+        content="限价规则计算实现",
+        properties={
+            "name": "calc",
+            "type": "function",
+            "responsibility": "计算限价",
+            "file_path": "billing/limit.py",
+        },
+        source={"code_ref": code_ref, "doc_refs": [doc_ref], "evidence": evidence},
+    )
+    assert submitted.status_code == 200, submitted.text
+    approved = _approve(client, settings, pm, submitted.json()["batch_id"])
+    assert approved.status_code == 200, approved.text
+    node_id = approved.json()["created"][0]["node_id"]
+    detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    assert detail["source"]["code_ref"]["file_path"] == "billing/limit.py"
+    assert detail["source"]["doc_refs"][0]["content_hash"] == "hash-limit"
+    assert detail["source"]["evidence"][0]["evidence_id"] == "ev-1"
+    original_created_by = detail["source"].get("created_by")
+
+    update = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"op-update-spoof-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "update",
+                    "entity_type": "CodeSnippet",
+                    "payload": {
+                        "node_id": node_id,
+                        "base_version": detail["version"],
+                        "properties": {
+                            "name": "calc",
+                            "type": "function",
+                            "responsibility": "计算限价（更新）",
+                            "file_path": "billing/limit.py",
+                        },
+                        "source": {
+                            "origin": "admin",
+                            "agent_key_id": "forged-key",
+                            "created_by": "forged-user",
+                            "project_id": str(uuid.uuid4()),
+                            "evidence": [
+                                {
+                                    "evidence_id": "ev-2",
+                                    "kind": "recommendation",
+                                    "source_uri": "tests/test_limit.py",
+                                    "excerpt": "回归证据",
+                                }
+                            ],
+                        },
+                    },
+                }
+            ],
+        },
+    )
+    assert update.status_code == 200, update.text
+    approved_update = _approve(client, settings, pm, update.json()["batch_id"])
+    assert approved_update.status_code == 200, approved_update.text
+    updated = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    source = updated["source"]
+    # 可信来源字段不可被 update payload 伪造；既有来源继续保留
+    assert source["origin"] == detail["source"]["origin"]
+    assert source["created_by"] == original_created_by
+    assert source["project_id"] == str(project_id)
+    assert source.get("agent_key_id") != "forged-key"
+    # 已有 code_ref 保留，新证据合并写入
+    assert source["code_ref"]["file_path"] == "billing/limit.py"
+    assert source["evidence"][0]["evidence_id"] == "ev-2"
 
 
 def test_freshness_reconcile_marks_stale_and_records_revision(

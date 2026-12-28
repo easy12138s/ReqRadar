@@ -221,8 +221,8 @@ async def test_search_knowledge_prioritizes_exact_requirement_key(monkeypatch):
         async def execute(self, stmt):
             return FakeResult(
                 [
-                    (exact_node_id, "active", datetime.now(UTC)),
-                    (other_node_id, "active", datetime.now(UTC)),
+                    (exact_node_id, "active", datetime.now(UTC), {"origin": "import"}),
+                    (other_node_id, "active", datetime.now(UTC), {"origin": "import"}),
                 ]
             )
 
@@ -252,6 +252,184 @@ async def test_search_knowledge_prioritizes_exact_requirement_key(monkeypatch):
     assert result["fused"][0]["score"] == 1.0
     assert result["fused"][0]["score_kind"] == "exact"
     assert result["fused"][1]["node_id"] == str(other_node_id)
+
+
+@pytest.mark.asyncio
+async def test_search_knowledge_include_full_content_and_skip_rerank(monkeypatch):
+    from datetime import UTC, datetime
+
+    from reqradar.knowledge_svc.application import search as search_mod
+    from reqradar.knowledge_svc.application.principal import PrincipalContext
+    from reqradar.knowledge_svc.search import fusion
+
+    project_id = uuid.uuid4()
+    principal = PrincipalContext(
+        actor_id="user-1", role="admin", project_scope=frozenset({project_id})
+    )
+    node_id = uuid.uuid4()
+    full_text = "完整需求正文" * 100
+    result_item = search_mod.SearchResult(
+        node_id=node_id,
+        title="限价助手",
+        content=full_text[:200] + "...",
+        node_type="Requirement",
+        score=0.9,
+        source="vector",
+        properties={},
+        tags=[],
+        score_kind="vector",
+        rank_score=0.9,
+        rank_score_kind="rrf",
+    )
+    captured: dict = {}
+
+    async def fake_hybrid_search(**kwargs):
+        captured.update(kwargs)
+        return {"fused": [result_item], "fused_pool": [result_item]}
+
+    async def fake_exact(session_factory, *, query, filters, top_k):
+        return []
+
+    async def fake_ready_ids(session, ids):
+        return {node_id}
+
+    async def fake_load_full_contents(node_ids, *, session_factory=None, status="approved"):
+        assert status == "approved"
+        return {node_id: full_text}
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class FakeSession:
+        async def execute(self, stmt):
+            return FakeResult(
+                [(node_id, "active", datetime.now(UTC), {"origin": "import"})]
+            )
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    def fake_session_factory():
+        return FakeSession()
+
+    monkeypatch.setattr(search_mod, "hybrid_search", fake_hybrid_search)
+    monkeypatch.setattr(search_mod, "_exact_requirement_results", fake_exact)
+    monkeypatch.setattr(search_mod, "get_node_ids_with_vectors", fake_ready_ids)
+    monkeypatch.setattr(fusion, "_load_full_contents", fake_load_full_contents)
+    result = await search_mod.search_knowledge(
+        session_factory=fake_session_factory,
+        embedding_client=SimpleNamespace(),
+        graph_store=SimpleNamespace(),
+        principal=principal,
+        project_id=project_id,
+        query="限价助手",
+        node_types=("Requirement",),
+        top_k=5,
+        include_full_content=True,
+        skip_rerank=True,
+    )
+    assert captured["skip_rerank"] is True
+    assert result["fused"][0]["content"] == full_text
+    assert result["fused"][0]["content_truncated"] is False
+
+    preview = await search_mod.search_knowledge(
+        session_factory=fake_session_factory,
+        embedding_client=SimpleNamespace(),
+        graph_store=SimpleNamespace(),
+        principal=principal,
+        project_id=project_id,
+        query="限价助手",
+        node_types=("Requirement",),
+        top_k=5,
+        include_full_content=False,
+        skip_rerank=False,
+    )
+    assert captured["skip_rerank"] is False
+    assert preview["fused"][0]["content"].endswith("...")
+    assert preview["fused"][0]["content_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_skip_rerank_skips_cross_encoder(monkeypatch):
+    from reqradar.knowledge_svc.search import fusion
+
+    node_id = uuid.uuid4()
+    item = fusion.SearchResult(
+        node_id=node_id,
+        title="限价助手",
+        content="正文",
+        node_type="Requirement",
+        score=0.9,
+        source="vector",
+        properties={},
+        tags=[],
+        score_kind="vector",
+    )
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeVectorSearcher:
+        def __init__(self, client):
+            pass
+
+        async def search_by_vector(self, session, vector, *, top_k=50, filters=None):
+            return [item]
+
+    class FakeFullTextSearcher:
+        async def search(self, session, query, top_k=50, filters=None):
+            return []
+
+        async def explain(self, session, query):
+            return ""
+
+    class FakeGraphSearcher:
+        def __init__(self, store):
+            pass
+
+        async def traverse(self, *args, **kwargs):
+            return []
+
+    class FakeEmbedding:
+        async def embed_one(self, query, prompt_name="query"):
+            return [0.1, 0.2]
+
+        async def has_rerank(self):
+            raise AssertionError("skip_rerank=True 不应调用 reranker")
+
+    monkeypatch.setattr(
+        "reqradar.knowledge_svc.search.vector.VectorSearcher", FakeVectorSearcher
+    )
+    monkeypatch.setattr(
+        "reqradar.knowledge_svc.search.fulltext.FullTextSearcher",
+        FakeFullTextSearcher,
+    )
+    monkeypatch.setattr(
+        "reqradar.knowledge_svc.search.graph.GraphSearcher", FakeGraphSearcher
+    )
+    result = await fusion.hybrid_search(
+        query="限价助手",
+        embedding_client=FakeEmbedding(),
+        graph_store=SimpleNamespace(),
+        top_k=5,
+        top_n=1,
+        session_factory=FakeSession,
+        skip_rerank=True,
+    )
+    assert len(result["fused"]) == 1
+    assert result["fused"][0].node_id == node_id
+    assert result["rerank_status"] == "skipped"
 
 
 @pytest.mark.asyncio

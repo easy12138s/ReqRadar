@@ -10,10 +10,12 @@ from datetime import UTC, datetime, timedelta
 from reqradar.kernel.models import MCPAccessKey, MCPToolCall
 from services.integration.mcp_audit import AuditLog, sanitize_arguments
 from services.integration.mcp_format import (
+    budget_with_sections,
     code_module_item,
     compact_batch,
     enforce_budget,
     error_payload,
+    json_size,
     project_knowledge_item,
 )
 from services.integration.mcp_identity import (
@@ -225,6 +227,53 @@ class TestOutputContract:
         assert len(json.dumps(limited, ensure_ascii=False, separators=(",", ":"))) <= 1800
         assert len(limited["code_snippets"]) == 0
         assert limited["code_modules"]
+
+    def test_budget_keeps_top_item_and_truncates_long_full_content(self):
+        payload = {
+            "project_id": "p1",
+            "items": [
+                {
+                    "id": "n-1",
+                    "title": "长正文需求",
+                    "content": "x" * 9000,
+                }
+            ],
+            "total": 1,
+        }
+        limited = enforce_budget(payload, max_chars=4096)
+        assert len(limited["items"]) == 1
+        assert len(limited["items"][0]["content"]) < 9000
+        assert limited["items"][0]["content_truncated"] is True
+        assert limited["content_truncated"] is True
+        assert limited["budget_truncated"] is True
+        assert json_size(limited) <= 4096
+
+    def test_budget_with_sections_metadata_and_exact_chars(self):
+        payload = {
+            "project_id": "p1",
+            "requirements": [
+                {"id": f"r{i}", "summary": "z" * 400} for i in range(5)
+            ],
+        }
+        limited = budget_with_sections(
+            payload,
+            max_chars=1600,
+            shrink_keys=("requirements",),
+            min_keep={"requirements": 1},
+            section_keys=("requirements",),
+            truncation_warning="budget truncated",
+        )
+        assert limited["budget_truncated"] is True
+        assert limited["section_counts"]["requirements"]["total"] == 5
+        assert limited["section_counts"]["requirements"]["returned"] == len(
+            limited["requirements"]
+        )
+        assert limited["omitted_sections"]["requirements"] == (
+            5 - len(limited["requirements"])
+        )
+        assert limited["budget_used"]["chars"] == json_size(limited)
+        assert json_size(limited) <= 1600
+        assert any("budget truncated" in str(w) for w in limited["warnings"])
 
     def test_code_module_item_levels_expand_and_truncate_fields(self):
         raw = {
@@ -656,7 +705,21 @@ class TestDevTools:
             )
             await session.commit()
 
-        tools, client, _ = _register(FakeServiceClient(), db_factory=sync_factory)
+        class ReadyCognitionClient(FakeServiceClient):
+            async def get_project_cognition(
+                self, principal, project_id, *, level="summary", dimension=None
+            ):
+                data = await super().get_project_cognition(
+                    principal, project_id, level=level, dimension=dimension
+                )
+                data = dict(data)
+                data["index_status"] = "ready"
+                data["profile_status"] = "present"
+                data["dimensions_ready"] = 4
+                data["attention_count"] = 1
+                return data
+
+        tools, client, _ = _register(ReadyCognitionClient(), db_factory=sync_factory)
         tokens = set_mcp_context(
             _key(scopes=["read", "write"], role="dev", project_id=project_id), "req-project"
         )
@@ -672,6 +735,9 @@ class TestDevTools:
             assert result["profile_updated_at"] == "2026-12-23T08:00:00+00:00"
             assert result["knowledge_summary"]["total"] == 2
             assert result.get("warnings", []) == []
+            assert result["cognition"]["dimensions_ready"] == 4
+            assert result["cognition"]["attention_count"] == 1
+            assert result["cognition"]["index_status"] == result["index_status"]
 
             # 快照读取归一化剥离 legacy 派生键，不破坏旧字段
             from services.integration import mcp_project_data

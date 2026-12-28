@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import time
 from typing import Any
@@ -23,6 +24,7 @@ from services.integration.mcp_format import (
     MAX_IMPACT_LIMIT,
     MAX_LIST_LIMIT,
     MAX_TOP_K,
+    budget_with_sections,
     clamp_limit,
     clamp_top_k,
     code_module_item,
@@ -35,6 +37,7 @@ from services.integration.mcp_format import (
     normalize_detail_level,
     project_knowledge_item,
     response_budget_chars,
+    source_summary,
 )
 from services.integration.mcp_identity import (
     MCPIdentityError,
@@ -86,16 +89,19 @@ _PRESET_TYPES: dict[str, list[str]] = {
 _PRESETS = ("requirements", "dev_assets", "project_context", "all")
 _DEV_GUIDE = """ReqRadar MCP Dev Guide
 
-1. 先调用 get_project_info 了解项目画像、知识统计和索引状态。
+1. 先调用 get_project_info 了解项目画像、知识统计和索引状态（与 get_project_cognition 同口径）。
 2. 用 search_knowledge 检索需求/知识：preset=requirements|dev_assets|project_context|all。
-   默认返回 summary 紧凑摘要；需要全文时使用 detail_level=full。
-3. 用 get_knowledge_context 查看中心节点与关联上下文；多个候选时会返回待消歧列表。
-4. 用 analyze_impact_scope 获取知识图、代码依赖与需求-代码关联的组合影响范围。
-5. 用 propose_knowledge 提交开发资产候选（operation_id 幂等，建议提供来源上下文）；
+   默认返回 summary 紧凑摘要；需要全文时使用 detail_level=full（注意 candidates_truncated/content_truncated 语义）。
+3. 用 get_knowledge_context 查看中心节点、知识图邻居与需求-代码关联（CodeModule 条目）。
+4. 用 analyze_impact_scope 获取影响范围：支持 requirement/node/module/query 起点，也支持
+   files/changed_files 代码变更输入；低置信度/legacy 代码关联单列在 low_confidence_code。
+5. 用 get_task_context 按任务组装上下文（默认并行检索并保留核心需求；fast_mode 仅查需求+代码）。
+6. 用 propose_knowledge 提交开发资产候选（operation_id 幂等，支持 source 结构化证据链）；
    用 update_knowledge 提交已有节点更新候选（必须提供 expected_version）。
-6. 写入/更新默认进入审批，可用 get_submission / get_knowledge_batch 查询状态。
-7. 用 list_sessions / get_session_detail / get_evidence / read_report 查询分析结果。
-8. MCP Key 仅能访问绑定项目；PM/Admin 的审批、画像重建、向量重建和 Key 管理请使用 Web 页面。
+7. 写入/更新返回 submission_id/batch_id；用 get_submission（支持 submission_id/batch_id/operation_id）
+   或 get_knowledge_batch(detail_level=full) 查看 payload、diff 与创建结果。
+8. 用 list_sessions / get_session_detail / get_evidence / read_report 查询分析结果。
+9. MCP Key 仅能访问绑定项目；PM/Admin 的审批、画像重建、向量重建和 Key 管理请使用 Web 页面。
 """
 
 
@@ -208,8 +214,12 @@ def _normalize_tags(values: str | list[str] | None) -> list[str] | None:
     return list(dict.fromkeys(tags)) or None
 
 
-def _compact_evidence(item: dict[str, Any]) -> list[dict[str, Any]]:
+def _compact_evidence(
+    item: dict[str, Any], *, max_items: int = 5
+) -> list[dict[str, Any]]:
     source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    if not source and isinstance(item.get("node_source"), dict):
+        source = item["node_source"]
     raw = source.get("evidence")
     out: list[dict[str, Any]] = []
     if isinstance(raw, list):
@@ -224,6 +234,8 @@ def _compact_evidence(item: dict[str, Any]) -> list[dict[str, Any]]:
                     "excerpt": str(ev.get("excerpt") or "")[:160],
                     "observed_at": ev.get("observed_at"),
                     "session_id": ev.get("session_id"),
+                    "content_hash": ev.get("content_hash"),
+                    "raw_context_id": ev.get("raw_context_id"),
                 }
             )
     doc_refs: list[dict[str, Any]] = []
@@ -244,18 +256,22 @@ def _compact_evidence(item: dict[str, Any]) -> list[dict[str, Any]]:
                 "source_id": ref.get("source_id"),
             }
         )
-    return out[:5]
+    return out[:max_items]
 
 
-def _compact_code_refs(item: dict[str, Any]) -> list[dict[str, Any]]:
+def _compact_code_refs(
+    item: dict[str, Any], *, max_refs: int = 10
+) -> list[dict[str, Any]]:
     source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    if not source and isinstance(item.get("node_source"), dict):
+        source = item["node_source"]
     refs: list[Any] = []
     if isinstance(source.get("code_ref"), dict):
         refs.append(source["code_ref"])
     if isinstance(source.get("code_refs"), list):
         refs.extend(source["code_refs"])
     out: list[dict[str, Any]] = []
-    for ref in refs[:10]:
+    for ref in refs[:max_refs]:
         if not isinstance(ref, dict):
             continue
         out.append(
@@ -275,19 +291,48 @@ def _compact_code_refs(item: dict[str, Any]) -> list[dict[str, Any]]:
 def _format_node_item(item: dict[str, Any], detail_level: str) -> dict[str, Any]:
     """统一 graph/list/search 条目的投影格式。"""
     projected = project_knowledge_item(item, detail_level)
+    if isinstance(item.get("source"), str) and item.get("source"):
+        projected["retrieval_source"] = item["source"]
     if item.get("edge_types") is not None:
         projected["edge_types"] = list(
             dict.fromkeys(str(edge) for edge in (item.get("edge_types") or []) if str(edge))
         )
     if item.get("depth") is not None:
         projected["depth"] = item.get("depth")
-    evidence = _compact_evidence(item)
+    is_summary = detail_level == "summary"
+    evidence = _compact_evidence(item, max_items=1 if is_summary else 5)
     if evidence:
         projected["evidence"] = evidence
-    code_refs = _compact_code_refs(item)
+    code_refs = _compact_code_refs(item, max_refs=2 if is_summary else 10)
     if code_refs:
         projected["code_refs"] = code_refs
     return projected
+
+
+async def _fallback_code_modules(
+    project_id: str,
+    target: str,
+    db_session_factory: Any,
+) -> list[dict[str, Any]]:
+    """ModuleProfile 缺失/未命中时的低成本 SQL 词法代码模块兜底。"""
+    if db_session_factory is None:
+        return []
+    try:
+        result = await asyncio.to_thread(
+            mcp_project_data.search_code_modules,
+            db_session_factory,
+            project_id,
+            target,
+            limit=5,
+            include_dependencies=False,
+        )
+        return [
+            code_module_item(item, "summary")
+            for item in (result.get("items") or [])
+            if isinstance(item, dict)
+        ]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 async def _build_module_context(
@@ -297,7 +342,11 @@ async def _build_module_context(
     module_name: str,
     db_session_factory: Any = None,
 ) -> dict[str, Any]:
-    """定位业务 ModuleProfile 并组装职责/关联/代码聚合/相关知识（预算内）。"""
+    """定位业务 ModuleProfile 并组装职责/关联/代码聚合/相关知识（预算内）。
+
+    ModuleProfile 列表查询已足够定位业务模块，不再无条件走语义检索：
+    无任何业务模块时直接返回 readiness 与代码目录兜底（毫秒级失败）。
+    """
     target = str(module_name or "").strip()
     if not target:
         raise ValueError("module 不能为空")
@@ -319,35 +368,30 @@ async def _build_module_context(
         and str(item.get("type") or item.get("node_type") or "") == "ModuleProfile"
         and (item.get("properties") or {}).get("module_kind") != "code_directory"
     ]
-    if not candidates:
-        search = await service_client.query_knowledge(
-            project_id,
-            target,
-            knowledge_types=["ModuleProfile"],
-            top_k=5,
-            principal=principal,
-        )
-        candidates = [
-            item
-            for item in (search.get("fused") or [])
-            if isinstance(item, dict)
-            and str(item.get("node_type") or item.get("type") or "") == "ModuleProfile"
-            and (item.get("properties") or {}).get("module_kind") != "code_directory"
-        ]
     available_modules = [
         str((item.get("properties") or {}).get("module_name") or item.get("title") or "").strip()
         for item in candidates
         if str((item.get("properties") or {}).get("module_name") or item.get("title") or "").strip()
     ]
     if not candidates:
+        fallback = await _fallback_code_modules(project_id, target, db_session_factory)
         return {
             "project_id": project_id,
             "found": False,
             "module": None,
             "code_modules": [],
+            "fallback_code_modules": fallback,
             "related_knowledge": [],
             "available_modules": [],
-            "warnings": [f"module_not_found:{target}"],
+            "readiness": {
+                "module_profiles": 0,
+                "ready": False,
+                "hint": (
+                    "项目尚无业务 ModuleProfile 知识节点；可通过知识候选/画像重建补充，"
+                    "或使用 get_task_context / analyze_impact_scope 按需求与代码模块检索。"
+                ),
+            },
+            "warnings": [f"module_not_found:{target}", "module_profiles_unavailable"],
         }
     target_lower = target.lower()
     selected = next(
@@ -372,13 +416,16 @@ async def _build_module_context(
             None,
         )
     if selected is None:
+        fallback = await _fallback_code_modules(project_id, target, db_session_factory)
         return {
             "project_id": project_id,
             "found": False,
             "module": None,
             "code_modules": [],
+            "fallback_code_modules": fallback,
             "related_knowledge": [],
             "available_modules": available_modules[:20],
+            "readiness": {"module_profiles": len(candidates), "ready": True},
             "warnings": [f"module_not_found:{target}"],
         }
     props = selected.get("properties") if isinstance(selected.get("properties"), dict) else {}
@@ -391,8 +438,10 @@ async def _build_module_context(
     prefixes = [str(ref.get("file_path")) for ref in refs if ref.get("file_path")]
     if not prefixes and isinstance(props.get("paths"), list):
         prefixes = [str(p) for p in props["paths"] if p]
-    code_modules: list[dict[str, Any]] = []
-    if prefixes and db_session_factory is not None:
+
+    async def _load_code_modules() -> tuple[list[dict[str, Any]], int, bool]:
+        if not prefixes or db_session_factory is None:
+            return [], 0, False
         try:
             code_view = await asyncio.to_thread(
                 mcp_project_data.read_code_modules_by_prefixes,
@@ -401,25 +450,44 @@ async def _build_module_context(
                 prefixes,
                 limit=50,
             )
-            code_modules = code_view.get("items") or []
+            return (
+                code_view.get("items") or [],
+                int(code_view.get("total") or len(code_view.get("items") or [])),
+                bool(code_view.get("truncated")),
+            )
         except Exception:  # noqa: BLE001
-            code_modules = []
-    related: list[dict[str, Any]] = []
-    try:
-        search = await service_client.query_knowledge(
-            project_id,
-            str(props.get("module_name") or selected.get("title") or target),
-            knowledge_types=["Constraint", "Decision", "Risk", "Glossary", "Requirement"],
-            top_k=5,
-            principal=principal,
-        )
-        related = [
-            _format_node_item(item, "summary")
-            for item in (search.get("fused") or [])
-            if isinstance(item, dict)
-        ]
-    except Exception:  # noqa: BLE001
-        related = []
+            return [], 0, False
+
+    async def _load_related() -> list[dict[str, Any]]:
+        try:
+            try:
+                search = await service_client.query_knowledge(
+                    project_id,
+                    str(props.get("module_name") or selected.get("title") or target),
+                    knowledge_types=["Constraint", "Decision", "Risk", "Glossary", "Requirement"],
+                    top_k=5,
+                    principal=principal,
+                    skip_rerank=True,
+                )
+            except TypeError:
+                search = await service_client.query_knowledge(
+                    project_id,
+                    str(props.get("module_name") or selected.get("title") or target),
+                    knowledge_types=["Constraint", "Decision", "Risk", "Glossary", "Requirement"],
+                    top_k=5,
+                    principal=principal,
+                )
+            return [
+                _format_node_item(item, "summary")
+                for item in (search.get("fused") or [])
+                if isinstance(item, dict)
+            ]
+        except Exception:  # noqa: BLE001
+            return []
+
+    (code_modules, code_total, code_truncated), related = await asyncio.gather(
+        _load_code_modules(), _load_related()
+    )
     payload = {
         "project_id": project_id,
         "found": True,
@@ -438,9 +506,12 @@ async def _build_module_context(
             "confidence_score": selected.get("confidence_score"),
         },
         "code_modules": code_modules,
+        "code_modules_total": code_total,
+        "code_modules_truncated": code_truncated,
         "related_knowledge": related,
+        "readiness": {"module_profiles": len(candidates), "ready": True},
     }
-    return enforce_budget(payload)
+    return payload
 
 
 async def _search_impl(
@@ -491,16 +562,31 @@ async def _search_impl(
     if preset_value == "requirements" and effective_freshness is None and not include_history:
         effective_freshness = "active"
 
-    result = await service_client.query_knowledge(
-        project_id,
-        query,
-        knowledge_types=types,
-        top_k=k,
-        principal=principal,
-        tags=_normalize_tags(tags),
-        freshness=effective_freshness,
-        min_score=min_score,
-    )
+    include_full_content = level in {"standard", "full"}
+    try:
+        result = await service_client.query_knowledge(
+            project_id,
+            query,
+            knowledge_types=types,
+            top_k=k,
+            principal=principal,
+            tags=_normalize_tags(tags),
+            freshness=effective_freshness,
+            min_score=min_score,
+            include_full_content=include_full_content,
+        )
+    except TypeError:
+        # 兼容未声明 include_full_content 的旧客户端/测试替身。
+        result = await service_client.query_knowledge(
+            project_id,
+            query,
+            knowledge_types=types,
+            top_k=k,
+            principal=principal,
+            tags=_normalize_tags(tags),
+            freshness=effective_freshness,
+            min_score=min_score,
+        )
     fused = result.get("fused") or []
     items = [_format_node_item(entry, level) for entry in fused if isinstance(entry, dict)]
     degraded = bool(result.get("degraded"))
@@ -521,6 +607,11 @@ async def _search_impl(
                 f"min_score_scope: 阈值按返回 score 比较（exact=1.0 豁免）；"
                 f"{exempt_low} 条低于阈值的非向量/兼容命中仍返回"
             )
+    candidates_truncated = bool(result.get("truncated")) or bool(
+        isinstance(result.get("candidates_total"), int)
+        and result.get("candidates_total", 0) > len(items)
+    )
+    content_truncated = any(bool(item.get("content_truncated")) for item in items)
     payload: dict[str, Any] = {
         "project_id": project_id,
         "preset": preset_value,
@@ -529,6 +620,8 @@ async def _search_impl(
         "total": len(items),
         "top_k": k,
         "candidates_total": result.get("candidates_total", len(items)),
+        "candidates_truncated": candidates_truncated,
+        "content_truncated": content_truncated,
         "degraded": degraded,
         "query_terms": result.get("query_terms") or [],
         "detail_level": level,
@@ -537,12 +630,12 @@ async def _search_impl(
             "rank_score": "排序口径：rerank=精排分，rrf=RRF 融合分，exact=1.0；items 按 rank_score 降序",
         },
     }
+    if result.get("timing_ms"):
+        payload["retrieval_timing_ms"] = dict(result.get("timing_ms") or {})
     if degraded_reason:
         payload["degraded_reason"] = degraded_reason
     if result.get("rerank_status"):
         payload["rerank_status"] = result.get("rerank_status")
-    if result.get("truncated"):
-        payload["truncated"] = True
     if effective_freshness:
         payload["freshness_filter"] = effective_freshness
     if warnings:
@@ -554,6 +647,9 @@ async def _search_impl(
             "response_budget_truncated: 响应超出预算已截断，请减小 top_k 或使用 summary 详情级别"
         )
         payload["warnings"] = merged_warnings
+        payload["truncated"] = True
+    elif content_truncated:
+        payload["truncated"] = True
     detail = {
         "preset": preset_value,
         "search_timing_ms": result.get("timing_ms") or {},
@@ -563,6 +659,8 @@ async def _search_impl(
         "query_terms": (result.get("query_terms") or [])[:10],
         "degraded": degraded,
         "degraded_reason": degraded_reason,
+        "content_truncated": bool(payload.get("content_truncated")),
+        "budget_truncated": bool(payload.get("budget_truncated")),
     }
     outcome = "degraded" if degraded else "success"
     return payload, {
@@ -575,19 +673,201 @@ async def _search_impl(
 
 def _seed_identifiers(node: dict[str, Any]) -> list[str]:
     identifiers: list[str] = []
+    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    source = node.get("source") if isinstance(node.get("source"), dict) else {}
+    if not source and isinstance(node.get("node_source"), dict):
+        source = node["node_source"]
     for value in (
         node.get("node_id") or node.get("id"),
         node.get("requirement_key"),
-        (node.get("properties") or {}).get("external_id"),
-        (node.get("source") or {}).get("release_id"),
-        (node.get("source") or {}).get("document_id"),
-        (node.get("source") or {}).get("source_ref"),
+        props.get("external_id"),
+        source.get("release_id"),
+        source.get("document_id"),
+        source.get("source_ref"),
     ):
         if value not in (None, ""):
             text = str(value).strip()
             if text and text not in identifiers:
                 identifiers.append(text)
     return identifiers
+
+
+def _compact_code_link(link: dict[str, Any]) -> dict[str, Any]:
+    evidence = str(link.get("evidence") or "")
+    return {
+        "code_module_id": link.get("code_module_id"),
+        "qualified_name": link.get("qualified_name"),
+        "file_path": link.get("file_path"),
+        "line_start": link.get("line_start"),
+        "link_type": link.get("link_type"),
+        "confidence": link.get("confidence"),
+        "classification": link.get("classification"),
+        "legacy": bool(link.get("legacy")),
+        "evidence": evidence[:120],
+    }
+
+
+async def _load_requirement_code_context(
+    db_session_factory: Any,
+    project_id: str,
+    identifiers: list[str],
+    *,
+    limit: int = 20,
+    include_legacy: bool = False,
+) -> dict[str, Any]:
+    empty = {"items": [], "total": 0, "truncated": False, "legacy_total": 0}
+    if db_session_factory is None or not identifiers:
+        return empty
+    try:
+        result = await asyncio.to_thread(
+            mcp_project_data.read_requirement_code_context,
+            db_session_factory,
+            project_id,
+            identifiers,
+            limit=limit,
+            include_legacy=include_legacy,
+        )
+        return result if isinstance(result, dict) else empty
+    except Exception:  # noqa: BLE001 - 代码关联数据不可用不阻断知识上下文
+        return empty
+
+
+async def _load_requirement_code_links(
+    db_session_factory: Any,
+    project_id: str,
+    identifiers: list[str],
+    *,
+    limit: int = 5,
+    include_legacy: bool = False,
+) -> list[dict[str, Any]]:
+    result = await _load_requirement_code_context(
+        db_session_factory,
+        project_id,
+        identifiers,
+        limit=limit,
+        include_legacy=include_legacy,
+    )
+    return [
+        item for item in (result.get("items") or []) if isinstance(item, dict)
+    ][:limit]
+
+
+async def _fetch_source_revisions(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    db_session_factory: Any = None,
+) -> dict[str, Any]:
+    if db_session_factory is not None:
+        try:
+            revisions = await asyncio.to_thread(
+                mcp_project_data.read_source_revisions, db_session_factory, project_id
+            )
+            if isinstance(revisions, dict):
+                return revisions
+        except Exception:  # noqa: BLE001 - 轻量查询失败降级回退 cognition
+            pass
+    try:
+        cognition = await service_client.get_project_cognition(principal, project_id)
+        if isinstance(cognition, dict) and isinstance(cognition.get("source_revisions"), dict):
+            return dict(cognition["source_revisions"])
+    except Exception:  # noqa: BLE001
+        return {}
+    return {}
+
+
+def _collect_evidence_refs(
+    collections: list[list[dict[str, Any]]],
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """从上下文条目来源/EVIDENCE/CODE_REFS 汇总可评估的证据引用摘要。"""
+    refs: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+
+    def add(ref: dict[str, Any]) -> None:
+        if len(refs) >= limit:
+            return
+        key = tuple(sorted((k, str(v)) for k, v in ref.items() if v not in (None, "")))
+        if key in seen:
+            return
+        seen.add(key)
+        refs.append(ref)
+
+    for collection in collections:
+        for item in collection:
+            if not isinstance(item, dict):
+                continue
+            node_id = str(item.get("id") or item.get("node_id") or "")
+            node_type = str(item.get("node_type") or item.get("type") or "")
+            title = str(item.get("title") or "")
+            raw_evidence = item.get("evidence")
+            if isinstance(raw_evidence, list):
+                for ev in raw_evidence:
+                    if not isinstance(ev, dict):
+                        continue
+                    add(
+                        {
+                            "node_id": node_id,
+                            "node_type": node_type,
+                            "title": title[:80],
+                            "kind": ev.get("kind") or "evidence",
+                            "evidence_id": ev.get("evidence_id"),
+                            "source_uri": ev.get("source_uri"),
+                            "content_hash": ev.get("content_hash"),
+                            "raw_context_id": ev.get("raw_context_id"),
+                            "excerpt": str(ev.get("excerpt") or "")[:120],
+                        }
+                    )
+            if item.get("link_type") and item.get("code_module_id"):
+                add(
+                    {
+                        "node_id": node_id,
+                        "node_type": node_type,
+                        "title": title[:80],
+                        "kind": "requirement_code_link",
+                        "code_module_id": item.get("code_module_id"),
+                        "file_path": item.get("file_path"),
+                        "link_type": item.get("link_type"),
+                        "confidence": item.get("confidence"),
+                        "legacy": bool(item.get("legacy")),
+                        "excerpt": str(item.get("evidence") or "")[:120]
+                        if isinstance(item.get("evidence"), str)
+                        else "",
+                    }
+                )
+            for code_ref in item.get("code_refs") or []:
+                if not isinstance(code_ref, dict):
+                    continue
+                add(
+                    {
+                        "node_id": node_id,
+                        "node_type": node_type,
+                        "title": title[:80],
+                        "kind": "code_ref",
+                        "source_id": code_ref.get("source_id"),
+                        "repo_revision": code_ref.get("repo_revision"),
+                        "file_path": code_ref.get("file_path"),
+                        "qualified_name": code_ref.get("qualified_name"),
+                    }
+                )
+            for link in item.get("code_links") or []:
+                if not isinstance(link, dict):
+                    continue
+                add(
+                    {
+                        "node_id": node_id,
+                        "node_type": node_type,
+                        "title": title[:80],
+                        "kind": "requirement_code_link",
+                        "code_module_id": link.get("code_module_id"),
+                        "file_path": link.get("file_path"),
+                        "link_type": link.get("link_type"),
+                        "confidence": link.get("confidence"),
+                        "legacy": bool(link.get("legacy")),
+                    }
+                )
+    return refs
 
 
 def register_tools(
@@ -616,10 +896,34 @@ def register_tools(
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
             warnings: list[str] = []
-            snapshot = None
-            if db_session_factory is not None:
-                snapshot = await asyncio.to_thread(
+
+            async def _load_stats() -> dict[str, Any] | Exception:
+                try:
+                    return await service_client.get_knowledge_stats(principal, effective)
+                except Exception as exc:  # noqa: BLE001
+                    return exc
+
+            async def _load_cognition() -> dict[str, Any] | Exception:
+                try:
+                    return await service_client.get_project_cognition(principal, effective)
+                except Exception as exc:  # noqa: BLE001
+                    return exc
+
+            snapshot_coro = (
+                asyncio.to_thread(
                     mcp_project_data.read_project_snapshot, db_session_factory, effective
+                )
+                if db_session_factory is not None
+                else None
+            )
+            if snapshot_coro is not None:
+                snapshot, stats_result, cognition_result = await asyncio.gather(
+                    snapshot_coro, _load_stats(), _load_cognition()
+                )
+            else:
+                snapshot = None
+                stats_result, cognition_result = await asyncio.gather(
+                    _load_stats(), _load_cognition()
                 )
             if snapshot is None:
                 raise MCPIdentityError(
@@ -627,11 +931,16 @@ def register_tools(
                     "项目不存在或无法读取项目上下文",
                     status_code=404,
                 )
-            try:
-                stats = await service_client.get_knowledge_stats(principal, effective)
-            except Exception as exc:  # noqa: BLE001 - 知识统计失败降级
+            if isinstance(stats_result, Exception):
                 stats = {}
-                warnings.append(f"知识统计暂不可用: {type(exc).__name__}")
+                warnings.append(f"知识统计暂不可用: {type(stats_result).__name__}")
+            else:
+                stats = stats_result if isinstance(stats_result, dict) else {}
+            if isinstance(cognition_result, Exception):
+                cognition: dict[str, Any] = {}
+                warnings.append(f"项目认知读模型暂不可用: {type(cognition_result).__name__}")
+            else:
+                cognition = cognition_result if isinstance(cognition_result, dict) else {}
             profile = snapshot.get("profile_data") or {}
             tech_stack = profile.get("tech_stack") if isinstance(profile, dict) else {}
             if isinstance(tech_stack, list):
@@ -681,7 +990,7 @@ def register_tools(
                 profile_updated_at = snapshot.get("updated_at")
             by_type_summary = knowledge_summary.get("by_type") or {}
             by_freshness_summary = knowledge_summary.get("by_freshness") or {}
-            profile_status = (
+            fallback_profile_status = (
                 "present"
                 if int(by_type_summary.get("ProjectProfile", 0) or 0) > 0
                 or (isinstance(profile, dict) and bool(profile.get("name")))
@@ -689,16 +998,16 @@ def register_tools(
             )
             stale_k = int(by_freshness_summary.get("stale", 0) or 0)
             conflict_k = int(by_freshness_summary.get("conflicted", 0) or 0)
-            attention_count = (
-                (0 if profile_status == "present" else 1)
+            fallback_attention_count = (
+                (0 if fallback_profile_status == "present" else 1)
                 + (1 if snapshot["index_status"] in {"stale", "failed"} else 0)
                 + (1 if stale_k > 0 else 0)
                 + (1 if conflict_k > 0 else 0)
             )
-            dimensions_ready = sum(
+            fallback_dimensions_ready = sum(
                 1
                 for ready in (
-                    profile_status == "present",
+                    fallback_profile_status == "present",
                     bool(profile.get("tech_stack") or profile.get("modules")),
                     int(by_type_summary.get("Glossary", 0) or 0) > 0,
                     int(by_type_summary.get("Requirement", 0) or 0) > 0,
@@ -708,6 +1017,26 @@ def register_tools(
                 )
                 if ready
             )
+            # 统一口径：认知摘要直接复用 Project Cognition 读模型，与
+            # get_project_cognition 的 profile/index/dimensions/attention 完全一致。
+            profile_status = str(
+                cognition.get("profile_status") or fallback_profile_status
+            )
+            index_status_unified = str(cognition.get("index_status") or snapshot["index_status"])
+            try:
+                cog_dims = cognition.get("dimensions_ready")
+                dimensions_ready = (
+                    int(cog_dims) if cog_dims is not None else fallback_dimensions_ready
+                )
+            except (TypeError, ValueError):
+                dimensions_ready = fallback_dimensions_ready
+            try:
+                cog_attention = cognition.get("attention_count")
+                attention_count = (
+                    int(cog_attention) if cog_attention is not None else fallback_attention_count
+                )
+            except (TypeError, ValueError):
+                attention_count = fallback_attention_count
             payload: dict[str, Any] = {
                 "project_id": snapshot["project_id"],
                 "name": snapshot["name"],
@@ -719,17 +1048,22 @@ def register_tools(
                 "profile_updated_at": profile_updated_at,
                 "cognition": {
                     "profile_status": profile_status,
-                    "index_status": snapshot["index_status"],
+                    "index_status": index_status_unified,
                     "dimensions_ready": int(dimensions_ready),
                     "attention_count": int(attention_count),
                 },
-                "index_status": snapshot["index_status"],
+                "index_status": index_status_unified,
+                "source_revisions": (
+                    dict(cognition.get("source_revisions") or {})
+                    if isinstance(cognition.get("source_revisions"), dict)
+                    else {}
+                ),
                 "repository_revision": snapshot["repository_revision"],
                 "repository_revision_at": snapshot["repository_revision_at"],
                 "indexed_revision": snapshot["indexed_revision"],
                 "indexed_at": snapshot["indexed_at"],
                 "last_sync_at": snapshot["last_sync_at"],
-                "pending_index_tasks": 1 if snapshot["index_status"] == "indexing" else 0,
+                "pending_index_tasks": 1 if index_status_unified == "indexing" else 0,
                 "stale_asset_count": snapshot["stale_asset_count"],
                 "asset_counts": snapshot["asset_counts"],
                 "knowledge_summary": knowledge_summary,
@@ -897,10 +1231,37 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             normalize_detail_level(detail_level)
-            payload = await _build_module_context(
-                service_client, principal, effective, module, db_session_factory
+            context_result, revisions_result = await asyncio.gather(
+                _build_module_context(
+                    service_client, principal, effective, module, db_session_factory
+                ),
+                _fetch_source_revisions(service_client, principal, effective, db_session_factory),
             )
-            payload = enforce_budget(payload)
+            payload = dict(context_result)
+            payload["source_revisions"] = (
+                revisions_result if isinstance(revisions_result, dict) else {}
+            )
+            payload["evidence_refs"] = _collect_evidence_refs(
+                [
+                    [payload.get("module") or {}],
+                    payload.get("related_knowledge") or [],
+                ]
+            )
+            payload["retrieval_timing_ms"] = {
+                "total": int((time.perf_counter() - started) * 1000)
+            }
+            payload = budget_with_sections(
+                payload,
+                shrink_keys=("related_knowledge", "fallback_code_modules", "code_modules"),
+                section_keys=(
+                    "code_modules",
+                    "fallback_code_modules",
+                    "related_knowledge",
+                ),
+                truncation_warning=(
+                    "response_budget_truncated: 模块上下文超出预算已截断"
+                ),
+            )
             return _success(
                 audit_log,
                 tool_name,
@@ -932,6 +1293,7 @@ def register_tools(
         modules: list[str] | None = None,
         budget_tokens: int | None = None,
         detail_level: str = "standard",
+        fast_mode: bool = False,
     ) -> dict:
         """按任务组装项目认知上下文（模块/需求/约束/代码/证据），无匹配项列入 unknown。"""
         tool_name = "get_task_context"
@@ -943,6 +1305,7 @@ def register_tools(
             "modules": modules,
             "budget_tokens": budget_tokens,
             "detail_level": detail_level,
+            "fast_mode": fast_mode,
         }
         key = None
         effective = ""
@@ -965,11 +1328,15 @@ def register_tools(
                 max_chars = max(1000, min(max_chars, budget_value * 4))
             unknown: list[str] = []
             warnings: list[str] = []
+            sections_unavailable: dict[str, str] = {}
+            timings: dict[str, int] = {}
 
             cognition_summary: dict[str, Any] = {}
+            raw_cog: dict[str, Any] = {}
             try:
-                raw_cog = await service_client.get_project_cognition(principal, effective)
-                if isinstance(raw_cog, dict):
+                cog_result = await service_client.get_project_cognition(principal, effective)
+                if isinstance(cog_result, dict):
+                    raw_cog = cog_result
                     cognition_summary = {
                         "profile_status": raw_cog.get("profile_status") or "missing",
                         "knowledge_total": int(raw_cog.get("knowledge_total") or 0),
@@ -993,132 +1360,237 @@ def register_tools(
                     "dimensions_ready": 0,
                     "source_revisions": {},
                 }
+            type_counts_raw = raw_cog.get("by_type") if raw_cog else None
+            type_counts: dict[str, int] | None = (
+                {str(k): int(v or 0) for k, v in type_counts_raw.items()}
+                if isinstance(type_counts_raw, dict)
+                else None
+            )
 
-            if not module_names:
-                module_search = await service_client.query_knowledge(
-                    effective,
-                    task_text,
-                    knowledge_types=["ModuleProfile"],
-                    top_k=5,
-                    principal=principal,
-                )
-                for item in module_search.get("fused") or []:
-                    if not isinstance(item, dict):
-                        continue
-                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
-                    if props.get("module_kind") == "code_directory":
-                        continue
-                    name = str(props.get("module_name") or item.get("title") or "").strip()
-                    if name and name not in module_names:
-                        module_names.append(name)
-                    if len(module_names) >= 3:
-                        break
-            module_contexts: list[dict[str, Any]] = []
-            for name in module_names[:5]:
-                ctx = await _build_module_context(
-                    service_client, principal, effective, name, db_session_factory
-                )
-                if ctx.get("found"):
-                    module_contexts.append(
-                        {
-                            "module": ctx.get("module"),
-                            "code_modules": (ctx.get("code_modules") or [])[:10],
-                        }
+            fast_only_types = {"Requirement", "ModuleProfile"}
+            def _has_type(node_type: str) -> bool:
+                if fast_mode and node_type not in fast_only_types:
+                    return False
+                if type_counts is not None:
+                    return int(type_counts.get(node_type, 0) or 0) > 0
+                return True
+
+            def _section_query_allowed(node_type: str, section: str) -> bool:
+                if _has_type(node_type):
+                    return True
+                if type_counts is not None or fast_mode:
+                    sections_unavailable[section] = (
+                        "fast_mode" if fast_mode and node_type not in fast_only_types else "no_nodes_of_type"
                     )
-                else:
-                    unknown.append(f"module:{name}")
-            if not module_contexts:
-                unknown.append("modules")
+                return False
 
-            requirements_raw = await service_client.query_knowledge(
-                effective,
-                task_text,
-                knowledge_types=["Requirement"],
-                top_k=5,
-                principal=principal,
-            )
-            requirements = [
-                _format_node_item(item, "summary")
-                for item in (requirements_raw.get("fused") or [])
-                if isinstance(item, dict)
-            ]
-            if not requirements:
-                unknown.append("requirements")
+            async def _timed_search(
+                timing_key: str,
+                knowledge_types: list[str],
+                query_text: str,
+                top_k: int,
+                *,
+                skip_rerank: bool = False,
+            ) -> list[dict[str, Any]] | Exception:
+                t0 = time.perf_counter()
+                try:
+                    try:
+                        raw = await service_client.query_knowledge(
+                            effective,
+                            query_text,
+                            knowledge_types=knowledge_types,
+                            top_k=top_k,
+                            principal=principal,
+                            skip_rerank=skip_rerank,
+                        )
+                    except TypeError:
+                        raw = await service_client.query_knowledge(
+                            effective,
+                            query_text,
+                            knowledge_types=knowledge_types,
+                            top_k=top_k,
+                            principal=principal,
+                        )
+                    return [item for item in (raw.get("fused") or []) if isinstance(item, dict)]
+                except Exception as exc:  # noqa: BLE001
+                    return exc
+                finally:
+                    timings[timing_key] = int((time.perf_counter() - t0) * 1000)
 
-            governance_raw = await service_client.query_knowledge(
-                effective,
-                task_text,
-                knowledge_types=["Constraint", "Decision", "Risk"],
-                top_k=5,
-                principal=principal,
-            )
-            rules = [
-                _format_node_item(item, "summary")
-                for item in (governance_raw.get("fused") or [])
-                if isinstance(item, dict)
-            ]
-            if not rules:
-                unknown.append("constraints_decisions_risks")
+            async def _timed_code_search() -> dict[str, Any] | Exception:
+                if db_session_factory is None:
+                    return {}
+                t0 = time.perf_counter()
+                try:
+                    code_query = task_text
+                    extra_terms = [*files_list[:5], *module_names[:5]]
+                    if extra_terms:
+                        code_query = f"{code_query} {' '.join(extra_terms)}"
+                    return await asyncio.to_thread(
+                        mcp_project_data.search_code_modules,
+                        db_session_factory,
+                        effective,
+                        code_query,
+                        limit=10,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 代码检索失败降级不阻断任务上下文
+                    return exc
+                finally:
+                    timings["code_modules"] = int((time.perf_counter() - t0) * 1000)
 
-            # 开发资产三类通道：设计意图 / 实现方案 / 踩坑，避免任务上下文只给需求+代码摘要。
-            design_intent_raw = await service_client.query_knowledge(
-                effective,
-                task_text,
-                knowledge_types=["DesignIntent"],
-                top_k=3,
-                principal=principal,
-            )
-            design_intents = [
-                _format_node_item(item, "summary")
-                for item in (design_intent_raw.get("fused") or [])
-                if isinstance(item, dict)
+            # 仅对项目中确实存在节点的知识类型发起检索（避免空类型 rerank 浪费延迟），
+            # 各独立查询并行执行。
+            coros: list[tuple[str, Any]] = []
+            req_allowed = _section_query_allowed("Requirement", "requirements")
+            if req_allowed:
+                coros.append(
+                    (
+                        "requirements",
+                        _timed_search(
+                            "requirements",
+                            ["Requirement"],
+                            task_text,
+                            5,
+                            skip_rerank=bool(fast_mode),
+                        ),
+                    )
+                )
+            gov_types = [
+                node_type
+                for node_type in ("Constraint", "Decision", "Risk")
+                if _has_type(node_type)
             ]
-            if not design_intents:
-                unknown.append("design_intents")
-            solution_raw = await service_client.query_knowledge(
-                effective,
-                task_text,
-                knowledge_types=["Solution"],
-                top_k=3,
-                principal=principal,
-            )
-            solutions = [
-                _format_node_item(item, "summary")
-                for item in (solution_raw.get("fused") or [])
-                if isinstance(item, dict)
-            ]
-            if not solutions:
-                unknown.append("solutions")
-            pitfall_raw = await service_client.query_knowledge(
-                effective,
-                task_text,
-                knowledge_types=["Pitfall"],
-                top_k=3,
-                principal=principal,
-            )
-            pitfalls = [
-                _format_node_item(item, "summary")
-                for item in (pitfall_raw.get("fused") or [])
-                if isinstance(item, dict)
-            ]
-            if not pitfalls:
-                unknown.append("pitfalls")
-
+            if fast_mode:
+                sections_unavailable["rules"] = "fast_mode"
+                sections_unavailable["modules"] = "fast_mode"
+            elif gov_types:
+                coros.append(
+                    (
+                        "rules",
+                        _timed_search("rules", gov_types, task_text, 5),
+                    )
+                )
+            elif type_counts is not None:
+                sections_unavailable["rules"] = "no_nodes_of_type"
+            for timing_key, section, node_type, top_k in (
+                ("design_intents", "design_intents", "DesignIntent", 3),
+                ("solutions", "solutions", "Solution", 3),
+                ("pitfalls", "pitfalls", "Pitfall", 3),
+            ):
+                if _section_query_allowed(node_type, section):
+                    coros.append(
+                        (
+                            timing_key,
+                            _timed_search(
+                                timing_key,
+                                [node_type],
+                                task_text,
+                                top_k,
+                                skip_rerank=True,
+                            ),
+                        )
+                    )
             snippet_query = task_text
             if files_list:
                 snippet_query = f"{task_text} {' '.join(files_list[:5])}"
-            snippets_raw = await service_client.query_knowledge(
-                effective,
-                snippet_query,
-                knowledge_types=["CodeSnippet"],
-                top_k=5,
-                principal=principal,
-            )
-            snippets_all = [
-                _format_node_item(item, "summary")
-                for item in (snippets_raw.get("fused") or [])
-                if isinstance(item, dict)
-            ]
+            snippets_allowed = _section_query_allowed("CodeSnippet", "code_snippets")
+            if snippets_allowed:
+                coros.append(
+                    (
+                        "code_snippets",
+                        _timed_search(
+                            "code_snippets",
+                            ["CodeSnippet"],
+                            snippet_query,
+                            5,
+                            skip_rerank=True,
+                        ),
+                    )
+                )
+            # ModuleProfile 自动发现只在确实存在业务模块节点且未指定 modules 时执行。
+            module_profiles_available = _has_type("ModuleProfile")
+            if (
+                not module_names
+                and not fast_mode
+                and module_profiles_available
+            ):
+                coros.append(
+                    (
+                        "module_search",
+                        _timed_search(
+                            "module_search",
+                            ["ModuleProfile"],
+                            task_text,
+                            5,
+                            skip_rerank=True,
+                        ),
+                    )
+                )
+            elif not module_profiles_available:
+                sections_unavailable.setdefault(
+                    "modules",
+                    "fast_mode" if fast_mode else "no_nodes_of_type",
+                )
+
+            coros.append(("code", _timed_code_search()))
+            t_parallel = time.perf_counter()
+            gathered = await asyncio.gather(*(coro for _key, coro in coros))
+            timings["parallel_wait"] = int((time.perf_counter() - t_parallel) * 1000)
+            results_map = {key_name: value for (key_name, _coro), value in zip(coros, gathered)}
+
+            def _section_result(key_name: str) -> list[dict[str, Any]]:
+                value = results_map.get(key_name)
+                if isinstance(value, Exception):
+                    warnings.append(f"{key_name}_query_failed: {type(value).__name__}")
+                    return []
+                return value if isinstance(value, list) else []
+
+            raw_requirements = _section_result("requirements")
+            raw_rules = _section_result("rules")
+            raw_design_intents = _section_result("design_intents")
+            raw_solutions = _section_result("solutions")
+            raw_pitfalls = _section_result("pitfalls")
+            raw_snippets = _section_result("code_snippets")
+
+            requirements: list[dict[str, Any]] = []
+            if raw_requirements:
+                link_tasks = [
+                    _load_requirement_code_links(
+                        db_session_factory,
+                        effective,
+                        _seed_identifiers(raw_item),
+                        limit=2,
+                    )
+                    for raw_item in raw_requirements
+                ]
+                t_links = time.perf_counter()
+                link_results = await asyncio.gather(*link_tasks)
+                timings["requirement_code_links"] = int((time.perf_counter() - t_links) * 1000)
+                for raw_item, raw_links in zip(raw_requirements, link_results):
+                    projected = _format_node_item(raw_item, "summary")
+                    if raw_links:
+                        projected["code_links"] = [
+                            _compact_code_link(link)
+                            for link in raw_links
+                            if isinstance(link, dict)
+                        ][:2]
+                    requirements.append(projected)
+            if not requirements:
+                unknown.append("requirements")
+                sections_unavailable.setdefault("requirements", "no_nodes_of_type" if not req_allowed else "no_match")
+            rules = [_format_node_item(item, "summary") for item in raw_rules]
+            if not rules:
+                unknown.append("constraints_decisions_risks")
+            design_intents = [_format_node_item(item, "summary") for item in raw_design_intents]
+            if not design_intents:
+                unknown.append("design_intents")
+            solutions = [_format_node_item(item, "summary") for item in raw_solutions]
+            if not solutions:
+                unknown.append("solutions")
+            pitfalls = [_format_node_item(item, "summary") for item in raw_pitfalls]
+            if not pitfalls:
+                unknown.append("pitfalls")
+            snippets_all = [_format_node_item(item, "summary") for item in raw_snippets]
             snippets = snippets_all
             if files_list:
                 filtered = [
@@ -1132,33 +1604,71 @@ def register_tools(
                     warnings.append(f"files_not_matched: {files_list[:5]}")
             if not snippets:
                 unknown.append("code_snippets")
-            code_modules: list[dict[str, Any]] = []
-            if db_session_factory is not None:
-                try:
-                    code_query = task_text
-                    extra_terms = [*files_list[:5], *module_names[:5]]
-                    if extra_terms:
-                        code_query = f"{code_query} {' '.join(extra_terms)}"
-                    code_result = await asyncio.to_thread(
-                        mcp_project_data.search_code_modules,
-                        db_session_factory,
-                        effective,
-                        code_query,
-                        limit=10,
-                    )
-                    code_modules = [
-                        code_module_item(item, level)
-                        for item in (code_result.get("items") or [])
-                        if isinstance(item, dict)
-                    ]
-                    if code_result.get("truncated"):
-                        warnings.append(
-                            "code_module_candidates_truncated: 候选超过上限，已按相关度取前若干项"
+
+            module_search_result = results_map.get("module_search")
+            if isinstance(module_search_result, list):
+                for item in module_search_result:
+                    if not isinstance(item, dict):
+                        continue
+                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                    if props.get("module_kind") == "code_directory":
+                        continue
+                    name = str(props.get("module_name") or item.get("title") or "").strip()
+                    if name and name not in module_names:
+                        module_names.append(name)
+                    if len(module_names) >= 3:
+                        break
+            module_contexts: list[dict[str, Any]] = []
+            if fast_mode:
+                for name in module_names[:5]:
+                    unknown.append(f"module:{name}")
+            elif module_names and module_profiles_available:
+                t_modules = time.perf_counter()
+                ctx_list = await asyncio.gather(
+                    *(
+                        _build_module_context(
+                            service_client, principal, effective, name, db_session_factory
                         )
-                    if code_result.get("dependencies_truncated"):
-                        warnings.append("code_module_dependencies_truncated")
-                except Exception as exc:  # noqa: BLE001 - 代码检索失败降级不阻断任务上下文
-                    warnings.append(f"code_module_search_failed: {type(exc).__name__}")
+                        for name in module_names[:5]
+                    ),
+                    return_exceptions=True,
+                )
+                timings["module_contexts"] = int((time.perf_counter() - t_modules) * 1000)
+                for name, ctx in zip(module_names[:5], ctx_list):
+                    if isinstance(ctx, Exception) or not isinstance(ctx, dict):
+                        unknown.append(f"module:{name}")
+                        continue
+                    if ctx.get("found"):
+                        module_contexts.append(
+                            {
+                                "module": ctx.get("module"),
+                                "code_modules": (ctx.get("code_modules") or [])[:10],
+                            }
+                        )
+                    else:
+                        unknown.append(f"module:{name}")
+            else:
+                for name in module_names[:5]:
+                    unknown.append(f"module:{name}")
+            if not module_contexts:
+                unknown.append("modules")
+
+            code_modules: list[dict[str, Any]] = []
+            code_result = results_map.get("code")
+            if isinstance(code_result, Exception):
+                warnings.append(f"code_module_search_failed: {type(code_result).__name__}")
+            elif isinstance(code_result, dict):
+                code_modules = [
+                    code_module_item(item, level)
+                    for item in (code_result.get("items") or [])
+                    if isinstance(item, dict)
+                ]
+                if code_result.get("truncated"):
+                    warnings.append(
+                        "code_module_candidates_truncated: 候选超过上限，已按相关度取前若干项"
+                    )
+                if code_result.get("dependencies_truncated"):
+                    warnings.append("code_module_dependencies_truncated")
             if not code_modules:
                 unknown.append("code_modules")
             if budget_tokens is not None and int(budget_tokens) * 4 > response_budget_chars():
@@ -1196,11 +1706,17 @@ def register_tools(
                             )
             if stale_titles:
                 warnings.append("stale_context_present")
+            evidence_refs = _collect_evidence_refs(
+                [requirements, rules, design_intents, solutions, pitfalls, snippets]
+            )
+            timings["total_before_budget"] = int((time.perf_counter() - started) * 1000)
             payload = {
                 "project_id": effective,
                 "task": task_text,
                 "detail_level": level,
+                "fast_mode": bool(fast_mode),
                 "project_cognition": cognition_summary,
+                "source_revisions": cognition_summary.get("source_revisions") or {},
                 "modules": module_contexts,
                 "requirements": requirements,
                 "rules": rules,
@@ -1210,48 +1726,50 @@ def register_tools(
                 "code_snippets": snippets,
                 "code_modules": code_modules,
                 "evidence": evidence,
+                "evidence_refs": evidence_refs,
                 "freshness": {
                     "active_count": active_count,
                     "stale_count": len(stale_titles),
                     "stale_titles": stale_titles[:5],
                 },
                 "unknown": unknown,
+                "sections_unavailable": sections_unavailable,
+                "retrieval_timing_ms": timings,
                 "warnings": warnings,
             }
             shrink_keys = (
-                "evidence",
+                "code_snippets",
                 "pitfalls",
                 "solutions",
                 "design_intents",
-                "code_snippets",
-                "rules",
+                "evidence_refs",
+                "evidence",
                 "modules",
                 "requirements",
+                "rules",
                 "code_modules",
             )
-            payload = enforce_budget(
+            payload = budget_with_sections(
                 payload,
                 max_chars=max_chars,
                 shrink_keys=shrink_keys,
+                min_keep={"requirements": 3, "rules": 1},
+                section_keys=(
+                    "modules",
+                    "requirements",
+                    "rules",
+                    "design_intents",
+                    "solutions",
+                    "pitfalls",
+                    "code_snippets",
+                    "code_modules",
+                    "evidence",
+                    "evidence_refs",
+                ),
+                truncation_warning=(
+                    "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或提高 budget_tokens"
+                ),
             )
-            if isinstance(payload, dict) and payload.get("budget_truncated"):
-                merged_warnings = list(payload.get("warnings") or [])
-                if "response_budget_truncated" not in " ".join(map(str, merged_warnings)):
-                    merged_warnings.append(
-                        "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或提高 budget_tokens"
-                    )
-                omitted = payload.get("budget_omitted_keys") or []
-                if omitted:
-                    marker = "budget_omitted_keys: " + ",".join(map(str, omitted))
-                    if marker not in merged_warnings:
-                        merged_warnings.append(marker)
-                payload["warnings"] = merged_warnings
-                # 追加警告本身也占预算：再次受限裁剪，保证最终响应不超硬预算。
-                payload = enforce_budget(
-                    payload,
-                    max_chars=max_chars,
-                    shrink_keys=shrink_keys,
-                )
             return _success(
                 audit_log,
                 tool_name,
@@ -1260,7 +1778,11 @@ def register_tools(
                 result=payload,
                 key=key,
                 project_id=effective,
-                detail={"unknown_count": len(payload.get("unknown") or [])},
+                detail={
+                    "unknown_count": len(payload.get("unknown") or []),
+                    "retrieval_timing_ms": payload.get("retrieval_timing_ms") or timings,
+                    "budget_truncated": bool(payload.get("budget_truncated")),
+                },
                 returned_count=len(payload.get("modules") or [])
                 + len(payload.get("requirements") or [])
                 + len(payload.get("rules") or [])
@@ -1623,50 +2145,63 @@ def register_tools(
             )
 
     # ── 上下文 ───────────────────────────────────────────────
-    async def _traverse_context(
-        service_client: Any,
-        principal: Any,
+    def _build_context_payload(
         project_id: str,
         *,
         node_id: str,
         depth: int,
-        limit: int,
-        edge_types: list[str] | None,
-        node_types: list[str] | None,
         detail_level: str,
         center: dict[str, Any],
+        graph: dict[str, Any],
+        code_result: dict[str, Any],
+        source_revisions: dict[str, Any],
+        timings: dict[str, int],
+        warnings: list[str],
     ) -> dict[str, Any]:
-        graph = await service_client.graph_traverse(
-            principal,
-            project_id=project_id,
-            node_id=node_id,
-            depth=depth,
-            limit=limit,
-            edge_types=edge_types,
-            node_types=_canonical_types(node_types),
-        )
         raw_items = graph.get("items") or []
-        items = [
+        graph_items = [
             _format_node_item(item, detail_level) for item in raw_items if isinstance(item, dict)
         ]
+        code_links = [
+            item for item in (code_result.get("items") or []) if isinstance(item, dict)
+        ]
+        # 需求-代码关联优先保留：预算收缩 items 默认从尾部弹出，因此放在图邻居之前。
+        items = [*code_links, *graph_items]
         groups: dict[str, int] = {}
         for item in items:
             key_type = str(item.get("node_type") or "Unknown")
             groups[key_type] = groups.get(key_type, 0) + 1
+        center_projected = _format_node_item(center, detail_level)
         payload: dict[str, Any] = {
             "project_id": project_id,
             "node_id": node_id,
-            "center": _format_node_item(center, detail_level),
+            "center": center_projected,
             "items": items,
             "groups": groups,
             "total": len(items),
+            "code_links": {
+                "total": int(code_result.get("total") or len(code_links)),
+                "returned": len(code_links),
+                "legacy_total": int(code_result.get("legacy_total") or 0),
+                "truncated": bool(code_result.get("truncated")),
+            },
             "depth": depth,
-            "truncated": bool(graph.get("truncated")),
+            "truncated": bool(graph.get("truncated")) or bool(code_result.get("truncated")),
             "detail_level": detail_level,
+            "source_revisions": source_revisions,
+            "retrieval_timing_ms": timings,
+            "evidence_refs": _collect_evidence_refs([[center_projected], items]),
         }
         if graph.get("truncated"):
             payload["omitted_count"] = max(0, int(graph.get("total", len(items))) - len(items))
-        return enforce_budget(payload)
+        if warnings:
+            payload["warnings"] = list(dict.fromkeys(warnings))
+        return budget_with_sections(
+            payload,
+            shrink_keys=(),
+            section_keys=("items",),
+            truncation_warning="response_budget_truncated: 上下文超出预算已截断；可减小 limit 或 depth",
+        )
 
     @_register_tool(mcp_server, "get_knowledge_context")
     async def get_knowledge_context(
@@ -1699,6 +2234,9 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
+            policy = str(seed_policy or "disambiguate").strip().lower()
+            if policy not in {"disambiguate", "top"}:
+                raise ValueError("seed_policy 必须为 disambiguate 或 top")
             warnings: list[str] = []
             try:
                 requested_depth = int(depth or 1)
@@ -1725,6 +2263,30 @@ def register_tools(
             if node_id and query and str(query).strip():
                 warnings.append("query_ignored: node_id 已提供，query 不会参与种子选择")
             detail: dict[str, Any] = {"depth": depth_value}
+
+            async def _decorate_early(obj: dict[str, Any]) -> dict[str, Any]:
+                t0 = time.perf_counter()
+                revisions = await _fetch_source_revisions(
+                    service_client, principal, effective, db_session_factory
+                )
+                revisions_ms = int((time.perf_counter() - t0) * 1000)
+                obj["source_revisions"] = revisions if isinstance(revisions, dict) else {}
+                obj["evidence_refs"] = []
+                obj["retrieval_timing_ms"] = {
+                    "source_revisions_ms": revisions_ms,
+                    "total_before_budget": int((time.perf_counter() - started) * 1000),
+                }
+                if warnings:
+                    obj["warnings"] = list(dict.fromkeys(warnings))
+                return budget_with_sections(
+                    obj,
+                    shrink_keys=(),
+                    section_keys=(),
+                    truncation_warning=(
+                        "response_budget_truncated: 上下文超出预算已截断"
+                    ),
+                )
+
             target_id = node_id
             if not target_id:
                 if not query:
@@ -1751,8 +2313,7 @@ def register_tools(
                         "needs_disambiguation": False,
                         "detail_level": level,
                     }
-                    if warnings:
-                        empty["warnings"] = warnings
+                    empty = await _decorate_early(empty)
                     return _success(
                         audit_log,
                         tool_name,
@@ -1763,9 +2324,6 @@ def register_tools(
                         project_id=effective,
                         detail=detail,
                     )
-                policy = str(seed_policy or "disambiguate").strip().lower()
-                if policy not in {"disambiguate", "top"}:
-                    raise ValueError("seed_policy 必须为 disambiguate 或 top")
                 if policy != "top" and len(candidates) > 1:
                     ambiguous: dict[str, Any] = {
                         "project_id": effective,
@@ -1778,11 +2336,9 @@ def register_tools(
                         "candidates": candidates,
                         "detail_level": level,
                     }
-                    if warnings:
-                        ambiguous["warnings"] = warnings
-                    ambiguous = enforce_budget(ambiguous)
+                    ambiguous = await _decorate_early(ambiguous)
                     detail["seed_selection"] = "needs_disambiguation"
-                    detail["candidate_count"] = len(candidates)
+                    detail["candidate_count"] = len(ambiguous.get("candidates") or [])
                     return _success(
                         audit_log,
                         tool_name,
@@ -1792,7 +2348,7 @@ def register_tools(
                         key=key,
                         project_id=effective,
                         detail=detail,
-                        returned_count=len(candidates),
+                        returned_count=len(ambiguous.get("candidates") or []),
                     )
                 target_id = str(candidates[0].get("id") or "")
                 detail["seed_selection"] = "unique_match" if len(candidates) == 1 else "top"
@@ -1808,21 +2364,133 @@ def register_tools(
                     "知识节点不属于当前 Key 绑定项目",
                     status_code=403,
                 )
-            payload = await _traverse_context(
-                service_client,
-                principal,
+            timings: dict[str, int] = {}
+
+            async def _timed_context_call(label: str, coro: Any) -> Any:
+                t0 = time.perf_counter()
+                try:
+                    return await coro
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"{label}_failed: {type(exc).__name__}")
+                    return exc
+                finally:
+                    timings[label] = int((time.perf_counter() - t0) * 1000)
+
+            graph_task = _timed_context_call(
+                "graph_traverse_ms",
+                service_client.graph_traverse(
+                    principal,
+                    project_id=effective,
+                    node_id=target_id,
+                    depth=depth_value,
+                    limit=limit_value,
+                    edge_types=edge_types,
+                    node_types=_canonical_types(node_types),
+                ),
+            )
+            code_task = _timed_context_call(
+                "requirement_code_links_ms",
+                _load_requirement_code_context(
+                    db_session_factory,
+                    effective,
+                    _seed_identifiers(center),
+                    limit=limit_value,
+                ),
+            )
+            revisions_task = _timed_context_call(
+                "source_revisions_ms",
+                _fetch_source_revisions(service_client, principal, effective, db_session_factory),
+            )
+            graph_result, code_result, revisions_result = await asyncio.gather(
+                graph_task, code_task, revisions_task
+            )
+            graph = graph_result if isinstance(graph_result, dict) else {}
+            code_data = code_result if isinstance(code_result, dict) else {}
+            source_revisions = revisions_result if isinstance(revisions_result, dict) else {}
+            payload = _build_context_payload(
                 effective,
                 node_id=target_id,
                 depth=depth_value,
-                limit=limit_value,
-                edge_types=edge_types,
-                node_types=node_types,
                 detail_level=level,
                 center=center,
+                graph=graph,
+                code_result=code_data,
+                source_revisions=source_revisions,
+                timings=timings,
+                warnings=warnings,
             )
-            if warnings:
-                payload["warnings"] = list(dict.fromkeys([*(payload.get("warnings") or []), *warnings]))
+
+            def _refresh_context_metadata(obj: dict[str, Any]) -> dict[str, Any]:
+                final_items = [
+                    item for item in (obj.get("items") or []) if isinstance(item, dict)
+                ]
+                groups_refreshed: dict[str, int] = {}
+                for item in final_items:
+                    key_type = str(item.get("node_type") or "Unknown")
+                    groups_refreshed[key_type] = groups_refreshed.get(key_type, 0) + 1
+                obj["groups"] = groups_refreshed
+                obj["total"] = len(final_items)
+                meta = obj.get("code_links")
+                if isinstance(meta, dict):
+                    code_items = [
+                        item
+                        for item in final_items
+                        if item.get("node_type") == "CodeModule" and item.get("link_type")
+                    ]
+                    meta["returned"] = len(code_items)
+                    total_links = int(meta.get("total") or 0)
+                    meta["truncated"] = total_links > len(code_items)
+                center_obj = obj.get("center")
+                collections_for_refs: list[list[dict[str, Any]]] = []
+                if isinstance(center_obj, dict):
+                    collections_for_refs.append([center_obj])
+                collections_for_refs.append(final_items)
+                obj["evidence_refs"] = _collect_evidence_refs(collections_for_refs)
+                if isinstance(obj.get("budget_used"), dict):
+                    for _ in range(3):
+                        size = json_size(obj)
+                        if obj["budget_used"].get("chars") == size:
+                            break
+                        obj["budget_used"]["chars"] = size
+                return obj
+
+            payload = _refresh_context_metadata(payload)
+            budget_chars = response_budget_chars()
+            if json_size(payload) > budget_chars:
+                original_items_total = int(
+                    ((payload.get("section_counts") or {}).get("items") or {}).get(
+                        "total", len(payload.get("items") or [])
+                    )
+                    or 0
+                )
+                payload = enforce_budget(payload, max_chars=budget_chars)
+                if isinstance(payload, dict):
+                    payload = _refresh_context_metadata(payload)
+                    returned_items = len(payload.get("items") or [])
+                    section_counts = payload.get("section_counts")
+                    if isinstance(section_counts, dict) and "items" in section_counts:
+                        section_counts["items"] = {
+                            "total": original_items_total,
+                            "returned": returned_items,
+                            "omitted": max(0, original_items_total - returned_items),
+                        }
+                        omitted = max(0, original_items_total - returned_items)
+                        if omitted > 0:
+                            payload.setdefault("omitted_sections", {})["items"] = omitted
+                            payload["truncated"] = True
+                            payload["budget_truncated"] = True
+                            warnings_out = list(payload.get("warnings") or [])
+                            if not any(
+                                "response_budget_truncated" in str(item)
+                                for item in warnings_out
+                            ):
+                                warnings_out.append(
+                                    "response_budget_truncated: 上下文超出预算已截断；可减小 limit 或 depth"
+                                )
+                            payload["warnings"] = warnings_out[:10]
+                    payload = _refresh_context_metadata(payload)
             detail["returned"] = len(payload.get("items") or [])
+            detail["code_links"] = len(payload.get("code_links") or {})
             detail["truncated"] = bool(payload.get("truncated"))
             return _success(
                 audit_log,
@@ -1945,11 +2613,16 @@ def register_tools(
         node_id: str | None = None,
         module: str | None = None,
         query: str | None = None,
+        files: list[str] | None = None,
+        changed_files: list[str] | None = None,
         depth: int = 1,
         limit: int = DEFAULT_IMPACT_LIMIT,
         detail_level: str = "summary",
     ) -> dict:
-        """组合知识关系图、代码依赖图与需求-代码追踪关系分析影响范围。"""
+        """组合知识关系图、代码依赖图与需求-代码追踪关系分析影响范围。
+
+        支持需求/知识/模块起点，也支持仅传入 files/changed_files 的代码变更模式。
+        """
         tool_name = "analyze_impact_scope"
         started = time.monotonic()
         args = {
@@ -1958,6 +2631,8 @@ def register_tools(
             "node_id": node_id,
             "module": module,
             "query": query,
+            "files": files,
+            "changed_files": changed_files,
             "depth": depth,
             "limit": limit,
             "detail_level": detail_level,
@@ -1968,6 +2643,13 @@ def register_tools(
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
             warnings: list[str] = []
+            timings: dict[str, int] = {}
+            requested_files = [
+                str(item).strip()
+                for item in [*(files or []), *(changed_files or [])]
+                if str(item).strip()
+            ]
+            changed_file_list = list(dict.fromkeys(requested_files))
             try:
                 requested_depth = int(depth or 1)
             except (TypeError, ValueError):
@@ -1988,36 +2670,132 @@ def register_tools(
                         f"limit_clamped: requested={requested_limit} applied={limit_value} "
                         f"allowed=1..{MAX_IMPACT_LIMIT}"
                     )
-            seed, seed_source = await _resolve_impact_seed(
-                service_client,
-                principal,
-                effective,
-                requirement_id=requirement_id,
-                node_id=node_id,
-                module=module,
-                query=query,
+            has_seed_input = any(
+                value not in (None, "") for value in (requirement_id, node_id, module, query)
             )
-            if str(seed.get("project_id") or "") != effective:
-                raise MCPIdentityError(
-                    "MCP_PROJECT_FORBIDDEN",
-                    "种子节点不属于当前 Key 绑定项目",
-                    status_code=403,
+            if not has_seed_input and not changed_file_list:
+                raise ValueError(
+                    "requirement_id / node_id / module / query / files / changed_files 至少提供一个"
                 )
-            seed_id = str(seed.get("node_id") or seed.get("id") or "")
-            graph = await service_client.graph_traverse(
-                principal,
-                project_id=effective,
-                node_id=seed_id,
-                depth=depth_value,
-                limit=limit_value,
-            )
+            seed: dict[str, Any] | None = None
+            seed_source = "changed_files"
+            seed_id = ""
+            identifiers: list[str] = []
+            if has_seed_input:
+                t_seed = time.perf_counter()
+                seed, seed_source = await _resolve_impact_seed(
+                    service_client,
+                    principal,
+                    effective,
+                    requirement_id=requirement_id,
+                    node_id=node_id,
+                    module=module,
+                    query=query,
+                )
+                timings["seed_resolve"] = int((time.perf_counter() - t_seed) * 1000)
+                if str(seed.get("project_id") or "") != effective:
+                    raise MCPIdentityError(
+                        "MCP_PROJECT_FORBIDDEN",
+                        "种子节点不属于当前 Key 绑定项目",
+                        status_code=403,
+                    )
+                seed_id = str(seed.get("node_id") or seed.get("id") or "")
+                identifiers = _seed_identifiers(seed)
+
+            seen_ids = {seed_id} if seed_id else set()
+            graph: dict[str, Any] = {}
+            uncertain: list[dict[str, Any]] = []
+            source_revisions: dict[str, Any] = {}
+
+            async def _timed(label: str, coro: Any) -> Any:
+                t0 = time.perf_counter()
+                try:
+                    return await coro
+                except Exception as exc:  # noqa: BLE001
+                    return exc
+                finally:
+                    timings[label] = int((time.perf_counter() - t0) * 1000)
+
+            async def _load_graph() -> dict[str, Any]:
+                if not seed_id:
+                    return {}
+                return await service_client.graph_traverse(
+                    principal,
+                    project_id=effective,
+                    node_id=seed_id,
+                    depth=depth_value,
+                    limit=limit_value,
+                )
+
+            async def _load_uncertain() -> list[dict[str, Any]]:
+                if not seed or not seed.get("title"):
+                    return []
+                try:
+                    try:
+                        related_search = await service_client.query_knowledge(
+                            effective,
+                            str(seed.get("title"))[:200],
+                            knowledge_types=None,
+                            top_k=5,
+                            principal=principal,
+                            skip_rerank=True,
+                        )
+                    except TypeError:
+                        related_search = await service_client.query_knowledge(
+                            effective,
+                            str(seed.get("title"))[:200],
+                            knowledge_types=None,
+                            top_k=5,
+                            principal=principal,
+                        )
+                except Exception as exc:  # noqa: BLE001 - 辅助候选失败不阻断
+                    warnings.append(f"语义候选检索失败: {type(exc).__name__}")
+                    return []
+                items: list[dict[str, Any]] = []
+                excluded = set(seen_ids)
+                for item in related_search.get("fused") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id = str(item.get("node_id") or item.get("id") or "")
+                    if not item_id or item_id in excluded:
+                        continue
+                    excluded.add(item_id)
+                    projected = _format_node_item(item, "summary")
+                    projected["classification"] = "potential"
+                    projected["source"] = "semantic_search"
+                    items.append(projected)
+                return items
+
+            if seed_id:
+                graph_result, uncertain_result, revisions_result = await asyncio.gather(
+                    _timed("graph_traverse", _load_graph()),
+                    _timed("uncertain_search", _load_uncertain()),
+                    _timed(
+                        "source_revisions",
+                        _fetch_source_revisions(service_client, principal, effective, db_session_factory),
+                    ),
+                )
+            else:
+                revisions_result = await _timed(
+                    "source_revisions",
+                    _fetch_source_revisions(service_client, principal, effective, db_session_factory),
+                )
+                graph_result, uncertain_result = {}, []
+            if isinstance(graph_result, dict):
+                graph = graph_result
+            elif isinstance(graph_result, Exception):
+                warnings.append(f"知识关系图查询失败: {type(graph_result).__name__}")
+            if isinstance(uncertain_result, list):
+                uncertain = uncertain_result
+            if isinstance(revisions_result, dict):
+                source_revisions = revisions_result
+
             graph_items = [i for i in (graph.get("items") or []) if isinstance(i, dict)]
             direct_requirements: list[dict[str, Any]] = []
             indirect_requirements: list[dict[str, Any]] = []
             related_knowledge: list[dict[str, Any]] = []
             historical_issues: list[dict[str, Any]] = []
-            file_paths: list[str] = []
-            seen_ids = {seed_id}
+            file_paths: list[str] = list(changed_file_list)
             for item in graph_items:
                 item_id = str(item.get("node_id") or item.get("id") or "")
                 if not item_id or item_id in seen_ids:
@@ -2026,9 +2804,17 @@ def register_tools(
                 node_type = str(item.get("node_type") or item.get("type") or "")
                 item_depth = item.get("depth")
                 projected = _format_node_item(item, level)
+                original_source = (
+                    item.get("source")
+                    if isinstance(item.get("source"), dict)
+                    else item.get("node_source")
+                )
+                if isinstance(original_source, dict) and original_source:
+                    projected["node_source"] = copy.deepcopy(original_source)
                 projected["classification"] = "derived"
+                projected["classification_source"] = "knowledge_graph"
                 projected["source"] = "knowledge_graph"
-                projected["evidence"] = {
+                projected["graph_evidence"] = {
                     "edge_types": list(
                         dict.fromkeys(
                             str(edge)
@@ -2039,8 +2825,7 @@ def register_tools(
                     "depth": item_depth,
                 }
                 if node_type == "Requirement":
-                    # 仅 1 跳（depth<=1）属于直接关联需求；depth>=2 是间接需求，
-                    # 之前全部塞进 direct_requirements 导致语义错位与结果噪声。
+                    # 仅 1 跳（depth<=1）属于直接关联需求；depth>=2 是间接需求。
                     try:
                         depth_num = int(item_depth)
                     except (TypeError, ValueError):
@@ -2057,12 +2842,27 @@ def register_tools(
                     props_raw = item.get("properties")
                     props: dict[str, Any] = props_raw if isinstance(props_raw, dict) else {}
                     file_path = str(props.get("file_path") or props.get("path") or "").strip()
-                    if file_path:
+                    if file_path and file_path not in file_paths:
                         file_paths.append(file_path)
+            filtered_uncertain: list[dict[str, Any]] = []
+            for candidate in uncertain:
+                cand_id = str(candidate.get("id") or candidate.get("node_id") or "")
+                if cand_id and cand_id in seen_ids:
+                    continue
+                if cand_id:
+                    seen_ids.add(cand_id)
+                filtered_uncertain.append(candidate)
+            uncertain = filtered_uncertain
 
-            identifiers = _seed_identifiers(seed)
-            code_impact: dict[str, Any] = {"direct": [], "indirect": [], "warnings": []}
+            code_impact: dict[str, Any] = {
+                "direct": [],
+                "indirect": [],
+                "legacy": [],
+                "warnings": [],
+                "truncated": False,
+            }
             if db_session_factory is not None:
+                t_code = time.perf_counter()
                 code_impact = await asyncio.to_thread(
                     mcp_project_data.read_code_impact,
                     db_session_factory,
@@ -2072,84 +2872,181 @@ def register_tools(
                     depth=depth_value,
                     limit=limit_value,
                 )
-                warnings.extend(code_impact.get("warnings") or [])
+                timings["code_impact"] = int((time.perf_counter() - t_code) * 1000)
+                warnings.extend(str(w) for w in (code_impact.get("warnings") or []))
             else:
                 warnings.append("代码依赖/需求代码关联数据源不可用，仅返回知识关系图结果")
 
-            uncertain: list[dict[str, Any]] = []
-            if seed.get("title"):
-                try:
-                    related_search = await service_client.query_knowledge(
-                        effective,
-                        str(seed.get("title"))[:200],
-                        knowledge_types=None,
-                        top_k=5,
-                        principal=principal,
-                    )
-                    for item in related_search.get("fused") or []:
-                        if not isinstance(item, dict):
-                            continue
-                        item_id = str(item.get("node_id") or item.get("id") or "")
-                        if not item_id or item_id in seen_ids:
-                            continue
-                        seen_ids.add(item_id)
-                        projected = _format_node_item(item, "summary")
-                        projected["classification"] = "potential"
-                        projected["source"] = "semantic_search"
-                        uncertain.append(projected)
-                except Exception as exc:  # noqa: BLE001 - 辅助候选失败不阻断
-                    warnings.append(f"语义候选检索失败: {type(exc).__name__}")
-
-            direct_code = code_impact.get("direct") or []
-            indirect_code = code_impact.get("indirect") or []
-            for entry in direct_code:
-                entry["classification"] = "confirmed"
+            raw_direct = [
+                entry for entry in (code_impact.get("direct") or []) if isinstance(entry, dict)
+            ]
+            direct_code = [
+                entry
+                for entry in raw_direct
+                if str(entry.get("classification") or "candidate") in {"confirmed", "derived"}
+            ]
+            low_confidence_code: list[dict[str, Any]] = []
+            seen_low_modules: set[str] = set()
+            for entry in [
+                *[e for e in raw_direct if str(e.get("classification") or "candidate") == "candidate"],
+                *[e for e in (code_impact.get("legacy") or []) if isinstance(e, dict)],
+            ]:
+                module_key = str(entry.get("code_module_id") or "")
+                if module_key and module_key in seen_low_modules:
+                    continue
+                if module_key:
+                    seen_low_modules.add(module_key)
+                low_confidence_code.append(entry)
+            indirect_code = [
+                entry for entry in (code_impact.get("indirect") or []) if isinstance(entry, dict)
+            ]
             for entry in indirect_code:
-                entry["classification"] = "derived"
-            truncated = bool(graph.get("truncated")) or bool(code_impact.get("truncated"))
+                entry.setdefault("classification", "derived")
+            for entry in direct_code:
+                entry.setdefault("classification", "derived")
+
+            if not seed_id:
+                # 代码变更模式：从受影响 CodeModule 反查关联需求（新模型 RequirementCodeLink）。
+                direct_module_ids = [str(e.get("code_module_id")) for e in direct_code if e.get("code_module_id")]
+                indirect_module_ids = [
+                    str(e.get("code_module_id")) for e in indirect_code if e.get("code_module_id")
+                ]
+                if db_session_factory is not None and (direct_module_ids or indirect_module_ids):
+                    t_req = time.perf_counter()
+                    direct_req_result, indirect_req_result = await asyncio.gather(
+                        asyncio.to_thread(
+                            mcp_project_data.read_requirement_links_for_modules,
+                            db_session_factory,
+                            effective,
+                            direct_module_ids,
+                            limit=limit_value,
+                        ),
+                        asyncio.to_thread(
+                            mcp_project_data.read_requirement_links_for_modules,
+                            db_session_factory,
+                            effective,
+                            indirect_module_ids,
+                            limit=limit_value,
+                        ),
+                    )
+                    timings["linked_requirements"] = int((time.perf_counter() - t_req) * 1000)
+                    for entry in direct_req_result.get("items") or []:
+                        if isinstance(entry, dict):
+                            entry["module_impact"] = "direct"
+                            direct_requirements.append(entry)
+                    for entry in indirect_req_result.get("items") or []:
+                        if isinstance(entry, dict):
+                            entry["module_impact"] = "indirect"
+                            if entry.get("classification") == "confirmed":
+                                entry["classification"] = "derived"
+                            indirect_requirements.append(entry)
+                if not direct_code and not indirect_code:
+                    warnings.append("changed_files_not_matched: 未匹配到变更文件对应的代码模块")
+
+            truncated = (
+                bool(graph.get("truncated"))
+                or bool(code_impact.get("truncated"))
+                or int(code_impact.get("legacy_total") or 0) > len(code_impact.get("legacy") or [])
+                or bool(uncertain and len(uncertain) >= 5)
+            )
+
             payload: dict[str, Any] = {
                 "project_id": effective,
-                "seed": _format_node_item(seed, level),
+                "mode": "knowledge_seed" if seed_id else "code_change",
+                "seed": _format_node_item(seed, level) if seed else None,
                 "seed_source": seed_source,
+                "changed_files": changed_file_list,
                 "direct_requirements": direct_requirements,
                 "indirect_requirements": indirect_requirements,
                 "related_knowledge": related_knowledge,
                 "direct_code": direct_code,
                 "indirect_code": indirect_code,
+                "low_confidence_code": low_confidence_code,
                 "historical_issues": historical_issues,
                 "uncertain_candidates": uncertain,
-                "summary": {
-                    "direct_requirements": len(direct_requirements),
-                    "indirect_requirements": len(indirect_requirements),
-                    "related_knowledge": len(related_knowledge),
-                    "direct_code": len(direct_code),
-                    "indirect_code": len(indirect_code),
-                    "historical_issues": len(historical_issues),
-                    "uncertain_candidates": len(uncertain),
-                },
+                "source_revisions": source_revisions,
+                "evidence_refs": _collect_evidence_refs(
+                    [
+                        direct_requirements,
+                        indirect_requirements,
+                        related_knowledge,
+                        historical_issues,
+                        uncertain,
+                    ]
+                ),
                 "partial": bool(warnings or truncated),
                 "truncated": truncated,
                 "detail_level": level,
+                "warnings": list(dict.fromkeys(warnings))[:10],
             }
-            if warnings:
-                payload["warnings"] = list(dict.fromkeys(warnings))[:10]
-            payload = enforce_budget(payload)
-            if isinstance(payload, dict) and payload.get("budget_truncated"):
-                merged_warnings = list(payload.get("warnings") or [])
-                if "response_budget_truncated" not in " ".join(map(str, merged_warnings)):
-                    merged_warnings.append(
+            section_keys = (
+                "direct_code",
+                "indirect_code",
+                "low_confidence_code",
+                "direct_requirements",
+                "indirect_requirements",
+                "related_knowledge",
+                "historical_issues",
+                "uncertain_candidates",
+            )
+            shrink_keys = (
+                "uncertain_candidates",
+                "related_knowledge",
+                "historical_issues",
+                "indirect_requirements",
+                "low_confidence_code",
+                "indirect_code",
+                "direct_requirements",
+                "direct_code",
+            )
+
+            def _summary(obj: dict[str, Any]) -> dict[str, int]:
+                return {key: len(obj.get(key) or []) for key in section_keys}
+
+            def _count_code(obj: dict[str, Any], key: str) -> int:
+                return len([i for i in (obj.get(key) or []) if isinstance(i, dict)])
+
+            max_chars = response_budget_chars()
+            min_keep = {
+                "direct_code": min(3, len(direct_code)) if direct_code else 0,
+                "indirect_code": min(1, len(indirect_code)) if indirect_code else 0,
+            }
+            timings["total_before_budget"] = int((time.perf_counter() - started) * 1000)
+            payload["retrieval_timing_ms"] = timings
+            for _ in range(4):
+                payload["summary"] = _summary(payload)
+                payload = budget_with_sections(
+                    payload,
+                    max_chars=max_chars,
+                    shrink_keys=shrink_keys,
+                    min_keep=min_keep,
+                    section_keys=section_keys,
+                    truncation_warning=(
                         "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或 limit"
-                    )
-                payload["warnings"] = merged_warnings[:10]
+                    ),
+                )
+                payload["summary"] = _summary(payload)
+                payload["partial"] = bool(
+                    warnings
+                    or payload.get("truncated")
+                    or payload.get("budget_truncated")
+                )
+                if json_size(payload) <= max_chars:
+                    break
+            final_direct_code = payload.get("direct_code") or []
+            final_indirect_code = payload.get("indirect_code") or []
             detail = {
-                "seed_id": seed_id,
+                "seed_id": seed_id or None,
                 "seed_source": seed_source,
-                "direct_code": len(direct_code),
-                "indirect_code": len(indirect_code),
-                "knowledge_items": len(related_knowledge)
-                + len(direct_requirements)
-                + len(indirect_requirements),
+                "mode": payload.get("mode"),
+                "direct_code": len(final_direct_code),
+                "indirect_code": len(final_indirect_code),
+                "low_confidence_code": len(payload.get("low_confidence_code") or []),
+                "knowledge_items": len(payload.get("related_knowledge") or [])
+                + len(payload.get("direct_requirements") or [])
+                + len(payload.get("indirect_requirements") or []),
                 "partial": payload.get("partial"),
+                "budget_truncated": bool(payload.get("budget_truncated")),
             }
             return _success(
                 audit_log,
@@ -2163,13 +3060,7 @@ def register_tools(
                 returned_count=sum(
                     len(payload.get(k) or [])
                     for k in (
-                        "direct_requirements",
-                        "indirect_requirements",
-                        "related_knowledge",
-                        "direct_code",
-                        "indirect_code",
-                        "historical_issues",
-                        "uncertain_candidates",
+                        *section_keys,
                     )
                 ),
             )
@@ -2200,8 +3091,13 @@ def register_tools(
         line_range: str | None = None,
         branch: str | None = None,
         requirement_id: str | None = None,
+        source: dict | None = None,
     ) -> dict:
-        """提交单个/批量开发资产或知识候选（operation_id 幂等，默认进入待审）。"""
+        """提交单个/批量开发资产或知识候选（operation_id 幂等，默认进入待审）。
+
+        source 支持结构化证据链：code_ref/code_refs、doc_ref/doc_refs、evidence；
+        items 模式下每项也可自带 source（优先级：item.source > 共享 source > 顶层字段）。
+        """
         tool_name = "propose_knowledge"
         started = time.monotonic()
         args = {
@@ -2211,6 +3107,7 @@ def register_tools(
             "title": title,
             "items": len(items or []),
             "file_path": file_path,
+            "has_source": bool(source),
         }
         key = None
         effective = ""
@@ -2218,6 +3115,9 @@ def register_tools(
             key, effective, principal = _access(tool_name, project_id)
             if not operation_id or not str(operation_id).strip():
                 raise ValueError("operation_id 必填")
+            if source is not None and not isinstance(source, dict):
+                raise ValueError("source 必须为对象")
+            shared_source: dict[str, Any] = dict(source or {})
             source_extra: dict[str, Any] = {}
             for name, value in (
                 ("git_commit", git_commit),
@@ -2228,11 +3128,15 @@ def register_tools(
             ):
                 if value not in (None, ""):
                     source_extra[name] = str(value)
+            request_id = get_current_request_id() or None
             raw_items: list[dict] = []
             if items:
                 for idx, raw in enumerate(items):
                     if not isinstance(raw, dict):
                         raise ValueError(f"items[{idx}] 必须为对象")
+                    item_source = raw.get("source")
+                    if item_source is not None and not isinstance(item_source, dict):
+                        raise ValueError(f"items[{idx}].source 必须为对象")
                     raw_items.append(raw)
             else:
                 if not entity_type or not title or content is None:
@@ -2248,12 +3152,16 @@ def register_tools(
                 )
             knowledge_items = []
             for raw in raw_items:
-                source: dict[str, Any] = {
-                    "origin": "mcp",
-                    "agent_key_id": key.key_id,
-                    "request_id": get_current_request_id() or None,
-                }
-                source.update(source_extra)
+                item_source = raw.get("source")
+                merged_source: dict[str, Any] = {}
+                merged_source.update(source_extra)
+                merged_source.update(shared_source)
+                if isinstance(item_source, dict):
+                    merged_source.update(item_source)
+                merged_source["origin"] = "mcp"
+                merged_source["agent_key_id"] = key.key_id
+                if request_id:
+                    merged_source["request_id"] = request_id
                 knowledge_items.append(
                     {
                         "item_type": "node",
@@ -2264,7 +3172,7 @@ def register_tools(
                             "content": raw.get("content") or "",
                             "properties": raw.get("properties") or {},
                             "tags": raw.get("tags") or [],
-                            "source": source,
+                            "source": merged_source,
                         },
                     }
                 )
@@ -2277,15 +3185,30 @@ def register_tools(
                 batch_type=batch_type,
             )
             created = result.get("created") or []
+            evidence_refs: list[dict[str, Any]] = []
+            for knowledge_item in knowledge_items[:10]:
+                item_source = (knowledge_item.get("payload") or {}).get("source") or {}
+                for ref in _compact_evidence({"source": item_source}):
+                    if len(evidence_refs) < 10:
+                        evidence_refs.append(ref)
+                for ref in _compact_code_refs({"source": item_source}):
+                    if len(evidence_refs) < 10:
+                        evidence_refs.append({"kind": "code_ref", **ref})
             payload: dict[str, Any] = {
                 "project_id": effective,
                 "operation_id": operation_id,
+                "submission_id": result.get("submission_id"),
                 "batch_id": result.get("batch_id"),
                 "status": result.get("status"),
                 "decision": result.get("decision"),
                 "item_count": len(knowledge_items),
                 "created_count": len(created),
                 "created": created[:20],
+                "source_summaries": [
+                    source_summary((item.get("payload") or {}).get("source"))
+                    for item in knowledge_items[:20]
+                ],
+                "evidence_refs": evidence_refs,
             }
             hint = compact_conflict_hint(result.get("conflict_hint"))
             if hint:
@@ -2300,12 +3223,14 @@ def register_tools(
                 key=key,
                 project_id=effective,
                 detail={
+                    "submission_id": payload.get("submission_id"),
                     "batch_id": payload.get("batch_id"),
                     "status": payload.get("status"),
                     "decision": payload.get("decision"),
                     "batch_type": batch_type,
                     "conflict": bool(hint and hint.get("has_conflict")),
                     "created_count": len(created),
+                    "evidence_ref_count": len(evidence_refs),
                 },
                 returned_count=len(created),
             )
@@ -2330,6 +3255,7 @@ def register_tools(
         properties_patch: dict | None = None,
         tags_add: list[str] | None = None,
         tags_remove: list[str] | None = None,
+        source: dict | None = None,
         project_id: str | None = None,
     ) -> dict:
         """提交已有节点更新候选（版本检查 + 审批，不直接修改正式节点）。"""
@@ -2343,6 +3269,7 @@ def register_tools(
             "properties_patch": properties_patch,
             "tags_add": tags_add,
             "tags_remove": tags_remove,
+            "has_source": bool(source),
         }
         key = None
         effective = ""
@@ -2354,12 +3281,14 @@ def register_tools(
                 raise ValueError("node_id 必填")
             if expected_version is None:
                 raise ValueError("expected_version 必填，用于版本冲突检查")
+            if source is not None and not isinstance(source, dict):
+                raise ValueError("source 必须为对象")
             if not any(
                 value is not None
-                for value in (title, content, properties_patch, tags_add, tags_remove)
+                for value in (title, content, properties_patch, tags_add, tags_remove, source)
             ):
                 raise ValueError(
-                    "至少提供一个变更字段：title/content/properties_patch/tags_add/tags_remove"
+                    "至少提供一个变更字段：title/content/properties_patch/tags_add/tags_remove/source"
                 )
             node = await service_client.get_knowledge_node(principal, node_id)
             if str(node.get("project_id") or "") != effective:
@@ -2399,6 +3328,8 @@ def register_tools(
                 payload_update["tags_add"] = list(tags_add)
             if tags_remove:
                 payload_update["tags_remove"] = list(tags_remove)
+            if source is not None:
+                payload_update["source"] = dict(source)
             entity_type = str(node.get("type") or node.get("node_type") or "")
             if not entity_type:
                 raise MCPIdentityError("INVALID_NODE_TYPE", "节点缺少类型信息", status_code=400)
@@ -2420,11 +3351,14 @@ def register_tools(
                 "project_id": effective,
                 "node_id": payload_update["node_id"],
                 "operation_id": operation_id,
+                "submission_id": result.get("submission_id"),
                 "base_version": int(expected_version),
                 "batch_id": result.get("batch_id"),
                 "status": result.get("status"),
                 "decision": result.get("decision"),
             }
+            if source is not None:
+                payload["source_summary"] = source_summary(source)
             hint = compact_conflict_hint(result.get("conflict_hint"))
             if hint:
                 payload["conflict_hint"] = hint
@@ -2438,6 +3372,7 @@ def register_tools(
                 key=key,
                 project_id=effective,
                 detail={
+                    "submission_id": payload.get("submission_id"),
                     "batch_id": payload.get("batch_id"),
                     "status": payload.get("status"),
                     "node_id": payload["node_id"],
@@ -2507,16 +3442,20 @@ def register_tools(
 
     @_register_tool(mcp_server, "get_submission")
     async def get_submission(
-        submission_id: str,
+        submission_id: str | None = None,
+        batch_id: str | None = None,
+        operation_id: str | None = None,
         project_id: str | None = None,
         detail_level: str = "summary",
     ) -> dict:
-        """查询批量知识提交（submission_id 分组）下的审批批次摘要。"""
+        """查询提交批次：支持 submission_id / batch_id / operation_id 定位。"""
         tool_name = "get_submission"
         started = time.monotonic()
         args = {
             "project_id": project_id,
             "submission_id": submission_id,
+            "batch_id": batch_id,
+            "operation_id": operation_id,
             "detail_level": detail_level,
         }
         key = None
@@ -2524,15 +3463,98 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             level = normalize_detail_level(detail_level)
-            result = await service_client.list_submission_batches(principal, submission_id)
-            batches = [
-                compact_batch(b, level)
-                for b in (result.get("batches") or [])
-                if isinstance(b, dict) and str(b.get("project_id")) == effective
-            ]
+            submission_id = (
+                str(submission_id).strip() if submission_id is not None else None
+            )
+            batch_id = str(batch_id).strip() if batch_id is not None else None
+            operation_id = str(operation_id).strip() if operation_id is not None else None
+            if not any(value for value in (submission_id, batch_id, operation_id)):
+                raise ValueError("submission_id / batch_id / operation_id 至少提供一个")
+            resolved_by = "submission_id"
+            resolved_submission = submission_id
+            resolved_batch_id = batch_id
+            raw_batches: list[dict[str, Any]] = []
+            if batch_id:
+                resolved_by = "batch_id"
+                try:
+                    batch = await service_client.get_knowledge_batch(principal, batch_id)
+                except Exception as exc:  # noqa: BLE001
+                    code = str(getattr(exc, "code", "") or "")
+                    if code in {"VALIDATION_ERROR", "INVALID_ARGUMENTS"}:
+                        raise ValueError(f"batch_id 必须为有效 UUID: {batch_id}") from exc
+                    if code in {"BATCH_NOT_FOUND", "NODE_NOT_FOUND", "NOT_FOUND"}:
+                        raise MCPIdentityError(
+                            "SUBMISSION_NOT_FOUND",
+                            f"审批批次不存在或不属于当前项目: {batch_id}",
+                            status_code=404,
+                        ) from exc
+                    raise
+                if str(batch.get("project_id") or "") != effective:
+                    raise MCPIdentityError(
+                        "MCP_PROJECT_FORBIDDEN",
+                        "审批批次不属于当前 Key 绑定项目",
+                        status_code=403,
+                    )
+                raw_batches = [batch]
+                resolved_submission = batch.get("submission_id") or submission_id
+            elif operation_id:
+                resolved_by = "operation_id"
+                try:
+                    batch = await service_client.get_batch_by_operation(
+                        principal, effective, operation_id
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    code = str(getattr(exc, "code", "") or "")
+                    if code in {"VALIDATION_ERROR", "INVALID_ARGUMENTS"}:
+                        raise ValueError(
+                            f"operation_id 非法或 project_id 无效: {operation_id}"
+                        ) from exc
+                    if code in {"BATCH_NOT_FOUND", "NODE_NOT_FOUND", "NOT_FOUND"}:
+                        raise MCPIdentityError(
+                            "SUBMISSION_NOT_FOUND",
+                            f"未找到 operation_id 对应的提交批次: {operation_id}",
+                            status_code=404,
+                        ) from exc
+                    raise
+                if str(batch.get("project_id") or "") != effective:
+                    raise MCPIdentityError(
+                        "SUBMISSION_NOT_FOUND",
+                        "提交批次不存在或不属于当前项目",
+                        status_code=404,
+                    )
+                raw_batches = [batch]
+                resolved_submission = batch.get("submission_id") or submission_id
+                resolved_batch_id = batch.get("batch_id") or batch_id
+            else:
+                try:
+                    result = await service_client.list_submission_batches(
+                        principal, str(submission_id)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    code = str(getattr(exc, "code", "") or "")
+                    if code in {"VALIDATION_ERROR", "INVALID_ARGUMENTS"}:
+                        raise ValueError(
+                            f"submission_id 必须为有效 UUID: {submission_id}"
+                        ) from exc
+                    raise
+                raw_batches = [
+                    b
+                    for b in (result.get("batches") or [])
+                    if isinstance(b, dict) and str(b.get("project_id")) == effective
+                ]
+                if not raw_batches:
+                    raise MCPIdentityError(
+                        "SUBMISSION_NOT_FOUND",
+                        "未找到对应提交批次或当前 Key 无项目访问权限",
+                        status_code=404,
+                    )
+            batches = [compact_batch(b, level) for b in raw_batches]
             payload: dict[str, Any] = {
-                "submission_id": submission_id,
+                "submission_id": resolved_submission,
+                "batch_id": resolved_batch_id,
+                "operation_id": operation_id,
                 "project_id": effective,
+                "resolved_by": resolved_by,
                 "batches": batches,
                 "total": len(batches),
                 "detail_level": level,
@@ -2547,7 +3569,11 @@ def register_tools(
                 key=key,
                 project_id=effective,
                 returned_count=len(batches),
-                detail={"submission_id": submission_id, "batch_count": len(batches)},
+                detail={
+                    "submission_id": resolved_submission,
+                    "resolved_by": resolved_by,
+                    "batch_count": len(batches),
+                },
             )
         except Exception as exc:  # noqa: BLE001
             return _failure(

@@ -144,6 +144,8 @@ async def search_knowledge(
     min_score: float | None = None,
     match_mode: str = "all",
     fields: tuple[str, ...] | None = None,
+    include_full_content: bool = False,
+    skip_rerank: bool = False,
     semantic_tags: bool = False,
     graph_node_id: uuid.UUID | None = None,
     graph_depth: int = 3,
@@ -201,6 +203,7 @@ async def search_knowledge(
         strict_min_score=min_score is not None,
         exact_terms=query_plan.exact_terms if "CodeSnippet" in node_types else (),
         session_factory=session_factory,
+        skip_rerank=skip_rerank,
     )
 
     fused_raw = list(result.get("fused", []))
@@ -239,10 +242,11 @@ async def search_knowledge(
                         KnowledgeNode.id,
                         KnowledgeNode.freshness,
                         KnowledgeNode.created_at,
+                        KnowledgeNode.source,
                     ).where(KnowledgeNode.id.in_(ids))
                 )
             ).all()
-            node_meta = {row[0]: (row[1], row[2]) for row in rows}
+            node_meta = {row[0]: (row[1], row[2], row[3]) for row in rows}
 
     degraded_map = result.get("degraded") or {}
     degraded_reason = (
@@ -250,6 +254,19 @@ async def search_knowledge(
         if isinstance(degraded_map, dict) and degraded_map
         else None
     )
+    full_contents: dict[uuid.UUID, str] = {}
+    if include_full_content and fused_raw:
+        try:
+            from reqradar.knowledge_svc.search.fusion import _load_full_contents
+
+            full_contents = await _load_full_contents(
+                [r.node_id for r in fused_raw],
+                session_factory=session_factory,
+                status=status,
+            )
+        except Exception as exc:  # noqa: BLE001 - 全量正文补读失败降级为预览
+            logger.warning("full content load failed, fallback to preview: %s", exc)
+            full_contents = {}
     fused_payloads: list[dict[str, Any]] = []
     for r in fused_raw:
         payload = search_result_to_dict(
@@ -261,10 +278,27 @@ async def search_knowledge(
             created = iso_utc(meta[1]) or ""
             payload["created_at"] = created
             payload["updated_at"] = created
+            if len(meta) > 2 and isinstance(meta[2], dict):
+                payload["node_source"] = meta[2]
         else:
             payload.setdefault("freshness", "active")
             payload.setdefault("created_at", "")
             payload.setdefault("updated_at", "")
+        full_content = full_contents.get(r.node_id)
+        content_in_projection = fields is None or "content" in fields
+        if "content" in payload and content_in_projection:
+            if full_content is not None:
+                payload["content_truncated"] = False
+                if include_full_content:
+                    payload["content"] = full_content
+                else:
+                    payload["content_truncated"] = full_content != r.content
+            else:
+                payload["content_truncated"] = bool(
+                    len(r.content or "") > 200 and str(r.content or "").endswith("...")
+                )
+        else:
+            payload.pop("content_truncated", None)
         fused_payloads.append(payload)
     return {
         "query": query,

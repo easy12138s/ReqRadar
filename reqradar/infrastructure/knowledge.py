@@ -283,6 +283,8 @@ class KnowledgeServiceClient:
         min_score: float | None = None,
         match_mode: str = "all",
         fields: list[str] | None = None,
+        include_full_content: bool = False,
+        skip_rerank: bool = False,
         semantic_tags: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -305,6 +307,10 @@ class KnowledgeServiceClient:
             payload["min_score"] = min_score
         if fields is not None:
             payload["fields"] = fields
+        if include_full_content:
+            payload["include_full_content"] = True
+        if skip_rerank:
+            payload["skip_rerank"] = True
         return await self.request(
             "POST", f"{API_PREFIX}/search", principal=principal, payload=payload
         )
@@ -567,6 +573,16 @@ class KnowledgeServiceClient:
 
     async def get_batch(self, principal: PrincipalContext, batch_id: str) -> dict[str, Any]:
         return await self.request("GET", f"{API_PREFIX}/batches/{batch_id}", principal=principal)
+
+    async def get_batch_by_operation(
+        self, principal: PrincipalContext, project_id: str, operation_id: str
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/batches/by-operation/{urllib.parse.quote(str(operation_id), safe='')}",
+            principal=principal,
+            params={"project_id": project_id},
+        )
 
     async def list_pending(
         self, principal: PrincipalContext, *, params: dict[str, Any] | None = None

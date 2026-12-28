@@ -23,6 +23,8 @@ class SearchRequest(BaseModel):
     min_score: float | None = None
     match_mode: Literal["all", "any"] = "all"
     fields: list[str] | None = None
+    include_full_content: bool = False
+    skip_rerank: bool = False
     semantic_tags: bool = False
     graph_node_id: uuid.UUID | None = None
     graph_depth: int = Field(default=3, ge=1, le=5)

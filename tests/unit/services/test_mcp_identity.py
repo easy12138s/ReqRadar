@@ -292,6 +292,8 @@ class FakeServiceClient:
         min_score=None,
         match_mode="all",
         fields=None,
+        include_full_content=False,
+        skip_rerank=False,
     ):
         self.calls.append(
             (
@@ -493,6 +495,7 @@ class FakeServiceClient:
     ):
         self.calls.append(("submit", project_id, operation_id, items, principal, batch_type))
         return {
+            "submission_id": "sub-1",
             "batch_id": "b-1",
             "status": "pending_review",
             "decision": None,
@@ -503,7 +506,27 @@ class FakeServiceClient:
 
     async def get_knowledge_batch(self, principal, batch_id):
         self.calls.append(("batch", batch_id, principal))
-        return {"batch_id": batch_id, "project_id": PROJECT_A, "status": "pending_review"}
+        return {
+            "batch_id": batch_id,
+            "project_id": PROJECT_A,
+            "submission_id": "sub-1",
+            "operation_id": "op-1",
+            "status": "pending_review",
+        }
+
+    async def get_batch_by_operation(self, principal, project_id, operation_id):
+        from services.integration.client import ServiceClientError
+
+        self.calls.append(("batch_op", project_id, operation_id, principal))
+        if operation_id == "missing-op":
+            raise ServiceClientError("BATCH_NOT_FOUND", "not found", status_code=404)
+        return {
+            "batch_id": "b-op",
+            "project_id": project_id,
+            "submission_id": "sub-op",
+            "operation_id": operation_id,
+            "status": "pending_review",
+        }
 
     async def list_submission_batches(self, principal, submission_id):
         self.calls.append(("submission", submission_id, principal))

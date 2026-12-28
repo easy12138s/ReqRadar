@@ -25,7 +25,9 @@ from reqradar.knowledge_svc.application.serializers import (
 from reqradar.knowledge_svc.approval.conflict import detect_conflicts  # noqa: F401
 from reqradar.knowledge_svc.approval.executor import review_approve, review_reject
 from reqradar.knowledge_svc.approval.models import (
+    build_created_nodes_payload,
     collect_created_node_ids,
+    count_created_edges,
 )
 from reqradar.knowledge_svc.approval.pending import (
     enrich_pending_batches,
@@ -38,6 +40,7 @@ from reqradar.knowledge_svc.approval.policy import (
 from reqradar.knowledge_svc.approval.repository import (
     BatchNotFoundError,
     BatchStatusError,
+    find_batch_by_operation_any_type,
     find_batch_by_operation_id,
     get_batch_detail,
     get_pending_batch,
@@ -160,7 +163,21 @@ def _prepare_items(
                 incoming_source = payload.get("source")
                 if not isinstance(incoming_source, dict):
                     raise UserInputError(f"items[{idx}].payload.source 必须为对象")
-                payload["source"] = normalize_source(dict(incoming_source))
+                sanitized_source = dict(incoming_source)
+                # update 不允许调用方伪造/覆盖可信来源元数据；既有 source 字段由合并逻辑保留。
+                for trusted_key in (
+                    "origin",
+                    "project_id",
+                    "created_by",
+                    "agent_key_id",
+                    "request_id",
+                ):
+                    sanitized_source.pop(trusted_key, None)
+                if principal.key_id:
+                    sanitized_source["agent_key_id"] = principal.key_id
+                if principal.request_id:
+                    sanitized_source["request_id"] = principal.request_id
+                payload["source"] = normalize_source(sanitized_source)
             else:
                 payload.pop("source", None)
         elif item_type == "edge" and action == "create":
@@ -621,19 +638,8 @@ def _build_item_diff(
     return {"kind": item.action, "changes": []}
 
 
-async def get_batch(
-    session: AsyncSession,
-    principal: PrincipalContext,
-    batch_id: uuid.UUID,
-    *,
-    policy: AuthorizationPolicy = DEFAULT_POLICY,
-) -> dict[str, Any]:
-    try:
-        batch = await get_batch_detail(session, batch_id)
-    except BatchNotFoundError as exc:
-        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
-    policy.require_project_view(principal, batch.project_id)
-
+async def _build_batch_detail(session: AsyncSession, batch: Any) -> dict[str, Any]:
+    """组装批次详情：items payload/diff、目标节点快照与已创建节点回执。"""
     target_ids: list[uuid.UUID] = []
     for item in batch.items:
         if item.item_type == "node" and item.action == "update":
@@ -666,7 +672,16 @@ async def get_batch(
             }
             for n in nodes
         }
-    data = batch_to_dict(batch, include_items=True, extra={"targets": targets})
+    approved = batch.status == "approved"
+    data = batch_to_dict(
+        batch,
+        include_items=True,
+        extra={
+            "targets": targets,
+            "created": build_created_nodes_payload(batch) if approved else [],
+            "edges_created": count_created_edges(batch) if approved else 0,
+        },
+    )
     historical = batch.status != "pending_review"
     for idx, item in enumerate(batch.items or []):
         if idx < len(data.get("items", [])):
@@ -674,6 +689,50 @@ async def get_batch(
                 item, target_nodes, historical=historical
             )
     return data
+
+
+async def get_batch(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    batch_id: uuid.UUID,
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    try:
+        batch = await get_batch_detail(session, batch_id)
+    except BatchNotFoundError as exc:
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND") from exc
+    policy.require_project_view(principal, batch.project_id)
+    return await _build_batch_detail(session, batch)
+
+
+async def get_batch_by_operation(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    project_id: uuid.UUID,
+    operation_id: str,
+    *,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """按 operation_id 定位批次详情（仅限项目可见范围内）。"""
+    policy.require_project_view(principal, project_id)
+    if not operation_id or not str(operation_id).strip():
+        raise UserInputError("operation_id 不能为空")
+    batch = await find_batch_by_operation_any_type(
+        session,
+        project_id=project_id,
+        operation_id=str(operation_id),
+        submitted_by=principal.actor_id,
+    )
+    if batch is None:
+        batch = await find_batch_by_operation_any_type(
+            session,
+            project_id=project_id,
+            operation_id=str(operation_id),
+        )
+    if batch is None:
+        raise NotFoundError("审批批次不存在", code="BATCH_NOT_FOUND")
+    return await _build_batch_detail(session, batch)
 
 
 async def list_pending(

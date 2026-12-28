@@ -75,6 +75,17 @@ def _props(item: dict[str, Any]) -> dict[str, Any]:
     return props if isinstance(props, dict) else {}
 
 
+def _item_source(item: dict[str, Any]) -> dict[str, Any]:
+    """节点来源对象：检索结果的 source 是召回引擎名，真实节点 source 在 node_source。"""
+    raw = item.get("source")
+    if isinstance(raw, dict):
+        return raw
+    alt = item.get("node_source")
+    if isinstance(alt, dict):
+        return alt
+    return {}
+
+
 def _node_type(item: dict[str, Any]) -> str:
     return str(item.get("node_type") or item.get("type") or "")
 
@@ -149,8 +160,7 @@ def _type_summary_fields(item: dict[str, Any], node_type: str) -> dict[str, Any]
         req_key = item.get("requirement_key")
         if req_key:
             fields["requirement_key"] = req_key
-        source_raw = item.get("source")
-        source: dict[str, Any] = source_raw if isinstance(source_raw, dict) else {}
+        source = _item_source(item)
         if source.get("release_id"):
             fields["release_id"] = source["release_id"]
         if item.get("source_doc"):
@@ -247,15 +257,28 @@ def project_knowledge_item(item: dict[str, Any], detail_level: str = "summary") 
 
     content = item.get("content")
     if content is not None:
-        out["content"] = (
-            _truncate(content, STANDARD_TEXT_CHARS) if level == "standard" else str(content)
-        )
+        raw_content = str(content)
+        if level == "standard":
+            out["content"] = _truncate(raw_content, STANDARD_TEXT_CHARS)
+            if len(raw_content) > STANDARD_TEXT_CHARS or item.get("content_truncated"):
+                out["content_truncated"] = True
+        else:
+            out["content"] = raw_content
+            if item.get("content_truncated"):
+                out["content_truncated"] = True
     props = _normalize_typed_props(node_type, _props(item))
     if props:
         out["properties"] = copy.deepcopy(props) if level == "full" else _compact_props(props)
     if item.get("tags"):
         out["tags"] = list(item.get("tags") or [])
-    if item.get("source"):
+    source_obj = _item_source(item)
+    if source_obj:
+        out["source"] = (
+            copy.deepcopy(source_obj)
+            if level == "full"
+            else _compact_source(source_obj)
+        )
+    elif isinstance(item.get("source"), dict) and item.get("source"):
         out["source"] = (
             copy.deepcopy(item.get("source"))
             if level == "full"
@@ -373,13 +396,33 @@ def json_size(payload: Any) -> int:
         return len(str(payload))
 
 
+_METADATA_STRING_KEYS = frozenset(
+    {
+        "budget_omitted_keys",
+        "budget_used",
+        "section_counts",
+        "omitted_sections",
+        "sections_unavailable",
+        "retrieval_timing_ms",
+        "project_id",
+        "source_revisions",
+        "mode",
+        "seed_source",
+        "conflict_hint",
+    }
+)
+
+
 def _truncate_strings(obj: Any, limit: int) -> Any:
     if isinstance(obj, str):
         return obj if len(obj) <= limit else obj[: max(0, limit - 1)] + "…"
     if isinstance(obj, list):
         return [_truncate_strings(v, limit) for v in obj]
     if isinstance(obj, dict):
-        return {k: _truncate_strings(v, limit) for k, v in obj.items()}
+        return {
+            k: (v if str(k) in _METADATA_STRING_KEYS else _truncate_strings(v, limit))
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -406,47 +449,95 @@ def enforce_budget(
     *,
     max_chars: int | None = None,
     shrink_keys: tuple[str, ...] = (),
+    min_keep: dict[str, int] | None = None,
 ) -> Any:
     """确保响应不超过字符预算；截断时显式标记 truncated/omitted_count。
 
     shrink_keys 用于非分页结构（如 get_task_context）：按给定顺序收缩顶层列表，
     并在收缩 code_modules 前先逐条移除其 dependencies，避免列表结构撑破预算。
+    min_keep 可为指定区段保留至少 N 条核心项（例如 requirements 至少保留 top 3）。
     """
     budget = max_chars or response_budget_chars()
     if json_size(payload) <= budget:
         return payload
 
+    keep = {str(k): max(0, int(v or 0)) for k, v in (min_keep or {}).items()}
     result = copy.deepcopy(payload)
     if isinstance(result, dict) and isinstance(result.get("items"), list):
         items = result["items"]
         original = len(items)
+        min_items = keep.get("items", 0)
         prior_omitted = int(result.get("omitted_count") or 0)
-        while items and json_size(result) > budget:
-            items.pop()
-        omitted = original - len(items)
-        if omitted > 0:
+        try:
+            offset_value = max(0, int(result.get("offset") or 0)) if "offset" in result else None
+        except (TypeError, ValueError):
+            offset_value = 0 if "offset" in result else None
+
+        def _apply_item_omission_metadata() -> None:
+            omitted = original - len(result.get("items") or [])
+            if omitted <= 0:
+                return
             result["truncated"] = True
             result["budget_truncated"] = True
             result["omitted_count"] = prior_omitted + omitted
-            if "offset" in result:
-                try:
-                    offset_value = max(0, int(result.get("offset") or 0))
-                except (TypeError, ValueError):
-                    offset_value = 0
-                result["next_offset"] = offset_value + len(items)
+            if offset_value is not None:
+                result["next_offset"] = offset_value + len(result.get("items") or [])
                 total_value = result.get("total")
                 if isinstance(total_value, int):
                     result["has_more"] = result["next_offset"] < total_value
                 else:
                     result["has_more"] = True
-            # 预算元数据本身也占字符：补删直到整体满足预算。
-            while items and json_size(result) > budget:
-                items.pop()
-                result["omitted_count"] = prior_omitted + (original - len(items))
-                if "next_offset" in result:
-                    result["next_offset"] = offset_value + len(items)
-                    if isinstance(result.get("total"), int):
-                        result["has_more"] = result["next_offset"] < result["total"]
+
+        # 先保留头部条目，优先通过截断字段（而非直接丢光 items）满足预算。
+        while len(items) > max(1, min_items) and json_size(result) > budget:
+            items.pop()
+        _apply_item_omission_metadata()
+        if json_size(result) <= budget:
+            return result
+
+        def _mark_truncated_content(obj: dict[str, Any]) -> None:
+            has_content = False
+            for item in obj.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                if "content" in item:
+                    item["content_truncated"] = True
+                    has_content = True
+                payload_obj = item.get("payload")
+                if isinstance(payload_obj, dict) and "content" in payload_obj:
+                    item["content_truncated"] = True
+                    has_content = True
+            if has_content:
+                obj["content_truncated"] = True
+
+        if items:
+            for limit in (4000, 2000, 1000, 500, 240, 120, 60, 30, 10, 1):
+                candidate = _truncate_strings(result, limit)
+                if not isinstance(candidate, dict):
+                    continue
+                candidate["truncated"] = True
+                candidate["budget_truncated"] = True
+                _mark_truncated_content(candidate)
+                if json_size(candidate) <= budget:
+                    return candidate
+        # 字段截断后仍超预算（或没有可保留条目）才继续弹出条目。
+        items = result["items"]
+        original_had_content = any(
+            isinstance(item, dict)
+            and (
+                "content" in item
+                or (
+                    isinstance(item.get("payload"), dict)
+                    and "content" in item.get("payload")
+                )
+            )
+            for item in items
+        )
+        while len(items) > min_items and json_size(result) > budget:
+            items.pop()
+        _apply_item_omission_metadata()
+        if original_had_content and not result.get("items"):
+            result["content_truncated"] = True
         if json_size(result) <= budget:
             return result
 
@@ -456,24 +547,28 @@ def enforce_budget(
         "detail_level",
         "truncated",
         "budget_truncated",
+        "budget_omitted_keys",
+        "budget_used",
+        "omitted_sections",
+        "section_counts",
+        "sections_unavailable",
+        "retrieval_timing_ms",
         "unknown",
         "warnings",
         "freshness",
-        "budget_omitted_keys",
+        "source_revisions",
     }
     omitted_keys: set[str] = set()
     if isinstance(result, dict) and shrink_keys:
         changed = False
         for key in shrink_keys:
             value = result.get(key)
+            min_value = keep.get(key, 0)
             if key == "code_modules" and isinstance(value, list):
-                before_deps = json_size(value)
                 if _trim_code_dependencies(result, budget):
                     changed = True
-                    omitted_keys.add(key)
-                if json_size(value) != before_deps and not changed:
-                    changed = True
-                while value and json_size(result) > budget:
+                    omitted_keys.add("code_modules.dependencies")
+                while len(value) > min_value and json_size(result) > budget:
                     value.pop()
                     changed = True
                     omitted_keys.add(key)
@@ -489,19 +584,19 @@ def enforce_budget(
                             inner.pop()
                             changed = True
                             popped_inner = True
-                            omitted_keys.add(key)
+                            omitted_keys.add("modules.code_modules")
                             if json_size(result) <= budget:
                                 break
                     if not popped_inner:
                         break
-                while value and json_size(result) > budget:
+                while len(value) > min_value and json_size(result) > budget:
                     value.pop()
                     changed = True
                     omitted_keys.add(key)
                 continue
             if not isinstance(value, list):
                 continue
-            while value and json_size(result) > budget:
+            while len(value) > min_value and json_size(result) > budget:
                 value.pop()
                 changed = True
                 omitted_keys.add(key)
@@ -531,8 +626,12 @@ def enforce_budget(
         ):
             if key in protected_keys:
                 continue
+            if key in shrink_keys and keep.get(key, 0) > 0:
+                continue
             if json_size(minimal) <= budget:
                 break
+            if key in shrink_keys and isinstance(minimal.get(key), list) and minimal[key]:
+                omitted_keys.add(key)
             minimal.pop(key, None)
         for key in ("warnings", "unknown"):
             if isinstance(minimal.get(key), list):
@@ -542,7 +641,14 @@ def enforce_budget(
             minimal["freshness"] = {}
         for key in shrink_keys:
             if isinstance(minimal.get(key), list):
-                minimal[key] = []
+                min_value = keep.get(key, 0)
+                if len(minimal[key]) > min_value:
+                    omitted_keys.add(key)
+                    minimal[key] = minimal[key][:min_value]
+                elif min_value and len(minimal[key]) > min_value:
+                    minimal[key] = minimal[key][:min_value]
+        if omitted_keys:
+            minimal["budget_omitted_keys"] = sorted(omitted_keys)
         for limit in (60, 30, 10, 1):
             if json_size(minimal) <= budget:
                 break
@@ -560,6 +666,111 @@ def enforce_budget(
         core.setdefault("budget_truncated", True)
         return core
     return shrunk
+
+
+def budget_with_sections(
+    payload: dict[str, Any],
+    *,
+    max_chars: int | None = None,
+    shrink_keys: tuple[str, ...] = (),
+    min_keep: dict[str, int] | None = None,
+    section_keys: tuple[str, ...] = (),
+    truncation_warning: str = "",
+) -> dict[str, Any]:
+    """按预算收缩并在响应中附带 section_counts/omitted_sections/budget_used。"""
+    budget = max_chars or response_budget_chars()
+
+    def _counts(obj: dict[str, Any]) -> dict[str, int]:
+        return {
+            key: len(obj.get(key)) if isinstance(obj.get(key), list) else 0
+            for key in section_keys
+        }
+
+    totals = _counts(payload)
+    base: dict[str, Any] = copy.deepcopy(payload)
+    for meta_key in ("section_counts", "omitted_sections", "budget_used"):
+        base.pop(meta_key, None)
+    all_omitted_keys: set[str] = set()
+
+    def _decorate(obj: dict[str, Any]) -> dict[str, Any]:
+        current = _counts(obj)
+        all_omitted_keys.update(
+            str(item) for item in (obj.get("budget_omitted_keys") or [])
+        )
+        omitted_keys = sorted(all_omitted_keys)
+        section_counts: dict[str, dict[str, int]] = {}
+        omitted_sections: dict[str, int] = {}
+        for key in section_keys:
+            total = totals.get(key, 0)
+            returned = current.get(key, 0)
+            omitted = max(0, total - returned)
+            section_counts[key] = {"total": total, "returned": returned, "omitted": omitted}
+            if omitted > 0:
+                omitted_sections[key] = omitted
+        out = dict(obj)
+        out["section_counts"] = section_counts
+        out["omitted_sections"] = omitted_sections
+        if omitted_keys:
+            out["budget_omitted_keys"] = omitted_keys
+        if out.get("budget_truncated"):
+            warnings = list(out.get("warnings") or [])
+            if truncation_warning and not any(
+                "response_budget_truncated" in str(item) for item in warnings
+            ):
+                warnings.append(truncation_warning)
+            if omitted_keys and not any(
+                str(item).startswith("budget_omitted_keys") for item in warnings
+            ):
+                warnings.append("budget_omitted_keys: " + ",".join(omitted_keys))
+            out["warnings"] = warnings[:10]
+        out["budget_used"] = {"chars": 0, "budget_chars": budget}
+        for _ in range(3):
+            size = json_size(out)
+            if out["budget_used"]["chars"] == size:
+                break
+            out["budget_used"]["chars"] = size
+        return out
+
+    # 未超预算时先尝试完整内容 + 元数据，避免无谓裁剪。
+    direct_out = _decorate(base)
+    if json_size(direct_out) <= budget:
+        return direct_out
+
+    # 超出预算：按完整内容实际大小计算需收紧的目标，按超出量逐步收缩正文，
+    # 避免为元数据固定预留空间导致无谓裁剪核心区段。
+    target = budget
+    working = base
+    for _ in range(6):
+        effective_target = min(target, json_size(working))
+        working = enforce_budget(
+            working,
+            max_chars=effective_target,
+            shrink_keys=shrink_keys,
+            min_keep=min_keep,
+        )
+        if not isinstance(working, dict):
+            return working
+        out = _decorate(working)
+        if json_size(out) <= budget:
+            return out
+        excess = json_size(out) - budget
+        content_size = json_size(working)
+        new_target = max(256, content_size - excess - 16)
+        if new_target >= content_size:
+            new_target = max(128, content_size - 64)
+        if new_target >= effective_target and new_target >= content_size:
+            break
+        target = new_target
+    # 极端预算下移除元数据并做最后硬裁剪，优先保证响应不超硬上限。
+    trimmed = enforce_budget(
+        working,
+        max_chars=budget,
+        shrink_keys=shrink_keys,
+        min_keep=min_keep,
+    )
+    if isinstance(trimmed, dict):
+        return trimmed
+    return working
 
 
 def error_payload(exc: BaseException, *, request_id: str = "") -> dict[str, Any]:
@@ -594,6 +805,11 @@ def error_payload(exc: BaseException, *, request_id: str = "") -> dict[str, Any]
         "MCP_PROJECT_FORBIDDEN": "只能访问 Key 绑定项目，请省略或传入绑定项目 ID",
         "INVALID_ARGUMENTS": "请检查参数名称、类型和取值范围",
         "VERSION_CONFLICT": "节点版本已变化，请重新读取节点后再提交更新",
+        "NODE_NOT_FOUND": "未找到指定知识节点，请确认节点 ID 与项目归属",
+        "SESSION_NOT_FOUND": "分析 Session 不存在，请通过 list_sessions 获取有效 Session ID",
+        "SUBMISSION_NOT_FOUND": "未找到对应提交批次；请确认 submission_id/batch_id/operation_id 与项目归属",
+        "BATCH_NOT_FOUND": "审批批次不存在或不属于当前项目",
+        "REPORT_NOT_FOUND": "该 Session 尚无可用分析报告",
         "KNOWLEDGE_UNAVAILABLE": "knowledge-service 暂不可用，可稍后重试",
         "KNOWLEDGE_TIMEOUT": "knowledge-service 请求超时，可稍后重试",
     }
@@ -628,12 +844,88 @@ def compact_conflict_hint(hint: Any) -> dict[str, Any] | None:
     return out
 
 
+def source_summary(source: Any) -> dict[str, Any]:
+    """来源结构摘要：用于写入回执与批次详情，说明证据链是否随写入保留。"""
+    if not isinstance(source, dict) or not source:
+        return {"has_source": False, "code_refs": 0, "doc_refs": 0, "evidence": 0}
+    code_refs = 0
+    if isinstance(source.get("code_ref"), dict) and source.get("code_ref"):
+        code_refs += 1
+    if isinstance(source.get("code_refs"), list):
+        code_refs += sum(1 for ref in source["code_refs"] if isinstance(ref, dict) and ref)
+    doc_refs = 0
+    if isinstance(source.get("doc_ref"), dict) and source.get("doc_ref"):
+        doc_refs += 1
+    if isinstance(source.get("doc_refs"), list):
+        doc_refs += sum(1 for ref in source["doc_refs"] if isinstance(ref, dict) and ref)
+    evidence = 0
+    if isinstance(source.get("evidence"), list):
+        evidence = sum(1 for ev in source["evidence"] if isinstance(ev, dict) and ev)
+    summary: dict[str, Any] = {
+        "has_source": True,
+        "code_refs": code_refs,
+        "doc_refs": doc_refs,
+        "evidence": evidence,
+    }
+    for key in ("origin", "source_ref", "release_id", "document_id", "agent_key_id"):
+        if source.get(key) not in (None, ""):
+            summary[key] = source[key]
+    return summary
+
+
+def _compact_batch_item(
+    item: dict[str, Any],
+    level: str,
+    targets: dict[str, Any],
+) -> dict[str, Any]:
+    payload_raw = item.get("payload")
+    payload: dict[str, Any] = payload_raw if isinstance(payload_raw, dict) else {}
+    out: dict[str, Any] = {
+        "id": item.get("id"),
+        "seq": item.get("seq"),
+        "item_type": item.get("item_type"),
+        "action": item.get("action"),
+        "entity_type": item.get("entity_type"),
+        "target_id": item.get("target_id"),
+        "title": payload.get("title") or payload.get("node_id"),
+        "source_summary": source_summary(payload.get("source")),
+    }
+    diff = item.get("diff")
+    if isinstance(diff, dict):
+        fields = [
+            str(change.get("field"))
+            for change in (diff.get("changes") or [])
+            if isinstance(change, dict) and change.get("field")
+        ]
+        if fields:
+            out["diff_fields"] = fields
+        elif diff.get("historical") is True:
+            out["diff_historical"] = True
+    if level == "full":
+        out["payload"] = copy.deepcopy(payload)
+        if isinstance(diff, dict):
+            out["diff"] = copy.deepcopy(diff)
+        target_key = str(item.get("target_id") or payload.get("node_id") or "")
+        target = targets.get(target_key)
+        if isinstance(target, dict):
+            out["target"] = {
+                "node_id": target.get("node_id"),
+                "type": target.get("type"),
+                "title": target.get("title"),
+                "status": target.get("status"),
+                "version": target.get("version"),
+                "freshness": target.get("freshness"),
+            }
+    return out
+
+
 def compact_batch(batch: dict[str, Any], detail_level: str = "summary") -> dict[str, Any]:
     level = normalize_detail_level(detail_level)
     out: dict[str, Any] = {
         "batch_id": batch.get("batch_id"),
         "project_id": batch.get("project_id"),
         "submission_id": batch.get("submission_id"),
+        "operation_id": batch.get("operation_id"),
         "batch_type": batch.get("batch_type"),
         "status": batch.get("status"),
         "submitted_by": batch.get("submitted_by"),
@@ -646,33 +938,25 @@ def compact_batch(batch: dict[str, Any], detail_level: str = "summary") -> dict[
     hint = compact_conflict_hint(batch.get("conflict_hint"))
     if hint:
         out["conflict_hint"] = hint
+    created = batch.get("created")
+    if isinstance(created, list) and created:
+        out["created"] = created[:20]
+        out["created_count"] = len(created)
+    if batch.get("edges_created") not in (None, 0):
+        out["edges_created"] = batch.get("edges_created")
+    items = batch.get("items") or []
+    targets = batch.get("targets") if isinstance(batch.get("targets"), dict) else {}
     if level in {"standard", "full"}:
-        items = batch.get("items") or []
-        if level == "summary":
-            out["item_count"] = len(items)
-        else:
-            compact_items = []
-            for item in items[:50]:
-                if not isinstance(item, dict):
-                    continue
-                payload_raw = item.get("payload")
-                payload: dict[str, Any] = payload_raw if isinstance(payload_raw, dict) else {}
-                compact_items.append(
-                    {
-                        "id": item.get("id"),
-                        "seq": item.get("seq"),
-                        "item_type": item.get("item_type"),
-                        "action": item.get("action"),
-                        "entity_type": item.get("entity_type"),
-                        "target_id": item.get("target_id"),
-                        "title": payload.get("title") or payload.get("node_id"),
-                    }
-                )
-            out["items"] = compact_items
-            out["item_count"] = len(items)
-            if len(items) > len(compact_items):
-                out["truncated"] = True
-                out["omitted_count"] = len(items) - len(compact_items)
+        compact_items = [
+            _compact_batch_item(item, level, targets)
+            for item in items[:50]
+            if isinstance(item, dict)
+        ]
+        out["items"] = compact_items
+        out["item_count"] = len(items)
+        if len(items) > len(compact_items):
+            out["truncated"] = True
+            out["omitted_count"] = len(items) - len(compact_items)
     else:
-        out["item_count"] = len(batch.get("items") or [])
+        out["item_count"] = len(items)
     return out

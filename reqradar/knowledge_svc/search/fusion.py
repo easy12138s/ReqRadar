@@ -47,7 +47,10 @@ RerankContentLoader = Callable[[list[uuid.UUID]], Awaitable[dict[uuid.UUID, str]
 
 
 async def _load_full_contents(
-    node_ids: list[uuid.UUID], *, session_factory: Any = AsyncSessionLocal
+    node_ids: list[uuid.UUID],
+    *,
+    session_factory: Any = AsyncSessionLocal,
+    status: str = "approved",
 ) -> dict[uuid.UUID, str]:
     """按精排候选批量补读正文；调用方可注入只读 session factory。"""
     if not node_ids:
@@ -55,7 +58,7 @@ async def _load_full_contents(
     from reqradar.knowledge_svc.knowledge.repository import get_nodes_by_ids
 
     async with session_factory() as session:
-        nodes = await get_nodes_by_ids(session, node_ids=node_ids, status="approved")
+        nodes = await get_nodes_by_ids(session, node_ids=node_ids, status=status)
     return {node.id: node.content for node in nodes}
 
 
@@ -401,6 +404,7 @@ async def hybrid_search(
     exact_terms: tuple[str, ...] = (),
     session_factory: Any = AsyncSessionLocal,
     content_loader: RerankContentLoader | None = None,
+    skip_rerank: bool = False,
 ) -> dict[str, Any]:
     """并行多引擎混合检索。
 
@@ -587,15 +591,19 @@ async def hybrid_search(
     # 既有设计一致，不破坏冲突检测/阈值过滤语义）。服务不可用/未加载时静默回退 RRF 原序。
     t_rerank_stage = time.perf_counter()
     try:
-        with search_timing_scope(timing):
-            fused = await _apply_rerank(
-                fused,
-                embedding_client,
-                top_n,
-                query,
-                content_loader=content_loader
-                or (lambda ids: _load_full_contents(ids, session_factory=session_factory)),
-            )
+        if skip_rerank:
+            timing.rerank_status = "skipped"
+            fused = fused[:top_n]
+        else:
+            with search_timing_scope(timing):
+                fused = await _apply_rerank(
+                    fused,
+                    embedding_client,
+                    top_n,
+                    query,
+                    content_loader=content_loader
+                    or (lambda ids: _load_full_contents(ids, session_factory=session_factory)),
+                )
     finally:
         # 保留替代实现的兼容：真实 _apply_rerank 自行上报；未上报的 fake/替代实现
         # 也不能让 hybrid 丢失完整精排阶段墙钟。

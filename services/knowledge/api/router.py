@@ -136,6 +136,8 @@ async def search(
         min_score=body.min_score,
         match_mode=body.match_mode,
         fields=tuple(body.fields) if body.fields is not None else None,
+        include_full_content=body.include_full_content,
+        skip_rerank=body.skip_rerank,
         semantic_tags=body.semantic_tags,
         graph_node_id=body.graph_node_id,
         graph_depth=body.graph_depth,
@@ -489,6 +491,19 @@ async def get_batch(
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
     return await submit_app.get_batch(session, principal, batch_id, policy=policy)
+
+
+@router.get("/batches/by-operation/{operation_id}")
+async def get_batch_by_operation(
+    operation_id: str,
+    project_id: uuid.UUID,
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await submit_app.get_batch_by_operation(
+        session, principal, project_id, operation_id, policy=policy
+    )
 
 
 @router.get("/submissions/{submission_id}/batches")

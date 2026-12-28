@@ -136,7 +136,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="context",
         description=(
             "按模块名定位业务 ModuleProfile（默认排除 code_directory 代码目录），返回职责/边界/"
-            "输入输出/关联需求/code_refs 解析后的 CodeModule 摘要/关联知识（限预算）。"
+            "输入输出/关联需求/code_refs 解析后的 CodeModule 摘要/关联知识（限预算）；"
+            "项目无 ModuleProfile 时快速返回 readiness 与代码模块词法兜底，不空跑语义检索。"
         ),
         scopes=("read",),
         examples=({"module": "auth"},),
@@ -153,9 +154,10 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         name="get_task_context",
         category="context",
         description=(
-            "按任务组装项目认知上下文：项目认知摘要 → 命中业务模块（含代码引用）→ 相关需求 → "
+            "按任务组装项目认知上下文：项目认知摘要 → 命中业务模块（含代码引用）→ 相关需求（含需求-代码关联）→ "
             "约束/决策/风险 → 设计意图/实现方案/踩坑 → CodeSnippet → 代码模块/依赖词法检索 → "
-            "证据与 freshness；无匹配项列入 unknown 列表。"
+            "证据与 freshness；并行查询并按节点类型跳过空类型，返回 section_counts/omitted_sections/"
+            "budget_used/retrieval_timing_ms/evidence_refs；无匹配项列入 unknown 列表。"
         ),
         scopes=("read",),
         examples=(
@@ -165,6 +167,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "modules": ["auth"],
                 "budget_tokens": 2000,
             },
+            {"task": "限价助手影响分析", "fast_mode": True},
         ),
         input_schema=_schema(
             {
@@ -178,6 +181,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                     "maximum": 16000,
                 },
                 "detail_level": _DETAIL,
+                "fast_mode": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "快速模式：仅检索需求与代码模块，跳过可选知识类型",
+                },
             },
             required=["task"],
         ),
@@ -187,7 +195,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="search",
         description=(
             "统一检索项目知识/需求。使用 preset 选择 requirements/dev_assets/project_context/all；"
-            "默认返回紧凑摘要，需要全文时传 detail_level=full。"
+            "默认返回紧凑摘要，需要全文时传 detail_level=full（返回完整正文并区分 "
+            "candidates_truncated/content_truncated/truncated）。"
         ),
         scopes=("read",),
         examples=(
@@ -306,7 +315,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         name="get_knowledge_context",
         category="context",
         description=(
-            "获取知识节点及其关联上下文：返回中心节点摘要、按类型分组的邻居、关系类型与深度。"
+            "获取知识节点及其关联上下文：返回中心节点摘要、按类型分组的邻居、关系类型与深度；"
+            "需求节点同时聚合 RequirementCodeLink 关联的 CodeModule 条目（含 link_type/confidence/evidence）。"
             "query 匹配多个候选时返回待消歧列表，不静默随机展开。"
         ),
         scopes=("read",),
@@ -333,11 +343,16 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         name="analyze_impact_scope",
         category="impact",
         description=(
-            "分析需求/知识/模块的影响范围。组合知识关系图、代码依赖图与需求-代码追踪关系，"
-            "输出直接关联、间接关联与潜在候选，并标明来源/证据与可信分类。"
+            "分析需求/知识/模块的影响范围，也支持仅传 files/changed_files 的真实代码变更模式。"
+            "组合知识关系图、代码依赖图与需求-代码追踪关系，输出直接/间接代码与需求、低置信度关联"
+            "（low_confidence_code，legacy chunk 链路单独归类）、潜在候选与证据分类；"
+            "核心区段优先保留，summary 与最终响应一致并携带 omitted_sections/section_counts。"
         ),
         scopes=("read",),
-        examples=({"requirement_id": "<node-or-requirement-id>", "depth": 2, "limit": 50},),
+        examples=(
+            {"requirement_id": "<node-or-requirement-id>", "depth": 2, "limit": 50},
+            {"changed_files": ["billing/limit_service.py", "billing/limit_rule.py"], "depth": 2},
+        ),
         input_schema=_schema(
             {
                 "project_id": _PROJECT_ID,
@@ -345,6 +360,16 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "node_id": {"type": "string"},
                 "module": {"type": "string"},
                 "query": {"type": "string"},
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "变更/引用文件路径（可单独作为影响分析输入）",
+                },
+                "changed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "变更文件列表别名，与 files 合并去重",
+                },
                 "depth": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200},
                 "detail_level": _DETAIL,
@@ -356,7 +381,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="write",
         description=(
             "提交开发资产/知识候选（默认进入审批队列）。operation_id 必须幂等；"
-            "建议提供 git_commit/file_path/line_range/requirement_id 等来源上下文。"
+            "支持 source 结构化证据链（code_ref/code_refs、doc_ref/doc_refs、evidence），"
+            "items 模式下每项也可自带 source；返回 submission_id/batch_id 与 evidence_refs 便于后续查询。"
         ),
         scopes=("write",),
         examples=(
@@ -415,6 +441,13 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "line_range": {"type": "string"},
                 "branch": {"type": "string"},
                 "requirement_id": {"type": "string"},
+                "source": {
+                    "type": "object",
+                    "description": (
+                        "结构化来源/证据链：可用 code_ref/code_refs、doc_ref/doc_refs、evidence；"
+                        "items 内每项可用自己的 source 覆盖共享 source"
+                    ),
+                },
             },
             required=["operation_id"],
         ),
@@ -424,7 +457,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="write",
         description=(
             "提交已有知识节点的更新候选（需审批，不允许直接修改正式节点）。"
-            "必须指定 expected_version 以做版本冲突检查。"
+            "必须指定 expected_version 以做版本冲突检查；可附带 source 证据/引用，"
+            "返回 submission_id/batch_id 供 get_submission 查询。"
         ),
         scopes=("write",),
         examples=(
@@ -433,6 +467,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "node_id": "<node-id>",
                 "expected_version": 2,
                 "properties_patch": {"solution": "新方案"},
+                "source": {"evidence": [{"evidence_id": "ev-2", "kind": "test", "source_uri": "tests/test_x.py"}]},
             },
         ),
         input_schema=_schema(
@@ -446,6 +481,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "properties_patch": {"type": "object"},
                 "tags_add": {"type": "array", "items": {"type": "string"}},
                 "tags_remove": {"type": "array", "items": {"type": "string"}},
+                "source": {"type": "object"},
             },
             required=["node_id", "operation_id"],
         ),
@@ -453,21 +489,28 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "get_submission": ToolSpec(
         name="get_submission",
         category="approval",
-        description="查询一次批量提交（submission_id 分组）下的审批批次摘要。",
+        description=(
+            "查询提交批次摘要/详情：支持 submission_id、batch_id 或 operation_id 定位，"
+            "区分 SUBMISSION_NOT_FOUND 与权限错误。"
+        ),
         scopes=("read",),
         input_schema=_schema(
             {
                 "project_id": _PROJECT_ID,
                 "submission_id": {"type": "string"},
+                "batch_id": {"type": "string"},
+                "operation_id": {"type": "string"},
                 "detail_level": _DETAIL,
             },
-            required=["submission_id"],
         ),
     ),
     "get_knowledge_batch": ToolSpec(
         name="get_knowledge_batch",
         category="approval",
-        description="查询单个知识审批批次状态、摘要与条目详情。",
+        description=(
+            "查询单个知识审批批次状态、摘要与条目详情；detail_level=full 返回 item payload、"
+            "source 摘要、diff、目标节点与已创建节点回执。"
+        ),
         scopes=("read",),
         input_schema=_schema(
             {

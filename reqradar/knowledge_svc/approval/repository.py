@@ -469,3 +469,27 @@ async def find_batch_by_operation_id(
     if existing is None:
         return None
     return await get_batch_detail(session, existing.id)
+
+
+async def find_batch_by_operation_any_type(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    operation_id: str,
+    submitted_by: str | None = None,
+) -> ApprovalBatch | None:
+    """按 operation_id 查询项目内批次（跨 batch_type，优先提交者自身批次）。"""
+    stmt = (
+        select(ApprovalBatch)
+        .where(ApprovalBatch.project_id == project_id)
+        .where(ApprovalBatch.operation_id == operation_id)
+    )
+    if submitted_by is not None:
+        stmt = stmt.where(ApprovalBatch.submitted_by == submitted_by)
+    stmt = stmt.order_by(
+        ApprovalBatch.submitted_at.desc(), ApprovalBatch.id.desc()
+    ).limit(1)
+    existing = (await session.execute(stmt)).scalar_one_or_none()
+    if existing is None:
+        return None
+    return await get_batch_detail(session, existing.id)

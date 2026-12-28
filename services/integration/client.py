@@ -10,6 +10,7 @@ import httpx
 
 from reqradar.infrastructure.knowledge import (
     KnowledgeServiceClient,
+    KnowledgeServiceError,
     build_service_principal,
 )
 from reqradar.kernel.observability import get_request_id, get_trace_id
@@ -18,6 +19,16 @@ from reqradar.knowledge_svc.application.principal import PrincipalContext
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 30.0
+
+
+class ServiceClientError(Exception):
+    """下游内部服务返回的非 2xx 错误（保留 code/status 供 MCP 统一错误结构使用）。"""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
 
 _LEGACY_TYPES = {
     "glossary": "Glossary",
@@ -87,6 +98,37 @@ class ServiceClient:
             headers["X-Trace-Id"] = trace_id
         return headers
 
+    @staticmethod
+    def _json_or_error(resp: httpx.Response) -> dict:
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.status_code >= 400:
+            detail = data.get("detail") if isinstance(data, dict) else None
+            error: dict = {}
+            if isinstance(detail, dict) and isinstance(detail.get("error"), dict):
+                error = detail["error"]
+            elif isinstance(detail, dict):
+                error = detail
+            code = str(
+                error.get("code")
+                or (data.get("code") if isinstance(data, dict) else "")
+                or ""
+            )
+            message = str(
+                error.get("message")
+                or (detail if isinstance(detail, str) and detail else "")
+                or resp.text
+                or f"HTTP {resp.status_code}"
+            )
+            if resp.status_code == 404 and not code:
+                code = "NOT_FOUND"
+            raise ServiceClientError(
+                code or "UPSTREAM_ERROR", message, status_code=resp.status_code
+            )
+        return data if isinstance(data, dict) else {}
+
     # ── Cognitive-RT ──────────────────────────────────
     async def get_sessions(
         self, project_id: str, status: str | None = None, limit: int = 20
@@ -100,7 +142,7 @@ class ServiceClient:
             params=params,
             headers=self._trace_headers(),
         )
-        return resp.json()
+        return self._json_or_error(resp)
 
     async def get_session_detail(self, session_id: str) -> dict:
         client = await self._get_client()
@@ -108,7 +150,7 @@ class ServiceClient:
             f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}",
             headers=self._trace_headers(),
         )
-        return resp.json()
+        return self._json_or_error(resp)
 
     async def get_evidence(
         self,
@@ -128,7 +170,7 @@ class ServiceClient:
             params=params,
             headers=self._trace_headers(),
         )
-        return resp.json()
+        return self._json_or_error(resp)
 
     # ── Knowledge Service ─────────────────────────────
     async def query_knowledge(
@@ -145,6 +187,8 @@ class ServiceClient:
         min_score: float | None = None,
         match_mode: str = "all",
         fields: list[str] | None = None,
+        include_full_content: bool = False,
+        skip_rerank: bool = False,
     ) -> dict:
         """调用 knowledge-service 混合检索（优先使用 MCP Key 绑定的 Principal）。"""
         effective_principal = principal or build_service_principal(
@@ -153,19 +197,39 @@ class ServiceClient:
             role="service",
             caller_service="integration-service",
         )
-        return await self._knowledge.search(
-            effective_principal,
-            project_id,
-            query,
-            node_types=canonical_knowledge_types(knowledge_types),
-            top_k=top_k,
-            tags=tags,
-            freshness=freshness,
-            confidence_min=confidence_min,
-            min_score=min_score,
-            match_mode=match_mode,
-            fields=fields,
-        )
+        try:
+            return await self._knowledge.search(
+                effective_principal,
+                project_id,
+                query,
+                node_types=canonical_knowledge_types(knowledge_types),
+                top_k=top_k,
+                tags=tags,
+                freshness=freshness,
+                confidence_min=confidence_min,
+                min_score=min_score,
+                match_mode=match_mode,
+                fields=fields,
+                include_full_content=include_full_content,
+                skip_rerank=skip_rerank,
+            )
+        except KnowledgeServiceError as exc:
+            # 滚动升级兼容：旧版 knowledge-service 禁止 extra 字段（422）时降级重试。
+            if exc.status_code == 422 and (include_full_content or skip_rerank):
+                return await self._knowledge.search(
+                    effective_principal,
+                    project_id,
+                    query,
+                    node_types=canonical_knowledge_types(knowledge_types),
+                    top_k=top_k,
+                    tags=tags,
+                    freshness=freshness,
+                    confidence_min=confidence_min,
+                    min_score=min_score,
+                    match_mode=match_mode,
+                    fields=fields,
+                )
+            raise
 
     async def get_knowledge_stats(self, principal: PrincipalContext, project_id: str) -> dict:
         return await self._knowledge.stats(principal, project_id)
@@ -309,6 +373,13 @@ class ServiceClient:
             principal=principal,
         )
 
+    async def get_batch_by_operation(
+        self, principal: PrincipalContext, project_id: str, operation_id: str
+    ) -> dict:
+        return await self._knowledge.get_batch_by_operation(
+            principal, project_id, operation_id
+        )
+
     # ── Output Service ────────────────────────────────
     async def get_latest_report(self, session_id: str) -> dict:
         client = await self._get_client()
@@ -316,7 +387,7 @@ class ServiceClient:
             f"{self._output_url}/internal/v2/reports/{session_id}/latest",
             headers=self._trace_headers(),
         )
-        return resp.json()
+        return self._json_or_error(resp)
 
     async def get_report_content(self, task_id: str) -> dict:
         client = await self._get_client()
@@ -324,4 +395,4 @@ class ServiceClient:
             f"{self._output_url}/internal/v2/reports/{task_id}/content",
             headers=self._trace_headers(),
         )
-        return resp.json()
+        return self._json_or_error(resp)

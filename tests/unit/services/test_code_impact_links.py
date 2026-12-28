@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 
-from reqradar.kernel.models import CodeDependency, CodeModule, RequirementCodeLink
+from reqradar.kernel.models import Chunk, CodeDependency, CodeModule, RequirementCodeLink
 from services.integration.mcp_project_data import (
     extract_code_search_terms,
     read_code_impact,
     read_code_modules_by_prefixes,
+    read_requirement_code_context,
+    read_requirement_links_for_modules,
     search_code_modules,
 )
 
@@ -328,3 +330,272 @@ async def test_search_code_modules_orders_by_relevance_and_reports_truncation(
     assert result["truncated"] is True
     assert result["candidate_count"] == 1
     assert result["items"][0]["short_name"] == "LimitPriceService"
+
+
+async def test_read_code_impact_separates_legacy_links_and_ignores_generic_tokens(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="impact-legacy")
+    pid = uuid.UUID(project_id)
+    chunk_id = uuid.uuid4()
+    keep_module_id = uuid.uuid4()
+    generic_module_id = uuid.uuid4()
+    async with factory() as session:
+        session.add_all(
+            [
+                CodeModule(
+                    id=keep_module_id,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.KeepService",
+                    short_name="KeepService",
+                    file_path="billing/keep.py",
+                    line_start=1,
+                ),
+                CodeModule(
+                    id=generic_module_id,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.ListService",
+                    short_name="ListService",
+                    file_path="billing/list.py",
+                    line_start=1,
+                ),
+            ]
+        )
+        session.add(
+            Chunk(
+                id=chunk_id,
+                project_id=pid,
+                chunk_type="paragraph",
+                content="需求 v2.20-限价助手:v1 片段含 16 编号",
+                position=0,
+            )
+        )
+        await session.flush()
+        session.add_all(
+            [
+                RequirementCodeLink(
+                    project_id=pid,
+                    chunk_id=chunk_id,
+                    code_module_id=keep_module_id,
+                    link_type="filename_match",
+                    confidence=0.65,
+                    evidence="需求片段命中代码标识符: limitprice",
+                    evidence_json={},
+                ),
+                RequirementCodeLink(
+                    project_id=pid,
+                    chunk_id=chunk_id,
+                    code_module_id=generic_module_id,
+                    link_type="filename_match",
+                    confidence=0.65,
+                    evidence="需求片段命中代码标识符: list",
+                    evidence_json={},
+                ),
+            ]
+        )
+        await session.commit()
+
+    result = read_code_impact(
+        sync_factory,
+        project_id,
+        file_paths=[],
+        requirement_identifiers=["v2.20-限价助手:v1"],
+        depth=1,
+        limit=50,
+    )
+    assert result["direct"] == []
+    assert len(result["legacy"]) == 1
+    legacy = result["legacy"][0]
+    assert legacy["code_module_id"] == str(keep_module_id)
+    assert legacy["classification"] == "candidate"
+    assert legacy["legacy"] is True
+    assert legacy["source"] == "requirement_code_links_legacy"
+    assert all(item["code_module_id"] != str(generic_module_id) for item in result["legacy"])
+
+    # 短数字 release/external id（16）不参与 legacy chunk 词面匹配，避免全量噪声
+    numeric = read_code_impact(
+        sync_factory,
+        project_id,
+        file_paths=[],
+        requirement_identifiers=["16"],
+        depth=1,
+        limit=50,
+    )
+    assert numeric["legacy"] == []
+
+
+async def test_read_requirement_code_context_prefers_new_model_links(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="context-links")
+    pid = uuid.UUID(project_id)
+    req_id = uuid.uuid4()
+    module_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                id=module_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.LimitService",
+                short_name="LimitService",
+                file_path="billing/limit.py",
+                line_start=1,
+                line_end=20,
+            )
+        )
+        session.add(
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_id,
+                requirement_key="REQ-CTX:v1",
+                code_module_id=module_id,
+                link_type="annotation",
+                confidence=0.7,
+                evidence="需求文本标识符命中",
+                evidence_json={"signal": "identifier_match"},
+            )
+        )
+        await session.commit()
+    context = read_requirement_code_context(
+        sync_factory,
+        project_id,
+        [str(req_id), "REQ-CTX:v1"],
+        limit=5,
+        include_legacy=True,
+    )
+    assert context["total"] == 1
+    item = context["items"][0]
+    assert item["node_type"] == "CodeModule"
+    assert item["link_type"] == "annotation"
+    assert item["classification"] == "derived"
+    assert item["evidence_detail"]["signal"] == "identifier_match"
+    assert item["legacy"] is False
+
+    linked = read_requirement_links_for_modules(
+        sync_factory, project_id, [str(module_id)], limit=10
+    )
+    assert linked["total"] == 1
+    assert linked["truncated"] is False
+    assert linked["items"][0]["requirement_key"] == "REQ-CTX:v1"
+    assert linked["items"][0]["classification"] == "derived"
+
+
+async def test_read_code_impact_reports_legacy_total_and_module_requirement_truncation(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="legacy-total")
+    pid = uuid.UUID(project_id)
+    chunk_id = uuid.uuid4()
+    module_ids = [uuid.uuid4() for _ in range(3)]
+    req_ids = [uuid.uuid4() for _ in range(2)]
+    async with factory() as session:
+        session.add_all(
+            [
+                CodeModule(
+                    id=mid,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name=f"billing.LegacyService{idx}",
+                    short_name=f"LegacyService{idx}",
+                    file_path=f"billing/legacy_{idx}.py",
+                    line_start=1,
+                )
+                for idx, mid in enumerate(module_ids)
+            ]
+        )
+        session.add(
+            Chunk(
+                id=chunk_id,
+                project_id=pid,
+                chunk_type="paragraph",
+                content="需求 LEGACY-KEY:v1 片段",
+                position=0,
+            )
+        )
+        await session.flush()
+        for idx, mid in enumerate(module_ids):
+            session.add(
+                RequirementCodeLink(
+                    project_id=pid,
+                    chunk_id=chunk_id,
+                    code_module_id=mid,
+                    link_type="filename_match",
+                    confidence=0.65,
+                    evidence=f"需求片段命中代码标识符: legacy{idx}",
+                    evidence_json={},
+                )
+            )
+        session.add_all(
+            [
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_ids[0],
+                    requirement_key="REQ-A:v1",
+                    code_module_id=module_ids[0],
+                    link_type="annotation",
+                    confidence=0.7,
+                    evidence="a",
+                    evidence_json={},
+                ),
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_ids[1],
+                    requirement_key="REQ-B:v1",
+                    code_module_id=module_ids[0],
+                    link_type="annotation",
+                    confidence=0.7,
+                    evidence="b",
+                    evidence_json={},
+                ),
+            ]
+        )
+        await session.commit()
+
+    result = read_code_impact(
+        sync_factory,
+        project_id,
+        file_paths=[],
+        requirement_identifiers=["LEGACY-KEY:v1"],
+        depth=1,
+        limit=50,
+        legacy_limit=1,
+    )
+    assert len(result["legacy"]) == 1
+    assert result["legacy_total"] == 3
+    assert result["truncated"] is True
+
+    # 多模块指向同一需求时不应误报 truncated；存在第二个 distinct 需求才截断
+    single = read_requirement_links_for_modules(
+        sync_factory, project_id, [str(module_ids[0])], limit=1
+    )
+    assert single["total"] == 1
+    assert single["truncated"] is True
+    # 仅一个 distinct 需求、多行重复链接 -> 不误报
+    async with factory() as session:
+        session.add(
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_ids[0],
+                requirement_key="REQ-A:v1",
+                code_module_id=module_ids[1],
+                link_type="rule_match",
+                confidence=0.8,
+                evidence="dup req",
+                evidence_json={},
+            )
+        )
+        await session.commit()
+    dedup = read_requirement_links_for_modules(
+        sync_factory, project_id, [str(module_ids[0]), str(module_ids[1])], limit=2
+    )
+    assert dedup["total"] == 2
+    assert dedup["truncated"] is False
