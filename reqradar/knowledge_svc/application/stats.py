@@ -41,6 +41,9 @@ def _empty_extended_metrics() -> dict[str, Any]:
         "module_stats": _empty_module_stats(),
         "data_integration_count": 0,
         "pending_reviews": 0,
+        "by_trust": {},
+        "by_provenance": {},
+        "by_impact": {},
     }
 
 
@@ -163,6 +166,25 @@ async def _load_extended_metrics(
         entry = result.get(str(pid))
         if entry is not None:
             entry["pending_reviews"] = int(count)
+
+    for field, column in (
+        ("by_trust", KnowledgeNode.trust_level),
+        ("by_provenance", KnowledgeNode.provenance_type),
+        ("by_impact", KnowledgeNode.impact_level),
+    ):
+        rows = await session.execute(
+            select(KnowledgeNode.project_id, column, func.count())
+            .where(
+                KnowledgeNode.project_id.in_(project_ids),
+                KnowledgeNode.status == "approved",
+                KnowledgeNode.is_deleted.is_(False),
+            )
+            .group_by(KnowledgeNode.project_id, column)
+        )
+        for pid, value, count in rows.all():
+            entry = result.get(str(pid))
+            if entry is not None:
+                entry[field][str(value)] = int(count)
     return result
 
 

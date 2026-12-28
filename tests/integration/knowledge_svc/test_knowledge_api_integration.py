@@ -2201,6 +2201,41 @@ def test_source_evidence_snapshot_persists_with_node(client, settings, project_i
     assert len(entry["excerpt"]) == 500
     assert "unexpected" not in entry
 
+    update = _call(
+        client,
+        settings,
+        "POST",
+        f"{BASE}/submit",
+        pm,
+        payload={
+            "project_id": str(project_id),
+            "batch_type": "submit_knowledge",
+            "operation_id": f"op-evidence-update-{uuid.uuid4()}",
+            "items": [
+                {
+                    "item_type": "node",
+                    "action": "update",
+                    "entity_type": "Glossary",
+                    "payload": {
+                        "node_id": node_id,
+                        "title": detail.json()["title"],
+                        "content": "更新后的定义",
+                        "properties": {"term": "证据术语", "definition": "更新后的定义"},
+                    },
+                }
+            ],
+        },
+    )
+    assert update.status_code == 200, update.text
+    approved_update = _approve(client, settings, pm, update.json()["batch_id"])
+    assert approved_update.status_code == 200, approved_update.text
+    updated_detail = _call(client, settings, "GET", f"{BASE}/nodes/{node_id}", pm).json()
+    updated_source = updated_detail["source"]
+    assert updated_source["evidence_id"] == "ev-001"
+    assert updated_source["source_ref"] == "evidence:ev-001"
+    assert len(updated_source["evidence"]) == 1
+    assert updated_source["origin"] == "user"
+
 
 def test_code_ref_validation_and_persistence(client, settings, project_id):
     """T1.2：非法 code_ref 返回 400；合法 source.code_ref/code_refs 入库且可读。"""

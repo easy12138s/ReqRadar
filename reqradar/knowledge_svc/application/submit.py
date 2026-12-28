@@ -169,6 +169,52 @@ def _prepare_items(
     return prepared
 
 
+async def _merge_update_sources(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    prepared: list[dict[str, Any]],
+) -> None:
+    """update 候选以目标节点现有 source 为基线合并，保留 evidence/code_refs/doc_refs。"""
+    update_ids = [
+        nid
+        for nid in (
+            _parse_uuid((item.get("payload") or {}).get("node_id"))
+            for item in prepared
+            if item.get("item_type") == "node" and item.get("action") == "update"
+        )
+        if nid is not None
+    ]
+    if not update_ids:
+        return
+    nodes = await get_nodes_by_ids(
+        session,
+        node_ids=update_ids,
+        status=None,
+        include_deleted=False,
+        project_id=project_id,
+    )
+    node_map = {node.id: node for node in nodes}
+    for item in prepared:
+        if item.get("item_type") != "node" or item.get("action") != "update":
+            continue
+        payload = item.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        nid = _parse_uuid(payload.get("node_id"))
+        node = node_map.get(nid) if nid is not None else None
+        if node is None:
+            continue
+        existing_source = dict(node.source or {})
+        incoming_source = payload.get("source")
+        if not isinstance(incoming_source, dict):
+            continue
+        merged = dict(existing_source)
+        for key, value in incoming_source.items():
+            if value is not None:
+                merged[key] = value
+        payload["source"] = normalize_source(merged)
+
+
 def _parse_uuid(value: Any) -> uuid.UUID | None:
     if isinstance(value, uuid.UUID):
         return value
@@ -396,6 +442,7 @@ async def submit_knowledge(
         )
 
     prepared = _prepare_items(principal, project_id, items, batch_type=batch_type)
+    await _merge_update_sources(session, project_id, prepared)
     update_types = await _validate_project_refs(session, project_id, prepared)
     if update_types:
         policy.require_submit(principal, project_id, batch_type, update_types)

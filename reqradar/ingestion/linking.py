@@ -116,11 +116,25 @@ def build_requirement_links(
             if ident:
                 req_by_key[str(ident)] = req
 
-    # 1) ModuleProfile related_requirements + paths（高置信结构信号）
+    # 1) ModuleProfile related_requirements + paths/code_refs（高置信结构信号）
     for profile in profiles:
         props = profile.get("properties") or {}
+        source = profile.get("source") or {}
         related = [str(x) for x in (props.get("related_requirements") or []) if str(x)]
-        paths = [str(x) for x in (props.get("paths") or []) if str(x)]
+        raw_paths: list[str] = [str(x) for x in (props.get("paths") or []) if str(x)]
+        candidate_refs: list[Any] = []
+        if isinstance(source.get("code_refs"), list):
+            candidate_refs.extend(source["code_refs"])
+        if isinstance(source.get("code_ref"), dict):
+            candidate_refs.append(source["code_ref"])
+        for ref in candidate_refs:
+            if isinstance(ref, dict) and ref.get("file_path"):
+                raw_paths.append(str(ref["file_path"]))
+        paths: list[str] = []
+        for path in raw_paths:
+            cleaned = path.strip()
+            if cleaned and cleaned not in paths:
+                paths.append(cleaned)
         if not related or not paths:
             continue
         for rel in related:
@@ -147,6 +161,7 @@ def build_requirement_links(
                         ),
                         "module_name": props.get("module_name"),
                         "paths": paths,
+                        "paths_source": "code_refs" if candidate_refs else "properties.paths",
                         "file_path": fp,
                         "matched_requirement_key": rel,
                     },

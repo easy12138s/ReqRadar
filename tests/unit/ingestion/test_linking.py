@@ -66,3 +66,46 @@ def test_build_requirement_links_uses_module_profile_and_identifiers():
         assert link["code_module_id"]
         assert link["evidence"]
         assert link["rule_version"] == "links-v1"
+
+
+def test_build_requirement_links_reads_module_source_code_refs():
+    req = {
+        "node_id": str(uuid.uuid4()),
+        "requirement_key": "SYS-300",
+        "title": "模块引用路径",
+        "content": "更新收费视图",
+        "properties": {"external_id": "SYS-300"},
+    }
+    module = {
+        "id": str(uuid.uuid4()),
+        "file_path": "outpatient-service/application/app_charge/views.py",
+        "qualified_name": "views.ChargeViewSet",
+        "short_name": "ChargeViewSet",
+        "module_type": "class",
+        "line_start": 1,
+    }
+    profile = {
+        "node_id": str(uuid.uuid4()),
+        "title": "收费模块",
+        "properties": {
+            "module_name": "收费模块",
+            "related_requirements": ["SYS-300"],
+        },
+        "source": {
+            "origin": "user",
+            "code_refs": [
+                {
+                    "source_id": "repo:p",
+                    "file_path": "application/app_charge",
+                    "symbol_kind": "directory",
+                }
+            ],
+        },
+    }
+    links = build_requirement_links([req], [module], [profile])
+    assert any(
+        link["link_type"] == "rule_match"
+        and link["code_module_id"] == module["id"]
+        and link["evidence_json"].get("paths_source") == "code_refs"
+        for link in links
+    )

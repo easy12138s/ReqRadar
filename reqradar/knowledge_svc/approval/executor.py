@@ -443,6 +443,13 @@ async def _execute_node_update(
     before_title = before.title
     before_content = before.content
     before_properties = dict(before.properties or {})
+    incoming_source = payload.get("source")
+    merged_source: dict[str, Any] | None = None
+    if isinstance(incoming_source, dict):
+        merged_source = dict(before.source or {})
+        for key, value in incoming_source.items():
+            if value is not None:
+                merged_source[key] = value
     node = await update_node(
         session,
         graph_store=graph_store,
@@ -452,7 +459,7 @@ async def _execute_node_update(
         content=payload.get("content"),
         properties=payload.get("properties"),
         tags=payload.get("tags"),
-        source=payload.get("source"),
+        source=merged_source,
         tags_add=payload.get("tags_add"),
         tags_remove=payload.get("tags_remove"),
         properties_patch=payload.get("properties_patch"),

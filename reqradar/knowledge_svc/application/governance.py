@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -437,6 +439,18 @@ async def reconcile_source_freshness(
     不修改 status/confidence_score/quality；不删除节点；不 commit（由调用方控制事务）。
     """
     effective_batch = max(1, min(int(limit), 2000))
+    effective_revisions = dict(source_revisions)
+    legacy_key = f"repo:{project_id}"
+    per_source = {
+        key: value
+        for key, value in source_revisions.items()
+        if key.startswith(f"{legacy_key}:")
+    }
+    if per_source and legacy_key not in effective_revisions:
+        combined = hashlib.sha256(
+            json.dumps(per_source, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:64]
+        effective_revisions[legacy_key] = combined
     hits: list[tuple[KnowledgeNode, str, str, str]] = []
     checked = 0
     cursor_created: Any = None
@@ -472,7 +486,7 @@ async def reconcile_source_freshness(
             break
         checked += len(rows)
         for node in rows:
-            matched = _match_source_revision(node, source_revisions)
+            matched = _match_source_revision(node, effective_revisions)
             if matched is not None:
                 hits.append((node, matched[0], matched[1], matched[2]))
         last = rows[-1]
