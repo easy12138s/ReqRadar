@@ -487,6 +487,187 @@ async def test_read_requirement_code_context_prefers_new_model_links(
     assert linked["items"][0]["classification"] == "derived"
 
 
+async def test_read_code_impact_filters_generic_annotation_tokens(runtime_pg, seed_project):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="generic-annotation")
+    pid = uuid.UUID(project_id)
+    req_id = uuid.uuid4()
+    generic_module = uuid.uuid4()
+    specific_module = uuid.uuid4()
+    async with factory() as session:
+        session.add_all(
+            [
+                CodeModule(
+                    id=generic_module,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.Category",
+                    short_name="category",
+                    file_path="billing/category.py",
+                    line_start=1,
+                ),
+                CodeModule(
+                    id=specific_module,
+                    project_id=pid,
+                    module_type="class",
+                    qualified_name="billing.LimitPriceService",
+                    short_name="LimitPriceService",
+                    file_path="billing/limit_service.py",
+                    line_start=1,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_id,
+                    requirement_key="REQ-GENERIC:v1",
+                    code_module_id=generic_module,
+                    link_type="annotation",
+                    confidence=0.7,
+                    evidence="需求文本标识符 category 命中代码模块 category",
+                    evidence_json={"signal": "identifier_match", "token": "category"},
+                ),
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_id,
+                    requirement_key="REQ-GENERIC:v1",
+                    code_module_id=specific_module,
+                    link_type="annotation",
+                    confidence=0.7,
+                    evidence="需求文本标识符 limitprice 命中代码模块 LimitPriceService",
+                    evidence_json={"signal": "identifier_match", "token": "limitprice"},
+                ),
+            ]
+        )
+        await session.commit()
+    result = read_code_impact(
+        sync_factory,
+        project_id,
+        file_paths=[],
+        requirement_identifiers=[str(req_id)],
+        depth=1,
+        limit=50,
+    )
+    names = [item["short_name"] for item in result["direct"]]
+    assert "LimitPriceService" in names
+    assert "category" not in names
+    context = read_requirement_code_context(
+        sync_factory, project_id, [str(req_id)], limit=5
+    )
+    assert [item["short_name"] for item in context["items"]] == ["LimitPriceService"]
+
+
+async def test_read_code_impact_matches_directory_prefix_and_release_code(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="prefix-release-code")
+    pid = uuid.UUID(project_id)
+    req_id = uuid.uuid4()
+    module_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                id=module_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.services.LimitService",
+                short_name="LimitService",
+                file_path="repo/billing/services/limit.py",
+                line_start=1,
+                line_end=20,
+            )
+        )
+        session.add(
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_id,
+                requirement_key="REL-1:v2",
+                code_module_id=module_id,
+                link_type="rule_match",
+                confidence=0.9,
+                evidence="ModuleProfile related_requirements 命中 REL-1",
+                evidence_json={"signal": "module_profile_related_requirements"},
+            )
+        )
+        await session.commit()
+    result = read_code_impact(
+        sync_factory,
+        project_id,
+        file_paths=["billing/services"],
+        requirement_identifiers=["REL-1"],
+        depth=0,
+        limit=10,
+    )
+    assert len(result["direct"]) == 1
+    assert result["direct"][0]["code_module_id"] == str(module_id)
+    assert result["direct"][0]["classification"] == "confirmed"
+
+
+async def test_generic_annotation_links_do_not_starve_valid_links(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="generic-pagination")
+    pid = uuid.UUID(project_id)
+    req_id = uuid.uuid4()
+    module_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            CodeModule(
+                id=module_id,
+                project_id=pid,
+                module_type="class",
+                qualified_name="billing.LimitService",
+                short_name="LimitService",
+                file_path="billing/limit.py",
+                line_start=1,
+                line_end=20,
+            )
+        )
+        generic_links = [
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_id,
+                requirement_key="REQ-VALID:v1",
+                code_module_id=module_id,
+                link_type="annotation",
+                confidence=0.9,
+                evidence=f"需求文本标识符 category 命中代码模块 category {idx}",
+                evidence_json={},
+            )
+            for idx in range(205)
+        ]
+        session.add_all(generic_links)
+        session.add(
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_id,
+                requirement_key="REQ-VALID:v1",
+                code_module_id=module_id,
+                link_type="annotation",
+                confidence=0.5,
+                evidence="需求文本标识符 limitprice 命中代码模块 LimitService",
+                evidence_json={"signal": "identifier_match", "token": "limitprice"},
+            )
+        )
+        await session.commit()
+    context = read_requirement_code_context(
+        sync_factory, project_id, [str(req_id), "REQ-VALID:v1"], limit=5
+    )
+    assert [item["short_name"] for item in context["items"]] == ["LimitService"]
+    linked = read_requirement_links_for_modules(
+        sync_factory, project_id, [str(module_id)], limit=1
+    )
+    assert linked["items"][0]["requirement_key"] == "REQ-VALID:v1"
+    assert linked["items"][0]["code_module_id"] == str(module_id)
+
+
 async def test_read_code_impact_reports_legacy_total_and_module_requirement_truncation(
     runtime_pg, seed_project
 ):

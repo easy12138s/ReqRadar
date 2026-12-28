@@ -496,6 +496,7 @@ async def submit_knowledge(
     effective_lax = await _effective_lax_mode(
         session, prepared, batch_type=batch_type, principal_lax=principal.lax_mode
     )
+    effective_submission_id = submission_id or uuid.uuid4()
 
     try:
         batch, decision, conflict_hint = await submit_batch_with_mode(
@@ -506,7 +507,7 @@ async def submit_knowledge(
             submitter_role=principal.role[:16],
             items=prepared,
             operation_id=str(operation_id),
-            submission_id=submission_id,
+            submission_id=effective_submission_id,
             lax_mode=effective_lax,
             graph_store=graph_store,
             embedding_client=embedding_client,

@@ -12,6 +12,7 @@ from uuid import UUID
 
 from sqlalchemy import case, func, literal, or_, select
 
+from reqradar.kernel.generic_tokens import GENERIC_LINK_TOKENS
 from reqradar.kernel.models import (
     Chunk,
     CodeDependency,
@@ -578,47 +579,10 @@ def search_code_modules(
         }
 
 
-_LEGACY_LINK_GENERIC_TOKENS = frozenset(
-    {
-        "list",
-        "get",
-        "set",
-        "all",
-        "any",
-        "view",
-        "views",
-        "update",
-        "create",
-        "delete",
-        "query",
-        "fetch",
-        "index",
-        "model",
-        "module",
-        "serializer",
-        "service",
-        "tests",
-        "test",
-        "error",
-        "request",
-        "response",
-        "return",
-        "object",
-        "value",
-        "values",
-        "string",
-        "none",
-        "true",
-        "false",
-        "self",
-        "class",
-        "function",
-        "import",
-        "const",
-        "outpatient",
-    }
+_LEGACY_LINK_GENERIC_TOKENS = GENERIC_LINK_TOKENS
+_LEGACY_EVIDENCE_TOKEN_RE = re.compile(
+    r"标识符(?:[:：]\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)"
 )
-_LEGACY_EVIDENCE_TOKEN_RE = re.compile(r"标识符[:：]\s*([A-Za-z_][A-Za-z0-9_]*)")
 _LEGACY_IDENTIFIER_MIN_LEN = 6
 
 
@@ -682,13 +646,25 @@ def _link_classification(link: RequirementCodeLink) -> str:
     return "candidate"
 
 
-def _legacy_evidence_generic(link: RequirementCodeLink) -> bool:
+def _link_evidence_token(link: RequirementCodeLink) -> str:
     evidence_json = link.evidence_json if isinstance(link.evidence_json, dict) else {}
     token = str(evidence_json.get("token") or "").strip().lower()
     if not token and link.evidence:
         match = _LEGACY_EVIDENCE_TOKEN_RE.search(link.evidence)
         if match:
             token = match.group(1).strip().lower()
+    return token
+
+
+def _legacy_evidence_generic(link: RequirementCodeLink) -> bool:
+    token = _link_evidence_token(link)
+    return bool(token and token in _LEGACY_LINK_GENERIC_TOKENS)
+
+
+def _is_generic_annotation_link(link: RequirementCodeLink) -> bool:
+    if link.link_type != "annotation":
+        return False
+    token = _link_evidence_token(link)
     return bool(token and token in _LEGACY_LINK_GENERIC_TOKENS)
 
 
@@ -730,6 +706,18 @@ def _load_modules_by_ids(
         cache[module.id] = module
 
 
+def _new_requirement_link_generic_clause() -> Any:
+    """SQL 侧先排除 evidence_json.token 已明确的通用 annotation，减少分页扫描噪声。"""
+    generic_tokens = sorted(_LEGACY_LINK_GENERIC_TOKENS)
+    token_expr = func.lower(
+        func.coalesce(RequirementCodeLink.evidence_json.op("->>")("token"), "")
+    )
+    return or_(
+        RequirementCodeLink.link_type != "annotation",
+        token_expr.notin_(generic_tokens),
+    )
+
+
 def _query_new_requirement_links(
     session: Any,
     project_id: UUID,
@@ -743,24 +731,52 @@ def _query_new_requirement_links(
         conditions.append(RequirementCodeLink.requirement_node_id.in_(uuid_ids))
     if text_ids:
         conditions.append(RequirementCodeLink.requirement_key.in_(text_ids))
+        for value in text_ids:
+            # 兼容 ModuleProfile.related_requirements 使用稳定 release_code 的约定。
+            escaped = _escape_like(value)
+            conditions.append(
+                RequirementCodeLink.requirement_key.like(f"{escaped}:%", escape="\\")
+            )
     if not conditions:
         return []
-    return list(
-        session.execute(
-            select(RequirementCodeLink)
-            .where(
-                RequirementCodeLink.project_id == project_id,
-                RequirementCodeLink.is_stale.is_(False),
-                RequirementCodeLink.code_module_id.is_not(None),
-                or_(RequirementCodeLink.requirement_node_id.is_not(None), RequirementCodeLink.requirement_key.is_not(None)),
-                or_(*conditions),
-            )
-            .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
-            .limit(limit)
-        )
-        .scalars()
-        .all()
+    base_filters = (
+        RequirementCodeLink.project_id == project_id,
+        RequirementCodeLink.is_stale.is_(False),
+        RequirementCodeLink.code_module_id.is_not(None),
+        or_(
+            RequirementCodeLink.requirement_node_id.is_not(None),
+            RequirementCodeLink.requirement_key.is_not(None),
+        ),
+        or_(*conditions),
+        _new_requirement_link_generic_clause(),
     )
+    page_size = max(200, min(int(limit), 500))
+    valid: list[RequirementCodeLink] = []
+    offset = 0
+    while len(valid) < limit:
+        rows = list(
+            session.execute(
+                select(RequirementCodeLink)
+                .where(*base_filters)
+                .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
+                .offset(offset)
+                .limit(page_size)
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            break
+        offset += len(rows)
+        for link in rows:
+            if _is_generic_annotation_link(link):
+                continue
+            valid.append(link)
+            if len(valid) >= limit:
+                break
+        if len(rows) < page_size:
+            break
+    return valid[:limit]
 
 
 def _legacy_match_identifiers(identifiers: list[str]) -> list[str]:
@@ -889,7 +905,13 @@ def read_code_impact(
                 escaped = _escape_like(path)
                 path_clauses.append(CodeModule.file_path == path)
                 path_clauses.append(
+                    CodeModule.file_path.startswith(f"{path}/", autoescape=True)
+                )
+                path_clauses.append(
                     CodeModule.file_path.like(f"%/{escaped}", escape="\\")
+                )
+                path_clauses.append(
+                    CodeModule.file_path.like(f"%/{escaped}/%", escape="\\")
                 )
             path_limit = 1000
             path_rows = (
@@ -1248,63 +1270,89 @@ def read_requirement_links_for_modules(
     uuids = [mid for mid in (_safe_uuid(value) for value in module_ids) if mid is not None]
     if not uuids:
         return {"items": [], "total": 0, "truncated": False, "fetched_links": 0}
-    fetch_limit = max(limit * 4, 200)
+    page_size = max(limit * 4, 200)
+    base_filters = (
+        RequirementCodeLink.project_id == pid,
+        RequirementCodeLink.is_stale.is_(False),
+        RequirementCodeLink.code_module_id.in_(uuids),
+        or_(
+            RequirementCodeLink.requirement_node_id.is_not(None),
+            RequirementCodeLink.requirement_key.is_not(None),
+        ),
+        _new_requirement_link_generic_clause(),
+    )
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    truncated = False
+    fetched_links = 0
+    offset = 0
     with sync_factory() as session:
-        raw_rows = (
-            session.execute(
-                select(RequirementCodeLink)
-                .where(
-                    RequirementCodeLink.project_id == pid,
-                    RequirementCodeLink.is_stale.is_(False),
-                    RequirementCodeLink.code_module_id.in_(uuids),
-                    or_(
-                        RequirementCodeLink.requirement_node_id.is_not(None),
-                        RequirementCodeLink.requirement_key.is_not(None),
-                    ),
+        while len(items) < limit:
+            rows = list(
+                session.execute(
+                    select(RequirementCodeLink)
+                    .where(*base_filters)
+                    .order_by(
+                        RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc()
+                    )
+                    .offset(offset)
+                    .limit(page_size)
                 )
-                .order_by(RequirementCodeLink.confidence.desc(), RequirementCodeLink.id.asc())
-                .limit(fetch_limit + 1)
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-        sql_truncated = len(raw_rows) > fetch_limit
-        links = list(raw_rows[:fetch_limit])
-        items: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        truncated = sql_truncated
-        for link in links:
-            req_id = (
-                str(link.requirement_node_id)
-                if link.requirement_node_id is not None
-                else str(link.requirement_key or "")
-            )
-            if not req_id or req_id in seen:
-                continue
-            if len(items) >= limit:
-                truncated = True
+            if not rows:
                 break
-            seen.add(req_id)
-            items.append(
-                {
-                    "id": req_id,
-                    "node_id": str(link.requirement_node_id) if link.requirement_node_id else None,
-                    "node_type": "Requirement",
-                    "title": link.requirement_key or str(link.requirement_node_id or ""),
-                    "requirement_key": link.requirement_key,
-                    "code_module_id": str(link.code_module_id) if link.code_module_id else None,
-                    "link_type": link.link_type,
-                    "confidence": float(link.confidence or 0.5),
-                    "classification": _link_classification(link),
-                    "legacy": False,
-                    "source": "requirement_code_links",
-                    "evidence": link.evidence or "",
-                    "evidence_detail": dict(link.evidence_json or {}),
-                }
-            )
+            offset += len(rows)
+            fetched_links += len(rows)
+            hit_limit = False
+            for link in rows:
+                if _is_generic_annotation_link(link):
+                    continue
+                req_id = (
+                    str(link.requirement_node_id)
+                    if link.requirement_node_id is not None
+                    else str(link.requirement_key or "")
+                )
+                if not req_id or req_id in seen:
+                    continue
+                if len(items) >= limit:
+                    truncated = True
+                    hit_limit = True
+                    break
+                seen.add(req_id)
+                items.append(
+                    {
+                        "id": req_id,
+                        "node_id": (
+                            str(link.requirement_node_id) if link.requirement_node_id else None
+                        ),
+                        "node_type": "Requirement",
+                        "title": link.requirement_key or str(link.requirement_node_id or ""),
+                        "requirement_key": link.requirement_key,
+                        "code_module_id": (
+                            str(link.code_module_id) if link.code_module_id else None
+                        ),
+                        "link_type": link.link_type,
+                        "confidence": float(link.confidence or 0.5),
+                        "classification": _link_classification(link),
+                        "legacy": False,
+                        "source": "requirement_code_links",
+                        "evidence": link.evidence or "",
+                        "evidence_detail": dict(link.evidence_json or {}),
+                    }
+                )
+            if hit_limit:
+                break
+            if len(items) >= limit:
+                if len(rows) >= page_size:
+                    truncated = True
+                break
+            if len(rows) < page_size:
+                break
         return {
             "items": items,
             "total": len(items),
-            "fetched_links": len(links),
+            "fetched_links": fetched_links,
             "truncated": truncated,
         }

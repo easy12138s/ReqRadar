@@ -10,41 +10,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from reqradar.kernel.generic_tokens import GENERIC_LINK_TOKENS
+
 LINK_RULE_VERSION = "links-v1"
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{4,}")
-_GENERIC_TOKENS = frozenset(
-    {
-        "class",
-        "const",
-        "create",
-        "delete",
-        "error",
-        "false",
-        "fetch",
-        "function",
-        "import",
-        "index",
-        "model",
-        "module",
-        "none",
-        "object",
-        "query",
-        "request",
-        "response",
-        "return",
-        "self",
-        "serializer",
-        "service",
-        "string",
-        "tests",
-        "true",
-        "update",
-        "value",
-        "values",
-        "views",
-    }
-)
+_GENERIC_TOKENS = GENERIC_LINK_TOKENS
 
 
 def _module_tokens(module: dict[str, Any]) -> set[str]:

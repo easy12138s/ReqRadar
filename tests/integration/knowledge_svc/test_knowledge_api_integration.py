@@ -248,6 +248,7 @@ def test_batch_lookup_by_operation_and_detail_created(client, settings, project_
     )
     assert submitted.status_code == 200, submitted.text
     batch_id = submitted.json()["batch_id"]
+    assert submitted.json()["submission_id"]
     lookup = _call(
         client,
         settings,

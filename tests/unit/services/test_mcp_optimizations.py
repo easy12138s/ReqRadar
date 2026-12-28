@@ -15,6 +15,7 @@ from reqradar.kernel.models import (
 )
 from services.integration.client import ServiceClient, ServiceClientError
 from services.integration.mcp_audit import AuditLog
+from services.integration.mcp_format import json_size
 from services.integration.mcp_identity import (
     reset_mcp_context,
     set_mcp_context,
@@ -77,6 +78,23 @@ def _requirement_node(project_id: str, node_id: str, **extra) -> dict:
         "version": 1,
         **extra,
     }
+
+
+def _assert_budget_metadata(result: dict, budget: int) -> None:
+    assert json_size(result) == result["budget_used"]["chars"] <= budget
+    counts = result.get("section_counts") or {}
+    omitted = result.get("omitted_sections") or {}
+    summary = result.get("summary")
+    for key, entry in counts.items():
+        actual = len(result.get(key) or [])
+        assert entry["returned"] == actual, (key, entry, actual)
+        assert entry["omitted"] == max(0, entry["total"] - actual)
+        assert omitted.get(key, 0) == entry["omitted"]
+        if isinstance(summary, dict) and key in summary:
+            assert summary[key] == actual
+    for key, value in omitted.items():
+        assert value > 0
+        assert counts[key]["omitted"] == value
 
 
 @pytest.mark.asyncio
@@ -206,6 +224,30 @@ async def test_analyze_impact_scope_preserves_core_sections_and_separates_low_co
         async def get_knowledge_node(self, principal, node_id):
             return _requirement_node(project_id, str(node_id))
 
+        async def query_knowledge(self, project_id, query, **kwargs):
+            return {
+                "fused": [
+                    {
+                        "node_id": "uncertain-with-evidence",
+                        "node_type": "Glossary",
+                        "title": "潜在候选",
+                        "content": "候选摘要",
+                        "source": "fused",
+                        "node_source": {
+                            "origin": "import",
+                            "evidence": [
+                                {
+                                    "evidence_id": "ev-uncertain",
+                                    "kind": "session_evidence",
+                                    "source_uri": "uncertain.py",
+                                    "excerpt": "候选证据",
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+
     tools, _, _ = _register(NodeClient(), db_factory=sync_factory)
     tokens = _context(project_id)
     try:
@@ -253,8 +295,14 @@ async def test_analyze_impact_scope_preserves_core_sections_and_separates_low_co
     assert result["summary"]["indirect_code"] == len(result["indirect_code"])
     assert result["summary"]["direct_code"] == result["section_counts"]["direct_code"]["returned"]
     assert result["omitted_sections"]
-    assert result["budget_used"]["chars"] <= 4096
+    _assert_budget_metadata(result, 4096)
     assert result["evidence_refs"] is not None
+    # 被省略的 uncertain 候选证据不应继续出现在 evidence_refs
+    assert result["section_counts"]["uncertain_candidates"]["returned"] == 0
+    assert all(
+        ref.get("node_id") != "uncertain-with-evidence"
+        for ref in (result.get("evidence_refs") or [])
+    )
     warnings = " ".join(str(w) for w in result.get("warnings") or [])
     assert "response_budget_truncated" in warnings
 
@@ -347,6 +395,432 @@ async def test_analyze_impact_scope_supports_changed_files_code_change_mode(
     assert result["direct_requirements"][0]["module_impact"] == "direct"
     assert result["summary"]["direct_code"] == 1
     assert result["summary"]["direct_requirements"] == 1
+
+
+@pytest.mark.asyncio
+async def test_analyze_impact_scope_module_seed_uses_profile_paths_and_requirements(
+    runtime_pg, seed_project
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="impact-module-seed")
+    pid = uuid.UUID(project_id)
+    req_uuid = uuid.uuid4()
+    req_ind_uuid = uuid.uuid4()
+    module_id = uuid.uuid4()
+    async with factory() as session:
+        service = CodeModule(
+            id=module_id,
+            project_id=pid,
+            module_type="class",
+            qualified_name="billing.LimitPriceService",
+            short_name="LimitPriceService",
+            file_path="repo/billing/limit_service.py",
+            line_start=1,
+            line_end=80,
+        )
+        rule = CodeModule(
+            id=uuid.uuid4(),
+            project_id=pid,
+            module_type="class",
+            qualified_name="billing.LimitRuleSerializer",
+            short_name="LimitRuleSerializer",
+            file_path="repo/billing/limit_rule.py",
+            line_start=1,
+            line_end=30,
+        )
+        session.add_all([service, rule])
+        await session.flush()
+        session.add(
+            CodeDependency(
+                project_id=pid,
+                source_module_id=service.id,
+                target_module_id=rule.id,
+                dep_type="call",
+            )
+        )
+        session.add_all(
+            [
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_uuid,
+                    requirement_key="REQ-LIMIT:v1",
+                    code_module_id=service.id,
+                    link_type="rule_match",
+                    confidence=0.9,
+                    evidence="ModuleProfile related_requirements 命中",
+                    evidence_json={"signal": "module_profile_related_requirements"},
+                ),
+                RequirementCodeLink(
+                    project_id=pid,
+                    requirement_node_id=req_ind_uuid,
+                    requirement_key="REQ-IND:v1",
+                    code_module_id=rule.id,
+                    link_type="rule_match",
+                    confidence=0.9,
+                    evidence="间接模块关联需求",
+                    evidence_json={"signal": "module_profile_related_requirements"},
+                ),
+            ]
+        )
+        await session.commit()
+
+    module_node = {
+        "node_id": "mod-limit",
+        "project_id": project_id,
+        "type": "ModuleProfile",
+        "title": "医保限价",
+        "content": "医保限价规则与限价计算。",
+        "properties": {
+            "module_name": "医保限价",
+            "module_kind": "business",
+            "paths": ["repo/billing/limit_service.py"],
+            "related_requirements": ["REQ-LIMIT"],
+        },
+        "source": {"origin": "user"},
+        "status": "approved",
+        "freshness": "active",
+    }
+    requirement_node = {
+        "node_id": str(req_uuid),
+        "project_id": project_id,
+        "type": "Requirement",
+        "title": "限价需求",
+        "content": "医保限价需求。",
+        "requirement_key": "REQ-LIMIT:v1",
+        "properties": {"external_id": "REQ-LIMIT"},
+        "source": {"document_id": "REQ-LIMIT"},
+        "status": "approved",
+        "freshness": "active",
+    }
+
+    class ModuleClient(FakeServiceClient):
+        async def list_knowledge(self, principal, project_id, *, params=None):
+            node_type = (params or {}).get("node_type")
+            if node_type == "Requirement":
+                return {"items": [requirement_node], "total": 1}
+            return {"items": [module_node], "total": 1}
+
+        async def get_knowledge_node(self, principal, node_id):
+            return module_node
+
+        async def graph_traverse(self, principal, **kwargs):
+            return {"items": [], "total": 0, "truncated": False}
+
+        async def query_knowledge(self, project_id, query, **kwargs):
+            raise AssertionError("模块起点应优先通过 ModuleProfile 列表解析")
+
+    tools, _, _ = _register(ModuleClient(), db_factory=sync_factory)
+    tokens = _context(project_id)
+    try:
+        result = await tools["analyze_impact_scope"](
+            module="医保限价", depth=1, limit=10, detail_level="summary"
+        )
+    finally:
+        reset_mcp_context(tokens)
+    assert result["mode"] == "knowledge_seed"
+    assert result["seed_source"] == "module_lookup"
+    assert result["direct_code"][0]["qualified_name"] == "billing.LimitPriceService"
+    assert result["indirect_code"][0]["qualified_name"] == "billing.LimitRuleSerializer"
+    assert len(result["direct_requirements"]) == 1
+    assert result["direct_requirements"][0]["requirement_key"] == "REQ-LIMIT:v1"
+    assert result["direct_requirements"][0]["title"] == "限价需求"
+    assert result["direct_requirements"][0]["module_impact"] == "direct"
+    assert len(result["indirect_requirements"]) == 1
+    assert result["indirect_requirements"][0]["requirement_key"] == "REQ-IND:v1"
+    assert result["indirect_requirements"][0]["module_impact"] == "indirect"
+
+
+@pytest.mark.asyncio
+async def test_analyze_impact_scope_module_related_requirement_prefers_exact_version():
+    module_node = {
+        "node_id": "mod-limit",
+        "project_id": PROJECT_A,
+        "type": "ModuleProfile",
+        "title": "医保限价",
+        "content": "医保限价规则。",
+        "properties": {
+            "module_name": "医保限价",
+            "module_kind": "business",
+            "paths": [],
+            "related_requirements": ["REL-1:v2"],
+        },
+        "source": {"origin": "user"},
+        "status": "approved",
+        "freshness": "active",
+    }
+    requirement_v1 = {
+        "node_id": "req-v1",
+        "project_id": PROJECT_A,
+        "type": "Requirement",
+        "title": "需求v1",
+        "content": "旧版本需求",
+        "requirement_key": "REL-1:v1",
+        "properties": {"external_id": "REL-1", "source_doc": "REL-1"},
+        "source": {"document_id": "REL-1"},
+        "status": "approved",
+        "freshness": "active",
+    }
+    requirement_v2 = {
+        "node_id": "req-v2",
+        "project_id": PROJECT_A,
+        "type": "Requirement",
+        "title": "需求v2",
+        "content": "新版本需求",
+        "requirement_key": "REL-1:v2",
+        "properties": {"external_id": "REL-1", "source_doc": "REL-1"},
+        "source": {"document_id": "REL-1"},
+        "status": "approved",
+        "freshness": "active",
+    }
+
+    class ExactVersionClient(FakeServiceClient):
+        async def list_knowledge(self, principal, project_id, *, params=None):
+            if (params or {}).get("node_type") == "Requirement":
+                return {"items": [requirement_v1, requirement_v2], "total": 2}
+            return {"items": [module_node], "total": 1}
+
+        async def get_knowledge_node(self, principal, node_id):
+            return module_node
+
+        async def graph_traverse(self, principal, **kwargs):
+            return {"items": [], "total": 0, "truncated": False}
+
+        async def query_knowledge(self, project_id, query, **kwargs):
+            return {"fused": []}
+
+    tools, _, _ = _register(ExactVersionClient())
+    tokens = _context()
+    try:
+        result = await tools["analyze_impact_scope"](
+            module="医保限价", depth=1, detail_level="summary"
+        )
+    finally:
+        reset_mcp_context(tokens)
+    assert len(result["direct_requirements"]) == 1
+    assert result["direct_requirements"][0]["requirement_key"] == "REL-1:v2"
+    assert result["direct_requirements"][0]["title"] == "需求v2"
+
+
+def test_slim_requirement_impact_item_preserves_evidence_list():
+    from services.integration.mcp_tools import _slim_requirement_impact_item
+
+    result = _slim_requirement_impact_item(
+        {
+            "id": "req-1",
+            "requirement_key": "REL-1:v1",
+            "evidence": [
+                {
+                    "evidence_id": "ev-1",
+                    "kind": "document",
+                    "source_uri": "doc.md",
+                    "excerpt": "证据" * 100,
+                    "content_hash": "h" * 64,
+                }
+            ],
+        }
+    )
+    assert isinstance(result["evidence"], list)
+    assert result["evidence"][0]["evidence_id"] == "ev-1"
+    assert len(result["evidence"][0]["excerpt"]) <= 120
+
+
+@pytest.mark.asyncio
+async def test_low_response_budget_preserves_task_context_core(monkeypatch):
+    from services.integration import mcp_project_data
+
+    class LowBudgetClient(FakeServiceClient):
+        async def get_project_cognition(
+            self, principal, project_id, *, level="summary", dimension=None
+        ):
+            data = await super().get_project_cognition(
+                principal, project_id, level=level, dimension=dimension
+            )
+            data = dict(data)
+            data["by_type"] = {"Requirement": 5}
+            return data
+
+        async def query_knowledge(self, project_id, query, **kwargs):
+            types = kwargs.get("knowledge_types") or []
+            if types == ["Requirement"]:
+                return {
+                    "fused": [
+                        {
+                            "node_id": f"req-{idx}",
+                            "node_type": "Requirement",
+                            "title": f"限价需求 {idx}",
+                            "content": "需求正文" * 120,
+                            "requirement_key": f"REQ-{idx}:v1",
+                            "properties": {"priority": "P1", "module": "医保"},
+                            "source": "fused",
+                            "node_source": {
+                                "origin": "import",
+                                "doc_ref": {
+                                    "raw_context_id": f"ctx-{idx}",
+                                    "content_hash": "h" * 64,
+                                    "section_path": f"doc-{idx}.md",
+                                },
+                            },
+                            "status": "approved",
+                            "freshness": "active",
+                        }
+                        for idx in range(5)
+                    ]
+                }
+            return {"fused": []}
+
+    def fake_search(factory, project_id, query, *, limit=10, include_dependencies=True):
+        return {
+            "items": [
+                {
+                    "code_module_id": f"m-{idx}",
+                    "module_type": "class",
+                    "qualified_name": f"billing.Service{idx}",
+                    "short_name": f"Service{idx}",
+                    "file_path": f"repo/billing/service_{idx}.py",
+                    "line_start": 1,
+                    "line_end": 20,
+                    "signature": "def run()" + "x" * 300,
+                    "docstring": "说明" * 100,
+                    "score": 10.0,
+                    "dependencies": [
+                        {
+                            "direction": "outgoing",
+                            "dep_type": "call",
+                            "qualified_name": f"billing.Dep{idx}_{dep}",
+                            "file_path": f"repo/billing/dep_{idx}_{dep}.py",
+                        }
+                        for dep in range(4)
+                    ],
+                }
+                for idx in range(10)
+            ],
+            "truncated": False,
+            "dependencies_truncated": False,
+        }
+
+    monkeypatch.setattr(mcp_project_data, "search_code_modules", fake_search)
+    monkeypatch.setenv("MCP_RESPONSE_BUDGET_CHARS", "2048")
+    tools, _, _ = _register(LowBudgetClient(), db_factory=object())
+    tokens = _context()
+    try:
+        result = await tools["get_task_context"](
+            task="医保限价助手实现", budget_tokens=1000, detail_level="standard"
+        )
+    finally:
+        reset_mcp_context(tokens)
+    _assert_budget_metadata(result, 2048)
+    assert result["requirements"]
+    assert result["code_modules"]
+    assert "evidence_refs" in result
+    assert "project_cognition" in result
+
+
+@pytest.mark.asyncio
+async def test_low_response_budget_preserves_impact_core_sections(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    sync_factory = runtime_pg["sync_factory"]
+    project_id = await seed_project(factory, name="impact-low-budget")
+    pid = uuid.UUID(project_id)
+    req_uuid = uuid.uuid4()
+    async with factory() as session:
+        service = CodeModule(
+            id=uuid.uuid4(),
+            project_id=pid,
+            module_type="class",
+            qualified_name="billing.LimitPriceService",
+            short_name="LimitPriceService",
+            file_path="repo/billing/limit_service.py",
+            line_start=1,
+            line_end=80,
+        )
+        rule = CodeModule(
+            id=uuid.uuid4(),
+            project_id=pid,
+            module_type="class",
+            qualified_name="billing.LimitRuleSerializer",
+            short_name="LimitRuleSerializer",
+            file_path="repo/billing/limit_rule.py",
+            line_start=1,
+            line_end=30,
+        )
+        session.add_all([service, rule])
+        await session.flush()
+        session.add(
+            CodeDependency(
+                project_id=pid,
+                source_module_id=service.id,
+                target_module_id=rule.id,
+                dep_type="call",
+            )
+        )
+        session.add(
+            RequirementCodeLink(
+                project_id=pid,
+                requirement_node_id=req_uuid,
+                requirement_key="REQ-LIMIT:v1",
+                code_module_id=service.id,
+                link_type="rule_match",
+                confidence=0.9,
+                evidence="ModuleProfile related_requirements 命中",
+                evidence_json={"signal": "module_profile_related_requirements"},
+            )
+        )
+        await session.commit()
+
+    module_node = {
+        "node_id": "mod-limit",
+        "project_id": project_id,
+        "type": "ModuleProfile",
+        "title": "医保限价",
+        "content": "医保限价规则与限价计算。",
+        "properties": {
+            "module_name": "医保限价",
+            "module_kind": "business",
+            "paths": ["repo/billing/limit_service.py"],
+            "related_requirements": ["REQ-LIMIT:v1"],
+        },
+        "source": {"origin": "user"},
+        "status": "approved",
+        "freshness": "active",
+    }
+
+    class LowBudgetImpactClient(FakeServiceClient):
+        async def list_knowledge(self, principal, project_id, *, params=None):
+            if (params or {}).get("node_type") == "ModuleProfile":
+                return {"items": [module_node], "total": 1}
+            return {"items": [], "total": 0}
+
+        async def get_knowledge_node(self, principal, node_id):
+            return module_node
+
+        async def graph_traverse(self, principal, **kwargs):
+            return {"items": [], "total": 0, "truncated": False}
+
+    monkeypatch.setenv("MCP_RESPONSE_BUDGET_CHARS", "2048")
+    tools, _, _ = _register(LowBudgetImpactClient(), db_factory=sync_factory)
+    tokens = _context(project_id)
+    try:
+        changed = await tools["analyze_impact_scope"](
+            changed_files=["billing/limit_service.py"], depth=1, detail_level="summary"
+        )
+        seeded = await tools["analyze_impact_scope"](
+            module="医保限价", depth=1, limit=10, detail_level="summary"
+        )
+    finally:
+        reset_mcp_context(tokens)
+    _assert_budget_metadata(changed, 2048)
+    assert changed["mode"] == "code_change"
+    assert changed["direct_code"]
+    assert changed["indirect_code"]
+    assert "evidence_refs" in changed
+    _assert_budget_metadata(seeded, 2048)
+    assert seeded["mode"] == "knowledge_seed"
+    assert seeded["direct_code"]
+    assert seeded["direct_requirements"]
+    assert "evidence_refs" in seeded
 
 
 @pytest.mark.asyncio
@@ -534,7 +1008,7 @@ async def test_get_task_context_keeps_requirements_and_skips_empty_types(
     assert len(result["requirements"]) >= 3
     assert result["section_counts"]["requirements"]["total"] == 5
     assert result["budget_truncated"] is True
-    assert result["budget_used"]["chars"] <= 4000
+    _assert_budget_metadata(result, 4000)
     omitted = set(result.get("budget_omitted_keys") or [])
     assert omitted & {"code_modules", "code_modules.dependencies"}
     assert result["omitted_sections"]
@@ -634,15 +1108,19 @@ async def test_get_task_context_attaches_requirement_code_links(
     finally:
         reset_mcp_context(tokens)
     assert result["requirements"]
+    _assert_budget_metadata(result, 4000)
     requirement = result["requirements"][0]
     links = requirement["code_links"]
     assert links[0]["code_module_id"] == str(module_id)
     assert links[0]["file_path"] == "billing/limit_service.py"
     assert links[0]["link_type"] == "annotation"
     assert links[0]["confidence"] == 0.7
-    # node_source 保留真实节点来源与文档证据，不因检索 source=回调引擎名而丢失
+    # node_source 保留真实节点来源与文档证据，不因检索 source=回调引擎名而丢失；
+    # summary 需求条目压缩 evidence，完整 content_hash 保留在顶层 evidence_refs。
     assert requirement["retrieval_source"] == "fused"
-    assert requirement["evidence"][0]["content_hash"] == "hash-x"
+    assert requirement["evidence"][0]["kind"] == "document"
+    assert requirement["evidence"][0]["source_uri"] == "2.1 限价"
+    assert "content_hash" not in requirement["evidence"][0]
     assert any(
         ref.get("kind") == "requirement_code_link"
         for ref in (result.get("evidence_refs") or [])
@@ -997,6 +1475,39 @@ async def test_get_submission_multi_locator_and_not_found_errors():
     finally:
         reset_mcp_context(tokens3)
     assert invalid["error"]["code"] == "INVALID_ARGUMENTS"
+
+    class MultiBatchClient(FakeServiceClient):
+        async def list_submission_batches(self, principal, submission_id):
+            return {
+                "submission_id": submission_id,
+                "batches": [
+                    {
+                        "batch_id": "b-1",
+                        "project_id": PROJECT_A,
+                        "submission_id": submission_id,
+                        "operation_id": "op-a",
+                        "status": "approved",
+                    },
+                    {
+                        "batch_id": "b-2",
+                        "project_id": PROJECT_A,
+                        "submission_id": submission_id,
+                        "operation_id": "op-b",
+                        "status": "approved",
+                    },
+                ],
+            }
+
+    tools4, _, _ = _register(MultiBatchClient())
+    tokens4 = _context()
+    try:
+        multi = await tools4["get_submission"](submission_id="sub-multi")
+    finally:
+        reset_mcp_context(tokens4)
+    assert multi["total"] == 2
+    assert multi["batch_id"] is None
+    assert multi["operation_id"] is None
+    assert [batch["operation_id"] for batch in multi["batches"]] == ["op-a", "op-b"]
 
 
 @pytest.mark.asyncio

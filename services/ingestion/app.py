@@ -373,9 +373,9 @@ async def metrics():
 
 # ── 摄取端点 ────────────────────────────────────────────────────────────
 
-_GENERIC_CODE_TOKENS = frozenset(
-    {"main", "init", "app", "base", "util", "utils", "config", "settings", "index", "test"}
-)
+from reqradar.kernel.generic_tokens import GENERIC_LINK_TOKENS
+
+_GENERIC_CODE_TOKENS = GENERIC_LINK_TOKENS | frozenset({"app"})
 
 
 async def _link_requirement_code(

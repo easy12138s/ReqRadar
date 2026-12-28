@@ -671,6 +671,15 @@ async def _search_impl(
     }
 
 
+def _requirement_identity_base(value: Any) -> str:
+    text = str(value or "").strip()
+    if ":v" in text:
+        head, _, tail = text.rpartition(":v")
+        if head and tail.isdigit():
+            return head
+    return text
+
+
 def _seed_identifiers(node: dict[str, Any]) -> list[str]:
     identifiers: list[str] = []
     props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
@@ -692,6 +701,37 @@ def _seed_identifiers(node: dict[str, Any]) -> list[str]:
     return identifiers
 
 
+def _slim_context_code_link(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in (
+        "id",
+        "node_type",
+        "title",
+        "code_module_id",
+        "module_type",
+        "qualified_name",
+        "short_name",
+        "file_path",
+        "line_start",
+        "line_end",
+        "requirement_key",
+        "requirement_node_id",
+        "relation",
+        "link_type",
+        "confidence",
+        "classification",
+        "legacy",
+        "source",
+    ):
+        value = item.get(key)
+        if value not in (None, "", False, []):
+            out[key] = value
+    evidence = str(item.get("evidence") or "")
+    if evidence:
+        out["evidence"] = evidence[:100]
+    return out
+
+
 def _compact_code_link(link: dict[str, Any]) -> dict[str, Any]:
     evidence = str(link.get("evidence") or "")
     return {
@@ -705,6 +745,111 @@ def _compact_code_link(link: dict[str, Any]) -> dict[str, Any]:
         "legacy": bool(link.get("legacy")),
         "evidence": evidence[:120],
     }
+
+
+def _slim_code_impact_item(entry: dict[str, Any]) -> dict[str, Any]:
+    """summary 级影响代码条目压缩：保留定位/关联/证据，去掉冗余详情与长字段。"""
+    keep_keys = (
+        "code_module_id",
+        "module_type",
+        "qualified_name",
+        "short_name",
+        "file_path",
+        "line_start",
+        "line_end",
+        "relation",
+        "source",
+        "classification",
+        "confidence",
+        "link_type",
+        "legacy",
+        "requirement_node_id",
+        "requirement_key",
+        "direction",
+        "depth",
+        "changed_file_match",
+    )
+    out: dict[str, Any] = {}
+    for key in keep_keys:
+        value = entry.get(key)
+        if value not in (None, "", False, []):
+            out[key] = value
+    raw_evidence = entry.get("evidence")
+    if isinstance(raw_evidence, list):
+        slim_evidence: list[dict[str, Any]] = []
+        for ev in raw_evidence[:2]:
+            if not isinstance(ev, dict):
+                continue
+            compact = {
+                key: ev.get(key)
+                for key in (
+                    "evidence_id",
+                    "kind",
+                    "source_uri",
+                    "content_hash",
+                    "raw_context_id",
+                )
+                if ev.get(key) not in (None, "")
+            }
+            if ev.get("excerpt"):
+                compact["excerpt"] = str(ev.get("excerpt"))[:120]
+            if compact:
+                slim_evidence.append(compact)
+        out["evidence"] = slim_evidence
+    elif raw_evidence:
+        out["evidence"] = str(raw_evidence)[:120]
+    path = entry.get("path")
+    if isinstance(path, list) and path:
+        out["path"] = [str(part)[:120] for part in path[:4]]
+        if len(path) > 4:
+            out["path_truncated"] = True
+    return out
+
+
+def _slim_requirement_impact_item(entry: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in (
+        "id",
+        "node_id",
+        "node_type",
+        "title",
+        "requirement_key",
+        "classification",
+        "confidence",
+        "link_type",
+        "legacy",
+        "source",
+        "code_module_id",
+        "module_impact",
+    ):
+        value = entry.get(key)
+        if value not in (None, "", False, []):
+            out[key] = value
+    raw_evidence = entry.get("evidence")
+    if isinstance(raw_evidence, list):
+        slim_evidence: list[dict[str, Any]] = []
+        for ev in raw_evidence[:2]:
+            if not isinstance(ev, dict):
+                continue
+            compact = {
+                key: ev.get(key)
+                for key in (
+                    "evidence_id",
+                    "kind",
+                    "source_uri",
+                    "content_hash",
+                    "raw_context_id",
+                )
+                if ev.get(key) not in (None, "")
+            }
+            if ev.get("excerpt"):
+                compact["excerpt"] = str(ev.get("excerpt"))[:120]
+            if compact:
+                slim_evidence.append(compact)
+        out["evidence"] = slim_evidence
+    elif raw_evidence:
+        out["evidence"] = str(raw_evidence)[:120]
+    return out
 
 
 async def _load_requirement_code_context(
@@ -1342,7 +1487,6 @@ def register_tools(
                         "knowledge_total": int(raw_cog.get("knowledge_total") or 0),
                         "attention_count": int(raw_cog.get("attention_count") or 0),
                         "dimensions_ready": int(raw_cog.get("dimensions_ready") or 0),
-                        "source_revisions": raw_cog.get("source_revisions") or {},
                         "attention": (raw_cog.get("attention") or [])[:3],
                     }
             except Exception as exc:  # noqa: BLE001 - 认知摘要失败降级不阻断任务上下文
@@ -1358,7 +1502,6 @@ def register_tools(
                     "knowledge_total": knowledge_total,
                     "attention_count": 0,
                     "dimensions_ready": 0,
-                    "source_revisions": {},
                 }
             type_counts_raw = raw_cog.get("by_type") if raw_cog else None
             type_counts: dict[str, int] | None = (
@@ -1440,6 +1583,7 @@ def register_tools(
 
             # 仅对项目中确实存在节点的知识类型发起检索（避免空类型 rerank 浪费延迟），
             # 各独立查询并行执行。
+            raw_requirements: list[dict[str, Any]] = []
             coros: list[tuple[str, Any]] = []
             req_allowed = _section_query_allowed("Requirement", "requirements")
             if req_allowed:
@@ -1553,28 +1697,58 @@ def register_tools(
             raw_snippets = _section_result("code_snippets")
 
             requirements: list[dict[str, Any]] = []
+            requirement_ref_items: list[dict[str, Any]] = []
+            req_cap = 2 if (files_list or module_names) else 3
             if raw_requirements:
+                selected_requirements = raw_requirements[:req_cap]
                 link_tasks = [
                     _load_requirement_code_links(
                         db_session_factory,
                         effective,
                         _seed_identifiers(raw_item),
-                        limit=2,
+                        limit=1,
                     )
-                    for raw_item in raw_requirements
+                    for raw_item in selected_requirements
                 ]
                 t_links = time.perf_counter()
                 link_results = await asyncio.gather(*link_tasks)
                 timings["requirement_code_links"] = int((time.perf_counter() - t_links) * 1000)
-                for raw_item, raw_links in zip(raw_requirements, link_results):
-                    projected = _format_node_item(raw_item, "summary")
-                    if raw_links:
-                        projected["code_links"] = [
-                            _compact_code_link(link)
-                            for link in raw_links
-                            if isinstance(link, dict)
-                        ][:2]
-                    requirements.append(projected)
+                for raw_item, raw_links in zip(selected_requirements, link_results):
+                    full_projected = _format_node_item(raw_item, "summary")
+                    compact_links = [
+                        _compact_code_link(link)
+                        for link in raw_links
+                        if isinstance(link, dict)
+                    ][:1]
+                    if compact_links:
+                        full_projected["code_links"] = compact_links
+                    requirement_ref_items.append(full_projected)
+                    lean = dict(full_projected)
+                    # summary 级需求条目压缩证据/引用，避免长 hash/document_id 挤占代码预算
+                    raw_evidence = full_projected.get("evidence")
+                    if isinstance(raw_evidence, list) and raw_evidence:
+                        first = raw_evidence[0]
+                        if isinstance(first, dict):
+                            ev_kind = str(first.get("kind") or "evidence")
+                            if ev_kind == "document":
+                                lean["evidence"] = [
+                                    {
+                                        "kind": "document",
+                                        "source_uri": first.get("source_uri"),
+                                    }
+                                ]
+                            else:
+                                lean["evidence"] = [
+                                    {
+                                        "evidence_id": first.get("evidence_id"),
+                                        "kind": ev_kind,
+                                        "source_uri": first.get("source_uri"),
+                                        "excerpt": str(first.get("excerpt") or "")[:80],
+                                    }
+                                ]
+                    if isinstance(lean.get("code_refs"), list):
+                        lean["code_refs"] = lean["code_refs"][:1]
+                    requirements.append(lean)
             if not requirements:
                 unknown.append("requirements")
                 sections_unavailable.setdefault("requirements", "no_nodes_of_type" if not req_allowed else "no_match")
@@ -1654,15 +1828,18 @@ def register_tools(
                 unknown.append("modules")
 
             code_modules: list[dict[str, Any]] = []
+            code_modules_total = 0
             code_result = results_map.get("code")
             if isinstance(code_result, Exception):
                 warnings.append(f"code_module_search_failed: {type(code_result).__name__}")
             elif isinstance(code_result, dict):
-                code_modules = [
+                code_modules_all = [
                     code_module_item(item, level)
                     for item in (code_result.get("items") or [])
                     if isinstance(item, dict)
                 ]
+                code_modules_total = len(code_modules_all)
+                code_modules = code_modules_all[:5]
                 if code_result.get("truncated"):
                     warnings.append(
                         "code_module_candidates_truncated: 候选超过上限，已按相关度取前若干项"
@@ -1694,7 +1871,7 @@ def register_tools(
                     elif item.get("freshness") == "active":
                         active_count += 1
                     for ev in item.get("evidence") or []:
-                        if isinstance(ev, dict) and len(evidence) < 5:
+                        if isinstance(ev, dict) and len(evidence) < 3:
                             evidence.append(
                                 {
                                     "evidence_id": ev.get("evidence_id"),
@@ -1707,7 +1884,15 @@ def register_tools(
             if stale_titles:
                 warnings.append("stale_context_present")
             evidence_refs = _collect_evidence_refs(
-                [requirements, rules, design_intents, solutions, pitfalls, snippets]
+                [
+                    requirement_ref_items,
+                    rules,
+                    design_intents,
+                    solutions,
+                    pitfalls,
+                    snippets,
+                ],
+                limit=5,
             )
             timings["total_before_budget"] = int((time.perf_counter() - started) * 1000)
             payload = {
@@ -1716,7 +1901,11 @@ def register_tools(
                 "detail_level": level,
                 "fast_mode": bool(fast_mode),
                 "project_cognition": cognition_summary,
-                "source_revisions": cognition_summary.get("source_revisions") or {},
+                "source_revisions": (
+                    dict(raw_cog.get("source_revisions") or {})
+                    if isinstance(raw_cog.get("source_revisions"), dict)
+                    else {}
+                ),
                 "modules": module_contexts,
                 "requirements": requirements,
                 "rules": rules,
@@ -1753,7 +1942,13 @@ def register_tools(
                 payload,
                 max_chars=max_chars,
                 shrink_keys=shrink_keys,
-                min_keep={"requirements": 3, "rules": 1},
+                min_keep={
+                    "requirements": min(req_cap, len(requirements))
+                    if requirements
+                    else 0,
+                    "rules": 1 if rules else 0,
+                    "code_modules": min(3, len(code_modules)) if code_modules else 0,
+                },
                 section_keys=(
                     "modules",
                     "requirements",
@@ -1766,10 +1961,205 @@ def register_tools(
                     "evidence",
                     "evidence_refs",
                 ),
-                truncation_warning=(
-                    "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或提高 budget_tokens"
-                ),
+                truncation_warning="response_budget_truncated",
+                initial_counts={
+                    "requirements": len(raw_requirements),
+                    "code_modules": code_modules_total,
+                },
             )
+            if isinstance(payload, dict):
+                # 预算收缩后再按最终保留区段重算 evidence/evidence_refs，避免引用被省略区段。
+                final_requirements = [
+                    item for item in (payload.get("requirements") or []) if isinstance(item, dict)
+                ]
+                final_rules = [
+                    item for item in (payload.get("rules") or []) if isinstance(item, dict)
+                ]
+                final_design = [
+                    item
+                    for item in (payload.get("design_intents") or [])
+                    if isinstance(item, dict)
+                ]
+                final_solutions = [
+                    item for item in (payload.get("solutions") or []) if isinstance(item, dict)
+                ]
+                final_pitfalls = [
+                    item for item in (payload.get("pitfalls") or []) if isinstance(item, dict)
+                ]
+                final_snippets = [
+                    item
+                    for item in (payload.get("code_snippets") or [])
+                    if isinstance(item, dict)
+                ]
+                full_req_by_id = {
+                    str(item.get("id") or ""): item
+                    for item in requirement_ref_items
+                    if isinstance(item, dict) and item.get("id")
+                }
+                retained_full_reqs: list[dict[str, Any]] = []
+                for lean_req in final_requirements:
+                    base = full_req_by_id.get(str(lean_req.get("id") or ""))
+                    if isinstance(base, dict):
+                        ref_req = copy.deepcopy(base)
+                        if isinstance(ref_req.get("code_refs"), list):
+                            ref_req["code_refs"] = ref_req["code_refs"][:1]
+                        retained_full_reqs.append(ref_req)
+                    else:
+                        retained_full_reqs.append(lean_req)
+                recomputed_refs = _collect_evidence_refs(
+                    [
+                        retained_full_reqs,
+                        final_rules,
+                        final_design,
+                        final_solutions,
+                        final_pitfalls,
+                        final_snippets,
+                    ],
+                    limit=5,
+                )
+                total_refs = len(recomputed_refs)
+                payload["evidence_refs"] = list(recomputed_refs)
+                # 顶层 evidence 同样只来自最终保留区段。
+                evidence_final: list[dict[str, Any]] = []
+                for collection in (
+                    final_requirements,
+                    final_rules,
+                    final_snippets,
+                    final_design,
+                    final_solutions,
+                    final_pitfalls,
+                ):
+                    for item in collection:
+                        for ev in item.get("evidence") or []:
+                            if isinstance(ev, dict) and len(evidence_final) < 3:
+                                evidence_final.append(
+                                    {
+                                        "evidence_id": ev.get("evidence_id"),
+                                        "kind": ev.get("kind"),
+                                        "source_uri": ev.get("source_uri"),
+                                        "excerpt": str(ev.get("excerpt") or "")[:160],
+                                        "observed_at": ev.get("observed_at"),
+                                    }
+                                )
+                total_evidence = len(evidence_final)
+                payload["evidence"] = list(evidence_final)
+                section_counts = payload.get("section_counts")
+                if not isinstance(section_counts, dict):
+                    section_counts = {}
+                    payload["section_counts"] = section_counts
+                omitted_sections = payload.get("omitted_sections")
+                if not isinstance(omitted_sections, dict):
+                    omitted_sections = {}
+                    payload["omitted_sections"] = omitted_sections
+
+                def _sync_task_refs_meta() -> None:
+                    refs_list = (
+                        payload.get("evidence_refs")
+                        if isinstance(payload.get("evidence_refs"), list)
+                        else []
+                    )
+                    if total_refs > 0 or refs_list:
+                        section_counts["evidence_refs"] = {
+                            "total": total_refs,
+                            "returned": len(refs_list),
+                            "omitted": max(0, total_refs - len(refs_list)),
+                        }
+                    else:
+                        section_counts.pop("evidence_refs", None)
+                    if len(refs_list) < total_refs:
+                        omitted_sections["evidence_refs"] = total_refs - len(refs_list)
+                    else:
+                        omitted_sections.pop("evidence_refs", None)
+
+                def _sync_task_evidence_meta() -> None:
+                    evidence_list = (
+                        payload.get("evidence")
+                        if isinstance(payload.get("evidence"), list)
+                        else []
+                    )
+                    if total_evidence > 0 or evidence_list:
+                        section_counts["evidence"] = {
+                            "total": total_evidence,
+                            "returned": len(evidence_list),
+                            "omitted": max(0, total_evidence - len(evidence_list)),
+                        }
+                    else:
+                        section_counts.pop("evidence", None)
+                    if len(evidence_list) < total_evidence:
+                        omitted_sections["evidence"] = total_evidence - len(evidence_list)
+                    else:
+                        omitted_sections.pop("evidence", None)
+
+                def _pop_task_secondary_warning() -> bool:
+                    warnings_out = payload.get("warnings")
+                    if not isinstance(warnings_out, list) or len(warnings_out) <= 1:
+                        return False
+                    for idx, item in enumerate(warnings_out):
+                        if "response_budget_truncated" not in str(item):
+                            warnings_out.pop(idx)
+                            return True
+                    warnings_out.pop()
+                    return True
+
+                _sync_task_refs_meta()
+                _sync_task_evidence_meta()
+                payload["partial"] = bool(
+                    warnings
+                    or payload.get("truncated")
+                    or payload.get("budget_truncated")
+                )
+                for _ in range(100):
+                    budget_meta = payload.get("budget_used")
+                    if not isinstance(budget_meta, dict):
+                        budget_meta = {"chars": 0, "budget_chars": max_chars}
+                        payload["budget_used"] = budget_meta
+                    size = json_size(payload)
+                    if budget_meta.get("chars") != size:
+                        budget_meta["chars"] = size
+                        continue
+                    if size <= max_chars:
+                        break
+                    if payload.get("evidence_refs"):
+                        payload["evidence_refs"].pop()
+                        _sync_task_refs_meta()
+                        continue
+                    if _pop_task_secondary_warning():
+                        continue
+                    if payload.get("evidence"):
+                        payload["evidence"].pop()
+                        _sync_task_evidence_meta()
+                        continue
+                    if payload.get("retrieval_timing_ms"):
+                        payload["retrieval_timing_ms"] = {}
+                        continue
+                    progressed = False
+                    core_keys = {"requirements", "code_modules"}
+                    for section_key in shrink_keys:
+                        section_list = payload.get(section_key)
+                        if not isinstance(section_list, list) or not section_list:
+                            continue
+                        if section_key in core_keys and len(section_list) <= 1:
+                            continue
+                        section_list.pop()
+                        payload["truncated"] = True
+                        payload["budget_truncated"] = True
+                        payload["partial"] = True
+                        counts_entry = section_counts.get(section_key)
+                        if isinstance(counts_entry, dict):
+                            total_value = int(counts_entry.get("total") or 0)
+                            returned_value = len(section_list)
+                            omitted_value = max(0, total_value - returned_value)
+                            counts_entry["returned"] = returned_value
+                            counts_entry["omitted"] = omitted_value
+                            if omitted_value > 0:
+                                omitted_sections[section_key] = omitted_value
+                            else:
+                                omitted_sections.pop(section_key, None)
+                        progressed = True
+                        break
+                    if progressed:
+                        continue
+                    break
             return _success(
                 audit_log,
                 tool_name,
@@ -2162,9 +2552,14 @@ def register_tools(
         graph_items = [
             _format_node_item(item, detail_level) for item in raw_items if isinstance(item, dict)
         ]
-        code_links = [
+        code_links_raw = [
             item for item in (code_result.get("items") or []) if isinstance(item, dict)
         ]
+        code_links = (
+            [_slim_context_code_link(item) for item in code_links_raw]
+            if detail_level == "summary"
+            else code_links_raw
+        )
         # 需求-代码关联优先保留：预算收缩 items 默认从尾部弹出，因此放在图邻居之前。
         items = [*code_links, *graph_items]
         groups: dict[str, int] = {}
@@ -2190,7 +2585,6 @@ def register_tools(
             "detail_level": detail_level,
             "source_revisions": source_revisions,
             "retrieval_timing_ms": timings,
-            "evidence_refs": _collect_evidence_refs([[center_projected], items]),
         }
         if graph.get("truncated"):
             payload["omitted_count"] = max(0, int(graph.get("total", len(items))) - len(items))
@@ -2420,7 +2814,9 @@ def register_tools(
                 warnings=warnings,
             )
 
-            def _refresh_context_metadata(obj: dict[str, Any]) -> dict[str, Any]:
+            def _refresh_context_metadata(
+                obj: dict[str, Any], *, max_chars: int | None = None
+            ) -> dict[str, Any]:
                 final_items = [
                     item for item in (obj.get("items") or []) if isinstance(item, dict)
                 ]
@@ -2445,17 +2841,45 @@ def register_tools(
                 if isinstance(center_obj, dict):
                     collections_for_refs.append([center_obj])
                 collections_for_refs.append(final_items)
-                obj["evidence_refs"] = _collect_evidence_refs(collections_for_refs)
+                refs = _collect_evidence_refs(collections_for_refs)
+                if max_chars is not None:
+                    while refs and json_size({**obj, "evidence_refs": refs}) > max_chars:
+                        refs.pop()
+                obj["evidence_refs"] = refs
                 if isinstance(obj.get("budget_used"), dict):
                     for _ in range(3):
                         size = json_size(obj)
                         if obj["budget_used"].get("chars") == size:
                             break
                         obj["budget_used"]["chars"] = size
+                if max_chars is not None:
+                    for _ in range(20):
+                        size = json_size(obj)
+                        if size <= max_chars:
+                            break
+                        if obj.get("evidence_refs"):
+                            obj["evidence_refs"].pop()
+                            continue
+                        warnings_out = obj.get("warnings")
+                        if isinstance(warnings_out, list) and len(warnings_out) > 1:
+                            for idx, item in enumerate(warnings_out):
+                                if "response_budget_truncated" not in str(item):
+                                    warnings_out.pop(idx)
+                                    break
+                            else:
+                                warnings_out.pop()
+                            continue
+                        break
+                    if isinstance(obj.get("budget_used"), dict):
+                        for _ in range(3):
+                            size = json_size(obj)
+                            if obj["budget_used"].get("chars") == size:
+                                break
+                            obj["budget_used"]["chars"] = size
                 return obj
 
-            payload = _refresh_context_metadata(payload)
             budget_chars = response_budget_chars()
+            payload = _refresh_context_metadata(payload, max_chars=budget_chars)
             if json_size(payload) > budget_chars:
                 original_items_total = int(
                     ((payload.get("section_counts") or {}).get("items") or {}).get(
@@ -2463,9 +2887,12 @@ def register_tools(
                     )
                     or 0
                 )
-                payload = enforce_budget(payload, max_chars=budget_chars)
+                payload["evidence_refs"] = []
+                payload = enforce_budget(
+                    payload, max_chars=budget_chars, min_keep={"items": 1}
+                )
                 if isinstance(payload, dict):
-                    payload = _refresh_context_metadata(payload)
+                    payload = _refresh_context_metadata(payload, max_chars=budget_chars)
                     returned_items = len(payload.get("items") or [])
                     section_counts = payload.get("section_counts")
                     if isinstance(section_counts, dict) and "items" in section_counts:
@@ -2488,7 +2915,7 @@ def register_tools(
                                     "response_budget_truncated: 上下文超出预算已截断；可减小 limit 或 depth"
                                 )
                             payload["warnings"] = warnings_out[:10]
-                    payload = _refresh_context_metadata(payload)
+                    payload = _refresh_context_metadata(payload, max_chars=budget_chars)
             detail["returned"] = len(payload.get("items") or [])
             detail["code_links"] = len(payload.get("code_links") or {})
             detail["truncated"] = bool(payload.get("truncated"))
@@ -2575,6 +3002,58 @@ def register_tools(
             seed_id = str(items[0].get("node_id") or items[0].get("id") or "")
             return await service_client.get_knowledge_node(principal, seed_id), "requirement_lookup"
         if module:
+            target_lower = str(module).strip().lower()
+            selected_id = ""
+            try:
+                listed = await service_client.list_knowledge(
+                    principal,
+                    project_id,
+                    params={
+                        "project_id": project_id,
+                        "node_type": "ModuleProfile",
+                        "status": "approved",
+                        "limit": 200,
+                    },
+                )
+            except Exception:  # noqa: BLE001 - 列表失败时回退语义检索
+                listed = {}
+            candidates = []
+            for item in (listed.get("items") if isinstance(listed, dict) else []):
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("type") or item.get("node_type") or "") != "ModuleProfile":
+                    continue
+                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                if props.get("module_kind") == "code_directory":
+                    continue
+                candidates.append(item)
+            for item in candidates:
+                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                name = str(props.get("module_name") or item.get("title") or "").strip()
+                if name.lower() == target_lower:
+                    selected_id = str(item.get("node_id") or item.get("id") or "")
+                    break
+            if not selected_id:
+                substring_matches: list[tuple[int, str, str]] = []
+                for item in candidates:
+                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                    name = str(props.get("module_name") or item.get("title") or "").strip()
+                    if target_lower and target_lower in name.lower():
+                        substring_matches.append(
+                            (
+                                len(name),
+                                name.lower(),
+                                str(item.get("node_id") or item.get("id") or ""),
+                            )
+                        )
+                substring_matches = [match for match in substring_matches if match[2]]
+                if substring_matches:
+                    selected_id = sorted(substring_matches)[0][2]
+            if selected_id:
+                return (
+                    await service_client.get_knowledge_node(principal, selected_id),
+                    "module_lookup",
+                )
             search = await service_client.query_knowledge(
                 project_id,
                 module,
@@ -2681,6 +3160,10 @@ def register_tools(
             seed_source = "changed_files"
             seed_id = ""
             identifiers: list[str] = []
+            seed_module_paths: list[str] = []
+            seed_related_requirements: list[str] = []
+            resolved_related_requirements: dict[str, dict[str, Any]] = {}
+            seed_is_module = False
             if has_seed_input:
                 t_seed = time.perf_counter()
                 seed, seed_source = await _resolve_impact_seed(
@@ -2701,6 +3184,136 @@ def register_tools(
                     )
                 seed_id = str(seed.get("node_id") or seed.get("id") or "")
                 identifiers = _seed_identifiers(seed)
+                seed_is_module = (
+                    seed_source == "module_lookup"
+                    or str(seed.get("node_type") or seed.get("type") or "") == "ModuleProfile"
+                )
+                if seed_is_module:
+                    seed_props = (
+                        seed.get("properties")
+                        if isinstance(seed.get("properties"), dict)
+                        else {}
+                    )
+                    seed_src = seed.get("source") if isinstance(seed.get("source"), dict) else {}
+                    if not seed_src and isinstance(seed.get("node_source"), dict):
+                        seed_src = seed["node_source"]
+                    raw_paths: list[Any] = []
+                    if isinstance(seed_props.get("paths"), list):
+                        raw_paths.extend(seed_props["paths"])
+                    seed_refs: list[Any] = []
+                    if isinstance(seed_src.get("code_refs"), list):
+                        seed_refs.extend(seed_src["code_refs"])
+                    if isinstance(seed_src.get("code_ref"), dict):
+                        seed_refs.append(seed_src["code_ref"])
+                    for ref in seed_refs:
+                        if isinstance(ref, dict) and ref.get("file_path"):
+                            raw_paths.append(ref["file_path"])
+                    for raw_path in raw_paths:
+                        path_text = str(raw_path or "").strip()
+                        if path_text and path_text not in seed_module_paths:
+                            seed_module_paths.append(path_text)
+                    raw_related = seed_props.get("related_requirements")
+                    if isinstance(raw_related, list):
+                        for raw_key in raw_related:
+                            key_text = str(raw_key or "").strip()
+                            if key_text and key_text not in identifiers:
+                                identifiers.append(key_text)
+                            if key_text and key_text not in seed_related_requirements:
+                                seed_related_requirements.append(key_text)
+                    if seed_related_requirements:
+                        requirement_nodes: list[dict[str, Any]] = []
+                        try:
+                            req_listing = await service_client.list_knowledge(
+                                principal,
+                                effective,
+                                params={
+                                    "project_id": effective,
+                                    "node_type": "Requirement",
+                                    "status": "approved",
+                                    "limit": 200,
+                                },
+                            )
+                            requirement_nodes = [
+                                item
+                                for item in (
+                                    req_listing.get("items")
+                                    if isinstance(req_listing, dict)
+                                    else []
+                                )
+                                if isinstance(item, dict)
+                            ]
+                        except Exception:  # noqa: BLE001 - 需求解析失败不阻断
+                            requirement_nodes = []
+                        def _requirement_version(value: str) -> int:
+                            prefix, sep, suffix = value.rpartition(":v")
+                            if sep and prefix and suffix.isdigit():
+                                return int(suffix)
+                            return 0
+
+                        candidate_rows: list[tuple[dict[str, Any], str, set[str]]] = []
+                        for candidate in requirement_nodes:
+                            if not isinstance(candidate, dict):
+                                continue
+                            props = (
+                                candidate.get("properties")
+                                if isinstance(candidate.get("properties"), dict)
+                                else {}
+                            )
+                            src = (
+                                candidate.get("source")
+                                if isinstance(candidate.get("source"), dict)
+                                else {}
+                            )
+                            req_key = str(candidate.get("requirement_key") or "")
+                            values = {
+                                str(value)
+                                for value in (
+                                    req_key,
+                                    props.get("external_id"),
+                                    props.get("source_doc"),
+                                    src.get("document_id"),
+                                    src.get("source_ref"),
+                                    src.get("requirement_key"),
+                                )
+                                if value not in (None, "")
+                            }
+                            candidate_rows.append((candidate, req_key, values))
+                        for raw_key in seed_related_requirements:
+                            base_key = _requirement_identity_base(raw_key)
+                            matched_node: dict[str, Any] | None = None
+                            # 先精确匹配版本化 requirement_key / external_id / document_id。
+                            for candidate, _req_key, values in candidate_rows:
+                                if raw_key in values:
+                                    matched_node = candidate
+                                    break
+                            if matched_node is None and base_key:
+                                # 回退到稳定身份匹配多版本时，选择版本号最大的节点。
+                                fallback_matches = [
+                                    (candidate, req_key)
+                                    for candidate, req_key, values in candidate_rows
+                                    if base_key in values
+                                    or _requirement_identity_base(req_key) == base_key
+                                    or req_key.startswith(f"{base_key}:")
+                                ]
+                                if fallback_matches:
+                                    fallback_matches.sort(
+                                        key=lambda pair: (
+                                            _requirement_version(pair[1]),
+                                            pair[1],
+                                        ),
+                                        reverse=True,
+                                    )
+                                    matched_node = fallback_matches[0][0]
+                            if matched_node is None:
+                                continue
+                            resolved_related_requirements[raw_key] = matched_node
+                            for value in (
+                                matched_node.get("node_id") or matched_node.get("id"),
+                                matched_node.get("requirement_key"),
+                            ):
+                                ident = str(value or "").strip()
+                                if ident and ident not in identifiers:
+                                    identifiers.append(ident)
 
             seen_ids = {seed_id} if seed_id else set()
             graph: dict[str, Any] = {}
@@ -2795,7 +3408,7 @@ def register_tools(
             indirect_requirements: list[dict[str, Any]] = []
             related_knowledge: list[dict[str, Any]] = []
             historical_issues: list[dict[str, Any]] = []
-            file_paths: list[str] = list(changed_file_list)
+            file_paths: list[str] = [*changed_file_list, *seed_module_paths]
             for item in graph_items:
                 item_id = str(item.get("node_id") or item.get("id") or "")
                 if not item_id or item_id in seen_ids:
@@ -2942,6 +3555,149 @@ def register_tools(
                             indirect_requirements.append(entry)
                 if not direct_code and not indirect_code:
                     warnings.append("changed_files_not_matched: 未匹配到变更文件对应的代码模块")
+            elif seed_is_module:
+                # 模块起点：用受影响代码模块反查需求，并补全 ModuleProfile.related_requirements。
+                direct_module_ids = [
+                    str(e.get("code_module_id")) for e in direct_code if e.get("code_module_id")
+                ]
+                indirect_module_ids = [
+                    str(e.get("code_module_id")) for e in indirect_code if e.get("code_module_id")
+                ]
+                existing_req_keys: set[str] = set()
+                existing_req_ids: set[str] = set()
+                existing_req_bases: set[str] = set()
+
+                def _remember_requirement(entry: dict[str, Any]) -> None:
+                    req_id_value = str(entry.get("id") or entry.get("node_id") or "").strip()
+                    req_key_value = str(entry.get("requirement_key") or "").strip()
+                    if req_id_value:
+                        existing_req_ids.add(req_id_value)
+                    if req_key_value:
+                        existing_req_keys.add(req_key_value)
+                    for value in (req_key_value, req_id_value):
+                        base = _requirement_identity_base(value)
+                        if base:
+                            existing_req_bases.add(base)
+
+                for entry in direct_requirements:
+                    if isinstance(entry, dict):
+                        _remember_requirement(entry)
+                direct_req_items: list[dict[str, Any]] = []
+                indirect_req_items: list[dict[str, Any]] = []
+                if db_session_factory is not None and (
+                    direct_module_ids or indirect_module_ids
+                ):
+                    t_req = time.perf_counter()
+                    direct_req_result, indirect_req_result = await asyncio.gather(
+                        asyncio.to_thread(
+                            mcp_project_data.read_requirement_links_for_modules,
+                            db_session_factory,
+                            effective,
+                            direct_module_ids,
+                            limit=limit_value,
+                        ),
+                        asyncio.to_thread(
+                            mcp_project_data.read_requirement_links_for_modules,
+                            db_session_factory,
+                            effective,
+                            indirect_module_ids,
+                            limit=limit_value,
+                        ),
+                    )
+                    timings["linked_requirements"] = int((time.perf_counter() - t_req) * 1000)
+                    direct_req_items = [
+                        entry
+                        for entry in (direct_req_result.get("items") or [])
+                        if isinstance(entry, dict)
+                    ]
+                    indirect_req_items = [
+                        entry
+                        for entry in (indirect_req_result.get("items") or [])
+                        if isinstance(entry, dict)
+                    ]
+
+                def _resolved_title_for(req_key: str) -> str:
+                    base = _requirement_identity_base(req_key)
+                    for node in resolved_related_requirements.values():
+                        node_key = str(node.get("requirement_key") or "")
+                        if node_key == req_key or (
+                            base and _requirement_identity_base(node_key) == base
+                        ):
+                            return str(node.get("title") or "")
+                    return ""
+
+                def _is_known_requirement(entry: dict[str, Any]) -> bool:
+                    req_id_value = str(entry.get("id") or entry.get("node_id") or "").strip()
+                    req_key_value = str(entry.get("requirement_key") or "").strip()
+                    base = _requirement_identity_base(req_key_value or req_id_value)
+                    return (
+                        (req_id_value and req_id_value in existing_req_ids)
+                        or (req_key_value and req_key_value in existing_req_keys)
+                        or (bool(base) and base in existing_req_bases)
+                    )
+
+                for entry in direct_req_items:
+                    if _is_known_requirement(entry):
+                        continue
+                    entry["module_impact"] = "direct"
+                    resolved_title = _resolved_title_for(
+                        str(entry.get("requirement_key") or entry.get("id") or "")
+                    )
+                    if resolved_title:
+                        entry["title"] = resolved_title
+                    direct_requirements.append(entry)
+                    _remember_requirement(entry)
+                for entry in indirect_req_items:
+                    if _is_known_requirement(entry):
+                        continue
+                    entry["module_impact"] = "indirect"
+                    if entry.get("classification") == "confirmed":
+                        entry["classification"] = "derived"
+                    resolved_title = _resolved_title_for(
+                        str(entry.get("requirement_key") or entry.get("id") or "")
+                    )
+                    if resolved_title:
+                        entry["title"] = resolved_title
+                    indirect_requirements.append(entry)
+                    _remember_requirement(entry)
+                for req_key in seed_related_requirements:
+                    resolved_node = resolved_related_requirements.get(req_key)
+                    if resolved_node:
+                        node_id = str(
+                            resolved_node.get("node_id") or resolved_node.get("id") or ""
+                        ).strip()
+                        actual_key = str(
+                            resolved_node.get("requirement_key") or req_key
+                        ).strip()
+                        title = str(resolved_node.get("title") or actual_key)
+                        synthetic = {
+                            "id": node_id or actual_key,
+                            "node_id": node_id or None,
+                            "node_type": "Requirement",
+                            "title": title,
+                            "requirement_key": actual_key,
+                            "classification": "derived",
+                            "confidence": 0.8,
+                            "source": "module_profile_related_requirements",
+                            "module_impact": "direct",
+                            "evidence": "ModuleProfile.related_requirements 关联需求",
+                        }
+                    else:
+                        synthetic = {
+                            "id": req_key,
+                            "node_type": "Requirement",
+                            "title": req_key,
+                            "requirement_key": req_key,
+                            "classification": "derived",
+                            "confidence": 0.8,
+                            "source": "module_profile_related_requirements",
+                            "module_impact": "direct",
+                            "evidence": "ModuleProfile.related_requirements 关联需求",
+                        }
+                    if _is_known_requirement(synthetic):
+                        continue
+                    direct_requirements.append(synthetic)
+                    _remember_requirement(synthetic)
 
             truncated = (
                 bool(graph.get("truncated"))
@@ -2949,6 +3705,22 @@ def register_tools(
                 or int(code_impact.get("legacy_total") or 0) > len(code_impact.get("legacy") or [])
                 or bool(uncertain and len(uncertain) >= 5)
             )
+            if level == "summary":
+                direct_code = [_slim_code_impact_item(entry) for entry in direct_code]
+                indirect_code = [_slim_code_impact_item(entry) for entry in indirect_code]
+                low_confidence_code = [
+                    _slim_code_impact_item(entry) for entry in low_confidence_code
+                ]
+                direct_requirements = [
+                    _slim_requirement_impact_item(entry)
+                    for entry in direct_requirements
+                    if isinstance(entry, dict)
+                ]
+                indirect_requirements = [
+                    _slim_requirement_impact_item(entry)
+                    for entry in indirect_requirements
+                    if isinstance(entry, dict)
+                ]
 
             payload: dict[str, Any] = {
                 "project_id": effective,
@@ -2965,15 +3737,6 @@ def register_tools(
                 "historical_issues": historical_issues,
                 "uncertain_candidates": uncertain,
                 "source_revisions": source_revisions,
-                "evidence_refs": _collect_evidence_refs(
-                    [
-                        direct_requirements,
-                        indirect_requirements,
-                        related_knowledge,
-                        historical_issues,
-                        uncertain,
-                    ]
-                ),
                 "partial": bool(warnings or truncated),
                 "truncated": truncated,
                 "detail_level": level,
@@ -3003,16 +3766,32 @@ def register_tools(
             def _summary(obj: dict[str, Any]) -> dict[str, int]:
                 return {key: len(obj.get(key) or []) for key in section_keys}
 
-            def _count_code(obj: dict[str, Any], key: str) -> int:
-                return len([i for i in (obj.get(key) or []) if isinstance(i, dict)])
-
             max_chars = response_budget_chars()
             min_keep = {
-                "direct_code": min(3, len(direct_code)) if direct_code else 0,
-                "indirect_code": min(1, len(indirect_code)) if indirect_code else 0,
+                "direct_code": (
+                    min(len(direct_code), 12, max(1, max_chars // 700))
+                    if direct_code
+                    else 0
+                ),
+                "indirect_code": (
+                    min(len(indirect_code), 6, max(1, max_chars // 1400))
+                    if indirect_code
+                    else 0
+                ),
+                "direct_requirements": 1 if direct_requirements else 0,
+            }
+            initial_totals = {
+                section_key: len(payload.get(section_key) or [])
+                for section_key in section_keys
             }
             timings["total_before_budget"] = int((time.perf_counter() - started) * 1000)
-            payload["retrieval_timing_ms"] = timings
+            if max_chars <= 3072:
+                payload["source_revisions"] = {}
+                payload["retrieval_timing_ms"] = {
+                    "total_before_budget": timings["total_before_budget"]
+                }
+            else:
+                payload["retrieval_timing_ms"] = timings
             for _ in range(4):
                 payload["summary"] = _summary(payload)
                 payload = budget_with_sections(
@@ -3021,18 +3800,203 @@ def register_tools(
                     shrink_keys=shrink_keys,
                     min_keep=min_keep,
                     section_keys=section_keys,
-                    truncation_warning=(
-                        "response_budget_truncated: 输出超出预算已截断；可减小 detail_level 或 limit"
-                    ),
-                )
-                payload["summary"] = _summary(payload)
-                payload["partial"] = bool(
-                    warnings
-                    or payload.get("truncated")
-                    or payload.get("budget_truncated")
+                    truncation_warning="response_budget_truncated",
                 )
                 if json_size(payload) <= max_chars:
                     break
+
+            # evidence_refs 仅从最终保留区段生成，再按预算裁剪，避免引用被省略候选。
+            recomputed_refs = _collect_evidence_refs(
+                [
+                    payload.get("direct_requirements") or [],
+                    payload.get("indirect_requirements") or [],
+                    payload.get("related_knowledge") or [],
+                    payload.get("historical_issues") or [],
+                    payload.get("uncertain_candidates") or [],
+                ],
+                limit=8,
+            )
+            total_refs = len(recomputed_refs)
+            payload["evidence_refs"] = list(recomputed_refs)
+            totals_for_meta = dict(initial_totals)
+            existing_counts = payload.get("section_counts")
+            if isinstance(existing_counts, dict):
+                for section_key in section_keys:
+                    entry = existing_counts.get(section_key)
+                    if isinstance(entry, dict):
+                        try:
+                            totals_for_meta[section_key] = max(
+                                totals_for_meta.get(section_key, 0),
+                                int(entry.get("total") or 0),
+                            )
+                        except (TypeError, ValueError):
+                            continue
+
+            def _refresh_impact_meta() -> None:
+                payload["summary"] = _summary(payload)
+                counts: dict[str, dict[str, int]] = {}
+                payload["section_counts"] = counts
+                omitted_sections_obj: dict[str, int] = {}
+                payload["omitted_sections"] = omitted_sections_obj
+                for section_key in section_keys:
+                    total_value = int(totals_for_meta.get(section_key, 0) or 0)
+                    returned_value = len(payload.get(section_key) or [])
+                    omitted_value = max(0, total_value - returned_value)
+                    if total_value > 0 or returned_value > 0:
+                        counts[section_key] = {
+                            "total": total_value,
+                            "returned": returned_value,
+                            "omitted": omitted_value,
+                        }
+                    if omitted_value > 0:
+                        omitted_sections_obj[section_key] = omitted_value
+                refs_list = (
+                    payload.get("evidence_refs")
+                    if isinstance(payload.get("evidence_refs"), list)
+                    else []
+                )
+                if total_refs > 0 or refs_list:
+                    counts["evidence_refs"] = {
+                        "total": total_refs,
+                        "returned": len(refs_list),
+                        "omitted": max(0, total_refs - len(refs_list)),
+                    }
+                if len(refs_list) < total_refs:
+                    omitted_sections_obj["evidence_refs"] = total_refs - len(refs_list)
+                if payload.get("truncated") or payload.get("budget_truncated"):
+                    warnings_out = payload.get("warnings")
+                    if not isinstance(warnings_out, list):
+                        warnings_out = []
+                        payload["warnings"] = warnings_out
+                    if not any(
+                        "response_budget_truncated" in str(item) for item in warnings_out
+                    ):
+                        warnings_out.append("response_budget_truncated")
+
+            def _pop_secondary_warning() -> bool:
+                warnings_out = payload.get("warnings")
+                if not isinstance(warnings_out, list) or not warnings_out:
+                    return False
+                for idx, item in enumerate(warnings_out):
+                    if "response_budget_truncated" not in str(item):
+                        warnings_out.pop(idx)
+                        return True
+                if len(warnings_out) > 1:
+                    warnings_out.pop()
+                    return True
+                return False
+
+            def _truncate_core_value(value: Any, limit: int) -> Any:
+                if isinstance(value, str):
+                    return value if len(value) <= limit else value[: max(0, limit - 1)] + "…"
+                if isinstance(value, list):
+                    return [_truncate_core_value(item, limit) for item in value]
+                if isinstance(value, dict):
+                    return {
+                        key: (
+                            item
+                            if str(key).endswith("_id")
+                            or str(key) in {"id", "requirement_key", "code_module_id"}
+                            else _truncate_core_value(item, limit)
+                        )
+                        for key, item in value.items()
+                    }
+                return value
+
+            core_min_keep = {
+                "direct_code": 1 if initial_totals.get("direct_code", 0) > 0 else 0,
+                "indirect_code": 1 if initial_totals.get("indirect_code", 0) > 0 else 0,
+                "direct_requirements": (
+                    1 if initial_totals.get("direct_requirements", 0) > 0 else 0
+                ),
+            }
+            payload["partial"] = bool(
+                warnings
+                or payload.get("truncated")
+                or payload.get("budget_truncated")
+            )
+            _refresh_impact_meta()
+            for _ in range(200):
+                budget_meta = payload.get("budget_used")
+                if not isinstance(budget_meta, dict):
+                    budget_meta = {"chars": 0, "budget_chars": max_chars}
+                    payload["budget_used"] = budget_meta
+                size = json_size(payload)
+                if budget_meta.get("chars") != size:
+                    budget_meta["chars"] = size
+                    continue
+                if size <= max_chars:
+                    break
+                if payload.get("evidence_refs"):
+                    payload["evidence_refs"].pop()
+                    _refresh_impact_meta()
+                    continue
+                if _pop_secondary_warning():
+                    continue
+                optional_dropped = False
+                for optional_key in (
+                    "retrieval_timing_ms",
+                    "source_revisions",
+                    "budget_omitted_keys",
+                ):
+                    optional_value = payload.get(optional_key)
+                    if optional_value:
+                        if isinstance(optional_value, dict):
+                            payload[optional_key] = {}
+                        elif isinstance(optional_value, list):
+                            payload[optional_key] = []
+                        else:
+                            payload[optional_key] = None
+                        optional_dropped = True
+                        break
+                if optional_dropped:
+                    continue
+                progressed = False
+                for section_key in shrink_keys:
+                    section_list = payload.get(section_key)
+                    if not isinstance(section_list, list) or not section_list:
+                        continue
+                    if len(section_list) <= core_min_keep.get(section_key, 0):
+                        continue
+                    section_list.pop()
+                    payload["truncated"] = True
+                    payload["budget_truncated"] = True
+                    payload["partial"] = True
+                    _refresh_impact_meta()
+                    progressed = True
+                    break
+                if progressed:
+                    continue
+                # 核心区段各保留 1 条仍超预算时，先逐级截断核心条目长字符串字段。
+                for limit in (120, 60, 30, 16, 8):
+                    changed_core = False
+                    for core_key in core_min_keep:
+                        current = payload.get(core_key)
+                        if isinstance(current, list) and current:
+                            truncated_value = _truncate_core_value(current, limit)
+                            if truncated_value != current:
+                                payload[core_key] = truncated_value
+                                changed_core = True
+                    if changed_core:
+                        _refresh_impact_meta()
+                        progressed = True
+                        break
+                if progressed:
+                    continue
+                # 极端预算下最后才按收缩优先级丢弃核心区段最后一条。
+                for section_key in shrink_keys:
+                    section_list = payload.get(section_key)
+                    if isinstance(section_list, list) and section_list:
+                        section_list.pop()
+                        payload["truncated"] = True
+                        payload["budget_truncated"] = True
+                        payload["partial"] = True
+                        _refresh_impact_meta()
+                        progressed = True
+                        break
+                if progressed:
+                    continue
+                break
             final_direct_code = payload.get("direct_code") or []
             final_indirect_code = payload.get("indirect_code") or []
             detail = {
@@ -3473,6 +4437,7 @@ def register_tools(
             resolved_by = "submission_id"
             resolved_submission = submission_id
             resolved_batch_id = batch_id
+            resolved_operation_id = operation_id
             raw_batches: list[dict[str, Any]] = []
             if batch_id:
                 resolved_by = "batch_id"
@@ -3549,10 +4514,18 @@ def register_tools(
                         status_code=404,
                     )
             batches = [compact_batch(b, level) for b in raw_batches]
+            if len(raw_batches) == 1:
+                resolved_operation_id = (
+                    raw_batches[0].get("operation_id") or resolved_operation_id
+                )
+                if resolved_submission is None:
+                    resolved_submission = raw_batches[0].get("submission_id")
+                if resolved_batch_id is None:
+                    resolved_batch_id = raw_batches[0].get("batch_id")
             payload: dict[str, Any] = {
                 "submission_id": resolved_submission,
                 "batch_id": resolved_batch_id,
-                "operation_id": operation_id,
+                "operation_id": resolved_operation_id,
                 "project_id": effective,
                 "resolved_by": resolved_by,
                 "batches": batches,
@@ -3784,6 +4757,12 @@ def register_tools(
             key, effective, _principal = _access(tool_name, None)
             level = normalize_detail_level(detail_level)
             result = await service_client.get_session_detail(session_id)
+            if not isinstance(result, dict) or not result.get("project_id"):
+                raise MCPIdentityError(
+                    "SESSION_NOT_FOUND",
+                    "分析 Session 不存在",
+                    status_code=404,
+                )
             if str(result.get("project_id")) != effective:
                 raise MCPIdentityError(
                     "MCP_PROJECT_FORBIDDEN",
@@ -3840,6 +4819,10 @@ def register_tools(
 
     async def _assert_session_owned(service_client: Any, key: Any, session_id: str) -> None:
         detail = await service_client.get_session_detail(session_id)
+        if not isinstance(detail, dict) or not detail.get("project_id"):
+            raise MCPIdentityError(
+                "SESSION_NOT_FOUND", "分析 Session 不存在", status_code=404
+            )
         if str(detail.get("project_id")) != str(key.project_id):
             raise MCPIdentityError(
                 "MCP_PROJECT_FORBIDDEN",

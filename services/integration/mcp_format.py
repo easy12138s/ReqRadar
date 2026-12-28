@@ -545,6 +545,11 @@ def enforce_budget(
         "project_id",
         "task",
         "detail_level",
+        "mode",
+        "seed_source",
+        "evidence_refs",
+        "project_cognition",
+        "summary",
         "truncated",
         "budget_truncated",
         "budget_omitted_keys",
@@ -657,9 +662,52 @@ def enforce_budget(
             minimal["budget_truncated"] = True
         if json_size(minimal) <= budget:
             return minimal
+
+        # 极端预算下 min_keep 本身可能已放不下：逐级放宽保留数，先确保每个
+        # 非空 shrink 区段至少留 1 条，再按收缩优先级丢弃低优先级区段，
+        # 避免直接退化为只剩 project_id/task 的 core 字典而丢光核心区段。
+        changed = True
+        while json_size(minimal) > budget and changed:
+            changed = False
+            for key in shrink_keys:
+                value = minimal.get(key)
+                if not isinstance(value, list) or len(value) <= 1:
+                    continue
+                while len(value) > 1 and json_size(minimal) > budget:
+                    value.pop()
+                    omitted_keys.add(key)
+                    changed = True
+            if json_size(minimal) <= budget:
+                break
+            non_empty = [
+                key
+                for key in shrink_keys
+                if isinstance(minimal.get(key), list) and minimal.get(key)
+            ]
+            for key in non_empty[:-1]:
+                if json_size(minimal) <= budget:
+                    break
+                minimal[key] = []
+                omitted_keys.add(key)
+                changed = True
+        if json_size(minimal) > budget:
+            for key in sorted(
+                list(minimal.keys()),
+                key=lambda item_key: json_size(minimal.get(item_key)),
+                reverse=True,
+            ):
+                if json_size(minimal) <= budget:
+                    break
+                if key in protected_keys or key in shrink_keys:
+                    continue
+                minimal.pop(key, None)
+        if omitted_keys:
+            minimal["budget_omitted_keys"] = sorted(omitted_keys)
+        if json_size(minimal) <= budget:
+            return minimal
         core = {
             key: minimal[key]
-            for key in ("project_id", "task", "truncated", "budget_truncated")
+            for key in ("project_id", "task", "mode", "truncated", "budget_truncated")
             if key in minimal
         }
         core.setdefault("truncated", True)
@@ -676,6 +724,7 @@ def budget_with_sections(
     min_keep: dict[str, int] | None = None,
     section_keys: tuple[str, ...] = (),
     truncation_warning: str = "",
+    initial_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """按预算收缩并在响应中附带 section_counts/omitted_sections/budget_used。"""
     budget = max_chars or response_budget_chars()
@@ -687,6 +736,12 @@ def budget_with_sections(
         }
 
     totals = _counts(payload)
+    if initial_counts:
+        for key, value in initial_counts.items():
+            try:
+                totals[key] = max(totals.get(key, 0), int(value or 0))
+            except (TypeError, ValueError):
+                continue
     base: dict[str, Any] = copy.deepcopy(payload)
     for meta_key in ("section_counts", "omitted_sections", "budget_used"):
         base.pop(meta_key, None)
@@ -704,7 +759,12 @@ def budget_with_sections(
             total = totals.get(key, 0)
             returned = current.get(key, 0)
             omitted = max(0, total - returned)
-            section_counts[key] = {"total": total, "returned": returned, "omitted": omitted}
+            if total > 0 or returned > 0:
+                section_counts[key] = {
+                    "total": total,
+                    "returned": returned,
+                    "omitted": omitted,
+                }
             if omitted > 0:
                 omitted_sections[key] = omitted
         out = dict(obj)
@@ -718,10 +778,6 @@ def budget_with_sections(
                 "response_budget_truncated" in str(item) for item in warnings
             ):
                 warnings.append(truncation_warning)
-            if omitted_keys and not any(
-                str(item).startswith("budget_omitted_keys") for item in warnings
-            ):
-                warnings.append("budget_omitted_keys: " + ",".join(omitted_keys))
             out["warnings"] = warnings[:10]
         out["budget_used"] = {"chars": 0, "budget_chars": budget}
         for _ in range(3):
@@ -769,7 +825,24 @@ def budget_with_sections(
         min_keep=min_keep,
     )
     if isinstance(trimmed, dict):
-        return trimmed
+        decorated_trimmed = _decorate(trimmed)
+        if json_size(decorated_trimmed) <= budget:
+            return decorated_trimmed
+        fallback = enforce_budget(
+            decorated_trimmed,
+            max_chars=budget,
+            shrink_keys=shrink_keys,
+            min_keep=min_keep,
+        )
+        if isinstance(fallback, dict):
+            if isinstance(fallback.get("budget_used"), dict):
+                for _ in range(3):
+                    size = json_size(fallback)
+                    if fallback["budget_used"].get("chars") == size:
+                        break
+                    fallback["budget_used"]["chars"] = size
+            return fallback
+        return decorated_trimmed
     return working
 
 
