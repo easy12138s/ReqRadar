@@ -6,7 +6,7 @@ import uuid
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.application.principal import (
@@ -278,6 +278,70 @@ async def get_project_stats(
         }
     )
     return stats
+
+
+async def get_knowledge_topics(
+    session: AsyncSession,
+    principal: PrincipalContext,
+    project_ids: list[uuid.UUID] | None = None,
+    *,
+    limit: int = 10,
+    policy: AuthorizationPolicy = DEFAULT_POLICY,
+) -> dict[str, Any]:
+    """按标签（无标签回退 legacy 类型）在 SQL 中聚合热门知识主题。"""
+    limit = max(1, min(int(limit), 50))
+    accessible: list[uuid.UUID] | None
+    if project_ids is not None:
+        accessible = [pid for pid in dict.fromkeys(project_ids) if policy.can_view(principal, pid)]
+    elif principal.role == "admin" and principal.project_scope is None:
+        accessible = None
+    else:
+        accessible = list(principal.project_scope or ())
+    if accessible == []:
+        return {"items": []}
+    project_clause = ""
+    params: dict[str, Any] = {"limit": limit}
+    if accessible is not None:
+        project_clause = " AND project_id = ANY(:project_ids)"
+        params["project_ids"] = accessible
+    has_tags = (
+        "jsonb_typeof(tags) = 'array' AND EXISTS ("
+        "SELECT 1 FROM jsonb_array_elements_text(tags) AS t WHERE btrim(t) <> ''"
+        ")"
+    )
+    sql = f"""
+        SELECT topic, COUNT(*)::int AS count FROM (
+            SELECT jsonb_array_elements_text(tags) AS topic
+            FROM knowledge_node
+            WHERE status = 'approved' AND is_deleted = false
+              AND {has_tags}{project_clause}
+            UNION ALL
+            SELECT CASE type
+                WHEN 'Glossary' THEN 'glossary'
+                WHEN 'ModuleProfile' THEN 'module_profile'
+                WHEN 'Constraint' THEN 'constraint'
+                WHEN 'Decision' THEN 'decision'
+                WHEN 'Risk' THEN 'risk'
+                WHEN 'Requirement' THEN 'requirement'
+                WHEN 'Incident' THEN 'incident'
+                WHEN 'ProjectProfile' THEN 'project_profile'
+                WHEN 'CodeSnippet' THEN 'code_snippet'
+                WHEN 'Solution' THEN 'solution'
+                WHEN 'DesignIntent' THEN 'design_intent'
+                WHEN 'Pitfall' THEN 'pitfall'
+                ELSE lower(type)
+            END AS topic
+            FROM knowledge_node
+            WHERE status = 'approved' AND is_deleted = false
+              AND NOT ({has_tags}){project_clause}
+        ) AS topics
+        WHERE btrim(topic) <> ''
+        GROUP BY topic
+        ORDER BY count DESC, topic ASC
+        LIMIT :limit
+    """
+    rows = (await session.execute(text(sql), params)).all()
+    return {"items": [{"topic": str(topic), "count": int(count)} for topic, count in rows]}
 
 
 async def get_projects_stats(

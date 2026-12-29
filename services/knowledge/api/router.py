@@ -1012,6 +1012,23 @@ async def get_stats_batch(
     return await stats_app.get_projects_stats(session, principal, body.project_ids, policy=policy)
 
 
+@router.get("/stats/topics")
+async def get_stats_topics(
+    project_ids: list[uuid.UUID] | None = Query(default=None),
+    limit: int = Query(default=10, ge=1, le=50),
+    principal: PrincipalContext = Depends(get_principal),
+    session: AsyncSession = Depends(get_session),
+    policy: AuthorizationPolicy = Depends(get_policy),
+) -> dict[str, Any]:
+    return await stats_app.get_knowledge_topics(
+        session,
+        principal,
+        project_ids,
+        limit=limit,
+        policy=policy,
+    )
+
+
 @router.post("/requirements/sync")
 async def sync_requirement(
     body: RequirementSyncRequest,

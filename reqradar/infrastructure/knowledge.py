@@ -482,6 +482,20 @@ class KnowledgeServiceClient:
             payload={"project_ids": project_ids},
         )
 
+    async def knowledge_topics(
+        self,
+        principal: PrincipalContext,
+        *,
+        project_ids: list[str] | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return await self.request(
+            "GET",
+            f"{API_PREFIX}/stats/topics",
+            principal=principal,
+            params={"project_ids": project_ids, "limit": limit},
+        )
+
     async def get_profiles_batch(
         self, principal: PrincipalContext, project_ids: list[str]
     ) -> dict[str, Any]:

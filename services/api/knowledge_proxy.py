@@ -1163,24 +1163,15 @@ async def knowledge_topics(
     project_scope: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     principal = user_principal(user, project_scope=project_scope)
+    scoped_ids = list(project_scope) if project_scope is not None else None
     try:
-        data = await knowledge_client.list_nodes(
-            principal, params={"status": "approved", "limit": 200}
+        data = await knowledge_client.knowledge_topics(
+            principal, project_ids=scoped_ids, limit=limit
         )
     except KnowledgeServiceError as exc:
         logger.warning("knowledge topics degraded: %s", exc)
         return {"items": []}
-    counts: dict[str, int] = {}
-    for node in data.get("items") or []:
-        tags = node.get("tags") or []
-        keys = [str(t) for t in tags if str(t).strip()] or [legacy_type(node.get("type"))]
-        for key in keys:
-            counts[key] = counts.get(key, 0) + 1
-    items = [
-        {"topic": topic, "count": count}
-        for topic, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-    ]
-    return {"items": items}
+    return {"items": list(data.get("items") or [])[:limit]}
 
 
 async def submit_profile_rebuild(
