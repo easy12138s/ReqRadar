@@ -182,8 +182,12 @@ def _plan_code_module_upserts(
     prefix = str(path_prefix or "").strip().strip("/")
     existing_by_key: dict[tuple[str, str, str], list] = {}
     for row in existing_rows:
+        normalized_path = _normalize_code_path(row.file_path, repo_root)
+        # 兼容历史单源索引产生的无前缀 file_path，避免迁移默认源后重复建模块
+        if prefix and not normalized_path.startswith(prefix + "/"):
+            normalized_path = f"{prefix}/{normalized_path}"
         key = (
-            _normalize_code_path(row.file_path, repo_root),
+            normalized_path,
             row.qualified_name,
             row.module_type,
         )
