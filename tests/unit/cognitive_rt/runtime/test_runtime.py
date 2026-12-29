@@ -1506,8 +1506,11 @@ class TestSessionPersistence:
         with contextlib.suppress(RuntimeError):
             await service._publisher.drain()
 
-        # 终态清理后内存事件为空，历史事件从 PG 回查；失败路径不应写入 SESSION_COMPLETED
-        assert service._publisher.get_events(info.session_id) == []
+        # PG 持久化持续失败时保留内存事件供重试，避免丢事件；失败路径不应写入 SESSION_COMPLETED
+        memory_types = [event.event_type for event in service._publisher.get_events(info.session_id)]
+        assert EventType.SESSION_FAILED in memory_types
+        assert EventType.SESSION_COMPLETED not in memory_types
+        assert service._publisher._pending_tasks.get(info.session_id)
         persisted_events = await service.load_events_from_pg(info.session_id, limit=0)
         assert all(evt["event_type"] != EventType.SESSION_COMPLETED.value for evt in persisted_events)
 

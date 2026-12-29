@@ -220,11 +220,13 @@ class CheckpointStorage:
 
         errors: list[BaseException] = []
         for current_session in session_ids:
-            pending = list(self._pending_tasks.pop(current_session, set()))
+            pending = list(self._pending_tasks.get(current_session, set()))
             if not pending:
                 continue
             results = await asyncio.gather(*pending, return_exceptions=True)
             errors.extend(result for result in results if isinstance(result, BaseException))
+            if not self._pending_tasks.get(current_session):
+                self._pending_tasks.pop(current_session, None)
 
         if errors:
             raise errors[0]
