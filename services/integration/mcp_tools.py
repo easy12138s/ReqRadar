@@ -1865,7 +1865,14 @@ def register_tools(
             }
             payload = budget_with_sections(
                 payload,
-                shrink_keys=("related_knowledge", "fallback_code_modules", "code_modules"),
+                shrink_keys=("code_modules", "fallback_code_modules", "related_knowledge"),
+                min_keep={
+                    "related_knowledge": (
+                        min(3, len(payload.get("related_knowledge") or []))
+                        if payload.get("related_knowledge")
+                        else 0
+                    ),
+                },
                 section_keys=(
                     "code_modules",
                     "fallback_code_modules",
