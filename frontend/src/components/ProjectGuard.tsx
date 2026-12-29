@@ -46,11 +46,11 @@ export default function ProjectGuard({ children }: ProjectGuardProps) {
   if (!allowed) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, minHeight: '60vh' }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>无该项目访问权限</h2>
+        <h1 style={{ margin: 0, fontSize: 18 }}>无该项目访问权限</h1>
         <p style={{ margin: 0, color: 'var(--color-text-tertiary)', fontSize: 13 }}>
           当前账号无权访问此项目，或项目不存在。
         </p>
-        <Link to="/projects" style={{ color: 'var(--rr-accent, #7C3AED)', fontSize: 13 }}>
+        <Link to="/projects" style={{ color: 'var(--rr-accent)', fontSize: 13 }}>
           返回项目列表
         </Link>
       </div>
@@ -68,11 +68,11 @@ export default function ProjectGuard({ children }: ProjectGuardProps) {
   if (projectQuery.isError || !projectQuery.data) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12, minHeight: '60vh' }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>项目不存在或无法访问</h2>
+        <h1 style={{ margin: 0, fontSize: 18 }}>项目不存在或无法访问</h1>
         <p style={{ margin: 0, color: 'var(--color-text-tertiary)', fontSize: 13 }}>
           请检查项目链接，或返回项目列表重新选择。
         </p>
-        <Link to="/projects" style={{ color: 'var(--rr-accent, #7C3AED)', fontSize: 13 }}>
+        <Link to="/projects" style={{ color: 'var(--rr-accent)', fontSize: 13 }}>
           返回项目列表
         </Link>
       </div>

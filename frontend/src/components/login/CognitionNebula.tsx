@@ -1650,11 +1650,11 @@ export default function CognitionNebula() {
 
       <div className="rr-intro">
         <div className="rr-intro-eyebrow">Project Cognition System</div>
-        <h1 className="rr-intro-title">
+        <p className="rr-intro-title" style={{ margin: 0 }}>
           让项目拥有
           <br />
           <span className="rr-intro-accent">持续演进的认知</span>
-        </h1>
+        </p>
       </div>
 
       <div

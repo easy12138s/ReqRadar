@@ -1,108 +1,115 @@
-import { useState, useMemo, useEffect, useRef } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
+import { Select } from 'antd';
 import {
-  LayoutDashboard,
-  Activity,
-  BookOpen,
-  FolderKanban,
-  Settings,
-  Search,
-  Plug,
   Bell,
+  ChevronLeft,
+  ChevronRight,
+  FolderKanban,
+  LayoutDashboard,
   LogOut,
+  Menu,
+  Plus,
+  Search,
+  Settings,
+  UserRound,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { isGlobalAdmin } from '@/hooks/usePermission';
+import { getProjectCapabilities, hasAnyProjectWrite } from '@/utils/projectCapabilities';
 import { getSession, listSessions } from '@/api/sessions';
-import { getProject } from '@/api/projects';
+import { getProject, listProjects } from '@/api/projects';
 import { globalSearch } from '@/api/search';
-import { formatTimeAgo } from '@/utils/format';
+import { buildBreadcrumbItems } from '@/utils/routes';
+import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types/session';
+import StatusBadge from '@/components/ui/StatusBadge';
 
-/** 侧边栏导航项定义 */
 interface NavItemDef {
   key: string;
   label: string;
-  icon: ReactNode;
+  icon: React.ReactNode;
   path: string;
-  /** 用于匹配 active 状态的前缀列表 */
-  matchPrefixes: string[];
-  accentIcon?: boolean;
+  match: (pathname: string) => boolean;
 }
 
-/** 主导航项：工作台 / 项目 / 分析中心 / 知识库 / Agent 集成 */
-const mainNavItems: NavItemDef[] = [
-  { key: 'dashboard', label: '工作台', icon: <LayoutDashboard size={18} />, path: '/dashboard', matchPrefixes: ['/dashboard'] },
-  { key: 'projects', label: '项目', icon: <FolderKanban size={18} />, path: '/projects', matchPrefixes: ['/projects'] },
-  { key: 'analysis', label: '分析中心', icon: <Activity size={18} />, path: '/sessions', matchPrefixes: ['/sessions', '/analysis'] },
-  { key: 'knowledge', label: '知识库', icon: <BookOpen size={18} />, path: '/knowledge', matchPrefixes: ['/knowledge'] },
-  { key: 'integrations', label: 'Agent 集成', icon: <Plug size={18} />, path: '/settings/mcp', matchPrefixes: ['/settings/mcp', '/integrations'] },
-];
+const COLLAPSE_KEY = 'rr-sidebar-collapsed';
 
-/** 新建分析不再作为一级导航项，改为顶栏全局快捷操作 */
-const actionNavItems: NavItemDef[] = [];
+export default function AppLayout({ children }: { children: React.ReactNode }) {
+  const { user, logout } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const admin = isGlobalAdmin(user);
+  const canCreateAnalysis = admin || hasAnyProjectWrite(user);
+  const [collapsed, setCollapsed] = useState(() => {
+    const stored = localStorage.getItem(COLLAPSE_KEY);
+    if (stored != null) return stored === '1';
+    return typeof window !== 'undefined' ? window.innerWidth < 1200 : false;
+  });
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  const [announcement, setAnnouncement] = useState('');
 
-/** 底部导航项 */
-const bottomNavItems: NavItemDef[] = [
-  { key: 'settings', label: '系统设置', icon: <Settings size={18} />, path: '/settings', matchPrefixes: ['/settings'] },
-];
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth < 1200 && !localStorage.getItem(COLLAPSE_KEY)) setCollapsed(true);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
-const BREADCRUMB_ROOT_MAP: Record<string, string> = {
-  dashboard: '工作台',
-  sessions: '分析中心',
-  analysis: '新建分析',
-  knowledge: '知识库',
-  projects: '项目管理',
-  settings: '系统设置',
-  search: '全局搜索',
-};
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+    setMobileOpen(false);
+    const first = mainRef.current?.querySelector('h1');
+    if (first) setAnnouncement(first.textContent ?? '');
+  }, [location.pathname]);
 
-const SESSION_SUBPAGE_MAP: Record<string, string> = {
-  events: '事件流',
-  report: '分析报告',
-  checkpoints: '检查点',
-};
+  const toggleCollapse = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0');
+  };
 
-const KNOWLEDGE_SUBPAGE_MAP: Record<string, string> = {
-  assets: '知识资产',
-  entries: '知识资产',
-  graph: '认知图谱',
-  pending: '待审批',
-  audit: '变更记录',
-  ops: '质量维护',
-  quality: '质量维护',
-  manage: '知识资产',
-};
+  const navItems: NavItemDef[] = [
+    {
+      key: 'dashboard',
+      label: '工作台',
+      icon: <LayoutDashboard size={18} />,
+      path: '/dashboard',
+      match: (p) => p === '/dashboard' || p === '/',
+    },
+    {
+      key: 'projects',
+      label: '项目',
+      icon: <FolderKanban size={18} />,
+      path: '/projects',
+      match: (p) => p.startsWith('/projects') || p.startsWith('/sessions') || p.startsWith('/analysis'),
+    },
+  ];
+  const settingsItem: NavItemDef = {
+    key: 'settings',
+    label: '系统设置',
+    icon: <Settings size={18} />,
+    path: '/settings/general',
+    match: (p) => p.startsWith('/settings') || p.startsWith('/integrations'),
+  };
 
-/** 面包屑中实体名称截断，避免过长标题撑破顶栏 */
-function truncateBreadcrumbText(text: string, max = 28): string {
-  const normalized = text.replace(/\s+/g, ' ').trim();
-  if (!normalized) return '';
-  return normalized.length > max ? `${normalized.slice(0, max)}…` : normalized;
-}
+  const projectIdMatch = /^\/projects\/([^/]+)/.exec(location.pathname);
+  const projectId = projectIdMatch && projectIdMatch[1] !== 'new' ? projectIdMatch[1] : null;
+  const sessionIdMatch = /^\/sessions\/([^/]+)/.exec(location.pathname);
+  const sessionId = sessionIdMatch ? sessionIdMatch[1] : null;
+  const canViewProject = projectId ? getProjectCapabilities(user, projectId).canView : false;
 
-/**
- * 根据当前路径生成面包屑文本
- * 规则：路由段映射为中文标签；详情页解析实体名称（项目名/需求摘要），不回显 UUID
- */
-function useBreadcrumb(): string {
-  const { pathname } = useLocation();
-  const segments = useMemo(() => pathname.split('/').filter(Boolean), [pathname]);
-  const rootSegment = segments[0] ?? 'dashboard';
-
-  const sessionId = rootSegment === 'sessions' && segments.length >= 2 ? segments[1] : null;
-  const knowledgeProjectId =
-    rootSegment === 'knowledge' && segments.length >= 2 ? segments[1] : null;
-  const workspaceProjectId =
-    rootSegment === 'projects' && segments.length >= 2 && segments[1] !== 'new'
-      ? segments[1]
-      : null;
-  const profileProjectId =
-    rootSegment === 'projects' && segments[2] === 'profile' ? segments[1] : null;
-  const projectId = knowledgeProjectId ?? workspaceProjectId ?? profileProjectId;
-
+  const projectQuery = useQuery({
+    queryKey: ['project', projectId],
+    queryFn: () => getProject(projectId!),
+    enabled: !!projectId && canViewProject,
+    staleTime: 60_000,
+    retry: false,
+  });
   const sessionQuery = useQuery({
     queryKey: ['session', sessionId],
     queryFn: () => getSession(sessionId!),
@@ -110,525 +117,302 @@ function useBreadcrumb(): string {
     staleTime: 60_000,
     retry: false,
   });
-  const projectQuery = useQuery({
-    queryKey: ['project', projectId],
-    queryFn: () => getProject(projectId!),
-    enabled: !!projectId,
+
+  const breadcrumbItems = useMemo(
+    () =>
+      buildBreadcrumbItems(location.pathname, {
+        projectName: projectQuery.data?.name,
+        sessionTitle: sanitizeDisplayText(sessionQuery.data?.requirement_text, 28),
+      }),
+    [location.pathname, projectQuery.data?.name, sessionQuery.data?.requirement_text],
+  );
+
+  const isProjectContext = location.pathname.startsWith('/projects/');
+  const contentClass = isProjectContext ? 'app-content rr-project-content' : 'app-content rr-content';
+
+  return (
+    <div className="app-shell">
+      <a href="#main-content" className="skip-link" onClick={(e) => { e.preventDefault(); mainRef.current?.focus(); }}>
+        跳到主内容
+      </a>
+      <aside className={`app-sidebar${collapsed ? ' collapsed' : ''}${mobileOpen ? ' mobile-open' : ''}`} aria-label="全局导航">
+        <Link to="/dashboard" className="app-sidebar-logo" aria-label="ReqRadar 工作台">
+          <span className="app-logo-mark">R</span>
+          {!collapsed && <span>ReqRadar</span>}
+        </Link>
+        <nav className="app-sidebar-nav" aria-label="主导航">
+          {navItems.map((item) => (
+            <NavLink
+              key={item.key}
+              to={item.path}
+              className={({ isActive }) => `app-nav-link${isActive || item.match(location.pathname) ? ' active' : ''}`}
+              title={collapsed ? item.label : undefined}
+            >
+              {item.icon}
+              {!collapsed && <span>{item.label}</span>}
+            </NavLink>
+          ))}
+        </nav>
+        <div className="app-sidebar-footer">
+          {admin && (
+            <NavLink
+              to={settingsItem.path}
+              className={() => `app-nav-link${settingsItem.match(location.pathname) ? ' active' : ''}`}
+              title={collapsed ? settingsItem.label : undefined}
+            >
+              {settingsItem.icon}
+              {!collapsed && <span>{settingsItem.label}</span>}
+            </NavLink>
+          )}
+          <button type="button" className="app-sidebar-collapse" onClick={toggleCollapse} aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}>
+            {collapsed ? <ChevronRight size={16} /> : <><ChevronLeft size={16} /><span>折叠侧栏</span></>}
+          </button>
+        </div>
+      </aside>
+
+      <div className="app-main">
+        <header className="app-topbar">
+          <button
+            type="button"
+            className="rr-icon-btn-mobile"
+            aria-label="打开导航"
+            onClick={() => setMobileOpen((v) => !v)}
+            style={{ display: 'none', border: 'none', background: 'transparent', color: 'var(--color-text-secondary)', cursor: 'pointer' }}
+          >
+            <Menu size={18} />
+          </button>
+
+          <nav className="app-breadcrumb" aria-label="面包屑">
+            {breadcrumbItems.map((item, idx) => {
+              const last = idx === breadcrumbItems.length - 1;
+              return (
+                <span key={`${item.label}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                  {idx > 0 && <span className="crumb-sep" aria-hidden>/</span>}
+                  {item.to && !last ? (
+                    <Link to={item.to}>{item.label}</Link>
+                  ) : (
+                    <span className={last ? 'crumb-current' : undefined} aria-current={last ? 'page' : undefined} title={item.label}>
+                      {item.label}
+                    </span>
+                  )}
+                </span>
+              );
+            })}
+          </nav>
+
+          {projectId && canViewProject && <TopbarProjectSwitcher projectId={projectId} />}
+          <div style={{ flex: 1 }} />
+          <SearchBox />
+          {canCreateAnalysis && (
+            <button
+              type="button"
+              className="rr-new-analysis-btn"
+              onClick={() => navigate(projectId ? `/analysis/new?projectId=${projectId}` : '/analysis/new')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                height: 32,
+                padding: '0 12px',
+                border: '1px solid var(--color-primary)',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-primary)',
+                color: 'var(--color-text-inverse)',
+                fontSize: 'var(--text-sm)',
+                fontWeight: 500,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Plus size={14} /> 新建分析
+            </button>
+          )}
+          <TopbarActions admin={admin} onLogout={logout} username={user?.username ?? '未知用户'} role={user?.role ?? '用户'} />
+        </header>
+
+        <main id="main-content" ref={mainRef} className={contentClass} tabIndex={-1}>
+          <div className="sr-only" aria-live="polite">{announcement}</div>
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function TopbarProjectSwitcher({ projectId }: { projectId: string }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { data } = useQuery({
+    queryKey: ['projects', 'switcher'],
+    queryFn: () => listProjects({ limit: 100 }),
     staleTime: 60_000,
+  });
+  const projects = data?.items ?? [];
+  const hasCurrentProject = projects.some((p) => p.id === projectId);
+  return (
+    <Select
+      aria-label="当前项目切换器"
+      showSearch
+      optionFilterProp="label"
+      value={hasCurrentProject ? projectId : undefined}
+      style={{ width: 190, flexShrink: 0 }}
+      size="small"
+      options={projects.map((p) => ({ value: p.id, label: p.name }))}
+      placeholder="选择项目"
+      onChange={(next) => {
+        if (next === projectId) return;
+        const match = /^\/projects\/[^/]+(\/.*)?$/.exec(location.pathname);
+        const rest = match?.[1] ?? '';
+        const allowed = ['/cognition', '/analysis', '/knowledge', '/sources', '/evaluation', '/settings/general'];
+        const targetRest = allowed.some((prefix) => rest.startsWith(prefix)) ? rest : '';
+        navigate(`/projects/${next}${targetRest}`);
+      }}
+      notFoundContent="暂无项目"
+    />
+  );
+}
+
+export function SearchBox() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const onSearchPage = location.pathname === '/search';
+  const searchPageQuery = onSearchPage ? (new URLSearchParams(location.search).get('q') ?? '') : null;
+  const [query, setQuery] = useState(() => searchPageQuery ?? '');
+  const [debounced, setDebounced] = useState(query.trim());
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (searchPageQuery !== null) setQuery(searchPageQuery);
+  }, [searchPageQuery]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  useEffect(() => {
+    setOpen(false);
+    setActiveIndex(-1);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    const onDoc = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, []);
+
+  const kw = debounced;
+  const { data, isFetching, isError } = useQuery({
+    queryKey: ['global-search', 'topbar', kw],
+    queryFn: () => globalSearch({ q: kw, limit: 6 }),
+    enabled: kw.length > 0 && !onSearchPage,
+    staleTime: 10_000,
     retry: false,
   });
 
-  const sessionTitle = truncateBreadcrumbText(sessionQuery.data?.requirement_text ?? '');
-  const projectName = projectQuery.data?.name?.trim() ?? '';
+  const options = useMemo(() => {
+    if (!kw || !data) return [] as Array<{ key: string; label: string; sub: string; to: string; group: string }>;
+    const rows: Array<{ key: string; label: string; sub: string; to: string; group: string }> = [];
+    (data.projects ?? []).slice(0, 3).forEach((p) => rows.push({ key: `p-${p.id}`, label: p.name, sub: '项目', to: `/projects/${p.id}`, group: '项目' }));
+    (data.sessions ?? []).slice(0, 3).forEach((s) => rows.push({ key: `s-${s.session_id}`, label: sanitizeDisplayText(s.requirement_text, 42) || '未命名会话', sub: formatTimeAgo(s.created_at), to: `/sessions/${s.session_id}`, group: '会话' }));
+    (data.knowledge ?? []).slice(0, 3).forEach((k) => rows.push({
+      key: `k-${k.project_id}-${k.knowledge_id}`,
+      label: k.title || k.topic,
+      sub: k.project_name || '知识',
+      to: k.project_id ? `/projects/${k.project_id}/knowledge/assets?node=${k.knowledge_id}` : '/projects',
+      group: '知识',
+    }));
+    return rows;
+  }, [data, kw]);
 
-  return useMemo(() => {
-    if (segments.length === 0) return 'Dashboard';
-    if (rootSegment === 'analysis') return '新建分析';
-    if (rootSegment === 'settings') {
-      return segments[1] === 'mcp' ? 'Agent 集成 / MCP 管理' : '系统设置';
-    }
-    if (rootSegment === 'integrations') return 'Agent 集成 / MCP 管理';
-    if (rootSegment === 'search') return '全局搜索';
-
-    if (rootSegment === 'sessions') {
-      const parts = ['分析会话'];
-      if (sessionId) {
-        parts.push(sessionTitle || '会话详情');
-        const subpage = segments[2];
-        if (subpage && SESSION_SUBPAGE_MAP[subpage]) {
-          parts.push(SESSION_SUBPAGE_MAP[subpage]);
-        }
-        if (subpage === 'report' && segments[3] === 'release') {
-          parts.push('版本发布');
-        }
-      }
-      return parts.join(' / ');
-    }
-
-    if (rootSegment === 'knowledge') {
-      const parts = ['知识库'];
-      if (knowledgeProjectId) {
-        if (projectName) parts.push(projectName);
-        const subpage = segments[2];
-        parts.push(KNOWLEDGE_SUBPAGE_MAP[subpage] ?? (subpage ? '知识详情' : '总览'));
-      }
-      return parts.join(' / ');
-    }
-
-    if (rootSegment === 'projects') {
-      const parts = ['项目管理'];
-      if (profileProjectId) {
-        if (projectName) parts.push(projectName);
-        parts.push('项目画像');
-      } else if (workspaceProjectId) {
-        if (projectName) parts.push(projectName);
-        const sub = segments[2];
-        const cognitionSub = segments[3] ?? '';
-        const subLabel =
-          sub === 'cognition'
-            ? cognitionSub === 'blueprint' || cognitionSub === 'profile' || cognitionSub === 'domain' || cognitionSub === 'architecture' || cognitionSub === 'data' || cognitionSub === 'governance' || cognitionSub === 'runtime'
-              ? '认知蓝图'
-              : cognitionSub === 'graph'
-                ? '认知图谱'
-                : cognitionSub === 'modules'
-                  ? '业务模块'
-                  : cognitionSub === 'evolution'
-                    ? '认知演进'
-                    : '认知概览'
-            : sub === 'knowledge'
-              ? (KNOWLEDGE_SUBPAGE_MAP[segments[3] ?? ''] ?? '知识总览')
-              : sub === 'analysis'
-                ? '分析'
-                : sub === 'activity'
-                  ? '认知演进'
-                  : sub === 'sources'
-                    ? '数据源'
-                    : sub === 'settings'
-                      ? '设置'
-                      : '概览';
-        parts.push(subLabel);
-      }
-      return parts.join(' / ');
-    }
-
-    return BREADCRUMB_ROOT_MAP[rootSegment] ?? 'Dashboard';
-  }, [
-    segments,
-    rootSegment,
-    sessionId,
-    sessionTitle,
-    knowledgeProjectId,
-    workspaceProjectId,
-    profileProjectId,
-    projectName,
-  ]);
-}
-
-/** 单个导航项 */
-function NavItem({ item, active, onClick }: { item: NavItemDef; active: boolean; onClick: () => void }) {
-  const [hovered, setHovered] = useState(false);
-  return (
-    <a
-      onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: '12px',
-        padding: '10px 16px',
-        fontSize: 'var(--text-sm)',
-        color: active ? '#FFFFFF' : '#AAAAAA',
-        textDecoration: 'none',
-        borderLeft: '2px solid',
-        borderColor: active ? '#7C3AED' : 'transparent',
-        background: active ? '#252525' : hovered ? '#1E1E1E' : 'transparent',
-        cursor: 'pointer',
-        transition: 'background 120ms ease, color 120ms ease, border-color 120ms ease',
-        whiteSpace: 'nowrap',
-      }}
-    >
-      <span style={{ flexShrink: 0, color: item.accentIcon ? '#7C3AED' : 'inherit' }}>{item.icon}</span>
-      <span style={{ minWidth: 0 }}>{item.label}</span>
-    </a>
-  );
-}
-
-/** 用户区域 */
-function UserArea({ username, role, onLogout }: { username: string; role: string; onLogout: () => void }) {
-  const [hovered, setHovered] = useState(false);
-  const initial = username.charAt(0).toUpperCase();
-
-  return (
-    <div
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      style={{ position: 'relative' }}
-    >
-      <div
-        style={{
-          padding: '16px',
-          borderTop: '1px solid #2A2A2A',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          cursor: 'pointer',
-          background: hovered ? '#1E1E1E' : 'transparent',
-          transition: 'background var(--transition-fast)',
-        }}
-      >
-        <div
-          style={{
-            width: '32px',
-            height: '32px',
-            minWidth: '32px',
-            borderRadius: '50%',
-            background: '#333333',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#FFFFFF',
-            fontSize: 'var(--text-xs)',
-            fontWeight: 600,
-          }}
-        >
-          {initial}
-        </div>
-        <div style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
-          <div style={{ fontSize: 'var(--text-sm)', color: '#AAAAAA', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {username}
-          </div>
-          <div style={{ fontSize: 'var(--text-xs)', color: '#666666', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {role}
-          </div>
-        </div>
-        {hovered && (
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onLogout();
-            }}
-            style={{
-              border: 'none',
-              background: 'transparent',
-              color: '#888888',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-            }}
-            title="退出登录"
-          >
-            <LogOut size={16} />
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-export default function AppLayout({ children }: { children: ReactNode }) {
-  const { user, logout } = useAuth();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const breadcrumb = useBreadcrumb();
-
-  /** 判断导航项是否 active（系统设置与 Agent 集成在 /settings/mcp 下不重复高亮） */
-  const isActive = (item: NavItemDef): boolean => {
-    if (item.key === 'settings') return location.pathname === '/settings';
-    return item.matchPrefixes.some((prefix) => location.pathname.startsWith(prefix));
-  };
-
-  const handleNav = (path: string) => navigate(path);
-
-  return (
-    <div style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      {/* ── Sidebar ── */}
-      <aside
-        style={{
-          width: '240px',
-          minWidth: '240px',
-          background: '#111111',
-          flexShrink: 0,
-          display: 'flex',
-          flexDirection: 'column',
-        }}
-      >
-        {/* Logo */}
-        <div style={{ padding: '20px 16px 24px', display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span style={{ color: '#FFFFFF', fontWeight: 600, fontSize: '1.0625rem', letterSpacing: '-0.01em', whiteSpace: 'nowrap' }}>
-            ReqRadar
-          </span>
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              background: '#7C3AED',
-              color: '#FFFFFF',
-              fontSize: '10px',
-              fontWeight: 600,
-              padding: '2px 6px',
-              borderRadius: '9999px',
-              lineHeight: 1,
-              letterSpacing: '0.03em',
-            }}
-          >
-            AI
-          </span>
-        </div>
-
-        {/* 主导航 */}
-        <nav style={{ flex: 1, display: 'flex', flexDirection: 'column', padding: '0 0 12px' }}>
-          {mainNavItems.map((item) => (
-            <NavItem key={item.key} item={item} active={isActive(item)} onClick={() => handleNav(item.path)} />
-          ))}
-
-          {/* 分隔线 */}
-          <div style={{ height: '1px', background: '#2A2A2A', margin: '8px 16px' }} />
-
-          {actionNavItems.map((item) => (
-            <NavItem key={item.key} item={item} active={isActive(item)} onClick={() => handleNav(item.path)} />
-          ))}
-        </nav>
-
-        {/* 底部导航 */}
-        <nav style={{ padding: 0, borderTop: '1px solid #2A2A2A' }}>
-          {bottomNavItems.map((item) => (
-            <NavItem key={item.key} item={item} active={isActive(item)} onClick={() => handleNav(item.path)} />
-          ))}
-        </nav>
-
-        {/* 用户区域 */}
-        <UserArea username={user?.username ?? '未知'} role={user?.role ?? '用户'} onLogout={logout} />
-      </aside>
-
-      {/* ── Main Wrapper ── */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', minWidth: 0 }}>
-        {/* Topbar */}
-        <header
-          style={{
-            height: '56px',
-            minHeight: '56px',
-            background: '#FFFFFF',
-            borderBottom: '1px solid #E2E2E2',
-            display: 'flex',
-            alignItems: 'center',
-            padding: '0 20px',
-            gap: '16px',
-          }}
-        >
-          {/* 面包屑 */}
-          <div
-            style={{
-              flexShrink: 0,
-              fontSize: 'var(--text-sm)',
-              color: '#555555',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              minWidth: 0,
-            }}
-          >
-            {breadcrumb}
-          </div>
-
-          {/* 弹性间隔 */}
-          <div style={{ flex: 1 }} />
-
-          {/* 搜索框 */}
-          <SearchBox />
-
-          {/* 弹性间隔 */}
-          <div style={{ flex: 1 }} />
-
-          {/* 全局快捷操作：新建分析（不再占用一级导航） */}
-          <button
-            type="button"
-            onClick={() => navigate('/analysis/new')}
-            style={{
-              height: '32px',
-              padding: '0 12px',
-              border: '1px solid #7C3AED',
-              borderRadius: 'var(--radius-md)',
-              background: '#7C3AED',
-              color: '#FFFFFF',
-              fontSize: 'var(--text-sm)',
-              fontFamily: 'inherit',
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            + 新建分析
-          </button>
-
-          {/* 操作图标 */}
-          <TopbarIcons onSettingsClick={() => navigate('/settings')} />
-        </header>
-
-        {/* 内容区 */}
-        <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px', background: '#F8F8F8' }}>{children}</div>
-      </div>
-    </div>
-  );
-}
-
-const searchItemStyle: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: '8px',
-  padding: '8px 12px',
-  cursor: 'pointer',
-  fontSize: 'var(--text-xs)',
-  color: '#333333',
-};
-
-/** 搜索框：输入实时下拉建议，回车跳转全局搜索结果页 */
-function SearchBox() {
-  const navigate = useNavigate();
-  const [focused, setFocused] = useState(false);
-  const [query, setQuery] = useState('');
-  const [debounced, setDebounced] = useState('');
-
-  useEffect(() => {
-    const timer = setTimeout(() => setDebounced(query.trim()), 250);
-    return () => clearTimeout(timer);
-  }, [query]);
-
-  const kw = debounced.trim();
-  const { data: searchData, isFetching: searchFetching } = useQuery({
-    queryKey: ['global-search', 'topbar', kw],
-    queryFn: () => globalSearch({ q: kw, limit: 6 }),
-    enabled: kw.length > 0,
-    staleTime: 10_000,
-  });
-
-  const sessionHits = useMemo(
-    () => (kw ? (searchData?.sessions ?? []).slice(0, 3) : []),
-    [searchData, kw],
-  );
-  const projectHits = useMemo(
-    () => (kw ? (searchData?.projects ?? []).slice(0, 3) : []),
-    [searchData, kw],
-  );
-  const knowledgeHits = useMemo(
-    () => (kw ? (searchData?.knowledge ?? []).slice(0, 3) : []),
-    [searchData, kw],
-  );
-
-  const showDropdown = focused && query.trim().length > 0;
-  const hasHits = sessionHits.length > 0 || projectHits.length > 0 || knowledgeHits.length > 0;
+  const showPanel = open && query.trim().length > 0 && !onSearchPage;
+  const total = options.length;
 
   const submit = (value?: string) => {
     const q = (value ?? query).trim();
     if (!q) return;
-    setFocused(false);
+    setOpen(false);
     navigate(`/search?q=${encodeURIComponent(q)}`);
   };
 
   return (
-    <div style={{ position: 'relative', width: '320px', flexShrink: 0 }}>
-      <Search
-        size={16}
-        style={{
-          position: 'absolute',
-          left: '10px',
-          top: '50%',
-          transform: 'translateY(-50%)',
-          color: '#888888',
-          pointerEvents: 'none',
-        }}
-      />
+    <div className="app-search-wrap" ref={rootRef}>
+      <Search size={15} className="app-search-icon" aria-hidden />
       <input
         type="text"
-        placeholder="搜索项目、会话、需求、知识..."
+        role="combobox"
+        aria-expanded={showPanel}
+        aria-controls="global-search-listbox"
+        aria-autocomplete="list"
+        aria-label="全局搜索项目、需求、知识、会话"
+        placeholder="搜索项目、需求、知识、会话…"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setTimeout(() => setFocused(false), 120)}
+        onChange={(e) => { setQuery(e.target.value); setOpen(true); setActiveIndex(-1); }}
+        onFocus={() => setOpen(true)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') submit();
-          if (e.key === 'Escape') setFocused(false);
+          if (e.key === 'Escape') { setOpen(false); setActiveIndex(-1); return; }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setOpen(true);
+            if (total > 0) setActiveIndex((i) => (i + 1) % total);
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (total > 0) setActiveIndex((i) => (i <= 0 ? total - 1 : i - 1));
+            return;
+          }
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (activeIndex >= 0 && options[activeIndex]) {
+              setOpen(false);
+              navigate(options[activeIndex].to);
+            } else {
+              submit();
+            }
+          }
         }}
-        style={{
-          width: '100%',
-          height: '36px',
-          padding: '0 12px 0 34px',
-          fontSize: 'var(--text-sm)',
-          fontFamily: 'inherit',
-          background: '#F8F8F8',
-          border: '1px solid',
-          borderColor: focused ? '#7C3AED' : '#E2E2E2',
-          borderRadius: 'var(--radius-md)',
-          outline: 'none',
-          color: '#111111',
-          boxSizing: 'border-box',
-          transition: 'border-color var(--transition-fast)',
-        }}
+        className="app-search-input"
       />
-      {showDropdown && (
-        <div
-          style={{
-            position: 'absolute',
-            top: '40px',
-            left: 0,
-            right: 0,
-            background: '#FFFFFF',
-            border: '1px solid #E2E2E2',
-            borderRadius: 'var(--radius-md)',
-            boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
-            zIndex: 1000,
-            maxHeight: '360px',
-            overflowY: 'auto',
-            padding: '4px 0',
-          }}
-        >
-          {searchFetching && !hasHits ? (
-            <div style={{ ...searchItemStyle, color: '#888888' }}>搜索中...</div>
-          ) : !hasHits ? (
-            <div style={{ ...searchItemStyle, color: '#888888' }}>无匹配结果，回车查看全局搜索</div>
+      {showPanel && (
+        <div className="app-search-panel" id="global-search-listbox" role="listbox" aria-label="搜索结果建议">
+          {isFetching && options.length === 0 ? (
+            <div className="app-search-item" style={{ color: 'var(--color-text-tertiary)' }}>搜索中…</div>
+          ) : isError ? (
+            <div className="app-search-item" style={{ color: 'var(--state-error)' }}>搜索失败，按 Enter 前往结果页重试</div>
+          ) : options.length === 0 ? (
+            <div className="app-search-item" style={{ color: 'var(--color-text-tertiary)' }}>无匹配结果，按 Enter 查看全局搜索</div>
           ) : (
             <>
-              {projectHits.length > 0 && (
-                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>项目</div>
-              )}
-              {projectHits.map((p) => (
-                <div
-                  key={p.id}
-                  style={searchItemStyle}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setFocused(false);
-                    navigate(`/projects/${p.id}`);
-                  }}
-                >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
-                  <span style={{ color: '#999999', flexShrink: 0 }}>项目</span>
+              {options.map((opt, idx) => (
+                <div key={opt.key}>
+                  {(idx === 0 || options[idx - 1].group !== opt.group) && <div className="app-search-group">{opt.group}</div>}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={activeIndex === idx}
+                    className="app-search-item"
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onMouseDown={(e) => { e.preventDefault(); setOpen(false); navigate(opt.to); }}
+                  >
+                    <span className="rr-truncate">{opt.label}</span>
+                    <span style={{ color: 'var(--color-text-tertiary)', fontSize: 'var(--text-xs)', flexShrink: 0 }}>{opt.sub}</span>
+                  </button>
                 </div>
               ))}
-              {sessionHits.length > 0 && (
-                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>会话</div>
-              )}
-              {sessionHits.map((s) => (
-                <div
-                  key={s.session_id}
-                  style={searchItemStyle}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setFocused(false);
-                    navigate(`/sessions/${s.session_id}`);
-                  }}
-                >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {s.requirement_text ? s.requirement_text.slice(0, 40) : '未命名会话'}
-                  </span>
-                  <span style={{ color: '#999999', flexShrink: 0 }}>{formatTimeAgo(s.created_at)}</span>
-                </div>
-              ))}
-              {knowledgeHits.length > 0 && (
-                <div style={{ padding: '4px 12px', fontSize: 11, color: '#888888' }}>知识</div>
-              )}
-              {knowledgeHits.map((item) => (
-                <div
-                  key={`${item.project_id}-${item.knowledge_id}`}
-                  style={searchItemStyle}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setFocused(false);
-                    navigate(
-                      item.project_id
-                        ? `/projects/${item.project_id}/knowledge/assets?node=${item.knowledge_id}`
-                        : '/knowledge',
-                    );
-                  }}
-                >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {item.title || item.topic}
-                  </span>
-                  <span style={{ color: '#999999', flexShrink: 0 }}>{item.project_name || '知识'}</span>
-                </div>
-              ))}
+              <button
+                type="button"
+                className="app-search-item"
+                style={{ borderTop: '1px solid var(--color-divider)', color: 'var(--rr-accent)', marginTop: 4 }}
+                onMouseDown={(e) => { e.preventDefault(); submit(); }}
+              >
+                <span>查看全部结果</span>
+                <span style={{ fontSize: 'var(--text-xs)' }}>{total} 条预览</span>
+              </button>
             </>
           )}
         </div>
@@ -637,25 +421,23 @@ function SearchBox() {
   );
 }
 
-/** Topbar 右侧操作图标（含通知面板：展示最近会话动态） */
-function TopbarIcons({ onSettingsClick }: { onSettingsClick: () => void }) {
+function TopbarActions({ admin, username, role, onLogout }: { admin: boolean; username: string; role: string; onLogout: () => void }) {
   const navigate = useNavigate();
-  const [bellHovered, setBellHovered] = useState(false);
-  const [settingsHovered, setSettingsHovered] = useState(false);
   const [bellOpen, setBellOpen] = useState(false);
+  const [userOpen, setUserOpen] = useState(false);
   const bellRef = useRef<HTMLDivElement>(null);
+  const userRef = useRef<HTMLDivElement>(null);
 
   const { data: sessionsData } = useQuery({
     queryKey: ['notifications', 'recent-sessions'],
     queryFn: () => listSessions({ limit: 10 }),
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   });
-
   const notifications = useMemo(
     () =>
       (sessionsData?.sessions ?? []).slice(0, 8).map((s) => ({
         id: s.session_id,
-        text: s.requirement_text ? s.requirement_text.slice(0, 32) : '未命名会话',
+        text: s.requirement_text ? sanitizeDisplayText(s.requirement_text, 36) : '未命名会话',
         time: s.created_at,
         status: s.status,
       })),
@@ -663,115 +445,115 @@ function TopbarIcons({ onSettingsClick }: { onSettingsClick: () => void }) {
   );
 
   useEffect(() => {
-    if (!bellOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
-        setBellOpen(false);
-      }
+    if (!bellOpen && !userOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (bellOpen && bellRef.current && !bellRef.current.contains(e.target as Node)) setBellOpen(false);
+      if (userOpen && userRef.current && !userRef.current.contains(e.target as Node)) setUserOpen(false);
     };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [bellOpen]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setBellOpen(false); setUserOpen(false); }
+    };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [bellOpen, userOpen]);
 
-  const iconBtnStyle = (hovered: boolean): React.CSSProperties => ({
-    display: 'flex',
+  const iconStyle: React.CSSProperties = {
+    position: 'relative',
+    width: 32,
+    height: 32,
+    display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: '36px',
-    height: '36px',
-    border: 'none',
-    background: hovered ? '#F2F2F2' : 'transparent',
-    color: hovered ? '#333333' : '#888888',
-    cursor: 'pointer',
+    border: '1px solid transparent',
     borderRadius: 'var(--radius-md)',
-    transition: 'color var(--transition-fast), background var(--transition-fast)',
-  });
+    background: 'transparent',
+    color: 'var(--color-text-secondary)',
+    cursor: 'pointer',
+  };
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
       <div ref={bellRef} style={{ position: 'relative' }}>
         <button
-          onMouseEnter={() => setBellHovered(true)}
-          onMouseLeave={() => setBellHovered(false)}
-          onClick={() => setBellOpen((v) => !v)}
-          style={iconBtnStyle(bellHovered)}
-          title="通知（最近会话动态）"
+          type="button"
+          style={iconStyle}
+          aria-label={`通知（最近会话动态）${notifications.length ? `，${notifications.length} 条` : ''}`}
+          aria-expanded={bellOpen}
+          onClick={() => { setBellOpen((v) => !v); setUserOpen(false); }}
         >
-          <Bell size={18} />
+          <Bell size={17} />
           {notifications.length > 0 && (
-            <span
-              style={{
-                position: 'absolute',
-                top: '7px',
-                right: '8px',
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                background: '#7C3AED',
-              }}
-            />
+            <span style={{ position: 'absolute', top: 6, right: 7, width: 6, height: 6, borderRadius: '50%', background: 'var(--rr-accent)' }} aria-hidden />
           )}
         </button>
         {bellOpen && (
-          <div
-            style={{
-              position: 'absolute',
-              top: '42px',
-              right: 0,
-              width: '320px',
-              background: '#FFFFFF',
-              border: '1px solid #E2E2E2',
-              borderRadius: 'var(--radius-md)',
-              boxShadow: '0 8px 24px rgba(0,0,0,0.12)',
-              zIndex: 1000,
-              overflow: 'hidden',
-            }}
-          >
-            <div style={{ padding: '10px 14px', borderBottom: '1px solid #EEEEEE', fontSize: 'var(--text-xs)', fontWeight: 600, color: '#555555' }}>
-              最近会话动态
+          <div style={{ position: 'absolute', top: 38, right: 0, width: 330, background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-lg)', zIndex: 120, overflow: 'hidden' }}>
+            <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--color-divider)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong style={{ fontSize: 'var(--text-sm)' }}>最近会话动态</strong>
+              <button type="button" className="knowledge-link-btn" onClick={() => { setBellOpen(false); navigate('/sessions'); }}>全部分析</button>
             </div>
             {notifications.length === 0 ? (
-              <div style={{ padding: '20px 14px', fontSize: 'var(--text-xs)', color: '#888888', textAlign: 'center' }}>
-                暂无通知
+              <div style={{ padding: '20px 14px', fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)', textAlign: 'center' }}>
+                暂无最近会话动态
               </div>
             ) : (
-              <div style={{ maxHeight: '320px', overflowY: 'auto' }}>
-                {notifications.map((n) => (
-                  <div
-                    key={n.id}
-                    onClick={() => {
-                      setBellOpen(false);
-                      navigate(`/sessions/${n.id}`);
-                    }}
-                    style={{
-                      padding: '10px 14px',
-                      borderBottom: '1px solid #F2F2F2',
-                      cursor: 'pointer',
-                      fontSize: 'var(--text-xs)',
-                    }}
-                  >
-                    <div style={{ color: '#333333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {n.text}
-                    </div>
-                    <div style={{ color: '#999999', marginTop: 4 }}>
-                      {sessionStatusConfig[n.status as SessionStatus]?.label ?? n.status} · {new Date(n.time).toLocaleString('zh-CN')}
-                    </div>
-                  </div>
-                ))}
+              <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+                {notifications.map((n) => {
+                  const cfg = sessionStatusConfig[n.status as SessionStatus];
+                  return (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => { setBellOpen(false); navigate(`/sessions/${n.id}`); }}
+                      style={{ display: 'block', width: '100%', padding: '10px 14px', border: 'none', borderBottom: '1px solid var(--color-divider)', background: 'transparent', cursor: 'pointer', textAlign: 'left' }}
+                    >
+                      <div className="rr-truncate" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>{n.text}</div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+                        <StatusBadge label={cfg?.label ?? n.status} tone={cfg?.tone ?? 'neutral'} size="small" />
+                        <span title={formatDateTime(n.time)}>{formatTimeAgo(n.time)}</span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
         )}
       </div>
-      <button
-        onMouseEnter={() => setSettingsHovered(true)}
-        onMouseLeave={() => setSettingsHovered(false)}
-        onClick={onSettingsClick}
-        style={iconBtnStyle(settingsHovered)}
-        title="设置"
-      >
-        <Settings size={18} />
-      </button>
+
+      <div ref={userRef} style={{ position: 'relative' }}>
+        <button
+          type="button"
+          onClick={() => { setUserOpen((v) => !v); setBellOpen(false); }}
+          aria-expanded={userOpen}
+          aria-label="用户菜单"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, height: 32, padding: '0 6px', border: '1px solid transparent', borderRadius: 'var(--radius-md)', background: 'transparent', color: 'var(--color-text-secondary)', cursor: 'pointer' }}
+        >
+          <span style={{ width: 24, height: 24, borderRadius: '50%', background: 'var(--color-bg-secondary)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontWeight: 600, fontSize: 12 }}>
+            {username.charAt(0).toUpperCase()}
+          </span>
+          <span style={{ fontSize: 'var(--text-sm)', maxWidth: 84 }} className="rr-truncate">{username}</span>
+        </button>
+        {userOpen && (
+          <div role="menu" style={{ position: 'absolute', right: 0, top: 38, width: 200, background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-lg)', zIndex: 120, padding: 4 }}>
+            <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--color-divider)', marginBottom: 4 }}>
+              <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>{username}</div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', display: 'flex', alignItems: 'center', gap: 4 }}>
+                <UserRound size={11} /> {admin ? '全局管理员' : role}
+              </div>
+            </div>
+            {admin && (
+              <button type="button" role="menuitem" className="app-search-item" onClick={() => { setUserOpen(false); navigate('/settings/general'); }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><Settings size={14} /> 系统设置</span>
+              </button>
+            )}
+            <button type="button" role="menuitem" className="app-search-item" onClick={() => { setUserOpen(false); onLogout(); navigate('/login'); }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}><LogOut size={14} /> 退出登录</span>
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

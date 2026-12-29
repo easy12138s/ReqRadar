@@ -1,131 +1,204 @@
-import { NavLink, Outlet, useNavigate, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { Settings } from 'lucide-react';
-import { getProject, listProjects } from '@/api/projects';
+import { useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Dropdown, message } from 'antd';
+import { Copy, MoreHorizontal, Settings, Trash2, ClipboardCheck } from 'lucide-react';
+import { deleteProject, getProject, listProjects } from '@/api/projects';
+import { getCognition } from '@/api/cognition';
+import { getKnowledgeOverview } from '@/api/knowledge';
+import { usePermission } from '@/hooks/usePermission';
+import { extractErrorMessage } from '@/utils/errors';
+import { formatDateTime } from '@/utils/format';
+import { indexStatusLabel, projectStatusLabel, sourceTypeLabel } from '@/utils/routes';
+import StatusBadge from '@/components/ui/StatusBadge';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import IconButton from '@/components/ui/IconButton';
 
 const NAV_ITEMS = [
-  { to: '', label: '总览', end: true },
-  { to: 'cognition', label: '认知' },
-  { to: 'analysis', label: '分析' },
-  { to: 'knowledge', label: '知识' },
-  { to: 'sources', label: '数据源' },
-  { to: 'evaluation', label: '评测' },
+  { to: '', label: '总览', end: true, match: (p: string, base: string) => p === base || p === `${base}/` },
+  { to: 'cognition', label: '认知', match: (p: string, base: string) => p.startsWith(`${base}/cognition`) },
+  { to: 'analysis', label: '分析', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
+  { to: 'knowledge', label: '知识', match: (p: string, base: string) => p.startsWith(`${base}/knowledge`) },
+  { to: 'sources', label: '数据源', match: (p: string, base: string) => p.startsWith(`${base}/sources`) },
 ];
 
 export default function ProjectWorkspaceShell() {
-  const { projectId } = useParams<{ projectId: string }>();
+  const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  const queryClient = useQueryClient();
+  const perm = usePermission(projectId);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
   const { data: project } = useQuery({
     queryKey: ['project', projectId],
-    queryFn: () => getProject(projectId!),
+    queryFn: () => getProject(projectId),
     enabled: !!projectId,
+    staleTime: 60_000,
   });
   const { data: projectsData } = useQuery({
     queryKey: ['projects', 'workspace-switcher'],
     queryFn: () => listProjects({ limit: 100 }),
     staleTime: 60_000,
   });
+  const { data: cognition } = useQuery({
+    queryKey: ['project-cognition', projectId],
+    queryFn: () => getCognition(projectId),
+    enabled: !!projectId,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const { data: knowledge } = useQuery({
+    queryKey: ['knowledge-overview', projectId],
+    queryFn: () => getKnowledgeOverview(projectId),
+    enabled: !!projectId,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const deleteMutation = useMutation({
+    mutationFn: () => deleteProject(projectId),
+    onSuccess: () => {
+      message.success('项目已删除');
+      void queryClient.invalidateQueries({ queryKey: ['projects-portfolio'] });
+      navigate('/projects');
+    },
+    onError: (err) => message.error(extractErrorMessage(err, '删除项目失败')),
+  });
+
   const projects = projectsData?.items ?? [];
+  const base = `/projects/${projectId}`;
+  const status = project?.status ?? '';
+  const latestSource = cognition?.sources?.[0];
+  const pendingCount = knowledge?.pending?.batches ?? 0;
+  const attentionCount = cognition?.attention?.length ?? 0;
+
+  const switchProject = (nextId: string) => {
+    if (!nextId || nextId === projectId) return;
+    const suffix = location.pathname.startsWith(`${base}/`) ? location.pathname.slice(base.length) : '';
+    const allowed = ['/cognition', '/analysis', '/knowledge', '/sources', '/evaluation', '/settings/general'];
+    const keep = allowed.some((prefix) => suffix.startsWith(prefix)) ? suffix : '';
+    navigate(`/projects/${nextId}${keep}${location.search}${location.hash}`);
+  };
+
+  const moreItems = [
+    ...(perm.canManage
+      ? [
+          {
+            key: 'evaluation',
+            icon: <ClipboardCheck size={14} />,
+            label: '评测与验证',
+            onClick: () => navigate(`${base}/evaluation`),
+          },
+        ]
+      : []),
+    {
+      key: 'copy',
+      icon: <Copy size={14} />,
+      label: '复制项目链接',
+      onClick: () => {
+        const url = `${window.location.origin}${import.meta.env.BASE_URL}projects/${projectId}`;
+        void navigator.clipboard?.writeText(url);
+        message.success('项目链接已复制');
+      },
+    },
+    ...(perm.canManage
+      ? [
+          { type: 'divider' as const },
+          {
+            key: 'delete',
+            danger: true,
+            icon: <Trash2 size={14} />,
+            label: '删除项目',
+            onClick: () => setDeleteOpen(true),
+          },
+        ]
+      : []),
+  ];
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16, marginBottom: 12 }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <h1 style={{ margin: 0, fontSize: 20, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {project?.name ?? '项目工作空间'}
-            </h1>
-            <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)', flexShrink: 0 }}>当前项目</span>
+      <div className="project-shell-sticky">
+        <div className="project-header-row">
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="project-title-line">
+              <h1 title={project?.name}>{project?.name ?? '项目工作空间'}</h1>
+              <StatusBadge label={projectStatusLabel(status)} tone={status === 'ready' ? 'success' : status === 'error' ? 'error' : status === 'indexing' ? 'accent' : 'neutral'} dot />
+              <span className="rr-muted">{sourceTypeLabel(project?.source_type)}</span>
+            </div>
+            <div className="project-subline">
+              {project?.description && <span title={project.description} className="rr-truncate" style={{ maxWidth: 420 }}>{project.description}</span>}
+              {project?.description && <span>·</span>}
+              <span>{cognition ? `${cognition.sources.length} 个数据源` : '数据源加载中'}</span>
+              {latestSource?.index_status && <span>· 索引{indexStatusLabel(latestSource.index_status)}</span>}
+              {latestSource?.indexed_at && <span title={formatDateTime(latestSource.indexed_at)}>· {formatDateTime(latestSource.indexed_at)} 更新</span>}
+              {knowledge && <span>· {knowledge.nodes.total} 知识</span>}
+              {attentionCount > 0 && <span style={{ color: 'var(--state-warning)' }}>· {attentionCount} 个关注项</span>}
+            </div>
           </div>
-          {project?.description && (
-            <p style={{ margin: '4px 0 0', color: 'var(--color-text-tertiary)', fontSize: 13 }}>
-              {project.description}
-            </p>
-          )}
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-          <select
-            aria-label="切换项目"
-            value={projectId}
-            onChange={(e) => navigate(`/projects/${e.target.value}`)}
-            style={{
-              height: 32,
-              maxWidth: 220,
-              padding: '0 8px',
-              fontSize: 13,
-              background: 'var(--color-surface)',
-              border: '1px solid var(--color-border)',
-              borderRadius: 6,
-              color: 'var(--color-text-primary)',
-            }}
-          >
-            {projects.length === 0 && projectId && (
-              <option value={projectId}>{project?.name ?? projectId}</option>
+          <div className="project-header-actions">
+            <label className="sr-only" htmlFor="project-switcher">切换项目</label>
+            <select
+              id="project-switcher"
+              aria-label="切换项目"
+              className="project-switcher-select"
+              value={projectId}
+              onChange={(e) => switchProject(e.target.value)}
+            >
+              {projects.length === 0 && project && <option value={projectId}>{project.name}</option>}
+              {projects.map((item) => (
+                <option key={item.id} value={item.id}>{item.name}</option>
+              ))}
+            </select>
+            {perm.canManage && (
+              <IconButton label="项目设置" variant="secondary" onClick={() => navigate(`${base}/settings/general`)}>
+                <Settings size={16} />
+              </IconButton>
             )}
-            {projects.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            title="项目设置"
-            aria-label="项目设置"
-            onClick={() => navigate(`/projects/${projectId}/settings`)}
-            style={{
-              width: 32,
-              height: 32,
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              border: '1px solid var(--color-border)',
-              borderRadius: 6,
-              background: 'var(--color-surface)',
-              color: 'var(--color-text-secondary)',
-              cursor: 'pointer',
-            }}
-          >
-            <Settings size={16} />
-          </button>
+            <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
+              <span>
+                <IconButton label="更多项目操作" variant="secondary">
+                  <MoreHorizontal size={16} />
+                </IconButton>
+              </span>
+            </Dropdown>
+          </div>
         </div>
+
+        <nav className="project-tabs" aria-label="项目导航">
+          {NAV_ITEMS.map((item) => {
+            const target = item.to ? `${base}/${item.to}` : base;
+            const active = item.match(location.pathname, base);
+            return (
+              <NavLink
+                key={item.label}
+                to={target}
+                end={item.end}
+                className={() => `project-tab${active ? ' active' : ''}`}
+                aria-current={active ? 'page' : undefined}
+              >
+                {item.label}
+                {item.to === 'knowledge' && pendingCount > 0 && <span className="project-tab-count">{pendingCount}</span>}
+              </NavLink>
+            );
+          })}
+        </nav>
       </div>
 
-      <nav
-        aria-label="项目导航"
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: '4px',
-          borderBottom: '1px solid var(--color-border)',
-          marginBottom: '16px',
-          paddingBottom: '6px',
-        }}
-      >
-        {NAV_ITEMS.map((item) => {
-          const target = item.to ? `/projects/${projectId}/${item.to}` : `/projects/${projectId}`;
-          return (
-            <NavLink
-              key={item.label}
-              to={target}
-              end={item.end}
-              style={({ isActive }) => ({
-                padding: '5px 10px',
-                borderRadius: '6px',
-                textDecoration: 'none',
-                fontSize: '13px',
-                color: isActive ? '#7C3AED' : 'var(--color-text-secondary)',
-                background: isActive ? 'rgba(124,58,237,0.08)' : 'transparent',
-                fontWeight: isActive ? 600 : 400,
-              })}
-            >
-              {item.label}
-            </NavLink>
-          );
-        })}
-      </nav>
+      <div className="project-shell-body">
+        <Outlet />
+      </div>
 
-      <Outlet />
+      <ConfirmDialog
+        open={deleteOpen}
+        title={`删除项目「${project?.name ?? ''}」？`}
+        description="项目将被归档并从项目列表中移除，关联的分析会话与知识数据不再作为活跃项目展示。"
+        impact="此操作不可在界面撤销，请确认项目名称与影响范围。"
+        confirmText="确认删除项目"
+        danger
+        loading={deleteMutation.isPending}
+        onCancel={() => setDeleteOpen(false)}
+        onConfirm={() => deleteMutation.mutate()}
+      />
     </div>
   );
 }

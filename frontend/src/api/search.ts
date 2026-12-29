@@ -22,6 +22,7 @@ export interface GlobalSearchKnowledge {
   content?: string;
   content_preview?: string;
   freshness?: string;
+  updated_at?: string | null;
   score?: number | null;
   rank_score?: number | null;
   tags?: string[];

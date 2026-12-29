@@ -1,11 +1,12 @@
 import { lazy, Suspense } from 'react';
-import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { Spin } from 'antd';
 import { AuthProvider } from '@/context/AuthContext';
 import AuthGuard from '@/components/AuthGuard';
 import ProjectGuard from '@/components/ProjectGuard';
 import AppLayout from '@/components/AppLayout';
 import ErrorBoundary from '@/components/ErrorBoundary';
+import { withSearchAndHash } from '@/utils/routes';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
@@ -14,22 +15,17 @@ const AnalysisCreatePage = lazy(() => import('@/pages/AnalysisCreatePage'));
 const SessionDetailPage = lazy(() => import('@/pages/SessionDetailPage'));
 const SessionEventsPage = lazy(() => import('@/pages/SessionEventsPage'));
 const ReportPage = lazy(() => import('@/pages/ReportPage'));
-const KnowledgeHubPage = lazy(() => import('@/pages/KnowledgeHubPage'));
 const KnowledgeProjectShell = lazy(() => import('@/pages/KnowledgeProjectShell'));
-const KnowledgeOverviewPage = lazy(() => import('@/pages/KnowledgeOverviewPage'));
 const KnowledgeAssetsPage = lazy(() => import('@/pages/KnowledgeAssetsPage'));
 const KnowledgeGraphPage = lazy(() => import('@/pages/KnowledgeGraphPage'));
 const KnowledgePendingPage = lazy(() => import('@/pages/KnowledgePendingPage'));
 const KnowledgeAuditPage = lazy(() => import('@/pages/KnowledgeAuditPage'));
 const KnowledgeOpsPage = lazy(() => import('@/pages/KnowledgeOpsPage'));
 const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
-
-// Phase 6 页面（Phase 2 结构未接入前保留占位）
 const ProjectsPage = lazy(() => import('@/pages/ProjectsPage'));
 const ProjectProfilePage = lazy(() => import('@/pages/ProjectProfilePage'));
 const ReleaseControlPage = lazy(() => import('@/pages/ReleaseControlPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
-const McpPage = lazy(() => import('@/pages/McpPage'));
 const SessionListPage = lazy(() => import('@/pages/SessionListPage'));
 const SearchResultsPage = lazy(() => import('@/pages/SearchResultsPage'));
 const ProjectWorkspaceShell = lazy(() => import('@/pages/ProjectWorkspaceShell'));
@@ -43,11 +39,7 @@ const ProjectSourcesPage = lazy(() => import('@/pages/ProjectSourcesPage'));
 const ProjectSettingsPage = lazy(() => import('@/pages/ProjectSettingsPage'));
 const ProjectOnboardingPage = lazy(() => import('@/pages/ProjectOnboardingPage'));
 
-function withSearchAndHash(path: string, search: string, hash: string): string {
-  return `${path}${search}${hash}`;
-}
-
-/** /knowledge/:projectId/*：旧知识库深链兼容；图谱分流到认知图谱，条目/管理分流到知识资产。 */
+/** /knowledge/:projectId/*：旧知识库深链兼容，保留 query/hash。 */
 export function LegacyKnowledgeRedirect() {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
@@ -58,32 +50,29 @@ export function LegacyKnowledgeRedirect() {
   if (rest === '/graph' || rest.startsWith('/graph/')) {
     return <Navigate to={withSearchAndHash(`${base}/cognition/graph`, location.search, location.hash)} replace />;
   }
-
-  let search = location.search;
-  let path = `${base}/knowledge${rest}`;
   if (rest === '/entries' || rest === '/manage') {
     const params = new URLSearchParams();
     params.set('view', rest === '/entries' ? 'cards' : 'table');
     new URLSearchParams(location.search).forEach((value, key) => {
       if (key !== 'view') params.append(key, value);
     });
-    search = `?${params.toString()}`;
-    path = `${base}/knowledge/assets`;
-  } else if (rest === '/ops') {
-    path = `${base}/knowledge/quality`;
+    return <Navigate to={withSearchAndHash(`${base}/knowledge/assets`, `?${params.toString()}`, location.hash)} replace />;
   }
-
-  return <Navigate to={withSearchAndHash(path, search, location.hash)} replace />;
+  if (rest === '/ops') {
+    return <Navigate to={withSearchAndHash(`${base}/knowledge/quality`, location.search, location.hash)} replace />;
+  }
+  if (!rest || rest === '/') {
+    return <Navigate to={withSearchAndHash(`${base}/knowledge/assets`, location.search, location.hash)} replace />;
+  }
+  return <Navigate to={withSearchAndHash(`${base}/knowledge${rest}`, location.search, location.hash)} replace />;
 }
 
-/** /projects/:projectId/profile：旧画像路径兼容，保留 query/hash。 */
 export function LegacyProfileRedirect() {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
   return <Navigate to={withSearchAndHash(`/projects/${projectId}/cognition/blueprint`, location.search, location.hash)} replace />;
 }
 
-/** /projects/:projectId/cognition/{profile|domain|architecture|data|governance|runtime}：旧认知别名兼容。 */
 export function LegacyCognitionAliasRedirect() {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
@@ -96,19 +85,15 @@ export function LegacyCognitionAliasRedirect() {
     governance: '#governance',
     runtime: '#runtime_evolution',
   };
-  const hash = hashMap[segment] ?? '';
-  return <Navigate to={withSearchAndHash(`/projects/${projectId}/cognition/blueprint`, location.search, hash || location.hash)} replace />;
+  const hash = hashMap[segment] || '';
+  return <Navigate to={withSearchAndHash(`/projects/${projectId}/cognition/blueprint`, location.search, location.hash || hash)} replace />;
 }
 
-/** 旧知识页签迁移到新知识资产 / 质量维护路由，并保留 node。 */
 function LegacyKnowledgeTabRedirect({ target, view }: { target: 'assets' | 'quality'; view?: 'cards' | 'table' }) {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
-  const params = new URLSearchParams();
+  const params = new URLSearchParams(location.search);
   if (view) params.set('view', view);
-  new URLSearchParams(location.search).forEach((value, key) => {
-    if (key !== 'view') params.append(key, value);
-  });
   const search = params.toString() ? `?${params.toString()}` : '';
   const path = target === 'assets' ? `/projects/${projectId}/knowledge/assets` : `/projects/${projectId}/knowledge/quality`;
   return <Navigate to={withSearchAndHash(path, search, location.hash)} replace />;
@@ -124,6 +109,47 @@ function LegacyKnowledgeGraphRedirect() {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
   return <Navigate to={withSearchAndHash(`/projects/${projectId}/cognition/graph`, location.search, location.hash)} replace />;
+}
+
+function KnowledgeIndexRedirect() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const location = useLocation();
+  return <Navigate to={withSearchAndHash(`/projects/${projectId}/knowledge/assets`, location.search, location.hash)} replace />;
+}
+
+function KnowledgeHubRedirect() {
+  const location = useLocation();
+  return <Navigate to={withSearchAndHash('/projects', location.search, location.hash)} replace />;
+}
+
+function RedirectWithQuery({ to }: { to: string }) {
+  const location = useLocation();
+  return <Navigate to={withSearchAndHash(to, location.search, location.hash)} replace />;
+}
+
+function SettingsIndexRedirect() {
+  const [params] = useSearchParams();
+  const location = useLocation();
+  const tab = params.get('tab');
+  const allowed = ['general', 'llm', 'integrations', 'audit'];
+  const target = tab && allowed.includes(tab) ? tab : 'general';
+  const next = new URLSearchParams(location.search);
+  next.delete('tab');
+  const search = next.toString() ? `?${next.toString()}` : '';
+  return <Navigate to={withSearchAndHash(`/settings/${target}`, search, location.hash)} replace />;
+}
+
+function ProjectSettingsIndexRedirect() {
+  const { projectId } = useParams<{ projectId: string }>();
+  const [params] = useSearchParams();
+  const location = useLocation();
+  const tab = params.get('tab');
+  const allowed = ['general', 'evaluation', 'danger'];
+  const target = tab && allowed.includes(tab) ? tab : 'general';
+  const next = new URLSearchParams(location.search);
+  next.delete('tab');
+  const search = next.toString() ? `?${next.toString()}` : '';
+  return <Navigate to={withSearchAndHash(`/projects/${projectId}/settings/${target}`, search, location.hash)} replace />;
 }
 
 const PageSpinner = () => (
@@ -156,7 +182,7 @@ export default function App() {
                       <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                       <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
 
-                      <Route path="/knowledge" element={<KnowledgeHubPage />} />
+                      <Route path="/knowledge" element={<KnowledgeHubRedirect />} />
                       <Route path="/knowledge/:projectId/*" element={<LegacyKnowledgeRedirect />} />
 
                       <Route path="/projects" element={<ProjectsPage />} />
@@ -185,7 +211,7 @@ export default function App() {
                           <Route path="runtime" element={<LegacyCognitionAliasRedirect />} />
                         </Route>
                         <Route path="knowledge" element={<KnowledgeProjectShell />}>
-                          <Route index element={<KnowledgeOverviewPage />} />
+                          <Route index element={<KnowledgeIndexRedirect />} />
                           <Route path="assets" element={<KnowledgeAssetsPage />} />
                           <Route path="entries" element={<LegacyKnowledgeTabRedirect target="assets" view="cards" />} />
                           <Route path="manage" element={<LegacyKnowledgeTabRedirect target="assets" view="table" />} />
@@ -199,13 +225,17 @@ export default function App() {
                         <Route path="activity" element={<LegacyActivityRedirect />} />
                         <Route path="sources" element={<ProjectSourcesPage />} />
                         <Route path="evaluation" element={<EvaluationCenterPage />} />
-                        <Route path="settings" element={<ProjectSettingsPage />} />
+                        <Route path="settings" element={<ProjectSettingsIndexRedirect />} />
+                        <Route path="settings/:section" element={<ProjectSettingsPage />} />
                       </Route>
                       <Route path="/projects/:projectId/profile" element={<LegacyProfileRedirect />} />
+                      <Route path="/projects/:projectId/activity" element={<LegacyActivityRedirect />} />
 
-                      <Route path="/settings" element={<SettingsPage />} />
-                      <Route path="/settings/mcp" element={<McpPage />} />
-                      <Route path="/integrations/mcp" element={<McpPage />} />
+                      <Route path="/settings" element={<SettingsIndexRedirect />} />
+                      <Route path="/settings/mcp" element={<RedirectWithQuery to="/settings/integrations" />} />
+                      <Route path="/settings/integrations" element={<SettingsPage />} />
+                      <Route path="/settings/:section" element={<SettingsPage />} />
+                      <Route path="/integrations/mcp" element={<RedirectWithQuery to="/settings/integrations" />} />
                       <Route path="*" element={<Navigate to="/dashboard" replace />} />
                     </Routes>
                   </AppLayout>

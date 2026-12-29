@@ -14,6 +14,7 @@ export type SessionStatus =
 export interface SessionResponse {
   session_id: string;
   project_id: string;
+  project_name?: string | null;
   user_id: string;
   requirement_text: string | null;
   status: SessionStatus;

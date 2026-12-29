@@ -1,163 +1,72 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { message, Spin } from 'antd';
-import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { BookOpen, History, LayoutDashboard, ListChecks, RefreshCw, Sparkles, Wrench } from 'lucide-react';
-import type { ReactNode } from 'react';
-import { getProject } from '@/api/projects';
-import { getKnowledgeOverview, rebuildProjectKnowledge } from '@/api/knowledge';
-import PageHeader from '@/components/ui/PageHeader';
-import Button from '@/components/ui/Button';
-import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
+import { useRef } from 'react';
+import { NavLink, Outlet, useLocation, useParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { getKnowledgeOverview } from '@/api/knowledge';
+import { usePermission } from '@/hooks/usePermission';
 
-interface TabDef {
-  key: string;
-  label: string;
-  path: string;
-  icon: ReactNode;
-  count?: number;
-  countTone?: 'default' | 'warning';
-  exact?: boolean;
-}
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  if (typeof detail === 'string') return detail;
-  if (detail && typeof detail === 'object' && 'error' in detail) {
-    const inner = (detail as { error?: { message?: string } }).error;
-    if (inner?.message) return inner.message;
-  }
-  return fallback;
-}
+const TABS = [
+  { key: 'assets', label: '知识资产', path: '/assets' },
+  { key: 'pending', label: '待审批', path: '/pending' },
+  { key: 'audit', label: '变更记录', path: '/audit' },
+  { key: 'quality', label: '质量维护', path: '/quality', manageOnly: true },
+];
 
 export default function KnowledgeProjectShell() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const location = useLocation();
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-
-  const projectQuery = useQuery({
-    queryKey: ['project', projectId],
-    queryFn: () => getProject(projectId),
-    enabled: !!projectId,
-  });
-
-  const overviewQuery = useQuery({
+  const perm = usePermission(projectId);
+  const refs = useRef<Array<HTMLAnchorElement | null>>([]);
+  const { data: overview } = useQuery({
     queryKey: ['knowledge-overview', projectId],
     queryFn: () => getKnowledgeOverview(projectId),
     enabled: !!projectId,
     staleTime: 15_000,
+    retry: false,
   });
-
-  const rebuildMutation = useMutation({
-    mutationFn: () => rebuildProjectKnowledge(projectId),
-    onSuccess: (res) => {
-      invalidateProjectKnowledge(queryClient, projectId);
-      if (res.pending) {
-        message.success(`知识候选已提交审批：${res.pending} 条，请前往待审批处理`);
-        navigate(`/projects/${projectId}/knowledge/pending`);
-      } else {
-        message.success(`知识库重建完成：新增 ${res.created} 条（当前共 ${res.total} 条）`);
-      }
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '知识库重建失败，请稍后重试')),
-  });
-
-  if (!projectId) {
-    return (
-      <div style={{ display: 'flex', justifyContent: 'center', padding: '80px 0' }}>
-        <Spin />
-      </div>
-    );
-  }
-
   const base = `/projects/${projectId}/knowledge`;
-  const overview = overviewQuery.data;
-  const tabs: TabDef[] = [
-    { key: 'overview', label: '总览', path: base, icon: <LayoutDashboard size={14} />, exact: true },
-    {
-      key: 'assets',
-      label: '知识资产',
-      path: `${base}/assets`,
-      icon: <BookOpen size={14} />,
-      count: overview?.nodes.total,
-    },
-    {
-      key: 'pending',
-      label: '待审批',
-      path: `${base}/pending`,
-      icon: <ListChecks size={14} />,
-      count: overview?.pending.batches,
-      countTone: (overview?.pending.batches ?? 0) > 0 ? 'warning' : 'default',
-    },
-    { key: 'audit', label: '变更记录', path: `${base}/audit`, icon: <History size={14} /> },
-    { key: 'quality', label: '质量维护', path: `${base}/quality`, icon: <Wrench size={14} /> },
-  ];
+  const pendingCount = overview?.pending?.batches ?? 0;
+  const tabs = TABS.filter((tab) => !tab.manageOnly || perm.canManage);
 
-  const isActive = (tab: TabDef) => {
-    if (tab.exact) return location.pathname === tab.path || location.pathname === `${tab.path}/`;
-    return location.pathname === tab.path || location.pathname.startsWith(`${tab.path}/`);
+  const isActive = (tab: (typeof TABS)[number]) => {
+    if (tab.key === 'assets') {
+      return location.pathname === `${base}/assets` || location.pathname.includes('/knowledge/entries') || location.pathname.includes('/knowledge/manage') || location.pathname === base || location.pathname === `${base}/`;
+    }
+    return location.pathname === `${base}${tab.path}` || location.pathname.startsWith(`${base}${tab.path}/`);
+  };
+
+  const onKeyDown = (event: React.KeyboardEvent, index: number) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    let next = index;
+    if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+    if (event.key === 'Home') next = 0;
+    if (event.key === 'End') next = tabs.length - 1;
+    refs.current[next]?.focus();
   };
 
   return (
-    <div>
-      <PageHeader
-        title="项目知识"
-        subtitle={`${projectQuery.data?.name ?? '当前项目'} · 知识资产与治理`}
-        back
-        backTo={`/projects/${projectId}`}
-        actions={
-          <>
-            <Button
-              variant="ghost"
-              size="small"
-              icon={<RefreshCw size={14} />}
-              onClick={() => {
-                invalidateProjectKnowledge(queryClient, projectId);
-                void queryClient.invalidateQueries({ queryKey: ['project', projectId] });
-              }}
-            >
-              刷新
-            </Button>
-            <Button
-              variant="accent"
-              size="small"
-              icon={<Sparkles size={14} />}
-              disabled={rebuildMutation.isPending}
-              onClick={() => rebuildMutation.mutate()}
-            >
-              {rebuildMutation.isPending ? '重建中...' : 'AI 重建'}
-            </Button>
-          </>
-        }
-      />
-
-      <div role="tablist" aria-label="知识库导航" className="knowledge-tabs">
-        {tabs.map((tab) => {
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <nav className="rr-tabs" aria-label="知识库导航" role="tablist">
+        {tabs.map((tab, idx) => {
           const active = isActive(tab);
           return (
-            <button
+            <NavLink
               key={tab.key}
-              type="button"
+              ref={(el) => { refs.current[idx] = el; }}
+              to={`${base}${tab.path}`}
               role="tab"
               aria-selected={active}
-              className={`knowledge-tab${active ? ' active' : ''}`}
-              onClick={() => navigate(tab.path)}
+              className={() => `rr-tab${active ? ' active' : ''}`}
+              onKeyDown={(e) => onKeyDown(e, idx)}
             >
-              {tab.icon}
-              <span>{tab.label}</span>
-              {tab.count != null && tab.count > 0 && (
-                <span className={`knowledge-tab-count${tab.countTone === 'warning' ? ' warning' : ''}`}>
-                  {tab.count}
-                </span>
-              )}
-            </button>
+              {tab.label}
+              {tab.key === 'pending' && pendingCount > 0 && <span className="project-tab-count">{pendingCount}</span>}
+            </NavLink>
           );
         })}
-      </div>
-
-      <div style={{ paddingTop: '4px' }}>
-        <Outlet />
-      </div>
+      </nav>
+      <Outlet />
     </div>
   );
 }
