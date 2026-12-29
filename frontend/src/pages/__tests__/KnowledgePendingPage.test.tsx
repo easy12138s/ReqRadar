@@ -101,6 +101,20 @@ describe('KnowledgePendingPage review capability gating', () => {
     expect(screen.queryByText('查看并审批')).not.toBeInTheDocument();
   });
 
+  it('localizes profile_rebuild batch type in card and filter', async () => {
+    authUser.current = user('pm');
+    getPendingMock.mockResolvedValue({
+      batches: [{ ...batch, batch_id: 'b-profile', batch_type: 'profile_rebuild', title: '画像重建批次' }],
+      total: 1,
+      summary: { pending_total: 1 },
+    });
+    renderPage();
+    expect(await screen.findByText('画像重建批次')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '画像重建' })).toBeInTheDocument();
+    expect(screen.getAllByText('画像重建').length).toBeGreaterThan(0);
+    expect(screen.queryByText('profile_rebuild')).not.toBeInTheDocument();
+  });
+
   it('shows single primary entry and review actions inside the single-level drawer for pm', async () => {
     authUser.current = user('pm');
     renderPage();

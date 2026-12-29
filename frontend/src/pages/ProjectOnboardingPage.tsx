@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Checkbox, message } from 'antd';
-import { ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Database, FileArchive, FolderGit2, FolderOpen, Rocket, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Database, FileArchive, FolderGit2, Rocket, Sparkles } from 'lucide-react';
 import { rebuildProjectKnowledge } from '@/api/knowledge';
 import { createCognitionBuildTask, createProject, createProjectUpload, scanProjectProfile } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
@@ -14,10 +14,10 @@ import { useAuth } from '@/context/AuthContext';
 import { extractErrorMessage } from '@/utils/errors';
 import { formatDateTime } from '@/utils/format';
 
-export type SourceType = 'empty' | 'local' | 'git' | 'upload';
+export type SourceType = 'empty' | 'git' | 'upload';
 
 export function availableSourceTypes(isAdmin: boolean): SourceType[] {
-  return isAdmin ? ['empty', 'upload', 'local', 'git'] : ['empty'];
+  return isAdmin ? ['empty', 'upload', 'git'] : ['empty'];
 }
 
 const STEPS = [
@@ -30,7 +30,6 @@ const STEPS = [
 const SOURCE_CARDS: Record<SourceType, { title: string; desc: string; icon: React.ReactNode }> = {
   git: { title: 'Git 仓库', desc: '固定 commit / 分支索引，适合有代码仓库的项目', icon: <FolderGit2 size={18} /> },
   upload: { title: '压缩包上传', desc: 'zip / tar.gz 等归档，适合一次性导入代码', icon: <FileArchive size={18} /> },
-  local: { title: '本地目录', desc: '服务器允许根目录下的本地路径', icon: <FolderOpen size={18} /> },
   empty: { title: '暂不接入', desc: '人工/文档项目，可稍后在数据源中补充', icon: <Database size={18} /> },
 };
 
@@ -46,7 +45,6 @@ export default function ProjectOnboardingPage() {
   const [gitUrl, setGitUrl] = useState('');
   const [gitBranch, setGitBranch] = useState('');
   const [excludeGlobs, setExcludeGlobs] = useState('');
-  const [localPath, setLocalPath] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -57,7 +55,7 @@ export default function ProjectOnboardingPage() {
   const [createdAt, setCreatedAt] = useState<string | null>(null);
   const [createError, setCreateError] = useState('');
   const [runTasks, setRunTasks] = useState<Array<{ key: string; title: string; status: string; message?: string }>>([]);
-  const dirty = Boolean(name.trim() || description.trim() || sourceType !== 'empty' || gitUrl || localPath || file);
+  const dirty = Boolean(name.trim() || description.trim() || sourceType !== 'empty' || gitUrl || file);
 
   useEffect(() => {
     if (!isAdmin && !sourceTypes.includes(sourceType)) setSourceType('empty');
@@ -74,7 +72,6 @@ export default function ProjectOnboardingPage() {
     const next: Record<string, string> = {};
     if (!sourceTypes.includes(sourceType)) next.source = '当前账号无权选择该资料类型';
     if (sourceType === 'git' && !/^(https?:\/\/|git@|ssh:\/\/)/.test(gitUrl.trim())) next.gitUrl = '请填写合法的 Git 仓库地址（http(s)://、git@ 或 ssh://）';
-    if (sourceType === 'local' && !localPath.trim()) next.localPath = '请填写本地目录路径';
     if (sourceType === 'upload' && !file) next.file = '请选择压缩包文件';
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -95,11 +92,9 @@ export default function ProjectOnboardingPage() {
         const project = await createProjectUpload(name.trim(), description.trim(), file);
         projectId = project.id;
       } else {
-        const source_config = sourceType === 'local'
-          ? { local_path: localPath.trim() }
-          : sourceType === 'git'
-            ? { git_url: gitUrl.trim(), branch: gitBranch.trim() || undefined, exclude_globs: excludeGlobs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean) }
-            : {};
+        const source_config = sourceType === 'git'
+          ? { git_url: gitUrl.trim(), branch: gitBranch.trim() || undefined, exclude_globs: excludeGlobs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean) }
+          : {};
         const project = await createProject({ name: name.trim(), description: description.trim(), source_type: sourceType, source_config });
         projectId = project.id;
       }
@@ -231,7 +226,6 @@ export default function ProjectOnboardingPage() {
                 </div>
               </div>
             )}
-            {sourceType === 'local' && <FormField label="本地目录路径" required error={errors.localPath} help="需位于服务端允许的根目录内" htmlFor="onboarding-local"><input id="onboarding-local" className="knowledge-input mono" value={localPath} onChange={(e) => { setLocalPath(e.target.value); setErrors((er) => ({ ...er, localPath: '' })); }} placeholder="/repos/your-project" /></FormField>}
             {sourceType === 'upload' && (
               <FormField label="压缩包文件" required error={errors.file} help="支持 zip / tar.gz / tgz / tar" htmlFor="onboarding-upload">
                 <input id="onboarding-upload" type="file" accept=".zip,.tar.gz,.tgz,.tar" onChange={(e) => { setFile(e.target.files?.[0] ?? null); setErrors((er) => ({ ...er, file: '' })); }} />
@@ -281,7 +275,7 @@ export default function ProjectOnboardingPage() {
                   <dl className="rr-definition" style={{ gridTemplateColumns: '110px minmax(0, 1fr)' }}>
                     <dt>项目名称</dt><dd>{name}</dd>
                     <dt>项目描述</dt><dd>{description || '—'}</dd>
-                    <dt>资料类型</dt><dd>{SOURCE_CARDS[sourceType].title}{sourceType === 'git' ? ` · ${gitUrl}` : sourceType === 'local' ? ` · ${localPath}` : sourceType === 'upload' && file ? ` · ${file.name}` : ''}</dd>
+                    <dt>资料类型</dt><dd>{SOURCE_CARDS[sourceType].title}{sourceType === 'git' ? ` · ${gitUrl}` : sourceType === 'upload' && file ? ` · ${file.name}` : ''}</dd>
                     <dt>初始化动作</dt><dd>{[sourceType !== 'empty' && triggerIndex ? '认知构建' : null, triggerScan ? '扫描画像并生成候选' : null].filter(Boolean).join('、') || '暂不执行，稍后在数据源页初始化'}</dd>
                   </dl>
                 </div>

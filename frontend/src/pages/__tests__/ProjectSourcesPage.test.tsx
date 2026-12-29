@@ -9,6 +9,7 @@ const listProjectSourcesMock = vi.fn();
 const listCognitionBuildTasksMock = vi.fn();
 const scanProjectProfileMock = vi.fn();
 const rebuildProjectKnowledgeMock = vi.fn();
+const createCognitionBuildTaskMock = vi.fn();
 
 vi.mock('@/api/cognition', () => ({
   getCognition: (...args: unknown[]) => getCognitionMock(...args),
@@ -18,7 +19,7 @@ vi.mock('@/api/knowledge', () => ({
 }));
 vi.mock('@/api/projects', () => ({
   cancelCognitionBuildTask: vi.fn(),
-  createCognitionBuildTask: vi.fn(),
+  createCognitionBuildTask: (...args: unknown[]) => createCognitionBuildTaskMock(...args),
   createProjectSource: vi.fn(),
   deleteProjectSource: vi.fn(),
   importRequirementArchive: vi.fn(),
@@ -53,6 +54,7 @@ describe('ProjectSourcesPage', () => {
     listCognitionBuildTasksMock.mockReset();
     scanProjectProfileMock.mockReset();
     rebuildProjectKnowledgeMock.mockReset();
+    createCognitionBuildTaskMock.mockReset();
     getCognitionMock.mockResolvedValue({ sources: [] });
     listProjectSourcesMock.mockResolvedValue({ items: [] });
     listCognitionBuildTasksMock.mockResolvedValue({ items: [] });
@@ -76,6 +78,67 @@ describe('ProjectSourcesPage', () => {
     await waitFor(() => expect(scanProjectProfileMock).toHaveBeenCalledWith('p-1'));
     await waitFor(() => expect(rebuildProjectKnowledgeMock).toHaveBeenCalledWith('p-1'));
     expect(await screen.findByText(/已生成 2 条画像候选，待审批后展示/)).toBeInTheDocument();
+  });
+
+  it('does not offer local directory source import', async () => {
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '新增数据源' }));
+    expect(await screen.findByRole('option', { name: 'Git 仓库' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '项目上传目录' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /本地目录/ })).not.toBeInTheDocument();
+  });
+
+  it('updates local build feedback when the queued task reaches a terminal state', async () => {
+    listProjectSourcesMock.mockResolvedValue({
+      items: [
+        {
+          id: 's-1',
+          project_id: 'p-1',
+          source_key: 'main',
+          source_type: 'upload',
+          location: '/app/data/smoke',
+          is_active: true,
+          index_git: false,
+          include_patterns: [],
+          exclude_patterns: [],
+          last_indexed_at: null,
+          last_indexed_commit: null,
+        },
+      ],
+    });
+    createCognitionBuildTaskMock.mockResolvedValue({ task_id: 'task-new', status: 'pending' });
+    listCognitionBuildTasksMock
+      .mockResolvedValueOnce({ items: [] })
+      .mockResolvedValue({
+        items: [
+          {
+            task_id: 'task-new',
+            project_id: 'p-1',
+            task_type: 'cognition_build',
+            trigger: 'manual',
+            status: 'succeeded',
+            current_step: null,
+            options: {},
+            stats: {},
+            warnings: [],
+            error: null,
+            actor: 'u-1',
+            created_at: '2026-12-29T00:00:00Z',
+            updated_at: '2026-12-29T00:00:03Z',
+            finished_at: '2026-12-29T00:00:03Z',
+            steps: [],
+          },
+        ],
+      });
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: '启动认知构建' }));
+    await waitFor(() =>
+      expect(createCognitionBuildTaskMock).toHaveBeenCalledWith('p-1', { trigger: 'manual' }),
+    );
+    expect(await screen.findByText('认知构建完成')).toBeInTheDocument();
+    expect(screen.queryByText(/已进入队列/)).not.toBeInTheDocument();
   });
 
   it('renders backend cognition build step keys with Chinese labels', async () => {

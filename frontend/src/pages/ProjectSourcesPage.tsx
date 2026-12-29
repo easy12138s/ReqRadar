@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Checkbox, Drawer, Dropdown, message } from 'antd';
@@ -44,6 +44,7 @@ interface LocalTaskFeedback {
   message?: string;
   startedAt?: string;
   finishedAt?: string;
+  taskId?: string;
 }
 
 const initialForm: ProjectSourceCreateRequest = {
@@ -121,9 +122,26 @@ export default function ProjectSourcesPage() {
   });
   const buildMutation = useMutation({
     mutationFn: () => createCognitionBuildTask(projectId, { trigger: 'manual' }),
-    onSuccess: (task) => { message.success('认知构建任务已创建'); setTaskFeedback({ family: 'index', status: 'running', title: '认知构建', message: `任务 ${shortId(task.task_id)} 已进入队列，可在下方任务列表查看步骤进度。`, startedAt: nowLabel() }); invalidate(); },
+    onSuccess: (task) => { message.success('认知构建任务已创建'); setTaskFeedback({ family: 'index', status: 'running', title: '认知构建', message: `任务 ${shortId(task.task_id)} 已进入队列，可在下方任务列表查看步骤进度。`, startedAt: nowLabel(), taskId: task.task_id }); invalidate(); },
     onError: (err) => { setTaskFeedback({ family: 'index', status: 'error', title: '认知构建', message: extractErrorMessage(err, '创建认知构建任务失败'), startedAt: nowLabel(), finishedAt: nowLabel() }); message.error(extractErrorMessage(err, '创建认知构建任务失败')); },
   });
+  const tasks = tasksQuery.data?.items ?? [];
+  useEffect(() => {
+    const taskId = taskFeedback?.taskId;
+    if (!taskId) return;
+    const task = tasks.find((item) => item.task_id === taskId);
+    if (!task || task.status === 'pending' || task.status === 'running') return;
+    const status = task.status === 'succeeded' ? 'success' : task.status === 'failed' ? 'error' : task.status === 'cancelled' ? 'cancelled' : 'warning';
+    setTaskFeedback((prev) => {
+      if (!prev || prev.taskId !== taskId) return prev;
+      return {
+        ...prev,
+        status,
+        message: task.error || (task.warnings?.length ? `提示：${task.warnings.slice(0, 3).join('；')}` : status === 'success' ? '认知构建完成' : undefined),
+        finishedAt: task.finished_at ?? task.updated_at ?? nowLabel(),
+      };
+    });
+  }, [tasks, taskFeedback?.taskId]);
   const cancelMutation = useMutation({
     mutationFn: (taskId: string) => cancelCognitionBuildTask(projectId, taskId),
     onSuccess: () => { message.success('任务已取消'); setCancelTarget(null); invalidate(); },
@@ -192,7 +210,6 @@ export default function ProjectSourcesPage() {
   };
 
   const sources = sourcesQuery.data?.items ?? [];
-  const tasks = tasksQuery.data?.items ?? [];
   const hasRunningTask = tasks.some((t) => t.status === 'pending' || t.status === 'running');
   const latestTask = tasks[0];
   const sourceTypes = Array.from(new Set(sources.map((s) => s.source_type)));
@@ -394,12 +411,11 @@ export default function ProjectSourcesPage() {
           <FormField label="类型" required htmlFor="source-type">
             <select id="source-type" className="knowledge-select" style={{ width: '100%' }} value={form.source_type} onChange={(e) => setForm((f) => ({ ...f, source_type: e.target.value as ProjectSourceCreateRequest['source_type'] }))}>
               <option value="git">Git 仓库</option>
-              <option value="local">本地目录（受允许根目录约束）</option>
               <option value="upload">项目上传目录</option>
             </select>
           </FormField>
-          <FormField label={form.source_type === 'git' ? '仓库地址' : '本地 / 上传路径'} required error={formErrors.location} htmlFor="source-location">
-            <input id="source-location" className="knowledge-input" value={form.location ?? ''} onChange={(e) => { setForm((f) => ({ ...f, location: e.target.value })); setFormErrors((er) => ({ ...er, location: '' })); }} placeholder={form.source_type === 'git' ? 'https://…' : '/repos/…'} />
+          <FormField label={form.source_type === 'git' ? '仓库地址' : '项目上传目录路径'} required error={formErrors.location} htmlFor="source-location">
+            <input id="source-location" className="knowledge-input" value={form.location ?? ''} onChange={(e) => { setForm((f) => ({ ...f, location: e.target.value })); setFormErrors((er) => ({ ...er, location: '' })); }} placeholder={form.source_type === 'git' ? 'https://…' : '/app/data/projects/…'} />
           </FormField>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <FormField label="分支" htmlFor="source-branch"><input id="source-branch" className="knowledge-input" value={form.branch ?? ''} onChange={(e) => setForm((f) => ({ ...f, branch: e.target.value }))} placeholder="可选，如 main" /></FormField>

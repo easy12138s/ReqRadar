@@ -183,7 +183,7 @@ class CreateProjectRequest(BaseModel):
 
     name: str = Field(description="项目名称")
     description: str = Field(default="", description="项目描述")
-    source_type: str = Field(default="empty", description="来源类型: git/local/upload/empty")
+    source_type: str = Field(default="empty", description="来源类型: git/upload/empty")
     source_config: dict | None = Field(default=None, description="来源配置")
 
 
@@ -199,8 +199,8 @@ class ProjectSourceRequest(BaseModel):
     """项目数据源配置请求。"""
 
     source_key: str = Field(description="数据源键（作为 <repo>/<path> 路径前缀）")
-    source_type: str = Field(description="类型: git/local/upload")
-    location: str = Field(description="仓库地址或本地路径（受运行时允许根目录约束）")
+    source_type: str = Field(description="类型: git/upload")
+    location: str = Field(description="仓库地址或项目内路径")
     branch: str | None = Field(default=None, description="分支")
     pinned_commit: str | None = Field(default=None, description="固定 commit SHA")
     include_patterns: list[str] = Field(default_factory=list, description="包含 glob")
@@ -2140,19 +2140,23 @@ async def create_project(
 ):
     """创建项目 — 按 source_type 分流到不同创建场景。
 
-    四种场景：
+    场景：
       - empty: 纯记录创建
       - git:   git clone 到 data/projects/{id}/source/
-      - local: 复用本地现有目录
-      - upload: 接收 zip/tar 压缩包并解压
-    ingestion 不可用时降级为 status=ready，跳过索引。
+      - upload: 接收 zip/tar 压缩包并解压（独立 multipart 端点）
+    本地目录导入暂不支持。ingestion 不可用时降级为 status=ready，跳过索引。
     """
     from uuid import uuid4
 
     from reqradar.kernel.models import Project, ProjectSource
 
+    if req.source_type == "local":
+        raise HTTPException(
+            status_code=400,
+            detail="本地目录导入暂不支持，请使用 Git 仓库或压缩包上传",
+        )
     project_id = uuid4()
-    if req.source_type in {"git", "local"} and not authz.is_admin_user(user):
+    if req.source_type == "git" and not authz.is_admin_user(user):
         raise HTTPException(
             status_code=403,
             detail={"error": {"code": "FORBIDDEN", "message": "仅管理员可创建外部来源项目"}},
@@ -2164,8 +2168,6 @@ async def create_project(
     # ── 场景分流 ──
     if req.source_type == "git":
         source_path = await _create_from_git(data_dir, req.source_config or {})
-    elif req.source_type == "local":
-        source_path = _create_from_local(data_dir, req.source_config or {})
     elif req.source_type == "upload":
         # upload 场景需要 UploadFile，由单独的端点处理
         raise HTTPException(
@@ -2443,53 +2445,6 @@ async def _create_from_git(data_dir: Path, source_config: dict) -> str:
             if total > max_bytes:
                 shutil.rmtree(dest, ignore_errors=True)
                 raise HTTPException(status_code=400, detail="仓库体积超过限制")
-    return str(dest)
-
-
-def _create_from_local(data_dir: Path, source_config: dict) -> str:
-    """本地目录场景 — 仅允许复制白名单根目录内的普通目录到共享卷。"""
-    import os as _os
-    import shutil
-
-    local_path = str(source_config.get("local_path") or "").strip()
-    if not local_path:
-        raise HTTPException(status_code=400, detail="source_config.local_path 为必填项")
-    path = Path(local_path).resolve()
-    roots = _local_source_roots()
-    if not any(path != root and path.is_relative_to(root) for root in roots):
-        raise HTTPException(
-            status_code=400,
-            detail="local_path 不在允许的本地来源根目录内",
-        )
-    if not path.exists():
-        raise HTTPException(status_code=400, detail=f"目录不存在: {local_path}")
-    if not path.is_dir():
-        raise HTTPException(status_code=400, detail=f"路径不是目录: {local_path}")
-
-    # 校验可读性 + 拒绝符号链接（避免解引用复制根目录外的敏感文件）+ 大小/数量上限
-    try:
-        next(path.iterdir(), None)
-    except PermissionError:
-        raise HTTPException(status_code=400, detail=f"目录不可读: {local_path}") from None
-    max_bytes = int(os.environ.get("LOCAL_SOURCE_MAX_BYTES", str(500 * 1024 * 1024)))
-    file_count = 0
-    total_bytes = 0
-    for current_root, dirnames, filenames in _os.walk(path, followlinks=False):
-        current = Path(current_root)
-        for name in list(dirnames) + list(filenames):
-            entry = current / name
-            if entry.is_symlink():
-                raise HTTPException(status_code=400, detail="本地来源目录不允许包含符号链接")
-        for filename in filenames:
-            entry = current / filename
-            file_count += 1
-            total_bytes += entry.stat().st_size
-            if file_count > _ARCHIVE_MAX_FILES or total_bytes > max_bytes:
-                raise HTTPException(status_code=400, detail="本地来源目录文件数或体积超过限制")
-
-    data_dir.mkdir(parents=True, exist_ok=True)
-    dest = data_dir / "source"
-    shutil.copytree(path, dest, symlinks=False, dirs_exist_ok=True)
     return str(dest)
 
 
@@ -3362,8 +3317,13 @@ async def create_project_source(
             status_code=400,
             detail="source_key 仅支持字母/数字/下划线/中划线，且不能为 . 或 ..",
         )
-    if req.source_type not in {"git", "local", "upload"}:
-        raise HTTPException(status_code=400, detail="source_type 仅支持 git/local/upload")
+    if req.source_type == "local":
+        raise HTTPException(
+            status_code=400,
+            detail="本地目录数据源暂不支持，请使用 Git 仓库或项目上传目录",
+        )
+    if req.source_type not in {"git", "upload"}:
+        raise HTTPException(status_code=400, detail="source_type 仅支持 git/upload")
     location = await _validate_project_source_location(
         req.source_type, req.location, project_id
     )

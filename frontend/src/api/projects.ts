@@ -158,7 +158,7 @@ export interface ProjectSource {
 
 export interface ProjectSourceCreateRequest {
   source_key: string;
-  source_type: 'git' | 'local' | 'upload';
+  source_type: 'git' | 'upload';
   location: string;
   branch?: string | null;
   pinned_commit?: string | null;

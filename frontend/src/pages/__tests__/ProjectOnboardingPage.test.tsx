@@ -54,7 +54,7 @@ describe('ProjectOnboardingPage source options', () => {
 
   it('limits non-admin users to non-code project creation', () => {
     expect(availableSourceTypes(false)).toEqual(['empty']);
-    expect(availableSourceTypes(true)).toEqual(['empty', 'upload', 'local', 'git']);
+    expect(availableSourceTypes(true)).toEqual(['empty', 'upload', 'git']);
   });
 
   it('hides admin-only upload/local/git options for non-admin', async () => {
@@ -66,11 +66,11 @@ describe('ProjectOnboardingPage source options', () => {
     expect(screen.queryByText(/Git 仓库/)).not.toBeInTheDocument();
   });
 
-  it('shows upload/local/git options for admin', async () => {
+  it('shows upload/git options for admin without local import', async () => {
     authUser.current = user({ role: 'admin', is_superuser: true });
     await goToStep2();
     expect(await screen.findByText(/压缩包上传/)).toBeInTheDocument();
-    expect(screen.getByText(/本地目录/)).toBeInTheDocument();
+    expect(screen.queryByText(/本地目录/)).not.toBeInTheDocument();
     expect(screen.getByText(/Git 仓库/)).toBeInTheDocument();
   });
 });

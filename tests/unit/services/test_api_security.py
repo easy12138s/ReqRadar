@@ -1,4 +1,4 @@
-"""BFF 输入安全约束测试：文件名净化、归档安全解压、本地目录白名单、URL SSRF 防护。"""
+"""BFF 输入安全约束测试：文件名净化、归档安全解压、本地路径校验、URL SSRF 防护。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import pytest
 from fastapi import HTTPException
 
 from services.api.app import (
-    _create_from_local,
     _extract_archive,
     _sanitize_upload_filename,
     _validate_git_url,
@@ -65,26 +64,6 @@ def test_tar_extract_rejects_traversal_and_symlink(tmp_path):
     out = tmp_path / "ok"
     _extract_archive(ok.getvalue(), "ok.zip", out)
     assert (out / "src" / "hello.txt").read_text(encoding="utf-8") == "hello"
-
-
-def test_local_source_restricted_to_allowed_roots(tmp_path, monkeypatch):
-    allowed_root = tmp_path / "imports"
-    allowed_root.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "secret.txt").write_text("secret", encoding="utf-8")
-    monkeypatch.setenv("LOCAL_SOURCE_ROOTS", str(allowed_root))
-
-    with pytest.raises(HTTPException) as exc:
-        _create_from_local(tmp_path / "dest1", {"local_path": str(outside)})
-    assert exc.value.status_code == 400
-
-    inside = allowed_root / "repo"
-    inside.mkdir()
-    (inside / "a.txt").write_text("ok", encoding="utf-8")
-    dest = _create_from_local(tmp_path / "dest2", {"local_path": str(inside)})
-    assert (tmp_path / "dest2" / "source" / "a.txt").read_text(encoding="utf-8") == "ok"
-    assert dest
 
 
 def test_git_url_and_remote_url_validation():

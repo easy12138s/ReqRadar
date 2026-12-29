@@ -2054,17 +2054,48 @@ class TestSecurityAuthorization:
         assert project.status == "deactivating"
         fake_session.commit.assert_awaited_once()
 
-    def test_create_local_project_requires_admin(self, client: TestClient):
-        resp = client.post(
-            "/api/v2/projects",
-            json={
-                "name": "evil",
-                "source_type": "local",
-                "source_config": {"local_path": "/etc"},
-            },
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 403
+    def test_create_local_project_rejected(self, client: TestClient, admin_client: TestClient):
+        for http_client in (client, admin_client):
+            resp = http_client.post(
+                "/api/v2/projects",
+                json={
+                    "name": "legacy-local",
+                    "source_type": "local",
+                    "source_config": {"local_path": "/etc"},
+                },
+                headers=AUTH_HEADER,
+            )
+            assert resp.status_code == 400
+            assert "本地目录导入暂不支持" in resp.text
+
+    def test_create_local_source_rejected(self, client: TestClient):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        project = SimpleNamespace(id=uuid.UUID(PROJECT_ID), name="p")
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+
+        async def _override_db():
+            yield fake_session
+
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.post(
+                f"/api/v2/projects/{PROJECT_ID}/sources",
+                json={
+                    "source_key": "local-src",
+                    "source_type": "local",
+                    "location": "/repos/demo",
+                },
+                headers=AUTH_HEADER,
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+        assert resp.status_code == 400
+        assert "本地目录数据源暂不支持" in resp.text
 
 
 class TestProjectProfileRebuild:

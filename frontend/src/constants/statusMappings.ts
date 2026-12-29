@@ -118,6 +118,9 @@ export const batchTypeConfig: Record<string, { color: string; label: string }> =
   update_requirement_relations: { color: 'var(--state-info)', label: '关系更新' },
   update_node: { color: 'var(--rr-accent)', label: '节点修订' },
   publish_dev_artifacts: { color: 'var(--state-success)', label: '研发产出' },
+  bind_requirement: { color: 'var(--state-info)', label: '需求绑定' },
+  generate_rule_edges: { color: 'var(--state-info)', label: '规则关系' },
+  profile_rebuild: { color: 'var(--rr-accent)', label: '画像重建' },
 };
 
 export const checkpointTypeConfig: Record<CheckpointType, { color: string; label: string }> = {

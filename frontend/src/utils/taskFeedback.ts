@@ -104,6 +104,9 @@ function normalizeIndex(raw: string): TaskVisualStatus {
     case 'failed':
     case 'error':
       return 'error';
+    case 'cancelled':
+    case 'canceled':
+      return 'cancelled';
     default:
       return 'unknown';
   }
