@@ -9,6 +9,7 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 try:
@@ -117,7 +118,7 @@ class KeyManager:
         )
 
     @staticmethod
-    def _access_key_from_row(pg_key: object) -> AccessKey:
+    def _access_key_from_row(pg_key: Any) -> AccessKey:
         return AccessKey(
             key_id=str(getattr(pg_key, "key_id", "")),
             name=str(getattr(pg_key, "name", "") or ""),

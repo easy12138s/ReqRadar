@@ -79,8 +79,10 @@ def _is_requirement_item(item: Any) -> bool:
 
 
 def _item_requirement_external_id(item: Any) -> str:
-    payload = item.payload if isinstance(getattr(item, "payload", None), dict) else {}
-    props = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+    raw_payload = getattr(item, "payload", None)
+    payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+    raw_props = payload.get("properties")
+    props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
     return str(props.get("external_id") or payload.get("external_id") or "").strip()
 
 
@@ -213,9 +215,11 @@ async def _build_sync_replay_result(
     supersedes_requested = False
     has_supersedes_edge = False
     for item in batch.items or []:
-        payload = item.payload if isinstance(item.payload, dict) else {}
+        raw_payload = item.payload
+        payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
         if item.item_type == "node":
-            props = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+            raw_props = payload.get("properties")
+            props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
             if props.get("external_id"):
                 stored_external_id = str(props["external_id"])
             if props.get("supersedes_external_id"):

@@ -35,6 +35,14 @@ logger = logging.getLogger("reqradar.api.knowledge_proxy")
 knowledge_client = KnowledgeServiceClient(service_id="api-service")
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
 def legacy_type(canonical: str | None) -> str:
     return legacy_node_type(canonical)
 
@@ -515,7 +523,7 @@ async def submit_node_create(
 ) -> dict[str, Any]:
     """提交新建节点候选（如业务 ModuleProfile），走 submit_knowledge 审批流。"""
     principal = user_principal(user, project_id=project_id)
-    properties = body.get("properties") if isinstance(body.get("properties"), dict) else {}
+    properties = _as_dict(body.get("properties"))
     title = str(body.get("title") or properties.get("module_name") or properties.get("name") or "").strip()
     content = str(body.get("content") or properties.get("responsibility") or title)
     if not title:
@@ -656,8 +664,11 @@ async def submit_node_update(
     principal, node = await _get_owned_node(user, project_id, node_id)
     node_type = str(node.get("type") or "")
     current_version = int(node.get("version") or 0)
+    raw_base_version = patch.get("base_version")
     try:
-        base_version = int(patch.get("base_version"))
+        if raw_base_version is None:
+            raise TypeError("base_version missing")
+        base_version = int(raw_base_version)
     except (TypeError, ValueError) as exc:
         raise HTTPException(
             status_code=400,
@@ -678,8 +689,9 @@ async def submit_node_update(
             },
         )
 
-    existing_props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    patch_props = patch.get("properties") if isinstance(patch.get("properties"), dict) else None
+    existing_props = _as_dict(node.get("properties"))
+    patch_props_raw = patch.get("properties")
+    patch_props = patch_props_raw if isinstance(patch_props_raw, dict) else None
     target_props = patch_props if patch_props is not None else existing_props
     if node_type == "ModuleProfile" and target_props.get("module_kind") == "business":
         module_name = str(target_props.get("module_name") or "").strip()
@@ -704,11 +716,7 @@ async def submit_node_update(
                     continue
                 if str(candidate.get("node_id") or "") == str(node_id):
                     continue
-                props = (
-                    candidate.get("properties")
-                    if isinstance(candidate.get("properties"), dict)
-                    else {}
-                )
+                props = _as_dict(candidate.get("properties"))
                 if props.get("module_kind") != "code_directory":
                     continue
                 if str(props.get("module_name") or "").strip() == module_name:
@@ -1207,7 +1215,7 @@ async def submit_profile_rebuild(
     architecture = str(
         profile.get("architecture_style") or profile.get("architecture") or "未识别架构风格"
     )
-    scan_meta = profile.get("scan_meta") if isinstance(profile.get("scan_meta"), dict) else {}
+    scan_meta = _as_dict(profile.get("scan_meta"))
     title = f"项目知识画像: {project_name}"
     properties = {
         "name": project_name,
@@ -1273,7 +1281,7 @@ async def submit_profile_rebuild(
             for node in existing_modules.get("items") or []:
                 if not isinstance(node, dict):
                     continue
-                props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                props = _as_dict(node.get("properties"))
                 module_name = str(props.get("module_name") or node.get("title") or "").strip()
                 if module_name:
                     existing_module_names.add(module_name)
@@ -1282,7 +1290,7 @@ async def submit_profile_rebuild(
 
     revision = scan_meta.get("source_revision")
     module_items: list[dict[str, Any]] = []
-    raw_modules = profile.get("modules") if isinstance(profile.get("modules"), list) else []
+    raw_modules = _as_list(profile.get("modules"))
     for raw_module in raw_modules:
         if not isinstance(raw_module, dict):
             continue

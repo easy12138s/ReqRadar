@@ -417,12 +417,12 @@ def _match_source_revision(
             # 稳定身份命中且版本一致，本 ref 无需再匹配 legacy 别名。
             break
 
-    source_id = source.get("source_id")
-    current = _current(source_id)
+    source_id_value = source.get("source_id")
+    current = _current(source_id_value)
     recorded = source.get("source_revision")
     if current and recorded not in (None, "") and str(recorded).strip():
         if str(recorded) != current:
-            return (str(source_id), str(recorded), current)
+            return (str(source_id_value), str(recorded), current)
     return None
 
 

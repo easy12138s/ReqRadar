@@ -231,7 +231,7 @@ async def search_knowledge(
             ]
 
     vector_ready_ids: set[uuid.UUID] = set()
-    node_meta: dict[uuid.UUID, tuple[str, Any]] = {}
+    node_meta: dict[uuid.UUID, tuple[Any, Any, Any]] = {}
     if fused_raw:
         async with session_factory() as session:
             ids = [r.node_id for r in fused_raw]

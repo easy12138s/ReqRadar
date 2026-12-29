@@ -199,18 +199,27 @@ def _normalize_tags(values: str | list[str] | None) -> list[str] | None:
     return list(dict.fromkeys(tags)) or None
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _item_source(item: dict[str, Any]) -> dict[str, Any]:
+    source = _as_dict(item.get("source"))
+    return source if source else _as_dict(item.get("node_source"))
+
+
 def _compact_evidence(
     item: dict[str, Any], *, max_items: int = 5
 ) -> list[dict[str, Any]]:
-    source = item.get("source") if isinstance(item.get("source"), dict) else {}
-    if not source and isinstance(item.get("node_source"), dict):
-        source = item["node_source"]
-    raw = source.get("evidence")
+    source = _item_source(item)
+    raw = _as_list(source.get("evidence"))
     out: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        for ev in raw[:3]:
-            if not isinstance(ev, dict):
-                continue
+    for ev in raw[:3]:
+        if isinstance(ev, dict):
             out.append(
                 {
                     "evidence_id": ev.get("evidence_id"),
@@ -224,10 +233,10 @@ def _compact_evidence(
                 }
             )
     doc_refs: list[dict[str, Any]] = []
-    if isinstance(source.get("doc_ref"), dict):
-        doc_refs.append(source["doc_ref"])
-    if isinstance(source.get("doc_refs"), list):
-        doc_refs.extend(r for r in source["doc_refs"] if isinstance(r, dict))
+    doc_ref = source.get("doc_ref")
+    if isinstance(doc_ref, dict):
+        doc_refs.append(doc_ref)
+    doc_refs.extend(r for r in _as_list(source.get("doc_refs")) if isinstance(r, dict))
     for ref in doc_refs[:3]:
         out.append(
             {
@@ -247,14 +256,12 @@ def _compact_evidence(
 def _compact_code_refs(
     item: dict[str, Any], *, max_refs: int = 10
 ) -> list[dict[str, Any]]:
-    source = item.get("source") if isinstance(item.get("source"), dict) else {}
-    if not source and isinstance(item.get("node_source"), dict):
-        source = item["node_source"]
+    source = _item_source(item)
     refs: list[Any] = []
-    if isinstance(source.get("code_ref"), dict):
-        refs.append(source["code_ref"])
-    if isinstance(source.get("code_refs"), list):
-        refs.extend(source["code_refs"])
+    code_ref = source.get("code_ref")
+    if isinstance(code_ref, dict):
+        refs.append(code_ref)
+    refs.extend(_as_list(source.get("code_refs")))
     out: list[dict[str, Any]] = []
     for ref in refs[:max_refs]:
         if not isinstance(ref, dict):
@@ -413,16 +420,16 @@ async def _build_module_context(
             "readiness": {"module_profiles": len(candidates), "ready": True},
             "warnings": [f"module_not_found:{target}"],
         }
-    props = selected.get("properties") if isinstance(selected.get("properties"), dict) else {}
-    source = selected.get("source") if isinstance(selected.get("source"), dict) else {}
+    props = _as_dict(selected.get("properties"))
+    source = _item_source(selected)
     refs: list[dict[str, Any]] = []
-    if isinstance(source.get("code_refs"), list):
-        refs.extend(r for r in source["code_refs"] if isinstance(r, dict))
-    if isinstance(source.get("code_ref"), dict):
-        refs.append(source["code_ref"])
+    refs.extend(r for r in _as_list(source.get("code_refs")) if isinstance(r, dict))
+    code_ref = source.get("code_ref")
+    if isinstance(code_ref, dict):
+        refs.append(code_ref)
     prefixes = [str(ref.get("file_path")) for ref in refs if ref.get("file_path")]
-    if not prefixes and isinstance(props.get("paths"), list):
-        prefixes = [str(p) for p in props["paths"] if p]
+    if not prefixes:
+        prefixes = [str(p) for p in _as_list(props.get("paths")) if p]
 
     async def _load_code_modules() -> tuple[list[dict[str, Any]], int, bool]:
         if not prefixes or db_session_factory is None:
@@ -473,7 +480,7 @@ async def _build_module_context(
     (code_modules, code_total, code_truncated), related = await asyncio.gather(
         _load_code_modules(), _load_related()
     )
-    payload = {
+    payload: dict[str, Any] = {
         "project_id": project_id,
         "found": True,
         "module": {
@@ -581,8 +588,9 @@ async def _search_impl(
         for entry in items:
             if entry.get("score_kind") == "vector":
                 continue
+            raw_score = entry.get("score")
             try:
-                entry_score = float(entry.get("score")) if entry.get("score") is not None else None
+                entry_score = float(raw_score) if raw_score is not None else None
             except (TypeError, ValueError):
                 entry_score = None
             if entry_score is not None and entry_score < float(min_score):
@@ -667,10 +675,8 @@ def _requirement_identity_base(value: Any) -> str:
 
 def _seed_identifiers(node: dict[str, Any]) -> list[str]:
     identifiers: list[str] = []
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    source = node.get("source") if isinstance(node.get("source"), dict) else {}
-    if not source and isinstance(node.get("node_source"), dict):
-        source = node["node_source"]
+    props = _as_dict(node.get("properties"))
+    source = _item_source(node)
     for value in (
         node.get("node_id") or node.get("id"),
         node.get("requirement_key"),
@@ -1103,27 +1109,22 @@ def register_tools(
                 "by_type": stats.get("by_type") or {},
                 "by_freshness": stats.get("by_freshness") or {},
             }
-            scan_meta = (
-                profile.get("scan_meta")
-                if isinstance(profile, dict) and isinstance(profile.get("scan_meta"), dict)
-                else {}
+            profile_dict = profile if isinstance(profile, dict) else {}
+            scan_meta = _as_dict(profile_dict.get("scan_meta"))
+            profile_version = profile_dict.get("version")
+            if profile_version is None:
+                profile_version = profile_dict.get("schema_version")
+            profile_updated_at: Any = profile_dict.get("updated_at") or scan_meta.get(
+                "scanned_at"
             )
-            profile_version = (
-                profile.get("version") if isinstance(profile, dict) else None
-            )
-            if profile_version is None and isinstance(profile, dict):
-                profile_version = profile.get("schema_version")
-            profile_updated_at = None
-            if isinstance(profile, dict):
-                profile_updated_at = profile.get("updated_at") or scan_meta.get("scanned_at")
             if not profile_updated_at:
                 profile_updated_at = snapshot.get("updated_at")
-            by_type_summary = knowledge_summary.get("by_type") or {}
-            by_freshness_summary = knowledge_summary.get("by_freshness") or {}
+            by_type_summary = _as_dict(knowledge_summary.get("by_type"))
+            by_freshness_summary = _as_dict(knowledge_summary.get("by_freshness"))
             fallback_profile_status = (
                 "present"
                 if int(by_type_summary.get("ProjectProfile", 0) or 0) > 0
-                or (isinstance(profile, dict) and bool(profile.get("name")))
+                or bool(profile_dict.get("name"))
                 else "missing"
             )
             stale_k = int(by_freshness_summary.get("stale", 0) or 0)
@@ -1134,19 +1135,16 @@ def register_tools(
                 + (1 if stale_k > 0 else 0)
                 + (1 if conflict_k > 0 else 0)
             )
-            fallback_dimensions_ready = sum(
-                1
-                for ready in (
-                    fallback_profile_status == "present",
-                    bool(profile.get("tech_stack") or profile.get("modules")),
-                    int(by_type_summary.get("Glossary", 0) or 0) > 0,
-                    int(by_type_summary.get("Requirement", 0) or 0) > 0,
-                    int(by_type_summary.get("Constraint", 0) or 0) > 0,
-                    stale_k == 0 and conflict_k == 0,
-                    snapshot["index_status"] == "ready",
-                )
-                if ready
-            )
+            dimension_checks = [
+                fallback_profile_status == "present",
+                bool(profile_dict.get("tech_stack") or profile_dict.get("modules")),
+                int(by_type_summary.get("Glossary", 0) or 0) > 0,
+                int(by_type_summary.get("Requirement", 0) or 0) > 0,
+                int(by_type_summary.get("Constraint", 0) or 0) > 0,
+                stale_k == 0 and conflict_k == 0,
+                snapshot["index_status"] == "ready",
+            ]
+            fallback_dimensions_ready = sum(1 for ready in dimension_checks if ready)
             # 统一口径：认知摘要直接复用 Project Cognition 读模型，与
             # get_project_cognition 的 profile/index/dimensions/attention 完全一致。
             profile_status = str(
@@ -1769,7 +1767,7 @@ def register_tools(
                 for item in module_search_result:
                     if not isinstance(item, dict):
                         continue
-                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                    props = _as_dict(item.get("properties"))
                     if props.get("module_kind") == "code_directory":
                         continue
                     name = str(props.get("module_name") or item.get("title") or "").strip()
@@ -1880,7 +1878,7 @@ def register_tools(
                 limit=5,
             )
             timings["total_before_budget"] = int((time.perf_counter() - started) * 1000)
-            payload = {
+            payload: dict[str, Any] = {
                 "project_id": effective,
                 "task": task_text,
                 "detail_level": level,
@@ -2038,11 +2036,7 @@ def register_tools(
                     payload["omitted_sections"] = omitted_sections
 
                 def _sync_task_refs_meta() -> None:
-                    refs_list = (
-                        payload.get("evidence_refs")
-                        if isinstance(payload.get("evidence_refs"), list)
-                        else []
-                    )
+                    refs_list = _as_list(payload.get("evidence_refs"))
                     if total_refs > 0 or refs_list:
                         section_counts["evidence_refs"] = {
                             "total": total_refs,
@@ -2057,11 +2051,7 @@ def register_tools(
                         omitted_sections.pop("evidence_refs", None)
 
                 def _sync_task_evidence_meta() -> None:
-                    evidence_list = (
-                        payload.get("evidence")
-                        if isinstance(payload.get("evidence"), list)
-                        else []
-                    )
+                    evidence_list = _as_list(payload.get("evidence"))
                     if total_evidence > 0 or evidence_list:
                         section_counts["evidence"] = {
                             "total": total_evidence,
@@ -3002,18 +2992,19 @@ def register_tools(
                 )
             except Exception:  # noqa: BLE001 - 列表失败时回退语义检索
                 listed = {}
-            candidates = []
-            for item in (listed.get("items") if isinstance(listed, dict) else []):
+            candidates: list[dict[str, Any]] = []
+            listed_items = _as_list(listed.get("items") if isinstance(listed, dict) else [])
+            for item in listed_items:
                 if not isinstance(item, dict):
                     continue
                 if str(item.get("type") or item.get("node_type") or "") != "ModuleProfile":
                     continue
-                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                props = _as_dict(item.get("properties"))
                 if props.get("module_kind") == "code_directory":
                     continue
                 candidates.append(item)
             for item in candidates:
-                props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                props = _as_dict(item.get("properties"))
                 name = str(props.get("module_name") or item.get("title") or "").strip()
                 if name.lower() == target_lower:
                     selected_id = str(item.get("node_id") or item.get("id") or "")
@@ -3021,7 +3012,7 @@ def register_tools(
             if not selected_id:
                 substring_matches: list[tuple[int, str, str]] = []
                 for item in candidates:
-                    props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+                    props = _as_dict(item.get("properties"))
                     name = str(props.get("module_name") or item.get("title") or "").strip()
                     if target_lower and target_lower in name.lower():
                         substring_matches.append(
@@ -3174,22 +3165,13 @@ def register_tools(
                     or str(seed.get("node_type") or seed.get("type") or "") == "ModuleProfile"
                 )
                 if seed_is_module:
-                    seed_props = (
-                        seed.get("properties")
-                        if isinstance(seed.get("properties"), dict)
-                        else {}
-                    )
-                    seed_src = seed.get("source") if isinstance(seed.get("source"), dict) else {}
-                    if not seed_src and isinstance(seed.get("node_source"), dict):
-                        seed_src = seed["node_source"]
-                    raw_paths: list[Any] = []
-                    if isinstance(seed_props.get("paths"), list):
-                        raw_paths.extend(seed_props["paths"])
-                    seed_refs: list[Any] = []
-                    if isinstance(seed_src.get("code_refs"), list):
-                        seed_refs.extend(seed_src["code_refs"])
-                    if isinstance(seed_src.get("code_ref"), dict):
-                        seed_refs.append(seed_src["code_ref"])
+                    seed_props = _as_dict(seed.get("properties"))
+                    seed_src = _item_source(seed)
+                    raw_paths: list[Any] = _as_list(seed_props.get("paths"))
+                    seed_refs: list[Any] = _as_list(seed_src.get("code_refs"))
+                    seed_code_ref = seed_src.get("code_ref")
+                    if isinstance(seed_code_ref, dict):
+                        seed_refs.append(seed_code_ref)
                     for ref in seed_refs:
                         if isinstance(ref, dict) and ref.get("file_path"):
                             raw_paths.append(ref["file_path"])
@@ -3197,14 +3179,13 @@ def register_tools(
                         path_text = str(raw_path or "").strip()
                         if path_text and path_text not in seed_module_paths:
                             seed_module_paths.append(path_text)
-                    raw_related = seed_props.get("related_requirements")
-                    if isinstance(raw_related, list):
-                        for raw_key in raw_related:
-                            key_text = str(raw_key or "").strip()
-                            if key_text and key_text not in identifiers:
-                                identifiers.append(key_text)
-                            if key_text and key_text not in seed_related_requirements:
-                                seed_related_requirements.append(key_text)
+                    raw_related = _as_list(seed_props.get("related_requirements"))
+                    for raw_key in raw_related:
+                        key_text = str(raw_key or "").strip()
+                        if key_text and key_text not in identifiers:
+                            identifiers.append(key_text)
+                        if key_text and key_text not in seed_related_requirements:
+                            seed_related_requirements.append(key_text)
                     if seed_related_requirements:
                         requirement_nodes: list[dict[str, Any]] = []
                         try:
@@ -3218,14 +3199,13 @@ def register_tools(
                                     "limit": 200,
                                 },
                             )
+                            req_items = _as_list(
+                                req_listing.get("items")
+                                if isinstance(req_listing, dict)
+                                else []
+                            )
                             requirement_nodes = [
-                                item
-                                for item in (
-                                    req_listing.get("items")
-                                    if isinstance(req_listing, dict)
-                                    else []
-                                )
-                                if isinstance(item, dict)
+                                item for item in req_items if isinstance(item, dict)
                             ]
                         except Exception:  # noqa: BLE001 - 需求解析失败不阻断
                             requirement_nodes = []
@@ -3239,16 +3219,8 @@ def register_tools(
                         for candidate in requirement_nodes:
                             if not isinstance(candidate, dict):
                                 continue
-                            props = (
-                                candidate.get("properties")
-                                if isinstance(candidate.get("properties"), dict)
-                                else {}
-                            )
-                            src = (
-                                candidate.get("source")
-                                if isinstance(candidate.get("source"), dict)
-                                else {}
-                            )
+                            props = _as_dict(candidate.get("properties"))
+                            src = _item_source(candidate)
                             req_key = str(candidate.get("requirement_key") or "")
                             values = {
                                 str(value)
@@ -3425,7 +3397,7 @@ def register_tools(
                 if node_type == "Requirement":
                     # 仅 1 跳（depth<=1）属于直接关联需求；depth>=2 是间接需求。
                     try:
-                        depth_num = int(item_depth)
+                        depth_num = int(str(item_depth))
                     except (TypeError, ValueError):
                         depth_num = 1
                     if depth_num <= 1:
@@ -3437,9 +3409,10 @@ def register_tools(
                 else:
                     related_knowledge.append(projected)
                 if node_type == "CodeSnippet":
-                    props_raw = item.get("properties")
-                    props: dict[str, Any] = props_raw if isinstance(props_raw, dict) else {}
-                    file_path = str(props.get("file_path") or props.get("path") or "").strip()
+                    snippet_props = _as_dict(item.get("properties"))
+                    file_path = str(
+                        snippet_props.get("file_path") or snippet_props.get("path") or ""
+                    ).strip()
                     if file_path and file_path not in file_paths:
                         file_paths.append(file_path)
             filtered_uncertain: list[dict[str, Any]] = []
@@ -3807,12 +3780,12 @@ def register_tools(
             existing_counts = payload.get("section_counts")
             if isinstance(existing_counts, dict):
                 for section_key in section_keys:
-                    entry = existing_counts.get(section_key)
-                    if isinstance(entry, dict):
+                    meta_entry = existing_counts.get(section_key)
+                    if isinstance(meta_entry, dict):
                         try:
                             totals_for_meta[section_key] = max(
                                 totals_for_meta.get(section_key, 0),
-                                int(entry.get("total") or 0),
+                                int(meta_entry.get("total") or 0),
                             )
                         except (TypeError, ValueError):
                             continue
@@ -3835,11 +3808,7 @@ def register_tools(
                         }
                     if omitted_value > 0:
                         omitted_sections_obj[section_key] = omitted_value
-                refs_list = (
-                    payload.get("evidence_refs")
-                    if isinstance(payload.get("evidence_refs"), list)
-                    else []
-                )
+                refs_list = _as_list(payload.get("evidence_refs"))
                 if total_refs > 0 or refs_list:
                     counts["evidence_refs"] = {
                         "total": total_refs,
@@ -4136,7 +4105,8 @@ def register_tools(
             created = result.get("created") or []
             evidence_refs: list[dict[str, Any]] = []
             for knowledge_item in knowledge_items[:10]:
-                item_source = (knowledge_item.get("payload") or {}).get("source") or {}
+                item_payload = _as_dict(knowledge_item.get("payload"))
+                item_source = _as_dict(item_payload.get("source"))
                 for ref in _compact_evidence({"source": item_source}):
                     if len(evidence_refs) < 10:
                         evidence_refs.append(ref)
@@ -4154,7 +4124,7 @@ def register_tools(
                 "created_count": len(created),
                 "created": created[:20],
                 "source_summaries": [
-                    source_summary((item.get("payload") or {}).get("source"))
+                    source_summary(_as_dict(item.get("payload")).get("source"))
                     for item in knowledge_items[:20]
                 ],
                 "evidence_refs": evidence_refs,
