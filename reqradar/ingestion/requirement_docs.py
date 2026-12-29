@@ -256,7 +256,7 @@ def _write_asset(
     if not target.exists():
         target.write_bytes(data)
     rel = target.resolve().relative_to(Path(l0_root).resolve()).as_posix()
-    mime = mimetypes.guess_type(safe_suffix)[0] or "application/octet-stream"
+    mime = mimetypes.guess_type(f"asset{safe_suffix}")[0] or "application/octet-stream"
     return {
         "asset_id": asset_id,
         "filename": filename[:200] or f"{asset_id}{safe_suffix}",

@@ -112,6 +112,7 @@ def test_convert_docx_extracts_image_asset_and_placeholder(tmp_path: Path, monke
     assert len(result.assets) == 1
     asset = result.assets[0]
     assert asset["asset_id"]
+    assert asset["mime"] == "image/png"
     assert asset["extraction_status"] == "done"
     assert asset["extracted_text"].startswith("页面字段")
     assert f"asset://{asset['asset_id']}" in result.markdown
