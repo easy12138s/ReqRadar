@@ -415,6 +415,29 @@ _METADATA_STRING_KEYS = frozenset(
 )
 
 
+_PROTECTED_STRING_KEYS = frozenset(
+    {
+        *_METADATA_STRING_KEYS,
+        "id",
+        "file_path",
+        "path",
+        "paths",
+        "qualified_name",
+        "source_uri",
+        "requirement_key",
+        "repo_revision",
+        "git_commit",
+        "content_hash",
+    }
+)
+
+
+def is_protected_string_key(key: Any) -> bool:
+    """标识符/路径字段在预算截断时保持完整，避免下游无法定位对象。"""
+    name = str(key)
+    return name in _PROTECTED_STRING_KEYS or name.endswith("_id")
+
+
 def _truncate_strings(obj: Any, limit: int) -> Any:
     if isinstance(obj, str):
         return obj if len(obj) <= limit else obj[: max(0, limit - 1)] + "…"
@@ -422,7 +445,7 @@ def _truncate_strings(obj: Any, limit: int) -> Any:
         return [_truncate_strings(v, limit) for v in obj]
     if isinstance(obj, dict):
         return {
-            k: (v if str(k) in _METADATA_STRING_KEYS else _truncate_strings(v, limit))
+            k: (v if is_protected_string_key(k) else _truncate_strings(v, limit))
             for k, v in obj.items()
         }
     return obj

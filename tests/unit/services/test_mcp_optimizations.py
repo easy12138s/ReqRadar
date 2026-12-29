@@ -15,7 +15,7 @@ from reqradar.kernel.models import (
 )
 from services.integration.client import ServiceClient, ServiceClientError
 from services.integration.mcp_audit import AuditLog
-from services.integration.mcp_format import json_size
+from services.integration.mcp_format import enforce_budget, json_size
 from services.integration.mcp_identity import (
     reset_mcp_context,
     set_mcp_context,
@@ -1714,3 +1714,26 @@ async def test_session_not_found_semantics_in_client_and_tools():
     for result in (detail, evidence, report):
         assert result["error"]["code"] == "SESSION_NOT_FOUND"
         assert "list_sessions" in result["error"]["hint"]
+
+
+def test_enforce_budget_preserves_identifier_and_path_fields():
+    node_id = "12345678-1234-5678-1234-567812345678"
+    file_path = "services/api/very/long/module/path/that/must/remain/intact/example.py"
+    payload = {
+        "items": [
+            {
+                "node_id": node_id,
+                "code_module_id": node_id,
+                "file_path": file_path,
+                "title": "候选标题" * 40,
+                "content": "很长的正文内容" * 120,
+            }
+        ],
+        "total": 1,
+    }
+    result = enforce_budget(payload, max_chars=800)
+    item = result["items"][0]
+    assert item["node_id"] == node_id
+    assert item["code_module_id"] == node_id
+    assert item["file_path"] == file_path
+    assert len(item["content"]) < len(payload["items"][0]["content"])

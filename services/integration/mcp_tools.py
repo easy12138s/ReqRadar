@@ -33,6 +33,7 @@ from services.integration.mcp_format import (
     count_items,
     enforce_budget,
     error_payload,
+    is_protected_string_key,
     json_size,
     normalize_detail_level,
     project_knowledge_item,
@@ -4398,8 +4399,7 @@ def register_tools(
                     return {
                         key: (
                             item
-                            if str(key).endswith("_id")
-                            or str(key) in {"id", "requirement_key", "code_module_id"}
+                            if is_protected_string_key(key)
                             else _truncate_core_value(item, limit)
                         )
                         for key, item in value.items()
