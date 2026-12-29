@@ -337,7 +337,8 @@ class ReportGenerator:
         if self._template_dir and self._template_dir.exists():
             for f in self._template_dir.glob("*.md.j2"):
                 try:
-                    self._templates[f.stem] = f.read_text(encoding="utf-8")
+                    template_key = f.name.removesuffix(".md.j2")
+                    self._templates[template_key] = f.read_text(encoding="utf-8")
                     logger.info("模板加载: %s", f.name)
                 except Exception as e:
                     logger.warning("模板加载失败: %s: %s", f.name, e)

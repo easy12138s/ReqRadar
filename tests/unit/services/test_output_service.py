@@ -137,6 +137,16 @@ class TestTemplateReload:
         assert isinstance(data["templates_loaded"], int)
         assert data["templates_loaded"] > 0
 
+    def test_default_template_key_is_loadable(self, client: TestClient):
+        import services.output.app as output_module
+
+        generator = output_module._report_generator
+        assert generator is not None
+        generator.load_templates()
+        assert "default" in generator._templates
+        rendered = generator._generate_from_template("sess-1", None, "markdown")
+        assert "# 需求分析报告" in rendered
+
 
 class TestReportContent:
     def test_content_after_complete(self, client: TestClient):
