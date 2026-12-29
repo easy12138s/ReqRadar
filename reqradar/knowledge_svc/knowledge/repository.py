@@ -931,7 +931,7 @@ async def get_distinct_tags(
     """
     base = (
         "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
-        "FROM knowledge_node "
+        "FROM knowledge.knowledge_node "
         "WHERE project_id = :pid AND is_deleted = false AND tags IS NOT NULL"
     )
     if node_type is not None:

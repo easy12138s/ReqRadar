@@ -38,7 +38,9 @@ async def test_topics_aggregation_filters_accessible_projects():
     stmt, params = session.execute.await_args.args
     assert params["project_ids"] == [pid]
     assert params["limit"] == 10
-    assert "jsonb_array_elements_text" in str(stmt)
+    sql = str(stmt)
+    assert "knowledge.knowledge_node" in sql
+    assert "jsonb_array_elements_text" in sql
 
 
 @pytest.mark.asyncio

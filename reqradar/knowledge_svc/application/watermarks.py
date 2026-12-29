@@ -80,7 +80,7 @@ async def create_watermark(
     if not str(label or "").strip():
         raise UserInputError("label 不能为空")
     if principal.role == "service":
-        policy.require_project_view(principal, project_id)
+        policy.require_write(principal, project_id)
     else:
         policy.require_manage(principal, project_id)
     watermark = await create_watermark_row(

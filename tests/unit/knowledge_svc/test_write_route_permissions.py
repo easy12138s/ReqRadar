@@ -92,3 +92,45 @@ async def test_mark_stale_without_project_scopes_service_to_its_projects(monkeyp
     )
     assert call.await_args.kwargs["project_ids"] == {pid}
     session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mark_stale_rejects_readonly_service():
+    router = _router_module()
+    pid = uuid.uuid4()
+    principal = PrincipalContext(
+        actor_id="service-1",
+        role="service",
+        project_scope=frozenset({pid}),
+        read_only=True,
+    )
+    with pytest.raises(ForbiddenError):
+        await router.mark_stale_nodes(
+            project_id=pid,
+            stale_after_days=None,
+            limit=10,
+            principal=principal,
+            session=AsyncMock(),
+            policy=AuthorizationPolicy(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_watermark_rejects_readonly_service():
+    from reqradar.knowledge_svc.application.watermarks import create_watermark
+
+    pid = uuid.uuid4()
+    principal = PrincipalContext(
+        actor_id="service-1",
+        role="service",
+        project_scope=frozenset({pid}),
+        read_only=True,
+    )
+    with pytest.raises(ForbiddenError):
+        await create_watermark(
+            AsyncMock(),
+            principal,
+            pid,
+            "readonly-test",
+            policy=AuthorizationPolicy(),
+        )

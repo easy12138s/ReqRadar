@@ -304,15 +304,16 @@ async def get_knowledge_topics(
     if accessible is not None:
         project_clause = " AND project_id = ANY(:project_ids)"
         params["project_ids"] = accessible
+    tag_values = "CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END"
     has_tags = (
         "jsonb_typeof(tags) = 'array' AND EXISTS ("
-        "SELECT 1 FROM jsonb_array_elements_text(tags) AS t WHERE btrim(t) <> ''"
+        f"SELECT 1 FROM jsonb_array_elements_text({tag_values}) AS t WHERE btrim(t) <> ''"
         ")"
     )
     sql = f"""
         SELECT topic, COUNT(*)::int AS count FROM (
-            SELECT jsonb_array_elements_text(tags) AS topic
-            FROM knowledge_node
+            SELECT jsonb_array_elements_text({tag_values}) AS topic
+            FROM knowledge.knowledge_node
             WHERE status = 'approved' AND is_deleted = false
               AND {has_tags}{project_clause}
             UNION ALL
@@ -331,7 +332,7 @@ async def get_knowledge_topics(
                 WHEN 'Pitfall' THEN 'pitfall'
                 ELSE lower(type)
             END AS topic
-            FROM knowledge_node
+            FROM knowledge.knowledge_node
             WHERE status = 'approved' AND is_deleted = false
               AND NOT ({has_tags}){project_clause}
         ) AS topics

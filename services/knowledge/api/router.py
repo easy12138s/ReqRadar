@@ -253,9 +253,13 @@ async def mark_stale_nodes(
         raise ForbiddenError(
             "仅管理员/服务主体可执行 freshness 标记任务", code="GOVERNANCE_FORBIDDEN"
         )
+    if principal.effective_read_only:
+        raise ForbiddenError(
+            "当前主体为只读，禁止执行 freshness 标记任务", code="READ_ONLY_FORBIDDEN"
+        )
     scoped_project_ids: set[uuid.UUID] | None = None
     if project_id is not None:
-        policy.require_project_view(principal, project_id)
+        policy.require_write(principal, project_id)
     elif not (principal.role == "admin" and principal.project_scope is None):
         policy.require_any_project(principal)
         scoped_project_ids = set(principal.project_scope or ())
