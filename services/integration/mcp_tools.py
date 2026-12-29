@@ -4892,6 +4892,66 @@ def register_tools(
                 raise ValueError(
                     "至少提供一个变更字段：title/content/properties_patch/tags_add/tags_remove/source"
                 )
+            if properties_patch is not None and not isinstance(properties_patch, dict):
+                raise ValueError("properties_patch 必须为对象")
+            # 幂等查询先于节点版本校验：审批通过会递增节点版本，重放同一
+            # operation_id 时应返回原批次，而不是因旧 expected_version 报冲突。
+            existing_batch: dict | None = None
+            try:
+                existing_batch = await service_client.get_batch_by_operation(
+                    principal, effective, operation_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                code = str(getattr(exc, "code", "") or "")
+                if code not in {"BATCH_NOT_FOUND", "NODE_NOT_FOUND", "NOT_FOUND"}:
+                    raise
+            if existing_batch is not None:
+                if str(existing_batch.get("project_id") or "") != effective:
+                    raise MCPIdentityError(
+                        "MCP_PROJECT_FORBIDDEN",
+                        "operation_id 对应批次不属于当前 Key 绑定项目",
+                        status_code=403,
+                    )
+                status = existing_batch.get("status")
+                replay_decision = (
+                    "auto_approved"
+                    if status == "approved"
+                    and existing_batch.get("reviewed_by") == existing_batch.get("submitted_by")
+                    else None
+                )
+                payload = {
+                    "project_id": effective,
+                    "node_id": node_id,
+                    "operation_id": operation_id,
+                    "submission_id": existing_batch.get("submission_id"),
+                    "base_version": int(expected_version),
+                    "batch_id": existing_batch.get("batch_id"),
+                    "status": status,
+                    "decision": replay_decision,
+                }
+                if source is not None:
+                    payload["source_summary"] = source_summary(source)
+                hint = compact_conflict_hint(existing_batch.get("conflict_hint"))
+                if hint:
+                    payload["conflict_hint"] = hint
+                payload = enforce_budget(payload)
+                return _success(
+                    audit_log,
+                    tool_name,
+                    args,
+                    started,
+                    result=payload,
+                    key=key,
+                    project_id=effective,
+                    detail={
+                        "submission_id": payload.get("submission_id"),
+                        "batch_id": payload.get("batch_id"),
+                        "status": status,
+                        "node_id": payload["node_id"],
+                        "base_version": int(expected_version),
+                        "idempotent_replay": True,
+                    },
+                )
             node = await service_client.get_knowledge_node(principal, node_id)
             if str(node.get("project_id") or "") != effective:
                 raise MCPIdentityError(
@@ -4914,8 +4974,6 @@ def register_tools(
                     f"节点版本冲突：期望 {expected_version}，当前 {current_version}，请重新读取后重试",
                     status_code=409,
                 )
-            if properties_patch is not None and not isinstance(properties_patch, dict):
-                raise ValueError("properties_patch 必须为对象")
             payload_update: dict[str, Any] = {
                 "node_id": str(node.get("node_id") or node_id),
                 "base_version": int(expected_version),

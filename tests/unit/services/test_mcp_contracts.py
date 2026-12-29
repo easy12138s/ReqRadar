@@ -540,6 +540,41 @@ class TestDevTools:
         finally:
             reset_mcp_context(tokens)
 
+    async def test_update_knowledge_replay_returns_existing_batch_before_version_check(self):
+        class ReplayClient(FakeServiceClient):
+            async def get_batch_by_operation(self, principal, project_id, operation_id):
+                self.calls.append(("batch_op", project_id, operation_id, principal))
+                return {
+                    "batch_id": "b-old",
+                    "project_id": project_id,
+                    "submission_id": "sub-old",
+                    "operation_id": operation_id,
+                    "status": "approved",
+                    "submitted_by": USER_A,
+                    "reviewed_by": USER_A,
+                    "conflict_hint": None,
+                }
+
+            async def get_knowledge_node(self, principal, node_id):
+                raise AssertionError("幂等重放不应再读取节点或做版本校验")
+
+        tools, client, _ = _register(ReplayClient())
+        tokens = set_mcp_context(self._search_key(), "req-update-replay")
+        try:
+            replay = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-replay",
+                expected_version=1,
+                content="新内容",
+            )
+            assert replay["batch_id"] == "b-old"
+            assert replay["submission_id"] == "sub-old"
+            assert replay["status"] == "approved"
+            assert replay["decision"] == "auto_approved"
+            assert all(call[0] != "submit" for call in client.calls)
+        finally:
+            reset_mcp_context(tokens)
+
     async def test_analyze_impact_scope_combines_sources(self, runtime_pg, seed_project):
         sync_factory = runtime_pg["sync_factory"]
         async_factory = runtime_pg["async_factory"]

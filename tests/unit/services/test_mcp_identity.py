@@ -518,7 +518,7 @@ class FakeServiceClient:
         from services.integration.client import ServiceClientError
 
         self.calls.append(("batch_op", project_id, operation_id, principal))
-        if operation_id == "missing-op":
+        if operation_id == "missing-op" or operation_id.startswith("op-u"):
             raise ServiceClientError("BATCH_NOT_FOUND", "not found", status_code=404)
         return {
             "batch_id": "b-op",
