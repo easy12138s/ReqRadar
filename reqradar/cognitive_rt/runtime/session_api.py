@@ -355,7 +355,9 @@ class SessionService:
             self._update_pg_status_sync, session_id, SessionStatus.CANCELLED, sm.state
         )
 
-        await self._cleanup_terminal_session(session_id)
+        await self._cleanup_terminal_session(
+            session_id, keep_sequences=session_id in self._active_agents
+        )
         return self._to_info(sm)
 
     async def complete(self, session_id: str, persist: bool = True) -> SessionInfo:
@@ -438,18 +440,23 @@ class SessionService:
             self._update_pg_status_sync, session_id, SessionStatus.FAILED, sm.state
         )
 
-        await self._cleanup_terminal_session(session_id)
+        await self._cleanup_terminal_session(
+            session_id, keep_sequences=session_id in self._active_agents
+        )
         return self._to_info(sm)
 
     async def _cleanup_terminal_session(
         self, session_id: str, *, keep_sequences: bool = False
     ) -> None:
-        """终态 Session 落库后清理内存事件与状态机缓存，读取回查 PG。"""
+        """终态 Session 落库后清理内存事件与状态机缓存；持久化失败时保留事件。"""
+        drained_ok = True
         try:
             await self._publisher.drain(session_id)
         except Exception as e:
+            drained_ok = False
             logger.warning("终态事件持久化失败: session=%s error=%s", session_id, e)
-        self._publisher.clear(session_id, clear_sequences=not keep_sequences)
+        if drained_ok:
+            self._publisher.clear(session_id, clear_sequences=not keep_sequences)
         self._sessions.pop(session_id, None)
 
     async def checkpoint(
@@ -509,7 +516,12 @@ class SessionService:
         # create_checkpoint 内部已通过 self._storage.save() 持久化
         # 此处不再重复调用 save() 以避免双写导致 PG UNIQUE 冲突
         # 手动创建检查点必须等待 PG 落库完成后才能返回，避免立即查询/恢复 404
-        await self._checkpoint_storage.drain(session_id)
+        try:
+            await self._checkpoint_storage.drain(session_id)
+        except Exception:
+            if sm.status == SessionStatus.CHECKPOINTING:
+                sm.transition(SessionStatus.RUNNING)
+            raise
 
         # 更新 session 的 checkpoint version
         sm.state.last_checkpoint_version = record.version
@@ -1251,7 +1263,12 @@ class SessionService:
         finally:
             self._active_agents.pop(session_id, None)
             if session_id not in self._sessions:
-                self._publisher.clear(session_id)
+                try:
+                    await self._publisher.drain(session_id)
+                except Exception as e:
+                    logger.warning("终态事件重试持久化失败: session=%s error=%s", session_id, e)
+                else:
+                    self._publisher.clear(session_id)
 
     async def _drain_quietly(self, session_id: str | None = None) -> None:
         """失败路径尽力清空待持久化任务，不掩盖原始异常。"""

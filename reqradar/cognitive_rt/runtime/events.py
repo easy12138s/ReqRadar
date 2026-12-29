@@ -174,8 +174,19 @@ class EventPublisher:
         return record
 
     def _track_persist_task(self, task: asyncio.Task, session_id: str) -> None:
-        """按 Session 跟踪关键持久化任务，异常在 drain(session_id) 时抛出。"""
-        self._pending_tasks.setdefault(session_id, set()).add(task)
+        """按 Session 跟踪关键持久化任务；成功任务完成后移除，失败保留给 drain 抛出。"""
+        pending = self._pending_tasks.setdefault(session_id, set())
+        pending.add(task)
+
+        def _done(done_task: asyncio.Task) -> None:
+            if done_task.cancelled():
+                pending.discard(done_task)
+            elif done_task.exception() is None:
+                pending.discard(done_task)
+            if not pending and self._pending_tasks.get(session_id) is pending:
+                self._pending_tasks.pop(session_id, None)
+
+        task.add_done_callback(_done)
 
     async def _persist_to_pg(self, record: EventRecord) -> None:
         """将事件持久化到 PostgreSQL；失败记录后重新抛出。"""

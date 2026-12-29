@@ -162,7 +162,18 @@ class CheckpointStorage:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(self._persist_to_pg(checkpoint_record))
                 record_session_id = str(getattr(checkpoint_record, "session_id", ""))
-                self._pending_tasks.setdefault(record_session_id, set()).add(task)
+                pending = self._pending_tasks.setdefault(record_session_id, set())
+                pending.add(task)
+
+                def _done(done_task: asyncio.Task) -> None:
+                    if done_task.cancelled():
+                        pending.discard(done_task)
+                    elif done_task.exception() is None:
+                        pending.discard(done_task)
+                    if not pending and self._pending_tasks.get(record_session_id) is pending:
+                        self._pending_tasks.pop(record_session_id, None)
+
+                task.add_done_callback(_done)
             except RuntimeError:
                 logger.debug("无运行事件循环，跳过 Checkpoint PG 持久化")
 
