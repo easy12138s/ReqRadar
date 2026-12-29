@@ -109,6 +109,46 @@ async def test_remote_url_blocks_private_targets():
 
 
 @pytest.mark.asyncio
+async def test_ensure_default_project_source_creates_main_source(runtime_pg, tmp_path):
+    from reqradar.kernel.models import Project, ProjectSource
+    from services.api.app import _ensure_default_project_source
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    factory = runtime_pg["async_factory"]
+    async with factory() as session:
+        project = Project(
+            name="legacy-project",
+            source_type="local",
+            repo_path=str(repo),
+            status="ready",
+        )
+        session.add(project)
+        await session.flush()
+        sources = await _ensure_default_project_source(session, project)
+        await session.commit()
+        assert len(sources) == 1
+        assert sources[0].source_key == "main"
+        assert sources[0].source_type == "local"
+        assert sources[0].location == str(repo)
+        assert sources[0].is_active is True
+        again = await _ensure_default_project_source(session, project)
+        assert len(again) == 1
+        assert again[0].id == sources[0].id
+        rows = (
+            (
+                await session.execute(
+                    ProjectSource.__table__.select().where(
+                        ProjectSource.project_id == project.id
+                    )
+                )
+            )
+            .all()
+        )
+        assert len(rows) == 1
+
+
+@pytest.mark.asyncio
 async def test_project_source_location_validation_blocks_ssrf():
     from services.api.app import _validate_project_source_location
 

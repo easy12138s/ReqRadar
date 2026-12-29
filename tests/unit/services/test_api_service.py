@@ -2393,8 +2393,14 @@ class TestIndexReconcileFreshness:
             index_metadata=None,
             profile_data=None,
         )
+        def _scalars_result(rows):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(rows)))
+
         fake_session = AsyncMock()
-        fake_session.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session.execute.side_effect = [
+            SimpleNamespace(scalar_one_or_none=lambda: project),
+            _scalars_result([]),
+        ]
         fake_session.commit = AsyncMock()
         fake_session.refresh = AsyncMock()
 
@@ -2436,7 +2442,7 @@ class TestIndexReconcileFreshness:
         args = reconcile.call_args.args
         assert args[0]["user_id"] == VALID_USER["user_id"]
         assert args[1] == PROJECT_ID
-        assert args[2] == {f"repo:{PROJECT_ID}": "rev-abc"}
+        assert args[2] == {f"repo:{PROJECT_ID}:main": "rev-abc"}
 
 
 @pytest.mark.asyncio

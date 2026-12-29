@@ -2117,7 +2117,7 @@ async def create_project(
     """
     from uuid import uuid4
 
-    from reqradar.kernel.models import Project
+    from reqradar.kernel.models import Project, ProjectSource
 
     project_id = uuid4()
     if req.source_type in {"git", "local"} and not authz.is_admin_user(user):
@@ -2153,6 +2153,18 @@ async def create_project(
         status="creating",  # 初始状态，场景完成后更新为 ready
     )
     session.add(project)
+    await session.flush()
+    if source_path:
+        session.add(
+            ProjectSource(
+                project_id=project_id,
+                source_key=_DEFAULT_PROJECT_SOURCE_KEY,
+                source_type=req.source_type,
+                location=source_path,
+                is_active=True,
+                index_git=True,
+            )
+        )
     await _add_project_owner_member(session, project_id, user)
     await session.commit()
 
@@ -2194,7 +2206,7 @@ async def create_project_upload(
     from pathlib import Path
     from uuid import uuid4
 
-    from reqradar.kernel.models import Project
+    from reqradar.kernel.models import Project, ProjectSource
 
     if not authz.is_admin_user(user):
         raise HTTPException(
@@ -2222,6 +2234,17 @@ async def create_project_upload(
         status="creating",
     )
     session.add(project)
+    await session.flush()
+    session.add(
+        ProjectSource(
+            project_id=project_id,
+            source_key=_DEFAULT_PROJECT_SOURCE_KEY,
+            source_type="upload",
+            location=source_path,
+            is_active=True,
+            index_git=True,
+        )
+    )
     await _add_project_owner_member(session, project_id, user)
     await session.commit()
 
@@ -2993,11 +3016,81 @@ async def update_project(
     return _project_to_response(project)
 
 
+_DEFAULT_PROJECT_SOURCE_KEY = "main"
+
+
 def _redact_source_location(location: str | None) -> str | None:
     """脱敏 URL 内嵌凭据，避免审计/列表泄露 token。"""
     from reqradar.kernel.redaction import redact_location
 
     return redact_location(location)
+
+
+def _default_project_source_type(project: Any) -> str:
+    source_type = getattr(project, "source_type", None)
+    if source_type in {"git", "local", "upload"}:
+        return str(source_type)
+    repo_path = getattr(project, "repo_path", None)
+    if repo_path and (Path(str(repo_path)) / ".git").exists():
+        return "git"
+    return "local"
+
+
+async def _migrate_legacy_source_rows(session: AsyncSession, project: Any, sources: list[Any]) -> None:
+    """把旧 repo_path 索引产生、source_id 为空的代码/提交归属到默认数据源。"""
+    from reqradar.kernel.models import CodeModule, GitCommit
+
+    repo_path = str(getattr(project, "repo_path", None) or "")
+    target = next((src for src in sources if str(src.location) == repo_path), None)
+    if target is None and len(sources) == 1:
+        target = sources[0]
+    if target is None or target.id is None:
+        return
+    await session.execute(
+        update(CodeModule)
+        .where(CodeModule.project_id == project.id, CodeModule.source_id.is_(None))
+        .values(source_id=target.id)
+    )
+    await session.execute(
+        update(GitCommit)
+        .where(GitCommit.project_id == project.id, GitCommit.source_id.is_(None))
+        .values(source_id=target.id)
+    )
+
+
+async def _ensure_default_project_source(session: AsyncSession, project: Any) -> list[Any]:
+    """确保项目有数据源：旧项目按 repo_path 懒迁移默认 ProjectSource。"""
+    from reqradar.kernel.models import ProjectSource
+
+    rows = list(
+        (
+            await session.execute(
+                select(ProjectSource)
+                .where(ProjectSource.project_id == project.id)
+                .order_by(ProjectSource.source_key.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if rows:
+        await _migrate_legacy_source_rows(session, project, rows)
+        return rows
+    repo_path = getattr(project, "repo_path", None)
+    if not repo_path:
+        return []
+    source = ProjectSource(
+        project_id=project.id,
+        source_key=_DEFAULT_PROJECT_SOURCE_KEY,
+        source_type=_default_project_source_type(project),
+        location=str(repo_path),
+        is_active=True,
+        index_git=True,
+    )
+    session.add(source)
+    await session.flush()
+    await _migrate_legacy_source_rows(session, project, [source])
+    return [source]
 
 
 def _project_source_to_dict(source: Any) -> dict:
@@ -3073,7 +3166,7 @@ async def list_project_sources(
     """列出项目多仓库数据源配置。"""
     from uuid import UUID
 
-    from reqradar.kernel.models import ProjectSource
+    from reqradar.kernel.models import Project, ProjectSource
 
     authz.require_project_access(user, project_id, action="查看项目数据源")
     try:
@@ -3091,6 +3184,12 @@ async def list_project_sources(
         .scalars()
         .all()
     )
+    if not rows:
+        project = await session.get(Project, pid)
+        if project is not None:
+            rows = await _ensure_default_project_source(session, project)
+            if rows:
+                await session.commit()
     return {"items": [_project_source_to_dict(row) for row in rows]}
 
 
@@ -3336,7 +3435,7 @@ async def create_cognition_build_task_api(
     from uuid import UUID
 
     from reqradar.cognition.tasks import create_cognition_build_task, task_to_dict
-    from reqradar.kernel.models import CognitionBuildStep, Project, ProjectSource
+    from reqradar.kernel.models import CognitionBuildStep, Project
 
     authz.require_project_access(user, project_id, manage=True, action="创建认知构建任务")
     try:
@@ -3348,18 +3447,8 @@ async def create_cognition_build_task_api(
     ).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
-    active_sources = len(
-        (
-            await session.execute(
-                select(ProjectSource.id).where(
-                    ProjectSource.project_id == pid,
-                    ProjectSource.is_active.is_(True),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
+    sources = await _ensure_default_project_source(session, project)
+    active_sources = sum(1 for src in sources if src.is_active)
     if active_sources == 0:
         raise HTTPException(
             status_code=400,
@@ -4437,9 +4526,12 @@ async def index_project(
     session: DBSession,
     user: CurrentUser,
 ):
-    """触发代码索引 — 调用 ingestion-service 摄取代码和 Git 历史。"""
+    """触发代码索引 — 按项目数据源逐源调用 ingestion-service 摄取代码和 Git 历史。"""
+    import hashlib
+    import json
     from uuid import UUID
 
+    from reqradar.ingestion.sources import cleanup_source_tree, materialize_source
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="索引项目")
@@ -4452,8 +4544,14 @@ async def index_project(
     project = result.scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
-    if not project.repo_path:
-        raise HTTPException(status_code=400, detail="项目无 repo_path，无法索引")
+
+    sources = await _ensure_default_project_source(session, project)
+    active_sources = [src for src in sources if src.is_active]
+    if not active_sources:
+        raise HTTPException(
+            status_code=400,
+            detail="项目未配置启用的数据源，请先在项目数据源中配置至少一个仓库",
+        )
 
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
@@ -4462,37 +4560,100 @@ async def index_project(
     await session.commit()
 
     indexing_errors: list[str] = []
-    attempted_revision = _git_head_revision(project.repo_path) or project_profile.repo_content_revision(
-        project.repo_path
-    )
-
-    # 调 ingestion 代码摄取
-    try:
-        async with httpx.AsyncClient(timeout=300) as client:
-            resp = await client.post(
-                f"{ingestion_url}/internal/v2/ingest/code",
-                json={"project_id": project_id, "repo_path": project.repo_path},
-                headers={"X-Internal-API-Key": internal_key},
-            )
-            if resp.status_code >= 400:
-                indexing_errors.append(f"代码索引失败: {resp.text}")
-    except Exception as e:
-        indexing_errors.append(f"ingestion 不可用: {e}")
-
-    # 调 ingestion Git 摄取（如有 .git）
-    git_dir = Path(project.repo_path) / ".git"
-    if git_dir.exists():
+    source_revisions: dict[str, str] = {}
+    work_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / project_id / "work"
+    for source in active_sources:
+        source_key = str(source.source_key)
+        materialized = None
+        source_ok = True
         try:
-            async with httpx.AsyncClient(timeout=300) as client:
-                resp = await client.post(
-                    f"{ingestion_url}/internal/v2/ingest/git",
-                    json={"project_id": project_id, "repo_path": project.repo_path},
-                    headers={"X-Internal-API-Key": internal_key},
+            location = str(source.location or "").strip()
+            if "://" in location:
+                materialized = await asyncio.to_thread(
+                    materialize_source,
+                    source_key=source.source_key,
+                    source_type=source.source_type,
+                    location=location,
+                    pinned_commit=source.pinned_commit,
+                    branch=source.branch,
+                    work_root=work_root,
                 )
-                if resp.status_code >= 400:
-                    indexing_errors.append(f"Git 索引失败: {resp.text}")
-        except Exception as e:
-            indexing_errors.append(f"ingestion Git 不可用: {e}")
+                repo_path = str(materialized["work_dir"])
+                git_repo_path = materialized.get("git_repo_path")
+            else:
+                repo_path = location
+                git_repo_path = (
+                    repo_path
+                    if repo_path and (Path(repo_path) / ".git").exists()
+                    else None
+                )
+            if not repo_path or not Path(repo_path).exists():
+                indexing_errors.append(f"{source_key}: 数据源路径不存在")
+                continue
+            code_payload: dict[str, object] = {
+                "project_id": project_id,
+                "repo_path": repo_path,
+                "source_id": str(source.id) if source.id is not None else None,
+                "path_prefix": source_key,
+            }
+            if source.include_patterns:
+                code_payload["include_patterns"] = list(source.include_patterns)
+            if source.exclude_patterns:
+                code_payload["exclude_patterns"] = list(source.exclude_patterns)
+            try:
+                async with httpx.AsyncClient(timeout=300) as client:
+                    resp = await client.post(
+                        f"{ingestion_url}/internal/v2/ingest/code",
+                        json=code_payload,
+                        headers={"X-Internal-API-Key": internal_key},
+                    )
+                    if resp.status_code >= 400:
+                        indexing_errors.append(f"{source_key}: 代码索引失败: {resp.text}")
+                        source_ok = False
+            except Exception as e:
+                indexing_errors.append(f"{source_key}: ingestion 不可用: {e}")
+                source_ok = False
+
+            if source.index_git and git_repo_path:
+                try:
+                    async with httpx.AsyncClient(timeout=300) as client:
+                        resp = await client.post(
+                            f"{ingestion_url}/internal/v2/ingest/git",
+                            json={
+                                "project_id": project_id,
+                                "repo_path": git_repo_path,
+                                "source_id": str(source.id) if source.id is not None else None,
+                            },
+                            headers={"X-Internal-API-Key": internal_key},
+                        )
+                        if resp.status_code >= 400:
+                            indexing_errors.append(f"{source_key}: Git 索引失败: {resp.text}")
+                            source_ok = False
+                except Exception as e:
+                    indexing_errors.append(f"{source_key}: ingestion Git 不可用: {e}")
+                    source_ok = False
+
+            revision = (
+                (materialized or {}).get("commit")
+                or _git_head_revision(git_repo_path or repo_path)
+                or project_profile.repo_content_revision(repo_path)
+            )
+            if source_ok:
+                source.last_indexed_commit = revision
+                source.last_indexed_at = datetime.now(UTC)
+                if revision:
+                    source_revisions[f"repo:{project_id}:{source_key}"] = str(revision)
+        finally:
+            if materialized is not None:
+                await asyncio.to_thread(cleanup_source_tree, materialized)
+
+    attempted_revision = None
+    if len(source_revisions) == 1:
+        attempted_revision = next(iter(source_revisions.values()))
+    elif source_revisions:
+        attempted_revision = hashlib.sha256(
+            json.dumps(source_revisions, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:64]
 
     now = datetime.now(UTC)
     index_ok = not indexing_errors
@@ -4504,15 +4665,16 @@ async def index_project(
         "status": "ready" if index_ok else "failed",
         "errors": indexing_errors[:20],
         "revision": attempted_revision,
+        "source_revisions": source_revisions,
         "attempted_at": now.isoformat(),
     }
     await session.commit()
     await session.refresh(project)
 
-    if index_ok and attempted_revision:
+    if index_ok and source_revisions:
         try:
             reconcile_result = await knowledge_proxy.reconcile_source_freshness(
-                user, project_id, {f"repo:{project_id}": attempted_revision}
+                user, project_id, source_revisions
             )
             if not isinstance(reconcile_result, dict) or not reconcile_result.get("degraded"):
                 try:
@@ -4520,8 +4682,8 @@ async def index_project(
                         user,
                         project_id,
                         {
-                            "label": f"index:{attempted_revision[:40]}",
-                            "source_revisions": {f"repo:{project_id}": attempted_revision},
+                            "label": f"index:{(attempted_revision or '')[:40]}",
+                            "source_revisions": source_revisions,
                             "indexed_revision": attempted_revision,
                         },
                     )
