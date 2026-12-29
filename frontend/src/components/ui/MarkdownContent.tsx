@@ -1,0 +1,217 @@
+import { Children, Fragment, isValidElement, cloneElement } from 'react';
+import type { ReactNode } from 'react';
+import ReactMarkdown from 'react-markdown';
+
+interface MarkdownContentProps {
+  content: string;
+  onCitationClick?: (code: string) => void;
+  className?: string;
+}
+
+interface MarkdownTableBlock {
+  header: string[];
+  rows: string[][];
+}
+
+type MarkdownBlock = { type: 'markdown'; text: string } | ({ type: 'table' } & MarkdownTableBlock);
+
+function splitTableRow(line: string): string[] {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+}
+function isTableRow(line: string): boolean {
+  const t = line.trim();
+  return t.includes('|') && (t.startsWith('|') || t.endsWith('|'));
+}
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  if (!t.includes('-')) return false;
+  const cells = splitTableRow(t);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+/** 兼容 GFM 表格（包括表格行之间夹空行的报告输出）并拆分普通 Markdown。 */
+export function splitMarkdownBlocks(markdown: string): MarkdownBlock[] {
+  const lines = markdown.split('\n');
+  const blocks: MarkdownBlock[] = [];
+  let buffer: string[] = [];
+  let inCodeFence = false;
+  let i = 0;
+  const flush = () => {
+    if (buffer.length) {
+      blocks.push({ type: 'markdown', text: buffer.join('\n') });
+      buffer = [];
+    }
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      inCodeFence = !inCodeFence;
+      buffer.push(line);
+      i += 1;
+      continue;
+    }
+    if (!inCodeFence && isTableRow(line) && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flush();
+      const header = splitTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length) {
+        if (isTableRow(lines[i])) {
+          const cells = splitTableRow(lines[i]);
+          while (cells.length < header.length) cells.push('');
+          rows.push(cells.slice(0, header.length));
+          i += 1;
+          continue;
+        }
+        if (lines[i].trim() === '') {
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === '') j += 1;
+          if (j < lines.length && isTableRow(lines[j])) { i += 1; continue; }
+        }
+        break;
+      }
+      blocks.push({ type: 'table', header, rows });
+      continue;
+    }
+    buffer.push(line);
+    i += 1;
+  }
+  flush();
+  return blocks;
+}
+
+export function extractMarkdownHeadings(content: string): { id: string; text: string; level: number }[] {
+  const headings: { id: string; text: string; level: number }[] = [];
+  let inFence = false;
+  content.split('\n').forEach((line) => {
+    if (line.trim().startsWith('```')) { inFence = !inFence; return; }
+    if (inFence) return;
+    const m = /^(#{1,4})\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      const text = m[2].replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+      headings.push({ id: `section-${headings.length + 1}`, text, level: m[1].length });
+    }
+  });
+  return headings;
+}
+
+function renderCitations(children: ReactNode, onCitationClick?: (code: string) => void): ReactNode {
+  return Children.map(children, (child) => {
+    if (typeof child === 'string') {
+      if (!onCitationClick || !/\[S\d+\]/.test(child)) return child;
+      const parts = child.split(/(\[S\d+\])/g);
+      return parts.map((part, idx) => {
+        const m = /^\[(S\d+)\]$/.exec(part);
+        if (!m) return part;
+        return (
+          <button
+            key={`${part}-${idx}`}
+            type="button"
+            className="rr-citation"
+            onClick={() => onCitationClick(m[1])}
+            aria-label={`定位证据 ${m[1]}`}
+          >
+            {part}
+          </button>
+        );
+      });
+    }
+    if (isValidElement(child) && (child.props as { children?: ReactNode }).children) {
+      const props = child.props as { children?: ReactNode };
+      return cloneElement(child as React.ReactElement<{ children?: ReactNode }>, {
+        children: renderCitations(props.children, onCitationClick),
+      });
+    }
+    return child;
+  });
+}
+
+/** 全站统一 Markdown 渲染器（报告/发布说明/知识正文）。 */
+export default function MarkdownContent({ content, onCitationClick, className }: MarkdownContentProps) {
+  const blocks = splitMarkdownBlocks(content);
+  const headingMeta = extractMarkdownHeadings(content);
+  // 标题 id 在父组件渲染阶段按文档顺序确定性分配，不在子组件渲染中累加，兼容 StrictMode。
+  let headingCursor = 0;
+
+  const renderMarkdownText = (text: string, blockIdx: number): ReactNode[] => {
+    const lines = text.split('\n');
+    const nodes: ReactNode[] = [];
+    let buffer: string[] = [];
+    let inFence = false;
+    let segment = 0;
+    const flush = () => {
+      if (!buffer.length) return;
+      const chunk = buffer.join('\n');
+      buffer = [];
+      if (!chunk.trim()) return;
+      nodes.push(
+        <ReactMarkdown
+          key={`md-${blockIdx}-${segment++}`}
+          components={{
+            p: ({ children }) => <p>{renderCitations(children, onCitationClick)}</p>,
+            li: ({ children }) => <li>{renderCitations(children, onCitationClick)}</li>,
+            td: ({ children }) => <td>{renderCitations(children, onCitationClick)}</td>,
+            th: ({ children }) => <th>{renderCitations(children, onCitationClick)}</th>,
+            a: ({ href, children }) => (
+              <a href={href} target={href?.startsWith('http') ? '_blank' : undefined} rel="noreferrer">
+                {children}
+              </a>
+            ),
+          }}
+        >
+          {chunk}
+        </ReactMarkdown>,
+      );
+    };
+    for (const line of lines) {
+      if (line.trim().startsWith('```')) {
+        inFence = !inFence;
+        buffer.push(line);
+        continue;
+      }
+      if (!inFence) {
+        const m = /^(#{1,4})\s+(.+?)\s*$/.exec(line);
+        if (m) {
+          flush();
+          const meta = headingMeta[headingCursor] ?? { id: `section-${headingCursor + 1}`, text: m[2], level: m[1].length };
+          headingCursor += 1;
+          const level = meta.level;
+          const HeadingTag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4';
+          nodes.push(
+            <HeadingTag key={`hd-${blockIdx}-${segment++}`} id={meta.id}>
+              {renderCitations(meta.text, onCitationClick)}
+            </HeadingTag>,
+          );
+          continue;
+        }
+      }
+      buffer.push(line);
+    }
+    flush();
+    return nodes;
+  };
+
+  return (
+    <div className={`rr-markdown${className ? ` ${className}` : ''}`}>
+      {blocks.map((block, idx) => {
+        if (block.type === 'table') {
+          return (
+            <div key={idx} style={{ overflowX: 'auto', margin: '12px 0' }}>
+              <table>
+                <thead>
+                  <tr>{block.header.map((cell, i) => <th key={i}>{renderCitations(cell || '\u00A0', onCitationClick)}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, r) => (
+                    <tr key={r}>{row.map((cell, c) => <td key={c}>{renderCitations(cell || '\u00A0', onCitationClick)}</td>)}</tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        return <Fragment key={idx}>{renderMarkdownText(block.text, idx)}</Fragment>;
+      })}
+    </div>
+  );
+}

@@ -24,7 +24,7 @@ describe('knowledge status mappings', () => {
     for (const type of types) {
       expect(knowledgeTypeConfig[type]).toBeDefined();
       expect(knowledgeTypeConfig[type].label).toBeTruthy();
-      expect(knowledgeTypeConfig[type].color).toMatch(/^#/);
+      expect(knowledgeTypeConfig[type].color).toMatch(/^(#|var\()/);
     }
   });
 

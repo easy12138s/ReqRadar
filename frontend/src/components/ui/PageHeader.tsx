@@ -5,49 +5,36 @@ import { useNavigate } from 'react-router-dom';
 interface PageHeaderProps {
   title: string;
   subtitle?: string;
-  /** 是否显示返回按钮，默认 false */
   back?: boolean;
-  /** 自定义返回路径 */
   backTo?: string;
-  /** 右侧操作区 */
+  backLabel?: string;
   actions?: ReactNode;
+  /** 项目内页面标题使用 h2（项目头部已占用唯一 h1）；全局页默认 h1。 */
+  level?: 1 | 2;
 }
 
-export default function PageHeader({ title, subtitle, back = false, backTo, actions }: PageHeaderProps) {
+/** 页面唯一标题契约：标题 20/600、说明 13、可选返回与 1 主 + 0–2 次操作。 */
+export default function PageHeader({ title, subtitle, back = false, backTo, backLabel = '返回上一页', actions, level = 1 }: PageHeaderProps) {
+  const HeadingTag = level === 2 ? 'h2' : 'h1';
   const navigate = useNavigate();
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
+    <header className="rr-page-header">
       {back && (
         <button
+          type="button"
+          className="rr-back-btn"
+          aria-label={backLabel}
+          title={backLabel}
           onClick={() => (backTo ? navigate(backTo) : navigate(-1))}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: '32px',
-            height: '32px',
-            border: '1px solid var(--color-border)',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--color-surface)',
-            cursor: 'pointer',
-            color: 'var(--color-text-secondary)',
-            transition: 'all var(--transition-fast)',
-          }}
         >
           <ArrowLeft size={16} />
         </button>
       )}
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <h1 style={{ fontSize: 'var(--text-xl)', fontWeight: 600, color: 'var(--color-text-primary)', margin: 0 }}>
-          {title}
-        </h1>
-        {subtitle && (
-          <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)', margin: '4px 0 0 0' }}>
-            {subtitle}
-          </p>
-        )}
+      <div className="rr-page-header-main">
+        <HeadingTag>{title}</HeadingTag>
+        {subtitle && <p className="rr-page-header-subtitle">{subtitle}</p>}
       </div>
-      {actions && <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>{actions}</div>}
-    </div>
+      {actions && <div className="rr-page-header-actions">{actions}</div>}
+    </header>
   );
 }

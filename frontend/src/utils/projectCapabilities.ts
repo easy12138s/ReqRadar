@@ -41,3 +41,12 @@ export function getProjectCapabilities(
   const canView = role !== 'unknown';
   return { role, canView, canWrite, canReview, canManage };
 }
+
+/** 任意项目具备写权限（含 admin）时允许全局“新建分析”入口。 */
+export function hasAnyProjectWrite(user: UserProfile | null | undefined): boolean {
+  if (!user) return false;
+  if (Boolean(user.is_superuser) || String(user.role ?? '').toLowerCase() === 'admin') return true;
+  const roles = Object.values(user.project_roles ?? {}).map((r) => String(r).toLowerCase());
+  if (roles.some((r) => ['owner', 'admin', 'pm', 'dev', 'member', 'user'].includes(r))) return true;
+  return Array.isArray(user.project_scope) && user.project_scope.length > 0 && roles.length === 0;
+}

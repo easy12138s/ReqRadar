@@ -1,0 +1,67 @@
+import type { ThemeConfig } from 'antd';
+import { tokens } from './tokens';
+
+/** antd v6 ConfigProvider 主题：token + cssVar，全站唯一来源。 */
+export const antdTheme: ThemeConfig = {
+  cssVar: { prefix: 'rr', key: 'reqradar' },
+  token: {
+    colorPrimary: tokens.color.primary,
+    colorInfo: tokens.color.info,
+    colorSuccess: tokens.color.success,
+    colorWarning: tokens.color.warning,
+    colorError: tokens.color.error,
+    colorBgContainer: tokens.color.surface,
+    colorBgLayout: tokens.color.bg,
+    colorBorder: tokens.color.border,
+    colorBorderSecondary: tokens.color.borderLight,
+    colorText: tokens.color.textPrimary,
+    colorTextSecondary: tokens.color.textSecondary,
+    colorTextTertiary: tokens.color.textTertiary,
+    colorTextQuaternary: tokens.color.textDisabled,
+    borderRadius: tokens.radius.md,
+    borderRadiusSM: tokens.radius.sm,
+    borderRadiusLG: tokens.radius.md,
+    fontFamily: tokens.font.body,
+    fontSize: tokens.fontSize.base,
+    fontSizeSM: tokens.fontSize.sm,
+    fontSizeLG: tokens.fontSize.section,
+    controlHeight: 32,
+    controlHeightLG: 36,
+    controlHeightSM: 28,
+    wireframe: false,
+  },
+  components: {
+    Button: {
+      primaryColor: '#FFFFFF',
+      colorPrimary: tokens.color.primary,
+      colorPrimaryHover: tokens.color.primaryHover,
+      colorPrimaryActive: tokens.color.primary,
+      borderRadius: tokens.radius.sm,
+      fontWeight: 500,
+    },
+    Table: {
+      headerBg: tokens.color.surface,
+      headerColor: tokens.color.textTertiary,
+      rowHoverBg: tokens.color.surfaceHover,
+      borderColor: tokens.color.borderLight,
+      cellPaddingBlockSM: 10,
+      cellPaddingInlineSM: 12,
+    },
+    Tabs: {
+      itemColor: tokens.color.textSecondary,
+      itemSelectedColor: tokens.color.textPrimary,
+      inkBarColor: tokens.color.accent,
+      titleFontSize: tokens.fontSize.base,
+    },
+    Segmented: {
+      itemSelectedBg: tokens.color.surface,
+      itemSelectedColor: tokens.color.textPrimary,
+      trackBg: tokens.color.bgSecondary,
+      borderRadius: tokens.radius.md,
+    },
+    Drawer: { paddingLG: 20 },
+    Modal: { borderRadiusLG: tokens.radius.lg },
+    Input: { activeBorderColor: tokens.color.accent, hoverBorderColor: tokens.color.accent },
+    Select: { activeBorderColor: tokens.color.accent, hoverBorderColor: tokens.color.accent },
+  },
+};

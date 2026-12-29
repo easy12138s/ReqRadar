@@ -62,7 +62,7 @@ export default function TaskFeedback({
           </span>
           <TaskStatusBadge family={family} status={status} />
           {startedAt && (
-            <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+            <span style={{ fontSize: 'var(--text-micro)', color: 'var(--color-text-tertiary)' }}>
               开始 {startedAt}{finishedAt ? ` · 完成 ${finishedAt}` : ''}
             </span>
           )}

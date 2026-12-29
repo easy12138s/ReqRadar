@@ -94,12 +94,12 @@ describe('project role capabilities', () => {
     authUser.current = user('viewer');
     const { unmount } = renderModules();
     await waitFor(() => expect(getProjectKnowledgeMock).toHaveBeenCalled());
-    expect(screen.queryByText('新建业务模块')).not.toBeInTheDocument();
+    expect(screen.queryByText('新建模块')).not.toBeInTheDocument();
     unmount();
 
     authUser.current = user('dev');
     renderModules();
-    expect(await screen.findByText('新建业务模块')).toBeInTheDocument();
+    expect(await screen.findByText('新建模块')).toBeInTheDocument();
   });
 
   it('shows parsed code modules as fallback in code directory view', async () => {
@@ -120,8 +120,8 @@ describe('project role capabilities', () => {
       total: 1,
     });
     renderModules();
-    fireEvent.click(await screen.findByText('代码目录'));
-    expect(await screen.findByText('services.order.OrderService')).toBeInTheDocument();
-    expect(screen.getByText(/services\/order\/order_service.py/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('tab', { name: /代码结构/ }));
+    expect(await screen.findByText('OrderService')).toBeInTheDocument();
+    expect(screen.getByTitle('services/order/order_service.py')).toBeInTheDocument();
   });
 });

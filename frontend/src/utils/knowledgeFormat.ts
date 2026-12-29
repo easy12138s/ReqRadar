@@ -7,8 +7,8 @@ export function getKnowledgeTypeLabel(type?: string | null): string {
 }
 
 export function getKnowledgeTypeColor(type?: string | null): string {
-  if (!type) return '#6B7280';
-  return knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.color ?? '#6B7280';
+  if (!type) return 'var(--color-text-secondary)';
+  return knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.color ?? 'var(--color-text-secondary)';
 }
 
 export function getEdgeTypeLabel(type: string): string {
@@ -16,7 +16,7 @@ export function getEdgeTypeLabel(type: string): string {
 }
 
 export function getEdgeTypeColor(type: string): string {
-  return edgeTypeConfig[type]?.color ?? '#9CA3AF';
+  return edgeTypeConfig[type]?.color ?? 'var(--color-text-tertiary)';
 }
 
 export function getBatchTypeLabel(type?: string | null): string {
