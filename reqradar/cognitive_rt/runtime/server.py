@@ -406,11 +406,17 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
     # 查询项目源码路径与已摄取文档，注入到 ReAct 工具与系统上下文
     repo_path = await _service.get_project_repo_path(str(project_id))
     bound_raw_context_ids = merged_config.get("raw_context_ids")
-    project_documents = await _service.get_project_documents(
+    main_raw_context_ids = merged_config.get("requirement_raw_context_ids")
+    analysis_focus = str(merged_config.get("analysis_focus") or "").strip()
+    retrieval_query = "\n".join(part for part in (requirement_text, analysis_focus) if part).strip()
+    project_documents = await _service.get_analysis_documents(
         str(project_id),
         raw_context_ids=bound_raw_context_ids if isinstance(bound_raw_context_ids, list) else None,
+        requirement_raw_context_ids=(
+            main_raw_context_ids if isinstance(main_raw_context_ids, list) else None
+        ),
+        query=retrieval_query,
     )
-    analysis_focus = str(merged_config.get("analysis_focus") or "").strip()
     requirement_text_for_agent = requirement_text
     if analysis_focus:
         requirement_text_for_agent = (

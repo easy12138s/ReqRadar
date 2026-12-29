@@ -63,6 +63,28 @@ def _safe_uuid(value: str | None) -> UUID | None:
         return None
 
 
+def _compute_query_vector(query: str) -> list[float] | None:
+    """尝试为分析检索生成查询向量；未配置/失败时返回 None 降级关键词检索。"""
+    from reqradar.cognitive_rt.cognition.project_documents import analysis_query_embedding_enabled
+
+    if not str(query or "").strip() or not analysis_query_embedding_enabled():
+        return None
+    fn = None
+    try:
+        from reqradar.kernel.embedding import ReqRadarEmbeddingFunction
+
+        fn = ReqRadarEmbeddingFunction(timeout=5)
+        vectors = fn([str(query)[:2000]])
+        if vectors and vectors[0]:
+            return [float(x) for x in vectors[0]]
+    except Exception as e:
+        logger.debug("分析查询向量生成失败，降级关键词检索: %s", e)
+    finally:
+        if fn is not None:
+            fn.close()
+    return None
+
+
 class CheckpointNotFoundError(LookupError):
     """指定会话或版本的检查点不存在。"""
 
@@ -1728,6 +1750,231 @@ class SessionService:
         except Exception as e:
             logger.debug("查询项目文档失败: %s", e)
             return []
+
+    async def get_analysis_documents(
+        self,
+        project_id: str,
+        *,
+        raw_context_ids: list[str] | None = None,
+        requirement_raw_context_ids: list[str] | None = None,
+        query: str = "",
+        query_vector: list[float] | None = None,
+        max_main_chunks: int = 24,
+        attachment_limit: int = 6,
+    ) -> list[dict[str, Any]]:
+        """组装分析上下文文档：绑定需求优先加载，补充附件按向量+关键词按需检索。
+
+        未绑定 raw_context_ids 的旧会话默认不再全量注入项目文档，可通过
+        ANALYSIS_FULL_PROJECT_DOCUMENTS_ENABLED=true 兼容回退。
+        """
+        if not self._sync_db_session_factory or not project_id:
+            return []
+        try:
+            return await asyncio.to_thread(
+                self._query_analysis_documents_sync,
+                project_id,
+                raw_context_ids,
+                requirement_raw_context_ids,
+                query,
+                query_vector,
+                max_main_chunks,
+                attachment_limit,
+            )
+        except Exception as e:
+            logger.debug("查询分析文档上下文失败: %s", e)
+            return []
+
+    def _query_analysis_documents_sync(
+        self,
+        project_id: str,
+        raw_context_ids: list[str] | None,
+        requirement_raw_context_ids: list[str] | None,
+        query: str,
+        query_vector: list[float] | None,
+        max_main_chunks: int,
+        attachment_limit: int,
+    ) -> list[dict[str, Any]]:
+        from sqlalchemy import select
+
+        from reqradar.cognitive_rt.cognition.project_documents import (
+            full_project_documents_enabled,
+        )
+        from reqradar.ingestion.requirement_retrieval import retrieve_requirement_chunks_sync
+        from reqradar.kernel.models import Chunk, RawContext
+
+        project_uuid = _safe_uuid(project_id)
+        if project_uuid is None:
+            return []
+        if raw_context_ids is None:
+            if not full_project_documents_enabled():
+                return []
+            return self._query_project_documents_sync(project_id, None)
+        bound_ids = [
+            parsed
+            for parsed in (_safe_uuid(str(item)) for item in raw_context_ids)
+            if parsed is not None
+        ]
+        if not bound_ids:
+            return []
+        main_limit = max(1, int(max_main_chunks))
+        attach_limit = max(1, int(attachment_limit))
+        query_text = str(query or "").strip()
+        effective_vector = query_vector
+        if effective_vector is None and query_text:
+            effective_vector = _compute_query_vector(query_text)
+
+        with self._sync_db_session_factory() as db_session:
+            raw_rows = db_session.execute(
+                select(
+                    RawContext.id,
+                    RawContext.original_filename,
+                    RawContext.content_hash,
+                    RawContext.metadata_,
+                )
+                .where(
+                    RawContext.project_id == project_uuid,
+                    RawContext.type == "document",
+                    RawContext.id.in_(bound_ids),
+                )
+                .order_by(RawContext.ingested_at.desc())
+            ).all()
+            if not raw_rows:
+                return []
+            doc_meta: dict[Any, dict[str, Any]] = {}
+            for row_id, filename, content_hash, metadata in raw_rows:
+                role = metadata.get("role") if isinstance(metadata, dict) else None
+                doc_meta[row_id] = {
+                    "raw_context_id": str(row_id),
+                    "filename": filename or "document",
+                    "content_hash": content_hash or "",
+                    "role": role or "requirement",
+                }
+            if requirement_raw_context_ids is not None:
+                main_ids = {
+                    parsed
+                    for parsed in (
+                        _safe_uuid(str(item)) for item in requirement_raw_context_ids
+                    )
+                    if parsed is not None
+                }
+                main_ids &= set(doc_meta)
+            else:
+                attachment_roles = {
+                    row_id for row_id, meta in doc_meta.items() if meta["role"] == "attachment"
+                }
+                main_ids = set(doc_meta) - attachment_roles
+            attachment_ids = set(doc_meta) - main_ids
+
+            main_chunks: dict[Any, list[dict[str, Any]]] = {}
+            if main_ids:
+                chunk_rows = db_session.execute(
+                    select(
+                        Chunk.id,
+                        Chunk.raw_context_id,
+                        Chunk.content,
+                        Chunk.section_path,
+                        Chunk.page_number,
+                        Chunk.position,
+                    )
+                    .where(
+                        Chunk.project_id == project_uuid,
+                        Chunk.raw_context_id.in_(main_ids),
+                        Chunk.is_stale.is_(False),
+                    )
+                    .order_by(Chunk.raw_context_id, Chunk.position)
+                    .limit(4000)
+                ).all()
+                all_main_chunks = [
+                    {
+                        "chunk_id": str(chunk_id),
+                        "raw_context_id": str(raw_id),
+                        "content": content or "",
+                        "section_path": section_path,
+                        "page_number": page_number,
+                        "position": int(position or 0),
+                        "content_hash": doc_meta[raw_id]["content_hash"],
+                    }
+                    for chunk_id, raw_id, content, section_path, page_number, position in chunk_rows
+                    if raw_id in doc_meta
+                ]
+                if len(all_main_chunks) <= main_limit:
+                    for chunk in all_main_chunks:
+                        raw_uuid = _safe_uuid(chunk["raw_context_id"])
+                        if raw_uuid is not None:
+                            main_chunks.setdefault(raw_uuid, []).append(chunk)
+                else:
+                    ranked = retrieve_requirement_chunks_sync(
+                        db_session,
+                        project_id=str(project_uuid),
+                        raw_context_ids=[str(raw_id) for raw_id in main_ids],
+                        query=query_text,
+                        query_vector=effective_vector,
+                        limit=main_limit,
+                    )
+                    selected: list[dict[str, Any]] = []
+                    for item in ranked:
+                        raw_uuid = _safe_uuid(str(item.get("raw_context_id") or ""))
+                        if raw_uuid is None or raw_uuid not in doc_meta:
+                            continue
+                        selected.append(
+                            {
+                                "chunk_id": item.get("chunk_id"),
+                                "raw_context_id": item.get("raw_context_id"),
+                                "content": item.get("content") or "",
+                                "section_path": item.get("section_path"),
+                                "page_number": item.get("page_number"),
+                                "position": int(item.get("position") or 0),
+                                "content_hash": item.get("content_hash")
+                                or doc_meta[raw_uuid]["content_hash"],
+                                "score": item.get("score"),
+                            }
+                        )
+                    if not selected:
+                        selected = all_main_chunks[:main_limit]
+                    selected.sort(
+                        key=lambda chunk: (
+                            int(chunk.get("position") or 0),
+                            str(chunk.get("chunk_id") or ""),
+                        )
+                    )
+                    for chunk in selected:
+                        raw_uuid = _safe_uuid(str(chunk.get("raw_context_id") or ""))
+                        if raw_uuid is not None:
+                            main_chunks.setdefault(raw_uuid, []).append(chunk)
+
+            attachment_chunks: dict[Any, list[dict[str, Any]]] = {}
+            if attachment_ids and (query_text or effective_vector):
+                ranked_attachments = retrieve_requirement_chunks_sync(
+                    db_session,
+                    project_id=str(project_uuid),
+                    raw_context_ids=[str(raw_id) for raw_id in attachment_ids],
+                    query=query_text,
+                    query_vector=effective_vector,
+                    limit=attach_limit,
+                )
+                for item in ranked_attachments:
+                    raw_uuid = _safe_uuid(str(item.get("raw_context_id") or ""))
+                    if raw_uuid is None or raw_uuid not in doc_meta:
+                        continue
+                    entry = dict(item)
+                    if not entry.get("content_hash"):
+                        entry["content_hash"] = doc_meta[raw_uuid]["content_hash"]
+                    attachment_chunks.setdefault(raw_uuid, []).append(entry)
+
+            result: list[dict[str, Any]] = []
+            for row_id, _, _, _ in raw_rows:
+                if row_id in main_chunks:
+                    meta = dict(doc_meta[row_id])
+                    meta["role"] = "requirement"
+                    meta["chunks"] = main_chunks[row_id]
+                    result.append(meta)
+            for row_id, _, _, _ in raw_rows:
+                if row_id in attachment_chunks:
+                    meta = dict(doc_meta[row_id])
+                    meta["role"] = "attachment"
+                    meta["chunks"] = attachment_chunks[row_id]
+                    result.append(meta)
+            return result
 
     def _query_project_documents_sync(
         self,

@@ -2,7 +2,28 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
+
+
+def full_project_documents_enabled() -> bool:
+    """兼容回退开关：开启后未绑定需求文档的会话仍全量注入项目文档。"""
+    raw = os.environ.get("ANALYSIS_FULL_PROJECT_DOCUMENTS_ENABLED")
+    if raw is None:
+        return False
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def analysis_query_embedding_enabled() -> bool:
+    """是否尝试用共享 embedding 服务生成分析检索查询向量（失败自动降级关键词）。"""
+    raw = os.environ.get("ANALYSIS_QUERY_EMBEDDING_ENABLED")
+    if raw is not None:
+        return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+    return bool(
+        os.environ.get("EMBEDDING_SERVICE_URL")
+        or os.environ.get("EMBEDDING_HOST")
+        or os.environ.get("EMBEDDING_PORT")
+    )
 
 
 def document_filenames(documents: list[dict[str, Any]] | None) -> list[str]:

@@ -132,6 +132,66 @@ class TestSessionConfiguration:
         assert captured["llm_client"] is app.state.llm_client
 
     @pytest.mark.anyio
+    async def test_start_binds_requirement_retrieval_context(self, client, app, monkeypatch):
+        from reqradar.cognitive_rt.runtime import server as server_module
+
+        captured: dict = {}
+        retrieval_calls: list[dict] = []
+
+        async def fake_docs(project_id, **kwargs):
+            retrieval_calls.append({"project_id": project_id, **kwargs})
+            return [
+                {
+                    "raw_context_id": "raw-1",
+                    "filename": "主需求.md",
+                    "content_hash": "hash-1",
+                    "role": "requirement",
+                    "chunks": [{"content": "医保限流规则", "section_path": "规则"}],
+                }
+            ]
+
+        def fake_factory(**kwargs):
+            captured.update(kwargs)
+            return MagicMock(), app.state.llm_client, MagicMock()
+
+        async def fake_start(*args, **kwargs):
+            session_id = kwargs.get("session_id") or args[0]
+            return await server_module._service.get(session_id)
+
+        monkeypatch.setattr(server_module._service, "get_analysis_documents", fake_docs)
+        monkeypatch.setattr(server_module, "create_runner_components", fake_factory)
+        monkeypatch.setattr(server_module._service, "start", fake_start)
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": "必须支持医保限流",
+                "config": {
+                    "depth": "quick",
+                    "raw_context_ids": ["raw-main", "raw-attach"],
+                    "requirement_raw_context_ids": ["raw-main"],
+                    "analysis_focus": "重点评估退费影响",
+                },
+            },
+        )
+        session_id = create_resp.json()["session_id"]
+        start_resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
+        assert start_resp.status_code == 200
+        call = retrieval_calls[0]
+        assert call["project_id"] == "test-project"
+        assert call["raw_context_ids"] == ["raw-main", "raw-attach"]
+        assert call["requirement_raw_context_ids"] == ["raw-main"]
+        assert "必须支持医保限流" in call["query"]
+        assert "重点评估退费影响" in call["query"]
+        assert captured["project_documents"][0]["raw_context_id"] == "raw-1"
+        assert "重点评估退费影响" in captured["requirement_text"]
+        assert captured["requirement_text"].split("\n\n[分析重点/变更说明]")[0] == "必须支持医保限流"
+        session_resp = await client.get(f"/internal/v2/sessions/{session_id}")
+        assert session_resp.json()["requirement_text"] == "必须支持医保限流"
+
+    @pytest.mark.anyio
     async def test_session_response_contains_requirement_config_and_report_fields(self, client):
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
 

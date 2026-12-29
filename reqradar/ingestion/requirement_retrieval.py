@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import uuid as _uuid
 from typing import Any
 
 from sqlalchemy import select
@@ -43,46 +44,32 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-async def retrieve_requirement_chunks(
-    session: AsyncSession,
-    *,
-    project_id: str,
-    raw_context_ids: list[str] | None = None,
-    query: str = "",
-    query_vector: list[float] | None = None,
-    limit: int = 8,
-) -> list[dict[str, Any]]:
-    """在绑定需求文档范围内检索 chunks，返回可追溯证据字段。
-
-    使用向量相似度（提供 query_vector 时）与关键词匹配加权；仅查询当前项目
-    且未 stale 的 chunks，结果附带 raw_context 级 content_hash。
-    """
-    import uuid as _uuid
-
-    try:
-        project_uuid = _uuid.UUID(str(project_id))
-    except (ValueError, TypeError):
-        return []
-    bound: list[_uuid.UUID] = []
-    for item in raw_context_ids or []:
+def _uuid_list(values: list[str] | None) -> list[_uuid.UUID] | None:
+    if values is None:
+        return None
+    out: list[_uuid.UUID] = []
+    for item in values:
         try:
-            bound.append(_uuid.UUID(str(item)))
+            parsed = _uuid.UUID(str(item))
         except (ValueError, TypeError):
             continue
-    stmt = select(Chunk, RawContext.content_hash).join(
-        RawContext, RawContext.id == Chunk.raw_context_id
-    ).where(Chunk.project_id == project_uuid, Chunk.is_stale.is_(False))
-    if raw_context_ids:
-        if not bound:
-            return []
-        stmt = stmt.where(Chunk.raw_context_id.in_(bound))
-    rows = (await session.execute(stmt.limit(4000))).all()
-    terms = _query_terms(query)
+        if parsed not in out:
+            out.append(parsed)
+    return out
+
+
+def _score_rows(
+    rows: list[Any],
+    *,
+    terms: list[str],
+    query_vector: list[float] | None,
+    limit: int,
+) -> list[dict[str, Any]]:
     scored: list[tuple[float, Chunk, str]] = []
     for chunk, content_hash in rows:
         content = str(chunk.content or "")
-        lowered = content.lower()
-        keyword_score = sum(lowered.count(term) for term in terms) if terms else 0.0
+        searchable = f"{chunk.section_path or ''}\n{content}".lower()
+        keyword_score = sum(searchable.count(term) for term in terms) if terms else 0.0
         vector_score = 0.0
         if query_vector and isinstance(chunk.embedding, dict):
             raw_vec = chunk.embedding.get("v")
@@ -114,3 +101,69 @@ async def retrieve_requirement_chunks(
         }
         for score, chunk, content_hash in scored[: max(1, min(int(limit), 50))]
     ]
+
+
+def _build_stmt(
+    project_id: str,
+    raw_context_ids: list[str] | None,
+):
+    try:
+        project_uuid = _uuid.UUID(str(project_id))
+    except (ValueError, TypeError):
+        return None, []
+    bound = _uuid_list(raw_context_ids)
+    stmt = (
+        select(Chunk, RawContext.content_hash)
+        .join(RawContext, RawContext.id == Chunk.raw_context_id)
+        .where(Chunk.project_id == project_uuid, Chunk.is_stale.is_(False))
+    )
+    if raw_context_ids is not None:
+        if not bound:
+            # 显式传入空/非法绑定范围时返回空结果，避免退化为全项目检索
+            return None, []
+        stmt = stmt.where(Chunk.raw_context_id.in_(bound))
+    return stmt, bound or []
+
+
+async def retrieve_requirement_chunks(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    raw_context_ids: list[str] | None = None,
+    query: str = "",
+    query_vector: list[float] | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """在绑定需求文档范围内检索 chunks，返回可追溯证据字段。"""
+    stmt, _bound = _build_stmt(project_id, raw_context_ids)
+    if stmt is None:
+        return []
+    rows = (await session.execute(stmt.limit(4000))).all()
+    return _score_rows(
+        list(rows),
+        terms=_query_terms(query),
+        query_vector=query_vector,
+        limit=limit,
+    )
+
+
+def retrieve_requirement_chunks_sync(
+    session: Any,
+    *,
+    project_id: str,
+    raw_context_ids: list[str] | None = None,
+    query: str = "",
+    query_vector: list[float] | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """同步会话版本的需求 chunk 混合检索（供 session 上下文组装线程使用）。"""
+    stmt, _bound = _build_stmt(project_id, raw_context_ids)
+    if stmt is None:
+        return []
+    rows = session.execute(stmt.limit(4000)).all()
+    return _score_rows(
+        list(rows),
+        terms=_query_terms(query),
+        query_vector=query_vector,
+        limit=limit,
+    )
