@@ -285,7 +285,8 @@ export default function SessionDetailPage() {
   return (
     <div className="rr-page rr-page--workspace">
       <PageHeader
-        title={sanitizeDisplayText(session.requirement_text) || '未命名会话'}
+        title={sanitizeDisplayText(session.requirement_text, 48) || '未命名会话'}
+        titleTooltip={sanitizeDisplayText(session.requirement_text) || '未命名会话'}
         subtitle={projectQuery.data?.name ? `所属项目：${projectQuery.data.name}` : undefined}
         back
         backTo={backTo}

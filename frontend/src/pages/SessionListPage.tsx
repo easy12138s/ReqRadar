@@ -132,11 +132,9 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
 
   return (
     <div className={`rr-page${effectiveProjectId ? '' : ' rr-page--workspace'}`}>
-      <PageHeader
-        level={effectiveProjectId ? 2 : 1}
-        title={effectiveProjectId ? '分析' : '全部分析（跨项目）'}
-        subtitle={effectiveProjectId ? '查看当前项目的需求影响分析会话与结果。' : '汇总所有可见项目的分析会话。'}
-      />
+      {!effectiveProjectId && (
+        <PageHeader title="全部分析（跨项目）" subtitle="汇总所有可见项目的分析会话。" />
+      )}
 
       <div className="rr-filter-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
