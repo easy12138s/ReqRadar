@@ -392,11 +392,10 @@ async def graph_traverse(
         ordered.append((nid, ctx))
     ids = [nid for nid, _ in ordered]
     nodes = await _hydrate_nodes(session, project_id, ids, node_types=node_types)
+    qualified = [(nid, ctx) for nid, ctx in ordered if nid in nodes]
     items = []
-    for nid, ctx in ordered:
-        node = nodes.get(nid)
-        if node is None:
-            continue
+    for nid, ctx in qualified:
+        node = nodes[nid]
         items.append(
             {
                 **_node_summary(node),
@@ -410,8 +409,8 @@ async def graph_traverse(
         "project_id": str(project_id),
         "node_id": str(node_id),
         "items": items,
-        "total": len(items),
-        "truncated": len(seen) > len(items),
+        "total": len(qualified),
+        "truncated": len(qualified) > len(items),
     }
 
 

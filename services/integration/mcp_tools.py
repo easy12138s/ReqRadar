@@ -3126,7 +3126,8 @@ def register_tools(
             "retrieval_timing_ms": timings,
         }
         if graph.get("truncated"):
-            payload["omitted_count"] = max(0, int(graph.get("total", len(items))) - len(items))
+            graph_total = int(graph.get("total", len(graph_items)))
+            payload["omitted_count"] = max(0, graph_total - len(graph_items))
         if warnings:
             payload["warnings"] = list(dict.fromkeys(warnings))
         return budget_with_sections(
