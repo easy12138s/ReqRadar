@@ -1063,6 +1063,10 @@ async def get_knowledge_changelog(
         query_params["actor"] = params["actor"]
     if params.get("change_type"):
         query_params["action"] = params["change_type"]
+    if params.get("knowledge_type"):
+        query_params["node_type"] = canonical_type(
+            str(params.get("knowledge_type")).strip()
+        )
     start_time = _parse_dt(params.get("since"))
     end_time = _parse_dt(params.get("until"))
     if start_time:
@@ -1073,17 +1077,11 @@ async def get_knowledge_changelog(
         data = await knowledge_client.query_audit(principal, params=query_params)
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
-    wanted_type = params.get("knowledge_type")
-    wanted_change = params.get("change_type")
     items: list[dict[str, Any]] = []
     for log in data.get("items") or []:
         detail = log.get("detail") or {}
         node_type = detail.get("node_type") or ""
         legacy = legacy_type(node_type)
-        if wanted_type and wanted_type not in {node_type, legacy}:
-            continue
-        if wanted_change and log.get("action") != wanted_change:
-            continue
         items.append(
             {
                 "id": log.get("id"),
@@ -1102,10 +1100,11 @@ async def get_knowledge_changelog(
                 "detail": detail,
             }
         )
+    total_value = data.get("total")
     return {
         "project_id": project_id,
         "items": items,
-        "total": len(items),
+        "total": int(total_value) if total_value is not None else len(items),
         "limit": limit,
     }
 

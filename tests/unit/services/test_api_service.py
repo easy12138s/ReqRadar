@@ -1137,6 +1137,8 @@ class TestKnowledgeRoutes:
         assert body["items"][0]["knowledge_id"] == "k-001"
         assert body["items"][0]["change_type"] == "archive"
         mock_knowledge.query_audit.assert_called_once()
+        params = mock_knowledge.query_audit.call_args.kwargs["params"]
+        assert params["node_type"] == "Constraint"
 
     def test_get_knowledge_profile(self, mock_knowledge: AsyncMock, client: TestClient):
         resp = client.get(

@@ -16,6 +16,7 @@ from reqradar.knowledge_svc.application.principal import (
 )
 from reqradar.knowledge_svc.application.serializers import iso_utc
 from reqradar.knowledge_svc.audit.models import AuditLog
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
 
 
 def _audit_to_dict(log: AuditLog) -> dict[str, Any]:
@@ -41,6 +42,7 @@ async def query_audit(
     action: str | None = None,
     target_type: str | None = None,
     target_id: uuid.UUID | None = None,
+    node_type: str | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
     limit: int = 100,
@@ -64,6 +66,8 @@ async def query_audit(
         clauses.append(AuditLog.target_type == target_type)
     if target_id is not None:
         clauses.append(AuditLog.target_id == target_id)
+    if node_type is not None:
+        clauses.append(AuditLog.detail["node_type"].astext == canonical_node_type(node_type))
     if start_time is not None:
         clauses.append(AuditLog.created_at >= start_time)
     if end_time is not None:
