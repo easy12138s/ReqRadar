@@ -1,200 +1,111 @@
-import { useState, useMemo, useRef, useEffect, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Spin, Empty } from 'antd';
-import type { ReactNode, CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { NavLink, useNavigate, useParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Dropdown, message } from 'antd';
 import {
-  XCircle, FileText, Activity, ListOrdered, Clock,
-  Cpu, FileCheck, AlertTriangle, Lightbulb, ChevronRight,
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  Clock3,
+  Cpu,
+  FileCheck,
+  FileText,
+  Lightbulb,
+  ListOrdered,
+  MoreHorizontal,
+  XCircle,
 } from 'lucide-react';
-import { getSession, getSessionEvents, cancelSession, getDimensions } from '@/api/sessions';
+import { cancelSession, getDimensions, getSession, getSessionEvents } from '@/api/sessions';
 import { getProject } from '@/api/projects';
-import { getSessionEvidence } from '@/api/evidence';
+import { getAllSessionEvidence } from '@/api/evidence';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
 import { useAuth } from '@/context/AuthContext';
-import type { SessionResponse, EventRecord, WsEvent, DimensionState } from '@/types';
-import type { EventType } from '@/types';
-import { dimensionStatusConfig, dimensionDefs } from '@/constants/statusMappings';
-import type { DimensionDef } from '@/constants/statusMappings';
+import { usePermission } from '@/hooks/usePermission';
+import type { DimensionState, EventRecord, WsEvent } from '@/types';
+import { dimensionDefs, dimensionStatusConfig } from '@/constants/statusMappings';
 import type { DimensionStatus } from '@/types/dimension';
-import { formatDateTime, formatTimeAgo, formatDuration, formatConfidence } from '@/utils/format';
+import { formatDateTime, formatDuration, formatTimeAgo, humanizeFailureMessage, sanitizeDisplayText, summarizeValue } from '@/utils/format';
+import { extractErrorMessage } from '@/utils/errors';
+import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
-import PulseDot from '@/components/ui/PulseDot';
-import TaskStatusBadge from '@/components/ui/TaskStatusBadge';
+import StatusBadge from '@/components/ui/StatusBadge';
+import StatusTag from '@/components/ui/StatusTag';
+import IconButton from '@/components/ui/IconButton';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import EmptyState from '@/components/ui/EmptyState';
+import ErrorState from '@/components/ui/ErrorState';
+import Skeleton from '@/components/ui/Skeleton';
 import CodeBlock from '@/components/ui/CodeBlock';
+import DefinitionList from '@/components/ui/DefinitionList';
+import EvidenceList from '@/components/evidence/EvidenceList';
+import { sessionStatusConfig } from '@/constants/statusMappings';
+import type { SessionStatus } from '@/types/session';
 
-/* ===================== 类型定义 ===================== */
-
-type ChatMessageType = 'system' | 'tool_call' | 'reasoning' | 'evidence' | 'insight';
-
-interface ChatMessage {
+interface TimelineItem {
   id: string;
-  type: ChatMessageType;
+  kind: 'system' | 'tool' | 'reasoning' | 'evidence' | 'insight';
   timestamp: string;
   content: string;
+  step?: number;
   toolName?: string;
-  toolArgs?: string;
-  toolResult?: string;
-  evidenceType?: string;
-  evidenceSource?: string;
-  confidence?: number;
-  severity?: 'info' | 'warning' | 'error';
+  detail?: Record<string, unknown>;
+  heartbeatCount?: number;
 }
 
-/* ===================== 事件 → 消息映射 ===================== */
-
-/**
- * 将 REST 事件或 WS 事件映射为对话消息
- * EventRecord 含 id/created_at；WsEvent 含 timestamp，无 id
- */
-function getEventTimestamp(event: EventRecord | WsEvent): string {
+function eventTimestamp(event: EventRecord | WsEvent): string {
   const raw = event as Partial<EventRecord & WsEvent>;
   return String(raw.created_at ?? raw.timestamp ?? '');
 }
 
-/** 统一事件唯一键：优先后端事件 UUID，缺失时退回类型+序号+时间 */
-function getEventId(event: EventRecord | WsEvent): string {
+function eventId(event: EventRecord | WsEvent): string {
   const raw = event as Partial<EventRecord & WsEvent>;
-  return (
-    String(raw.event_id ?? raw.id ?? '') ||
-    `${raw.event_type ?? 'event'}-${raw.sequence ?? ''}-${getEventTimestamp(event)}`
-  );
+  return String(raw.event_id ?? raw.id ?? '') || `${raw.event_type ?? 'event'}-${raw.sequence ?? ''}-${eventTimestamp(event)}`;
 }
 
-function mapEventToMessage(event: EventRecord | WsEvent): ChatMessage | null {
-  const eventType: EventType = event.event_type;
+function mapEvent(event: EventRecord | WsEvent): TimelineItem | null {
+  const type = event.event_type as string;
   const payload = (event.payload ?? {}) as Record<string, unknown>;
-  const timestamp = getEventTimestamp(event);
-  const id = getEventId(event);
-  const toolName = String(payload.tool ?? payload.tool_name ?? 'unknown');
-  const rawArgs = payload.arguments ?? payload.args;
-  const toolArgs =
-    rawArgs === undefined || rawArgs === null
-      ? undefined
-      : typeof rawArgs === 'string'
-        ? rawArgs
-        : JSON.stringify(rawArgs, null, 2);
-
-  switch (eventType) {
+  const timestamp = eventTimestamp(event);
+  const id = eventId(event);
+  const step = typeof payload.step === 'number' ? payload.step : undefined;
+  switch (type) {
     case 'SESSION_STARTED':
-      return {
-        id,
-        type: 'system',
-        timestamp,
-        content: String(payload.message ?? payload.description ?? '会话已启动，开始分析'),
-      };
+      return { id, kind: 'system', timestamp, content: String(payload.message ?? '会话已启动，开始分析') };
     case 'STEP_STARTED':
-      return {
-        id,
-        type: 'system',
-        timestamp,
-        content: String(
-          payload.message ??
-            payload.description ??
-            (payload.step ? `开始第 ${payload.step} 步推理` : '开始推理步骤'),
-        ),
-      };
+      return { id, kind: 'reasoning', timestamp, step, content: String(payload.message ?? (step ? `开始第 ${step} 步推理` : '开始推理步骤')) };
     case 'TOOL_INVOKED':
-      return {
-        id,
-        type: 'tool_call',
-        timestamp,
-        content: `调用工具: ${toolName}`,
-        toolName,
-        toolArgs,
-      };
-    case 'TOOL_RETURNED': {
-      const resultRaw = payload.result_preview ?? payload.result ?? payload.error;
-      const toolResult =
-        resultRaw === undefined || resultRaw === null
-          ? payload.success === false
-            ? '工具调用失败'
-            : undefined
-          : typeof resultRaw === 'string'
-            ? resultRaw
-            : JSON.stringify(resultRaw, null, 2);
-      return {
-        id,
-        type: 'tool_call',
-        timestamp,
-        content: `工具返回: ${toolName}`,
-        toolName,
-        toolArgs,
-        toolResult,
-      };
-    }
+      return { id, kind: 'tool', timestamp, step, toolName: String(payload.tool ?? payload.tool_name ?? '工具'), content: `调用工具：${String(payload.tool ?? payload.tool_name ?? '工具')}`, detail: payload };
+    case 'TOOL_RETURNED':
+      return { id, kind: 'tool', timestamp, step, toolName: String(payload.tool ?? payload.tool_name ?? '工具'), content: `工具返回：${String(payload.tool ?? payload.tool_name ?? '工具')}`, detail: payload };
     case 'CONTEXT_COLLECTED':
     case 'CONTEXT_SCORED':
-      return {
-        id,
-        type: 'reasoning',
-        timestamp,
-        content: String(payload.summary ?? payload.message ?? '收集上下文中...'),
-      };
+      return { id, kind: 'reasoning', timestamp, step, content: `收集上下文${step ? `（第 ${step} 步）` : ''}`, heartbeatCount: 1 };
     case 'EVIDENCE_ADDED':
-      return {
-        id,
-        type: 'evidence',
-        timestamp,
-        content: String(payload.content ?? payload.description ?? '新增证据'),
-        evidenceType: String(payload.evidence_type ?? ''),
-        evidenceSource: String(payload.source ?? ''),
-        confidence: typeof payload.confidence === 'number' ? payload.confidence : undefined,
-      };
-    case 'SESSION_COMPLETED':
-      return {
-        id,
-        type: 'insight',
-        timestamp,
-        content: String(payload.message ?? '分析完成'),
-        severity: 'info',
-      };
-    case 'SESSION_FAILED':
-      return {
-        id,
-        type: 'insight',
-        timestamp,
-        content: String(payload.error ?? payload.message ?? '分析失败'),
-        severity: 'error',
-      };
+      return { id, kind: 'evidence', timestamp, step, content: String(payload.content ?? payload.description ?? '新增证据') };
+    case 'DIMENSION_CHANGED':
+      return { id, kind: 'reasoning', timestamp, step, content: '维度评估更新' };
     case 'STEP_COMPLETED':
-      return {
-        id,
-        type: 'reasoning',
-        timestamp,
-        content: String(
-          payload.summary ??
-            payload.message ??
-            (payload.step ? `第 ${payload.step} 步完成` : '步骤完成'),
-        ),
-      };
+      return { id, kind: 'reasoning', timestamp, step, content: String(payload.summary ?? (step ? `第 ${step} 步完成` : '步骤完成')) };
+    case 'SESSION_COMPLETED':
+      return { id, kind: 'insight', timestamp, content: String(payload.message ?? '分析完成') };
+    case 'SESSION_FAILED':
+    case 'SESSION_TIMEOUT':
+    case 'SESSION_ABORTED':
+      return { id, kind: 'insight', timestamp, content: String(payload.error ?? payload.message ?? '分析失败') };
+    case 'SESSION_CANCELLED':
+      return { id, kind: 'system', timestamp, content: '会话已取消' };
     default:
       return null;
   }
 }
 
-const DIMENSION_IDS = new Set(dimensionDefs.map((d) => d.id));
-
-/**
- * 解析维度状态载荷，同时兼容：
- * 1) 整张 map：{"understanding":"sufficient",...}（后端 DIMENSION_CHANGED 现状）
- * 2) 嵌套 map：{"dimension_status":{...}}
- * 3) 单条：{dimension_id,status,evidence_count,draft_content}
- */
-function applyDimensionPayload(
-  payload: Record<string, unknown>,
-  prev: Record<string, DimensionState>,
-): Record<string, DimensionState> {
+function applyDimensionPayload(payload: Record<string, unknown>, prev: Record<string, DimensionState>): Record<string, DimensionState> {
   const next = { ...prev };
+  const known = new Set<string>(dimensionDefs.map((d) => d.id));
   const applyOne = (dimId: string, val: unknown) => {
-    if (!DIMENSION_IDS.has(dimId)) return;
+    if (!known.has(dimId)) return;
     if (typeof val === 'string') {
-      next[dimId] = {
-        dimension_id: dimId,
-        status: val as DimensionState['status'],
-        evidence_count: prev[dimId]?.evidence_count ?? 0,
-        draft_content: prev[dimId]?.draft_content ?? null,
-      };
+      next[dimId] = { dimension_id: dimId, status: val as DimensionStatus, evidence_count: prev[dimId]?.evidence_count ?? 0, draft_content: prev[dimId]?.draft_content ?? null };
       return;
     }
     if (val && typeof val === 'object') {
@@ -202,897 +113,427 @@ function applyDimensionPayload(
       const evIds = Array.isArray(obj.evidence_ids) ? obj.evidence_ids : undefined;
       next[dimId] = {
         dimension_id: dimId,
-        status: String(obj.status ?? prev[dimId]?.status ?? 'pending') as DimensionState['status'],
-        evidence_count: Number(
-          obj.evidence_count ?? evIds?.length ?? prev[dimId]?.evidence_count ?? 0,
-        ),
-        draft_content:
-          obj.draft_content !== undefined
-            ? obj.draft_content === null
-              ? null
-              : String(obj.draft_content)
-            : (prev[dimId]?.draft_content ?? null),
+        status: String(obj.status ?? prev[dimId]?.status ?? 'pending') as DimensionStatus,
+        evidence_count: Number(obj.evidence_count ?? evIds?.length ?? prev[dimId]?.evidence_count ?? 0),
+        draft_content: obj.draft_content != null ? String(obj.draft_content) : prev[dimId]?.draft_content ?? null,
       };
     }
   };
-
-  if (typeof payload.dimension_id === 'string' && payload.dimension_id) {
-    applyOne(payload.dimension_id, payload);
-    return next;
-  }
-
-  const nested = payload.dimension_status ?? payload.dimensions;
-  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-    for (const [dimId, val] of Object.entries(nested as Record<string, unknown>)) {
-      applyOne(dimId, val);
+  if (typeof payload.dimension_id === 'string' && payload.dimension_id) applyOne(payload.dimension_id, payload);
+  else {
+    const nested = payload.dimension_status ?? payload.dimensions;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      for (const [k, v] of Object.entries(nested as Record<string, unknown>)) applyOne(k, v);
+    } else {
+      for (const [k, v] of Object.entries(payload)) applyOne(k, v);
     }
-    return next;
-  }
-
-  for (const [dimId, val] of Object.entries(payload)) {
-    applyOne(dimId, val);
   }
   return next;
 }
 
-/* ===================== 消息辅助函数 ===================== */
-
-/** 根据消息类型返回对应图标 */
-function getMessageIcon(type: ChatMessageType): ReactNode {
-  switch (type) {
-    case 'system':
-      return <Activity size={14} />;
-    case 'tool_call':
-      return <Cpu size={14} />;
-    case 'reasoning':
-      return <Lightbulb size={14} />;
-    case 'evidence':
-      return <FileCheck size={14} />;
-    case 'insight':
-      return <AlertTriangle size={14} />;
-    default:
-      return null;
-  }
-}
-
-/** 根据消息类型返回中文标签 */
-function getMessageTypeLabel(type: ChatMessageType): string {
-  const labels: Record<ChatMessageType, string> = {
-    system: '系统',
-    tool_call: '工具',
-    reasoning: '推理',
-    evidence: '证据',
-    insight: '洞察',
-  };
-  return labels[type];
-}
-
-/** 根据维度状态返回进度百分比 */
-function getDimensionProgress(status: DimensionStatus): number {
-  switch (status) {
-    case 'sufficient':
-      return 100;
-    case 'in_progress':
-      return 60;
-    case 'insufficient':
-      return 30;
-    case 'pending':
-      return 0;
-    default:
-      return 0;
-  }
-}
-
-/* ===================== 主组件 ===================== */
-
-/**
- * 会话详情页：AI 对话流 + 七维度面板双列布局
- * 左栏 65% 为 AI 对话时间线，右栏 35% 为维度分析面板（sticky）
- */
 export default function SessionDetailPage() {
-  const { sessionId } = useParams<{ sessionId: string }>();
+  const { sessionId = '' } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { token } = useAuth();
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [dimensions, setDimensions] = useState<Record<string, DimensionState>>({});
+  const [now] = useState(() => Date.now());
 
-  // 获取 session 数据（运行中时定时刷新）
-  const { data: session, isLoading } = useQuery({
+  const sessionQuery = useQuery({
     queryKey: ['session', sessionId],
-    queryFn: () => getSession(sessionId!),
+    queryFn: () => getSession(sessionId),
     enabled: !!sessionId,
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      return status === 'RUNNING' || status === 'CHECKPOINTING' ? 3000 : false;
+    refetchInterval: (q) => {
+      const st = q.state.data?.status;
+      return st === 'RUNNING' || st === 'CHECKPOINTING' ? 3000 : false;
     },
   });
+  const session = sessionQuery.data;
+  const running = session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING';
+  const perm = usePermission(session?.project_id);
 
-  const runningStatus = session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING';
-
-  // 获取事件数据（运行中每 5 秒轮询，WS 断开时仍可兜底更新）
-  const { data: eventsData } = useQuery({
-    queryKey: ['session-events', sessionId],
-    queryFn: () => getSessionEvents(sessionId!, 100),
+  const eventsQuery = useQuery({
+    queryKey: ['session-events', sessionId, 'timeline'],
+    queryFn: () => getSessionEvents(sessionId, 120),
     enabled: !!sessionId,
-    refetchInterval: runningStatus ? 5000 : false,
+    refetchInterval: running ? 5000 : false,
   });
-
-  // 获取证据数据（运行中轮询，完成后由下方状态变化统一刷新一次）
-  const { data: evidenceData } = useQuery({
+  const evidenceQuery = useQuery({
     queryKey: ['session-evidence', sessionId],
-    queryFn: () => getSessionEvidence(sessionId!),
+    queryFn: () => getAllSessionEvidence(sessionId),
     enabled: !!sessionId,
-    refetchInterval: runningStatus ? 5000 : false,
+    refetchInterval: running ? 5000 : false,
   });
-
-  // REST 拉取维度状态（WS 不可用时的轮询兜底）
-  const { data: dimensionsData } = useQuery({
+  const dimensionsQuery = useQuery({
     queryKey: ['session-dimensions', sessionId],
-    queryFn: () => getDimensions(sessionId!),
+    queryFn: () => getDimensions(sessionId),
     enabled: !!sessionId,
-    refetchInterval: runningStatus ? 5000 : false,
+    refetchInterval: running ? 5000 : false,
+  });
+  const projectQuery = useQuery({
+    queryKey: ['project', session?.project_id],
+    queryFn: () => getProject(session!.project_id),
+    enabled: !!session?.project_id,
+    staleTime: 60_000,
   });
 
-  // 会话状态发生变化（如 RUNNING → COMPLETED）时立即刷新全部关联数据，无需手动刷新
-  const lastStatusRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    const status = session?.status;
-    if (!status) return;
-    const prev = lastStatusRef.current;
-    lastStatusRef.current = status;
-    if (prev !== undefined && prev !== status) {
-      void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
-      void queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] });
-      void queryClient.invalidateQueries({ queryKey: ['session-evidence', sessionId] });
-    }
-  }, [session?.status, queryClient, sessionId]);
-
-  const [dimensions, setDimensions] = useState<Record<string, DimensionState>>({});
-
-  // 从 REST 响应初始化/同步维度状态（兼容 map 字符串与对象格式）
-  useEffect(() => {
-    if (!dimensionsData?.dimensions) return;
-    const dims = dimensionsData.dimensions as Record<string, unknown>;
-    // 跳过 {"status": "no_data"} 等无维度数据的响应
-    if (typeof dims.status === 'string') return;
-    const evidenceCounts = dimensionsData.dimension_evidence ?? {};
+    const dims = dimensionsQuery.data?.dimensions as Record<string, unknown> | undefined;
+    if (!dims || typeof dims.status === 'string') return;
+    const counts = dimensionsQuery.data?.dimension_evidence ?? {};
     setDimensions((prev) => {
       const next = applyDimensionPayload(dims, prev);
-      // 合并后端返回的各维度证据计数（WS 状态事件只带 status，不覆盖已有计数）
-      for (const [dimId, count] of Object.entries(evidenceCounts)) {
-        if (next[dimId] && typeof count === 'number') {
-          next[dimId] = { ...next[dimId], evidence_count: count };
-        }
-      }
+      for (const [k, v] of Object.entries(counts)) if (next[k] && typeof v === 'number') next[k] = { ...next[k], evidence_count: v };
       return next;
     });
-  }, [dimensionsData]);
+  }, [dimensionsQuery.data]);
 
-  /** 处理 WS 实时事件：更新维度面板并触发相关查询刷新 */
   const handleWsEvent = useCallback((event: WsEvent) => {
     if (event.event_type === 'DIMENSION_CHANGED') {
-      const dimData = (event.payload ?? {}) as Record<string, unknown>;
-      setDimensions((prev) => applyDimensionPayload(dimData, prev));
+      setDimensions((prev) => applyDimensionPayload((event.payload ?? {}) as Record<string, unknown>, prev));
     }
-    void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
-    // 会话终态/步骤事件到达时立即刷新会话本身，避免等待下一次轮询
-    if (
-      event.event_type === 'SESSION_COMPLETED' ||
-      event.event_type === 'SESSION_FAILED' ||
-      event.event_type === 'SESSION_CANCELLED' ||
-      event.event_type === 'SESSION_ABORTED' ||
-      event.event_type === 'SESSION_TIMEOUT' ||
-      event.event_type === 'STEP_COMPLETED'
-    ) {
+    void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId, 'timeline'] });
+    if (['SESSION_COMPLETED', 'SESSION_FAILED', 'SESSION_CANCELLED', 'SESSION_ABORTED', 'SESSION_TIMEOUT', 'STEP_COMPLETED'].includes(String(event.event_type))) {
       void queryClient.invalidateQueries({ queryKey: ['session', sessionId] });
       void queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] });
       void queryClient.invalidateQueries({ queryKey: ['session-evidence', sessionId] });
     }
   }, [queryClient, sessionId]);
+  const { events: wsEvents } = useSessionWebSocket({ sessionId, token: token ?? '', enabled: running && !!sessionId, onEvent: handleWsEvent });
 
-  const wsEnabled = !!sessionId && runningStatus;
-  const { events: wsEvents } = useSessionWebSocket({
-    sessionId: sessionId ?? '',
-    token: token ?? '',
-    enabled: wsEnabled,
-    onEvent: handleWsEvent,
-  });
-
-  // 合并 REST 事件和 WS 事件为消息列表（按后端事件 UUID 去重）
-  const messages = useMemo<ChatMessage[]>(() => {
-    const restEvents = eventsData?.events ?? [];
+  const items = useMemo<TimelineItem[]>(() => {
     const seen = new Set<string>();
-    const allMessages: ChatMessage[] = [];
-
-    for (const event of [...restEvents, ...wsEvents]) {
-      const key = getEventId(event);
+    const merged: TimelineItem[] = [];
+    for (const evt of [...(eventsQuery.data?.events ?? []), ...wsEvents]) {
+      const key = eventId(evt);
       if (seen.has(key)) continue;
       seen.add(key);
-
-      const msg = mapEventToMessage(event);
-      if (msg) allMessages.push(msg);
+      const item = mapEvent(evt);
+      if (item) merged.push(item);
     }
+    merged.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+    // 合并同一步骤重复的上下文 heartbeat 消息，避免时间线噪声
+    const collapsed: TimelineItem[] = [];
+    for (const item of merged) {
+      const prev = collapsed[collapsed.length - 1];
+      if (item.heartbeatCount && prev?.heartbeatCount && item.step === prev.step) {
+        prev.heartbeatCount += item.heartbeatCount;
+        prev.timestamp = item.timestamp;
+      } else {
+        collapsed.push({ ...item });
+      }
+    }
+    return collapsed;
+  }, [eventsQuery.data, wsEvents]);
 
-    allMessages.sort((a, b) => {
-      const ta = new Date(a.timestamp).getTime();
-      const tb = new Date(b.timestamp).getTime();
-      return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
-    });
-    return allMessages;
-  }, [eventsData, wsEvents]);
+  const cancelMutation = useMutation({
+    mutationFn: () => cancelSession(sessionId),
+    onSuccess: () => {
+      message.success('已提交取消会话');
+      setCancelOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['session', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+    },
+    onError: (err) => message.error(extractErrorMessage(err, '取消会话失败，请稍后重试')),
+  });
 
-  const isRunning = session?.status === 'RUNNING' || session?.status === 'CHECKPOINTING';
-
-  if (isLoading) {
+  if (sessionQuery.isLoading) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '400px' }}>
-        <Spin size="large" />
+      <div className="rr-page rr-page--workspace">
+        <Skeleton rows={2} />
+        <div className="rr-two-col"><Skeleton rows={8} /><Skeleton rows={5} /></div>
+      </div>
+    );
+  }
+  if (sessionQuery.isError) {
+    return (
+      <div className="rr-page rr-page--workspace">
+        <PageHeader title="会话详情" back backTo="/sessions" backLabel="返回分析列表" />
+        <div className="rr-panel"><ErrorState title="会话加载失败" description="暂时无法获取该会话，请稍后重试。" onRetry={() => void sessionQuery.refetch()} /></div>
       </div>
     );
   }
   if (!session) {
     return (
-      <div style={{ padding: 24, textAlign: 'center', color: '#888' }}>
-        <Empty description="Session 不存在" />
+      <div className="rr-page rr-page--workspace">
+        <PageHeader title="会话详情" back backTo="/sessions" backLabel="返回分析列表" />
+        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate('/sessions')}>返回分析列表</Button>} /></div>
       </div>
     );
   }
 
-  return (
-    <div style={{ display: 'flex', gap: '20px', maxWidth: '1440px', margin: '0 auto' }}>
-      {/* 左栏：AI 对话流 65% */}
-      <div style={{ flex: '65', minWidth: 0 }}>
-        <SessionHeader
-          session={session}
-          isRunning={isRunning}
-          onCancel={() => { void cancelSession(sessionId!); }}
-          onReport={() => navigate(`/sessions/${sessionId}/report`)}
-        />
-        <ChatStream messages={messages} isRunning={isRunning} />
-        <SessionInfoCard session={session} />
-      </div>
+  const statusCfg = sessionStatusConfig[session.status as SessionStatus];
+  const projectId = session.project_id;
+  const backTo = projectId ? `/projects/${projectId}/analysis` : '/sessions';
+  const evidenceItems = evidenceQuery.data?.items ?? [];
+  const sessionMeta = [
+    { label: '所属项目', value: projectQuery.data?.name || '—' },
+    { label: '创建时间', value: formatDateTime(session.created_at) },
+    { label: '开始时间', value: formatDateTime(session.started_at) },
+    { label: '推理步骤', value: String(session.total_reasoning_steps ?? 0) },
+    { label: '检查点版本', value: `v${session.last_checkpoint_version ?? 0}` },
+    { label: '持续时间', value: formatDuration(session.started_at ? Math.max(0, Math.floor(((session.finished_at ? new Date(session.finished_at).getTime() : now) - new Date(session.started_at).getTime()) / 1000)) : 0) },
+  ];
 
-      {/* 右栏：七维度面板 35% */}
-      <div style={{ flex: '35', minWidth: '260px', maxWidth: '420px' }}>
-        <div style={{ position: 'sticky', top: '76px' }}>
-          <DimensionPanel
-            dimensions={dimensions}
-            evidenceCount={evidenceData?.items?.length ?? 0}
-          />
-          <QuickActionsCard
-            onEvents={() => navigate(`/sessions/${sessionId}/events`)}
-            onCheckpoints={() => navigate(`/sessions/${sessionId}/checkpoints`)}
-            onReport={() => navigate(`/sessions/${sessionId}/report`)}
-          />
+  const moreItems = [
+    ...(perm.canWrite && running ? [{ key: 'cancel', danger: true, icon: <XCircle size={14} />, label: '取消会话', onClick: () => setCancelOpen(true) }] : []),
+    { key: 'events', icon: <ListOrdered size={14} />, label: '事件流', onClick: () => navigate(`/sessions/${sessionId}/events`) },
+    { key: 'checkpoints', icon: <Clock3 size={14} />, label: '检查点历史', onClick: () => navigate(`/sessions/${sessionId}/checkpoints`) },
+  ];
+
+  return (
+    <div className="rr-page rr-page--workspace">
+      <PageHeader
+        title={sanitizeDisplayText(session.requirement_text) || '未命名会话'}
+        subtitle={projectQuery.data?.name ? `所属项目：${projectQuery.data.name}` : undefined}
+        back
+        backTo={backTo}
+        backLabel={projectId ? '返回项目分析' : '返回分析列表'}
+        actions={
+          <>
+            <StatusBadge label={statusCfg?.label ?? session.status} tone={statusCfg?.tone ?? 'neutral'} dot />
+            <Button variant="primary" icon={<FileText size={14} />} onClick={() => navigate(`/sessions/${sessionId}/report`)}>查看报告</Button>
+            <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
+              <span><IconButton label="更多会话操作" variant="secondary"><MoreHorizontal size={16} /></IconButton></span>
+            </Dropdown>
+          </>
+        }
+      />
+
+      <nav className="rr-tabs" aria-label="会话视图" role="tablist">
+        <NavLink to={`/sessions/${sessionId}`} end className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>过程</NavLink>
+        <NavLink to={`/sessions/${sessionId}/report`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>报告</NavLink>
+        <NavLink to={`/sessions/${sessionId}/events`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>事件流</NavLink>
+        <NavLink to={`/sessions/${sessionId}/checkpoints`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>检查点</NavLink>
+        <a href="#evidence-section" className="rr-tab" style={{ marginLeft: 'auto' }}>证据清单 {evidenceItems.length}</a>
+      </nav>
+
+      <div className="rr-two-col rr-two-col--wide-left">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+          {session.error_message && (
+            <div className="rr-banner error" role="alert" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={15} /> {humanizeFailureMessage(session.error_message)}
+              </span>
+              <details className="rr-json-details">
+                <summary>查看技术详情</summary>
+                <pre className="rr-code-block" style={{ marginTop: 6, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{session.error_message}</pre>
+              </details>
+            </div>
+          )}
+          {items.length === 0 ? (
+            <div className="rr-panel">
+              <EmptyState
+                compact
+                icon={<Activity size={22} />}
+                title={running ? '等待 AI 开始分析…' : '暂无过程事件'}
+                description={running ? '推理开始后，步骤、工具调用与证据更新会按时间线显示。' : '该会话没有可展示的过程事件。'}
+              />
+            </div>
+          ) : (
+            <TimelinePanel items={items} running={running} />
+          )}
+          <div className="rr-panel">
+            <h2 className="rr-card-title" style={{ marginBottom: 12 }}>会话信息</h2>
+            <DefinitionList items={sessionMeta} />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+          <div style={{ position: 'sticky', top: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <DimensionPanel dimensions={dimensions} evidenceCount={evidenceItems.length} sessionStatus={session.status} />
+            <div className="rr-panel" id="evidence-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                <h2 className="rr-card-title">证据清单</h2>
+                <span className="rr-muted">共 {evidenceItems.length} 条</span>
+              </div>
+              <EvidenceList
+                items={evidenceItems}
+                loading={evidenceQuery.isLoading && !evidenceQuery.data}
+                error={evidenceQuery.isError && !evidenceQuery.data}
+                onRetry={() => void evidenceQuery.refetch()}
+                sessionStatus={session.status}
+                compact
+              />
+            </div>
+          </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={cancelOpen}
+        title="取消当前分析会话？"
+        description="取消后将停止正在执行的推理步骤；已生成的报告与知识不会被删除，但需要重新发起分析才能继续。"
+        confirmText="确认取消会话"
+        danger
+        loading={cancelMutation.isPending}
+        onCancel={() => setCancelOpen(false)}
+        onConfirm={() => cancelMutation.mutate()}
+      />
     </div>
   );
 }
 
-/* ===================== 子组件 ===================== */
-
-/**
- * 顶部 sticky 会话头部条
- * 显示需求标题、状态徽章、操作按钮
- */
-function SessionHeader({ session, isRunning, onCancel, onReport }: {
-  session: SessionResponse;
-  isRunning: boolean;
-  onCancel: () => void;
-  onReport: () => void;
-}) {
-  const title = session.requirement_text
-    ? (session.requirement_text.length > 50
-      ? `${session.requirement_text.slice(0, 50)}...`
-      : session.requirement_text)
-    : '未命名会话';
-
-  return (
-    <div
-      style={{
-        position: 'sticky',
-        top: 0,
-        zIndex: 10,
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '16px 20px',
-        marginBottom: '16px',
-        display: 'flex',
-        alignItems: 'center',
-        gap: '12px',
-        flexWrap: 'wrap',
-      }}
-    >
-      <span
-        style={{
-          fontSize: 'var(--text-base)',
-          fontWeight: 600,
-          color: 'var(--color-text-primary)',
-          flex: 1,
-          minWidth: 0,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}
-      >
-        {title}
-      </span>
-      <TaskStatusBadge family="analysis" status={session.status} size="default" showDot={isRunning} />
-      <div style={{ display: 'flex', gap: '8px' }}>
-        {isRunning && (
-          <Button variant="danger" size="small" icon={<XCircle size={14} />} onClick={onCancel}>
-            取消
-          </Button>
-        )}
-        <Button variant="accent" size="small" icon={<FileText size={14} />} onClick={onReport}>
-          导出报告
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/**
- * AI 对话流：渲染消息时间线，含左侧垂直连接线
- * 运行中时底部显示打字指示器
- */
-function ChatStream({ messages, isRunning }: { messages: ChatMessage[]; isRunning: boolean }) {
+function TimelinePanel({ items, running }: { items: TimelineItem[]; running: boolean }) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [atBottom, setAtBottom] = useState(true);
+  const initialScrolled = useRef(false);
 
-  // 新消息到达时自动滚动到底部
   useEffect(() => {
-    if (scrollRef.current) {
+    if (!initialScrolled.current && scrollRef.current) {
+      initialScrolled.current = true;
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages.length, isRunning]);
+  }, [items.length]);
+
+  useEffect(() => {
+    if (running && atBottom && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [items.length, running, atBottom]);
+
+  const jumpToLatest = () => {
+    if (!scrollRef.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    setAtBottom(true);
+  };
+
+  const groups = useMemo(() => {
+    const map = new Map<string, TimelineItem[]>();
+    for (const item of items) {
+      const key = item.step ? `step-${item.step}` : 'session';
+      const list = map.get(key) ?? [];
+      list.push(item);
+      map.set(key, list);
+    }
+    return Array.from(map.entries());
+  }, [items]);
+
+  const latestKey = groups[groups.length - 1]?.[0];
 
   return (
-    <div
-      ref={scrollRef}
-      style={{
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '20px',
-        marginBottom: '16px',
-        maxHeight: 'calc(100vh - 220px)',
-        overflowY: 'auto',
-      }}
-    >
-      {messages.length === 0 ? (
-        <div
-          style={{
-            textAlign: 'center',
-            color: 'var(--color-text-tertiary)',
-            padding: '48px 0',
-            fontSize: 'var(--text-sm)',
-          }}
+    <div className="rr-panel rr-panel--flush" style={{ position: 'relative' }}>
+      <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--color-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h2 className="rr-card-title">分析过程</h2>
+        <span className="rr-muted">{items.length} 条记录{running ? ' · 实时更新中' : ''}</span>
+      </div>
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 48);
+        }}
+        style={{ maxHeight: 'calc(100vh - 320px)', minHeight: 320, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
+      >
+        {groups.map(([key, groupItems]) => {
+          const stepNum = key.startsWith('step-') ? key.slice(5) : null;
+          return (
+            <details key={key} open={key === latestKey || (!running && groups.length <= 2)} className="rr-json-details" style={{ background: 'var(--color-surface)' }}>
+              <summary style={{ fontWeight: 500, color: 'var(--color-text-primary)' }}>
+                {stepNum ? `第 ${stepNum} 步` : '会话事件'} · {groupItems.length} 条
+              </summary>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+                {groupItems.map((item) => (
+                  <TimelineRow key={item.id} item={item} />
+                ))}
+              </div>
+            </details>
+          );
+        })}
+      </div>
+      {(!atBottom || running) && (
+        <button
+          type="button"
+          onClick={jumpToLatest}
+          style={{ position: 'absolute', right: 16, bottom: 12, display: 'inline-flex', alignItems: 'center', gap: 4, padding: '5px 10px', borderRadius: 999, border: '1px solid var(--color-border)', background: 'var(--color-surface)', boxShadow: 'var(--shadow-md)', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', cursor: 'pointer' }}
         >
-          {isRunning ? '等待 AI 开始分析...' : '暂无消息'}
-        </div>
-      ) : (
-        <div style={{ position: 'relative', paddingLeft: '32px' }}>
-          {/* 左侧垂直连接线 */}
-          <div
-            style={{
-              position: 'absolute',
-              left: '15px',
-              top: 0,
-              bottom: 0,
-              width: '1px',
-              background: 'var(--color-border)',
-            }}
-          />
-          {messages.map((msg) => (
-            <ChatMessageItem key={msg.id} message={msg} />
-          ))}
-          {isRunning && <TypingIndicator />}
-        </div>
+          <ArrowDown size={12} /> 跳到最新
+        </button>
       )}
     </div>
   );
 }
 
-/**
- * 单条对话消息：图标 + 类型标签 + 时间戳 + 消息体
- */
-function ChatMessageItem({ message }: { message: ChatMessage }) {
-  const iconColor = getMessageIconColor(message.type);
-  const bodyStyle = getMessageBodyStyle(message.type, message.severity);
-
+function TimelineRow({ item }: { item: TimelineItem }) {
+  const icon = item.kind === 'tool' ? <Cpu size={13} /> : item.kind === 'evidence' ? <FileCheck size={13} /> : item.kind === 'insight' ? <AlertTriangle size={13} /> : item.kind === 'reasoning' ? <Lightbulb size={13} /> : <Activity size={13} />;
+  const color = item.kind === 'tool' ? 'var(--state-info)' : item.kind === 'evidence' ? 'var(--state-success)' : item.kind === 'insight' ? 'var(--state-warning)' : item.kind === 'reasoning' ? 'var(--rr-accent)' : 'var(--color-text-tertiary)';
+  const labels: Record<TimelineItem['kind'], string> = { system: '系统', tool: '工具', reasoning: '推理', evidence: '证据', insight: '洞察' };
   return (
-    <div style={{ marginBottom: '20px', position: 'relative', animation: 'fade-in var(--transition-normal)' }}>
-      {/* 左侧图标圆点 */}
-      <div
-        style={{
-          position: 'absolute',
-          left: '-32px',
-          top: '4px',
-          width: '30px',
-          height: '30px',
-          borderRadius: '50%',
-          background: 'var(--color-surface)',
-          border: '1px solid var(--color-border)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          color: iconColor,
-        }}
-      >
-        {getMessageIcon(message.type)}
+    <div style={{ borderLeft: `2px solid ${color}`, paddingLeft: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+        <span style={{ color, display: 'inline-flex' }}>{icon}</span>
+        <strong style={{ color }}>{labels[item.kind]}</strong>
+        <span title={formatDateTime(item.timestamp)}>{formatTimeAgo(item.timestamp)}</span>
+        {item.heartbeatCount && item.heartbeatCount > 1 && <span>· 已合并 {item.heartbeatCount} 次心跳</span>}
       </div>
-
-      {/* 消息头部：类型标签 + 时间戳 */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-        <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: iconColor }}>
-          {getMessageTypeLabel(message.type)}
-        </span>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>
-          {formatTimeAgo(message.timestamp)}
-        </span>
-      </div>
-
-      {/* 消息体 */}
-      <div style={bodyStyle}>
-        <MessageBody message={message} />
-      </div>
+      <div style={{ marginTop: 4, fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', lineHeight: 1.6, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{summarizeValue(item.content, 500)}</div>
+      {item.detail && Object.keys(item.detail).length > 0 && (
+        <details style={{ marginTop: 6 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', color: 'var(--rr-accent)' }}>查看参数 / 返回</summary>
+          <div style={{ marginTop: 6 }}>
+            <CodeBlock code={JSON.stringify(item.detail, null, 2)} language="json" collapsible maxLines={8} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }
 
-/** 渲染消息内容，根据类型展示不同结构 */
-function MessageBody({ message }: { message: ChatMessage }) {
-  switch (message.type) {
-    case 'tool_call':
-      return (
-        <div>
-          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', marginBottom: '8px' }}>
-            {message.content}
-          </div>
-          {message.toolArgs && (
-            <div style={{ marginTop: '8px' }}>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: '4px' }}>
-                参数
-              </div>
-              <CodeBlock code={message.toolArgs} language="json" />
-            </div>
-          )}
-          {message.toolResult && (
-            <div style={{ marginTop: '8px' }}>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: '4px' }}>
-                返回结果
-              </div>
-              <CodeBlock code={message.toolResult} language="json" />
-            </div>
-          )}
-        </div>
-      );
-    case 'evidence':
-      return (
-        <div>
-          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', marginBottom: '8px' }}>
-            {message.content}
-          </div>
-          <div
-            style={{
-              display: 'flex',
-              gap: '12px',
-              flexWrap: 'wrap',
-              fontSize: 'var(--text-xs)',
-              color: 'var(--color-text-tertiary)',
-            }}
-          >
-            {message.evidenceType && (
-              <span>类型: <code style={{ fontFamily: 'var(--font-mono)' }}>{message.evidenceType}</code></span>
-            )}
-            {message.evidenceSource && (
-              <span>来源: <code style={{ fontFamily: 'var(--font-mono)' }}>{message.evidenceSource}</code></span>
-            )}
-            {typeof message.confidence === 'number' && (
-              <span>置信度: <strong style={{ color: getConfidenceText(message.confidence) }}>{formatConfidence(message.confidence)}</strong></span>
-            )}
-          </div>
-        </div>
-      );
-    case 'insight':
-      return (
-        <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>
-          {message.content}
-        </div>
-      );
-    case 'system':
-    case 'reasoning':
-    default:
-      return (
-        <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
-          {message.content}
-        </div>
-      );
-  }
-}
-
-/** 打字指示器：三个圆点交替跳动 */
-function TypingIndicator() {
-  const dotStyle = (delay: number): CSSProperties => ({
-    display: 'inline-block',
-    width: '6px',
-    height: '6px',
-    borderRadius: '50%',
-    background: 'var(--color-text-quaternary)',
-    marginRight: '4px',
-    animation: 'typing-bounce 1.4s infinite ease-in-out both',
-    animationDelay: `${delay}s`,
-  });
-
-  return (
-    <div style={{ position: 'relative', paddingLeft: '0', marginTop: '8px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '2px', color: 'var(--color-text-tertiary)' }}>
-        <span style={dotStyle(0)} />
-        <span style={dotStyle(0.2)} />
-        <span style={dotStyle(0.4)} />
-        <span style={{ fontSize: 'var(--text-xs)', marginLeft: '8px' }}>AI 正在思考...</span>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 七维度分析面板
- * 展示每个维度的状态、证据数、进度条，底部显示总体进度
- */
-function DimensionPanel({ dimensions, evidenceCount }: {
-  dimensions: Record<string, DimensionState>;
-  evidenceCount: number;
-}) {
+function DimensionPanel({ dimensions, evidenceCount, sessionStatus }: { dimensions: Record<string, DimensionState>; evidenceCount: number; sessionStatus: string }) {
   const hasData = Object.keys(dimensions).length > 0;
-  const sufficientCount = Object.values(dimensions).filter((d) => d.status === 'sufficient').length;
-  const overallProgress = Math.round((sufficientCount / dimensionDefs.length) * 100);
-
+  const sufficient = Object.values(dimensions).filter((d) => d.status === 'sufficient').length;
+  const progress = Math.round((sufficient / dimensionDefs.length) * 100);
+  const running = ['RUNNING', 'CHECKPOINTING', 'READY', 'CREATED', 'WAITING_INPUT'].includes(sessionStatus);
+  const emptyDimensionText = (() => {
+    if (running) return '等待 AI 推理评估各维度…';
+    if (sessionStatus === 'FAILED' || sessionStatus === 'TIMEOUT' || sessionStatus === 'ABORTED') return '分析未成功完成，未产出七维度评估结果。';
+    if (sessionStatus === 'CANCELLED' || sessionStatus === 'CANCELLING') return '分析已取消，未产出七维度评估结果。';
+    if (sessionStatus === 'COMPLETED') return '本次分析已完成，未产出七维度评估结果。';
+    return '暂无七维度评估结果。';
+  })();
   return (
-    <div
-      style={{
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '20px',
-        marginBottom: '16px',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
-        <span style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-          七维度分析
-        </span>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-          共 {evidenceCount} 条证据
-        </span>
+    <div className="rr-panel">
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+        <h2 className="rr-card-title">七维度分析</h2>
+        <span className="rr-muted">共 {evidenceCount} 条证据</span>
       </div>
-
       {!hasData ? (
-        <div
-          style={{
-            textAlign: 'center',
-            color: 'var(--color-text-tertiary)',
-            padding: '32px 0',
-            fontSize: 'var(--text-sm)',
-          }}
-        >
-          <div style={{ marginBottom: '8px', display: 'inline-flex' }}>
-            <PulseDot color="var(--rr-accent)" size={8} />
-          </div>
-          <div>等待 AI 推理...</div>
+        <div style={{ padding: '16px 0', fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)' }}>
+          {emptyDimensionText}
         </div>
       ) : (
         <>
-          {dimensionDefs.map((def) => (
-            <DimensionRow key={def.id} def={def} state={dimensions[def.id]} />
-          ))}
-          {/* 总体进度 */}
-          <div
-            style={{
-              marginTop: '16px',
-              paddingTop: '16px',
-              borderTop: '1px solid var(--color-divider)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
-              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-                总体进度
-              </span>
-              <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-                {sufficientCount}/{dimensionDefs.length} 维度充分 · {overallProgress}%
-              </span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {dimensionDefs.map((def) => {
+              const state = dimensions[def.id];
+              const status: DimensionStatus = state?.status ?? 'pending';
+              const cfg = dimensionStatusConfig[status];
+              return (
+                <div key={def.id}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                    <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', flex: 1 }} title={def.description}>{def.name}</span>
+                    <span className="rr-muted">{state?.evidence_count ?? 0} 证据</span>
+                    <StatusTag color={cfg.color} bg={cfg.bg} label={cfg.label} size="small" />
+                  </div>
+                  <div style={{ height: 4, background: 'var(--color-bg-tertiary)', borderRadius: 999, overflow: 'hidden' }}>
+                    <div style={{ width: `${status === 'sufficient' ? 100 : status === 'in_progress' ? 60 : status === 'insufficient' ? 30 : 0}%`, height: '100%', background: cfg.color, borderRadius: 999 }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--color-divider)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+              <span>总体进度</span>
+              <strong style={{ color: 'var(--color-text-primary)' }}>{sufficient}/{dimensionDefs.length} 维度充分 · {progress}%</strong>
             </div>
-            <div
-              style={{
-                height: '6px',
-                background: 'var(--color-bg-tertiary)',
-                borderRadius: '9999px',
-                overflow: 'hidden',
-              }}
-            >
-              <div
-                style={{
-                  height: '100%',
-                  width: `${overallProgress}%`,
-                  background: 'var(--rr-accent)',
-                  borderRadius: '9999px',
-                  transition: 'width var(--transition-normal)',
-                }}
-              />
+            <div style={{ height: 6, background: 'var(--color-bg-tertiary)', borderRadius: 999, overflow: 'hidden' }}>
+              <div style={{ width: `${progress}%`, height: '100%', background: 'var(--rr-accent)', borderRadius: 999 }} />
             </div>
           </div>
         </>
       )}
     </div>
   );
-}
-
-/** 单行维度：名称 + 状态圆点 + 证据数 + 进度条 */
-function DimensionRow({ def, state }: { def: DimensionDef; state?: DimensionState }) {
-  const status: DimensionStatus = state?.status ?? 'pending';
-  const cfg = dimensionStatusConfig[status];
-  const progress = getDimensionProgress(status);
-  const evidenceCount = state?.evidence_count ?? 0;
-
-  return (
-    <div style={{ marginBottom: '14px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-        <span
-          style={{
-            display: 'inline-block',
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            background: cfg.color,
-            flexShrink: 0,
-          }}
-        />
-        <span
-          style={{
-            fontSize: 'var(--text-sm)',
-            color: 'var(--color-text-primary)',
-            flex: 1,
-            minWidth: 0,
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-          }}
-          title={def.description}
-        >
-          {def.name}
-        </span>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', flexShrink: 0 }}>
-          {evidenceCount} 证据
-        </span>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <div
-          style={{
-            flex: 1,
-            height: '4px',
-            background: 'var(--color-bg-tertiary)',
-            borderRadius: '9999px',
-            overflow: 'hidden',
-          }}
-        >
-          <div
-            style={{
-              height: '100%',
-              width: `${progress}%`,
-              background: cfg.color,
-              borderRadius: '9999px',
-              transition: 'width var(--transition-normal)',
-            }}
-          />
-        </div>
-        <span style={{ fontSize: 'var(--text-xs)', color: cfg.color, fontWeight: 500, minWidth: '48px', textAlign: 'right' }}>
-          {cfg.label}
-        </span>
-      </div>
-    </div>
-  );
-}
-
-/** 快捷操作卡片：事件流 / 检查点 / 报告 */
-function QuickActionsCard({ onEvents, onCheckpoints, onReport }: {
-  onEvents: () => void;
-  onCheckpoints: () => void;
-  onReport: () => void;
-}) {
-  const actions = [
-    { label: '查看事件流', icon: <ListOrdered size={16} />, onClick: onEvents },
-    { label: '检查点历史', icon: <Clock size={16} />, onClick: onCheckpoints },
-    { label: '导出报告', icon: <FileText size={16} />, onClick: onReport },
-  ];
-
-  return (
-    <div
-      style={{
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '8px 0',
-      }}
-    >
-      {actions.map((action, idx) => (
-        <QuickActionRow key={action.label} action={action} isLast={idx === actions.length - 1} />
-      ))}
-    </div>
-  );
-}
-
-/** 单行快捷操作 */
-function QuickActionRow({ action, isLast }: {
-  action: { label: string; icon: ReactNode; onClick: () => void };
-  isLast: boolean;
-}) {
-  const [hovered, setHovered] = useState(false);
-  return (
-    <div
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      onClick={action.onClick}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: '10px',
-        padding: '12px 20px',
-        cursor: 'pointer',
-        background: hovered ? 'var(--color-surface-hover)' : 'transparent',
-        transition: 'background var(--transition-fast)',
-        borderBottom: isLast ? 'none' : '1px solid var(--color-divider)',
-      }}
-    >
-      <span style={{ color: 'var(--color-text-tertiary)', display: 'flex' }}>{action.icon}</span>
-      <span style={{ flex: 1, fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>
-        {action.label}
-      </span>
-      <ChevronRight size={16} style={{ color: 'var(--color-text-quaternary)' }} />
-    </div>
-  );
-}
-
-/**
- * 会话信息卡片：所属项目 / 创建时间 / 持续时间 / 推理步骤 / 检查点版本
- */
-function SessionInfoCard({ session }: { session: SessionResponse }) {
-  // 使用惰性初始化避免在渲染期间调用不纯的 Date.now()
-  const [now] = useState(() => Date.now());
-  const { data: project } = useQuery({
-    queryKey: ['project', session.project_id],
-    queryFn: () => getProject(session.project_id),
-    enabled: !!session.project_id,
-    staleTime: 60_000,
-  });
-  const startMs = session.started_at ? new Date(session.started_at).getTime() : null;
-  const endMs = session.finished_at ? new Date(session.finished_at).getTime() : now;
-  const durationSec = startMs ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
-
-  const infoItems = [
-    { label: '所属项目', value: project?.name || '—' },
-    { label: '创建时间', value: formatDateTime(session.created_at) },
-    { label: '持续时间', value: startMs ? formatDuration(durationSec) : '-' },
-    { label: '推理步骤', value: String(session.total_reasoning_steps) },
-    { label: '检查点版本', value: String(session.last_checkpoint_version) },
-  ];
-
-  return (
-    <div
-      style={{
-        background: 'var(--color-surface)',
-        border: '1px solid var(--color-border)',
-        borderRadius: 'var(--radius-md)',
-        padding: '20px',
-      }}
-    >
-      <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: '16px' }}>
-        会话信息
-      </div>
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))',
-          gap: '16px',
-        }}
-      >
-        {infoItems.map((item) => (
-          <div key={item.label}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: '4px' }}>
-              {item.label}
-            </div>
-            <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontFamily: 'var(--font-mono)' }}>
-              {item.value}
-            </div>
-          </div>
-        ))}
-      </div>
-      {session.error_message && (
-        <div
-          style={{
-            marginTop: '16px',
-            padding: '10px 12px',
-            background: 'var(--state-error-bg)',
-            border: '1px solid var(--state-error-border)',
-            borderRadius: 'var(--radius-sm)',
-            fontSize: 'var(--text-sm)',
-            color: 'var(--state-error)',
-          }}
-        >
-          {session.error_message}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ===================== 样式辅助函数 ===================== */
-
-/** 根据消息类型返回图标颜色 */
-function getMessageIconColor(type: ChatMessageType): string {
-  switch (type) {
-    case 'system':
-      return 'var(--color-text-tertiary)';
-    case 'tool_call':
-      return 'var(--state-info)';
-    case 'reasoning':
-      return 'var(--rr-accent)';
-    case 'evidence':
-      return 'var(--state-success)';
-    case 'insight':
-      return 'var(--state-warning)';
-    default:
-      return 'var(--color-text-tertiary)';
-  }
-}
-
-/** 根据消息类型返回消息体的容器样式 */
-function getMessageBodyStyle(type: ChatMessageType, severity?: 'info' | 'warning' | 'error'): CSSProperties {
-  const base: CSSProperties = {
-    borderRadius: 'var(--radius-md)',
-    padding: '10px 14px',
-    fontSize: 'var(--text-sm)',
-    lineHeight: 'var(--leading-relaxed)',
-  };
-
-  switch (type) {
-    case 'system':
-      return { ...base, background: 'var(--color-bg-secondary)', color: 'var(--color-text-secondary)' };
-    case 'tool_call':
-      return { ...base, background: 'var(--color-bg-secondary)' };
-    case 'reasoning':
-      return {
-        ...base,
-        background: 'var(--rr-accent-bg)',
-        border: '1px solid var(--rr-accent-border)',
-      };
-    case 'evidence':
-      return {
-        ...base,
-        background: 'var(--state-success-bg)',
-        border: '1px solid var(--state-success-border)',
-      };
-    case 'insight':
-      if (severity === 'error') {
-        return {
-          ...base,
-          background: 'var(--state-error-bg)',
-          border: '1px solid var(--state-error-border)',
-        };
-      }
-      return {
-        ...base,
-        background: 'var(--state-warning-bg)',
-        border: '1px solid var(--state-warning-border)',
-      };
-    default:
-      return base;
-  }
-}
-
-/** 根据置信度返回文本颜色 */
-function getConfidenceText(confidence: number): string {
-  if (confidence >= 0.8) return 'var(--state-success)';
-  if (confidence >= 0.5) return 'var(--state-warning)';
-  return 'var(--state-error)';
 }

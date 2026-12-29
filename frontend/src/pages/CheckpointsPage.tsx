@@ -1,281 +1,126 @@
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Spin, Empty, Button, Modal, message } from 'antd';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { message } from 'antd';
+import { Clock3, RotateCcw } from 'lucide-react';
 import { getCheckpoints, restoreCheckpoint } from '@/api/checkpoints';
 import { getSession } from '@/api/sessions';
 import { checkpointTypeConfig } from '@/constants/statusMappings';
 import type { CheckpointRecord } from '@/types';
-import { formatDateTime } from '@/utils/format';
+import { formatDateTime, sanitizeDisplayText, summarizeValue } from '@/utils/format';
+import { extractErrorMessage } from '@/utils/errors';
+import { usePermission } from '@/hooks/usePermission';
 import PageHeader from '@/components/ui/PageHeader';
+import Button from '@/components/ui/Button';
+import StatusBadge from '@/components/ui/StatusBadge';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import EmptyState from '@/components/ui/EmptyState';
+import ErrorState from '@/components/ui/ErrorState';
+import Skeleton from '@/components/ui/Skeleton';
+import JsonViewer from '@/components/ui/JsonViewer';
 
-/**
- * 将 #RRGGBB 颜色附加 10% 透明度，生成类型标签的浅色背景
- * checkpointTypeConfig 仅提供 color，背景需据此派生以保持色调一致
- */
-function tintBackground(color: string): string {
-  return `${color}1A`;
-}
+const stateKeyLabels: Record<string, string> = {
+  current_step: '当前步骤',
+  total_steps: '总步骤数',
+  evidence_count: '证据数量',
+  dimension_status: '维度状态',
+  context_usage: '上下文使用',
+  completed_step: '已完成步骤',
+};
 
-/** 格式化状态摘要的值：对象/数组转 JSON 字符串，其他转字符串 */
-function formatStateValue(value: unknown): string {
-  if (value === null || value === undefined) return '-';
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
-}
-
-/* ===================== 检查点节点 ===================== */
-
-interface CheckpointNodeProps {
-  checkpoint: CheckpointRecord;
-  isLatest: boolean;
-  isLast: boolean;
-  restoring: boolean;
-  restoreDisabled: boolean;
-  onRestore: (version: number) => void;
-}
-
-function CheckpointNode({ checkpoint, isLatest, isLast, restoring, restoreDisabled, onRestore }: CheckpointNodeProps) {
-  const typeCfg =
-    checkpointTypeConfig[checkpoint.checkpoint_type] ?? { color: '#6B7280', label: checkpoint.checkpoint_type || '未知' };
-  const entries = Object.entries(checkpoint.state_summary ?? {});
-
-  return (
-    <div style={{ marginBottom: isLast ? 0 : '24px', position: 'relative' }}>
-      {/* 节点圆点（覆盖在垂直连接线上） */}
-      <div
-        style={{
-          position: 'absolute',
-          left: '-36px',
-          top: '4px',
-          width: '14px',
-          height: '14px',
-          borderRadius: '50%',
-          background: 'var(--color-surface)',
-          border: `2px solid ${typeCfg.color}`,
-          zIndex: 1,
-        }}
-      />
-
-      {/* 头部：版本号 + 类型标签 + 最新标记 + 时间 */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px', flexWrap: 'wrap' }}>
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-          v{checkpoint.version}
-        </span>
-        <span
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            fontSize: 'var(--text-xs)',
-            fontWeight: 'var(--weight-medium)',
-            padding: '2px 8px',
-            borderRadius: 'var(--radius-xs)',
-            color: typeCfg.color,
-            background: tintBackground(typeCfg.color),
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {typeCfg.label}
-        </span>
-        {isLatest && (
-          <span
-            style={{
-              fontSize: 'var(--text-xs)',
-              color: 'var(--state-success)',
-              fontWeight: 'var(--weight-medium)',
-            }}
-          >
-            最新
-          </span>
-        )}
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginLeft: 'auto' }}>
-          {formatDateTime(checkpoint.created_at)}
-        </span>
-        <Button
-          size="small"
-          loading={restoring}
-          disabled={restoreDisabled}
-          onClick={() => onRestore(checkpoint.version)}
-        >
-          恢复到此版本
-        </Button>
-      </div>
-
-      {/* 状态摘要：JSON 展开为 key-value 列表 */}
-      <div
-        style={{
-          background: 'var(--color-bg)',
-          border: '1px solid var(--color-divider)',
-          borderRadius: 'var(--radius-md)',
-          padding: '12px 14px',
-        }}
-      >
-        {entries.length === 0 ? (
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>无状态摘要</span>
-        ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '8px 16px' }}>
-            {entries.map(([key, value]) => (
-              <div key={key} style={{ display: 'flex', gap: '8px', fontSize: 'var(--text-xs)', minWidth: 0 }}>
-                <span style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }}>{key}:</span>
-                <span
-                  title={formatStateValue(value)}
-                  style={{
-                    color: 'var(--color-text-primary)',
-                    fontFamily: 'var(--font-mono)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                  }}
-                >
-                  {formatStateValue(value)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-    </div>
-  );
-}
-
-/* ===================== 主组件 ===================== */
-
-/**
- * 检查点历史页
- * 路由：/sessions/:sessionId/checkpoints
- * 以垂直时间线展示会话的所有检查点，支持恢复到指定历史版本
- */
 export default function CheckpointsPage() {
-  const { sessionId } = useParams<{ sessionId: string }>();
+  const { sessionId = '' } = useParams<{ sessionId: string }>();
   const queryClient = useQueryClient();
-  const [restoringVersion, setRestoringVersion] = useState<number | null>(null);
-  const { data, isLoading } = useQuery({
-    queryKey: ['checkpoints', sessionId],
-    queryFn: () => getCheckpoints(sessionId!),
-    enabled: !!sessionId,
-  });
-  const { data: session } = useQuery({
-    queryKey: ['session', sessionId],
-    queryFn: () => getSession(sessionId!),
-    enabled: !!sessionId,
-    staleTime: 60_000,
-  });
-  const sessionTitle = session?.requirement_text
-    ? (session.requirement_text.length > 40
-      ? `${session.requirement_text.slice(0, 40)}...`
-      : session.requirement_text)
-    : undefined;
+  const [restoreTarget, setRestoreTarget] = useState<CheckpointRecord | null>(null);
+  const sessionQuery = useQuery({ queryKey: ['session', sessionId], queryFn: () => getSession(sessionId), enabled: !!sessionId, staleTime: 30_000 });
+  const perm = usePermission(sessionQuery.data?.project_id);
+  const checkpointsQuery = useQuery({ queryKey: ['checkpoints', sessionId], queryFn: () => getCheckpoints(sessionId), enabled: !!sessionId, retry: false });
 
-  const handleRestore = async (version: number) => {
-    if (!sessionId || restoringVersion !== null) return;
-    setRestoringVersion(version);
-    try {
-      const res = await restoreCheckpoint(sessionId, version);
+  const restoreMutation = useMutation({
+    mutationFn: (version: number) => restoreCheckpoint(sessionId, version),
+    onSuccess: (res, version) => {
       message.success(res.message || `已恢复到检查点 v${version}`);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['checkpoints', sessionId] }),
-        queryClient.invalidateQueries({ queryKey: ['session', sessionId] }),
-        queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] }),
-        queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] }),
-      ]);
-    } catch (err: unknown) {
-      const detail =
-        (err as { response?: { data?: { detail?: { error?: { message?: string } } | string } } })?.response?.data
-          ?.detail;
-      const msg =
-        typeof detail === 'string'
-          ? detail
-          : detail?.error?.message || (err instanceof Error ? err.message : '恢复失败，请稍后重试');
-      message.error(msg);
-    } finally {
-      setRestoringVersion(null);
-    }
-  };
+      setRestoreTarget(null);
+      void queryClient.invalidateQueries({ queryKey: ['checkpoints', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-dimensions', sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ['session-events', sessionId] });
+    },
+    onError: (err) => message.error(extractErrorMessage(err, '恢复检查点失败，请稍后重试')),
+  });
 
-  const confirmRestore = (version: number) => {
-    if (!sessionId || restoringVersion !== null) return;
-    Modal.confirm({
-      title: `确认恢复到检查点 v${version}？`,
-      content: `恢复后会话将回退到检查点 v${version} 的状态：当前推理进度、维度评估与证据状态可能回退，已完成会话也可能重新变为就绪。已生成的报告/知识候选不会被删除。`,
-      okText: '确认恢复',
-      cancelText: '取消',
-      okButtonProps: { danger: true },
-      onOk: () => handleRestore(version),
-    });
-  };
-
-  const checkpoints = data?.items ?? [];
-  // 按 version 升序展示（旧 → 新），最新版本为最大 version
-  const sorted = [...checkpoints].sort((a, b) => a.version - b.version);
-  const latestVersion = sorted.length > 0 ? sorted[sorted.length - 1].version : -1;
-
-  if (isLoading) {
-    return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '400px' }}>
-        <Spin size="large" />
-      </div>
-    );
-  }
+  const sorted = [...(checkpointsQuery.data?.items ?? [])].sort((a, b) => b.version - a.version);
+  const latestVersion = sorted[0]?.version;
+  const sessionTitle = sanitizeDisplayText(sessionQuery.data?.requirement_text);
 
   return (
-    <div>
+    <div className="rr-page rr-page--workspace">
       <PageHeader
         title="检查点历史"
-        subtitle={sessionTitle ? `会话：${sessionTitle}` : undefined}
+        subtitle={sessionTitle ? `会话：${sessionTitle.slice(0, 60)}` : undefined}
         back
-        backTo={sessionId ? `/sessions/${sessionId}` : '/sessions'}
+        backTo={`/sessions/${sessionId}`}
+        backLabel="返回会话"
+        actions={<StatusBadge label={`${sorted.length} 个检查点`} tone="neutral" />}
       />
 
-      {sorted.length === 0 ? (
-        <div style={emptyBoxStyle}>
-          <Empty description="暂无检查点" />
-        </div>
+      {checkpointsQuery.isLoading ? (
+        <div className="rr-panel"><Skeleton rows={6} /></div>
+      ) : checkpointsQuery.isError ? (
+        <div className="rr-panel"><ErrorState title="检查点加载失败" description="暂时无法获取检查点历史，请稍后重试。" onRetry={() => void checkpointsQuery.refetch()} /></div>
+      ) : sorted.length === 0 ? (
+        <div className="rr-panel"><EmptyState icon={<Clock3 size={22} />} title="暂无检查点" description="会话运行过程中完成步骤或触发快照后，这里会出现可恢复的历史版本。" /></div>
       ) : (
-        <div style={timelineBoxStyle}>
-          <div style={{ position: 'relative', paddingLeft: '36px' }}>
-            {/* 左侧垂直连接线 */}
-            <div
-              style={{
-                position: 'absolute',
-                left: '15px',
-                top: '8px',
-                bottom: '8px',
-                width: '1px',
-                background: 'var(--color-border)',
-              }}
-            />
-            {sorted.map((cp, idx) => (
-              <CheckpointNode
-                key={cp.checkpoint_id}
-                checkpoint={cp}
-                isLatest={cp.version === latestVersion}
-                isLast={idx === sorted.length - 1}
-                restoring={restoringVersion === cp.version}
-                restoreDisabled={restoringVersion !== null}
-                onRestore={confirmRestore}
-              />
-            ))}
-          </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {sorted.map((cp) => {
+            const cfg = checkpointTypeConfig[cp.checkpoint_type] ?? { color: 'var(--color-text-secondary)', label: cp.checkpoint_type };
+            const isLatest = cp.version === latestVersion;
+            const summary = cp.state_summary ?? {};
+            const entries = Object.entries(summary);
+            const compactEntries = entries.filter(([k]) => typeof summary[k] !== 'object' || summary[k] === null);
+            const complexEntries = entries.filter(([k]) => typeof summary[k] === 'object' && summary[k] !== null);
+            return (
+              <article key={cp.checkpoint_id} className="rr-panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong className="mono" style={{ fontSize: 'var(--text-base)' }}>v{cp.version}</strong>
+                  <StatusBadge label={cfg.label} tone={cp.checkpoint_type === 'STEP_COMPLETE' ? 'success' : cp.checkpoint_type === 'TOOL_PRE' || cp.checkpoint_type === 'TOOL_POST' ? 'info' : cp.checkpoint_type === 'MANUAL' ? 'neutral' : 'accent'} size="small" />
+                  {isLatest && <StatusBadge label="最新版本 · 不可恢复" tone="neutral" size="small" />}
+                  <span className="rr-muted" style={{ marginLeft: 'auto' }}>{formatDateTime(cp.created_at)}</span>
+                  {isLatest ? (
+                    <span className="rr-muted" style={{ fontSize: 'var(--text-xs)' }}>当前版本</span>
+                  ) : perm.canWrite ? (
+                    <Button variant="secondary" size="sm" icon={<RotateCcw size={13} />} onClick={() => setRestoreTarget(cp)}>恢复到此版本</Button>
+                  ) : null}
+                </div>
+                {compactEntries.length > 0 ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8 }}>
+                    {compactEntries.map(([key, value]) => (
+                      <div key={key} style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-md)', padding: '8px 10px' }}>
+                        <div className="rr-muted">{stateKeyLabels[key] ?? key}</div>
+                        <div style={{ marginTop: 2, fontSize: 'var(--text-sm)', fontWeight: 500 }}>{summarizeValue(value, 48)}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : <div className="rr-muted">无结构化状态摘要</div>}
+                {entries.length > 0 && <JsonViewer value={summary} summary="查看完整状态 JSON" maxLines={6} />}
+                {complexEntries.length === 0 && entries.length === 0 && <span className="rr-muted">无状态摘要</span>}
+              </article>
+            );
+          })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!restoreTarget}
+        title={`确认恢复到检查点 v${restoreTarget?.version ?? ''}？`}
+        description="恢复后会话将回退到该检查点的推理进度、维度评估与证据状态；已生成的报告与知识候选不会被删除。"
+        impact="该操作会覆盖当前进行中的推理状态，请确认目标版本。"
+        confirmText="确认恢复"
+        danger
+        loading={restoreMutation.isPending}
+        onCancel={() => setRestoreTarget(null)}
+        onConfirm={() => { if (restoreTarget) restoreMutation.mutate(restoreTarget.version); }}
+      />
     </div>
   );
 }
-
-/* ===================== 共享样式 ===================== */
-
-const timelineBoxStyle = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-lg)',
-  padding: '24px',
-} as const;
-
-const emptyBoxStyle = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-lg)',
-  padding: '48px 0',
-} as const;

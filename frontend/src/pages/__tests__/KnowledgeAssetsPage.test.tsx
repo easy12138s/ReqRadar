@@ -7,11 +7,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 const getProjectKnowledgeMock = vi.fn();
 const queryKnowledgeMock = vi.fn();
 const deprecateKnowledgeMock = vi.fn();
+const getKnowledgeOverviewMock = vi.fn();
 
 vi.mock('@/api/knowledge', () => ({
   getProjectKnowledge: (...args: unknown[]) => getProjectKnowledgeMock(...args),
   queryKnowledge: (...args: unknown[]) => queryKnowledgeMock(...args),
   deprecateKnowledge: (...args: unknown[]) => deprecateKnowledgeMock(...args),
+  getKnowledgeOverview: (...args: unknown[]) => getKnowledgeOverviewMock(...args),
 }));
 vi.mock('@/components/knowledge/NodeDetailDrawer', () => ({
   default: () => <div data-testid="node-detail-drawer">drawer</div>,
@@ -63,6 +65,8 @@ describe('KnowledgeAssetsPage', () => {
     getProjectKnowledgeMock.mockReset();
     queryKnowledgeMock.mockReset();
     deprecateKnowledgeMock.mockReset();
+    getKnowledgeOverviewMock.mockReset();
+    getKnowledgeOverviewMock.mockResolvedValue(null);
     getProjectKnowledgeMock.mockResolvedValue({
       items: [entry],
       total: 1,
@@ -73,12 +77,12 @@ describe('KnowledgeAssetsPage', () => {
   it('renders card view and switches to table view via URL state', async () => {
     renderPage();
     expect(await screen.findByText('登录需求')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('搜索知识标题或内容（语义 + 全文 + 精确）...')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('搜索知识标题或内容（混合检索）…')).toBeInTheDocument();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: /表格/ }));
+    await user.click(screen.getByRole('tab', { name: /表格/ }));
 
-    await waitFor(() => expect(screen.getByText('主题')).toBeInTheDocument());
-    expect(screen.getByRole('button', { name: /卡片/ })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('columnheader', { name: '主题' })).toBeInTheDocument());
+    expect(screen.getByRole('tab', { name: /卡片/ })).toBeInTheDocument();
   });
 });

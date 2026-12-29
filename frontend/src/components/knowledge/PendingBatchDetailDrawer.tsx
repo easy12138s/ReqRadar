@@ -17,7 +17,6 @@ interface PendingBatchDetailDrawerProps {
   onOpenNode?: (nodeId: string) => void;
   onApprove?: (batch: PendingKnowledgeBatch) => void;
   onReject?: (batch: PendingKnowledgeBatch) => void;
-  onAuto?: (batch: PendingKnowledgeBatch) => void;
   busy?: boolean;
   /** 当前项目角色是否具备审批能力（无能力仅展示详情，不显示操作按钮） */
   canReview?: boolean;
@@ -46,13 +45,13 @@ export function isAnalysisOrigin(batch?: Pick<PendingKnowledgeBatch, 'operation_
 }
 
 function StatusBadge({ status }: { status: string }) {
-  const map: Record<string, { color: string; label: string }> = {
-    pending_review: { color: '#CA8A04', label: '待审批' },
-    approved: { color: '#16A34A', label: '已通过' },
-    rejected: { color: '#DC2626', label: '已拒绝' },
+  const map: Record<string, { color: string; bg: string; label: string }> = {
+    pending_review: { color: 'var(--state-warning)', bg: 'var(--state-warning-bg)', label: '待审批' },
+    approved: { color: 'var(--state-success)', bg: 'var(--state-success-bg)', label: '已通过' },
+    rejected: { color: 'var(--state-error)', bg: 'var(--state-error-bg)', label: '已拒绝' },
   };
-  const cfg = map[status] ?? { color: '#6B7280', label: status };
-  return <StatusTag color={cfg.color} bg={`${cfg.color}1A`} label={cfg.label} size="small" />;
+  const cfg = map[status] ?? { color: 'var(--color-text-tertiary)', bg: 'var(--color-bg-secondary)', label: status };
+  return <StatusTag color={cfg.color} bg={cfg.bg} label={cfg.label} size="small" />;
 }
 
 function formatDiffValue(value: unknown): string {
@@ -75,36 +74,36 @@ function ItemDiff({ diff }: { diff: NonNullable<NonNullable<PendingKnowledgeBatc
         background: 'var(--color-bg)',
       }}
     >
-      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: 6 }}>
+      <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: 6 }}>
         变更对比{diff.target_version ? `（目标节点 v${diff.target_version}）` : ''}
       </div>
       {diff.historical ? (
-        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
           批次已处理，目标节点为当前状态，不展示审批后的实时差异
         </div>
       ) : diff.target_missing ? (
-        <div style={{ fontSize: 11, color: 'var(--state-warning)' }}>
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--state-warning)' }}>
           目标节点不存在或已删除，无法生成前后对比
         </div>
       ) : changes.length === 0 ? (
-        <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>与当前节点内容一致（无字段变化）</div>
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>与当前节点内容一致（无字段变化）</div>
       ) : (
         <div style={{ display: 'grid', gap: 8 }}>
           {changes.map((change) => (
             <div key={change.field}>
-              <div style={{ fontSize: 11, color: 'var(--color-text-tertiary)', marginBottom: 3 }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 3 }}>
                 {change.label || change.field}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
                 <div>
-                  <div style={{ fontSize: 10, color: 'var(--state-error)', marginBottom: 2 }}>变更前</div>
+                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--state-error)', marginBottom: 2 }}>变更前</div>
                   <pre
                     style={{
                       margin: 0,
                       padding: '6px 8px',
                       borderRadius: 4,
                       background: 'var(--state-error-bg)',
-                      fontSize: 11,
+                      fontSize: 'var(--text-xs)',
                       color: 'var(--color-text-secondary)',
                       whiteSpace: 'pre-wrap',
                       wordBreak: 'break-word',
@@ -116,14 +115,14 @@ function ItemDiff({ diff }: { diff: NonNullable<NonNullable<PendingKnowledgeBatc
                   </pre>
                 </div>
                 <div>
-                  <div style={{ fontSize: 10, color: '#16A34A', marginBottom: 2 }}>变更后</div>
+                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--state-success)', marginBottom: 2 }}>变更后</div>
                   <pre
                     style={{
                       margin: 0,
                       padding: '6px 8px',
                       borderRadius: 4,
-                      background: '#F0FDF4',
-                      fontSize: 11,
+                      background: 'var(--state-success-bg)',
+                      fontSize: 'var(--text-xs)',
                       color: 'var(--color-text-secondary)',
                       whiteSpace: 'pre-wrap',
                       wordBreak: 'break-word',
@@ -158,12 +157,14 @@ function ItemCard({
   const toRef = typeof payload.to_ref === 'string' ? payload.to_ref : '';
   const properties = (payload.properties ?? {}) as Record<string, unknown>;
   const propEntries = Object.entries(properties).filter(([, v]) => v !== undefined && v !== null && v !== '');
-  const actionColor = item.action === 'create' ? '#16A34A' : item.action === 'update' ? '#2563EB' : '#DC2626';
+  const actionColor = item.action === 'create' ? 'var(--state-success)' : item.action === 'update' ? 'var(--state-info)' : 'var(--state-error)';
+  const actionBg = item.action === 'create' ? 'var(--state-success-bg)' : item.action === 'update' ? 'var(--state-info-bg)' : 'var(--state-error-bg)';
   const actionLabel = item.action === 'create' ? '新建' : item.action === 'update' ? '更新' : '删除';
   const entityCfg = isEdge
     ? edgeTypeConfig[item.entity_type]
     : knowledgeTypeConfig[item.entity_type as keyof typeof knowledgeTypeConfig];
-  const entityColor = entityCfg?.color ?? '#6B7280';
+  const entityColor = entityCfg?.color ?? 'var(--color-text-tertiary)';
+  const entityBg = 'var(--color-bg-secondary)';
   const entityLabel = isEdge ? getEdgeTypeLabel(item.entity_type) : getKnowledgeTypeLabel(item.entity_type);
 
   return (
@@ -176,15 +177,15 @@ function ItemCard({
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-        <span className="mono" style={{ fontSize: 11, color: 'var(--color-text-quaternary)' }}>
+        <span className="mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)' }}>
           #{item.seq}
         </span>
         <span
           style={{
-            fontSize: 10,
+            fontSize: 'var(--text-xs)',
             fontWeight: 500,
             color: actionColor,
-            background: `${actionColor}14`,
+            background: actionBg,
             borderRadius: 4,
             padding: '1px 6px',
           }}
@@ -193,10 +194,10 @@ function ItemCard({
         </span>
         <span
           style={{
-            fontSize: 10,
+            fontSize: 'var(--text-xs)',
             fontWeight: 500,
             color: entityColor,
-            background: `${entityColor}14`,
+            background: entityBg,
             borderRadius: 4,
             padding: '1px 6px',
           }}
@@ -293,7 +294,6 @@ export default function PendingBatchDetailDrawer({
   onOpenNode,
   onApprove,
   onReject,
-  onAuto,
   busy,
   canReview = true,
   fallback,
@@ -306,7 +306,8 @@ export default function PendingBatchDetailDrawer({
   const batch = data ? { ...(fallback ?? {}), ...data } : fallback ?? null;
   const items = batch?.items ?? [];
   const conflictHint = batch?.conflict_hint;
-  const conflictCfg = batchTypeConfig[batch?.batch_type ?? ''] ?? { color: '#6B7280', label: getBatchTypeLabel(batch?.batch_type) };
+  const conflictConfig = batchTypeConfig[batch?.batch_type ?? ''];
+  const conflictCfg = { color: conflictConfig?.color ?? 'var(--color-text-tertiary)', label: conflictConfig?.label ?? getBatchTypeLabel(batch?.batch_type) };
   const analysisOrigin = isAnalysisOrigin(batch);
   const pending = batch?.status === 'pending_review';
 
@@ -321,27 +322,15 @@ export default function PendingBatchDetailDrawer({
         </div>
       }
       placement="right"
-      width={600}
+      width={640}
       open={open}
       onClose={onClose}
       footer={
         batch && pending && canReview ? (
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
-            <Button
-              variant="ghost"
-              size="small"
-              disabled={busy || analysisOrigin}
-              title={analysisOrigin ? '分析来源候选必须人工审批' : undefined}
-              onClick={() => onAuto?.(batch)}
-            >
-              自动判定
-            </Button>
-            <Button variant="ghost" size="small" disabled={busy} icon={<XCircle size={13} />} onClick={() => onReject?.(batch)}>
-              拒绝
-            </Button>
-            <Button variant="accent" size="small" disabled={busy} icon={<CheckCircle2 size={13} />} onClick={() => onApprove?.(batch)}>
-              通过并入库
-            </Button>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+            {analysisOrigin && <span style={{ marginRight: 'auto', fontSize: 'var(--text-xs)', color: 'var(--state-warning)' }}>分析来源候选必须人工审批</span>}
+            <Button variant="danger" size="small" disabled={busy} icon={<XCircle size={13} />} onClick={() => onReject?.(batch)}>拒绝</Button>
+            <Button variant="primary" size="small" disabled={busy} icon={<CheckCircle2 size={13} />} onClick={() => onApprove?.(batch)}>通过并入库</Button>
           </div>
         ) : null
       }
@@ -364,12 +353,12 @@ export default function PendingBatchDetailDrawer({
               {batch.title || '知识候选批次'}
             </h2>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              <StatusTag color={conflictCfg.color} bg={`${conflictCfg.color}1A`} label={conflictCfg.label} size="small" />
+              <StatusTag color={conflictCfg.color} bg="var(--color-bg-secondary)" label={conflictCfg.label} size="small" />
               {(batch.entity_types ?? []).map((type) => (
                 <span
                   key={type}
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--text-xs)',
                     color: 'var(--color-text-secondary)',
                     border: '1px solid var(--color-border)',
                     borderRadius: 9999,
@@ -382,7 +371,7 @@ export default function PendingBatchDetailDrawer({
               {analysisOrigin && (
                 <span
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--text-xs)',
                     color: 'var(--state-warning)',
                     background: 'var(--state-warning-bg)',
                     borderRadius: 9999,
@@ -395,7 +384,7 @@ export default function PendingBatchDetailDrawer({
               {batch.conflict?.has_conflict && (
                 <span
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--text-xs)',
                     color: 'var(--state-warning)',
                     background: 'var(--state-warning-bg)',
                     borderRadius: 9999,
@@ -408,7 +397,7 @@ export default function PendingBatchDetailDrawer({
               {batch.duplicates?.exact_content_pending && (
                 <span
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--text-xs)',
                     color: 'var(--state-error)',
                     background: 'var(--state-error-bg)',
                     borderRadius: 9999,
@@ -421,7 +410,7 @@ export default function PendingBatchDetailDrawer({
               {batch.duplicates?.same_title_approved && (
                 <span
                   style={{
-                    fontSize: 11,
+                    fontSize: 'var(--text-xs)',
                     color: 'var(--state-warning)',
                     background: 'var(--state-warning-bg)',
                     borderRadius: 9999,
@@ -515,23 +504,39 @@ export default function PendingBatchDetailDrawer({
               <div style={sectionTitleStyle}>
                 <AlertTriangle size={12} /> 冲突检测提示
               </div>
-              <pre
-                style={{
-                  margin: 0,
-                  padding: '8px 10px',
-                  background: 'var(--state-warning-bg)',
-                  border: '1px solid var(--state-warning-border)',
-                  borderRadius: 6,
-                  fontSize: 11,
-                  color: 'var(--color-text-secondary)',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                  maxHeight: 180,
-                  overflowY: 'auto',
-                }}
-              >
-                {JSON.stringify(conflictHint, null, 2)}
-              </pre>
+              <div style={{ padding: '10px 12px', background: 'var(--state-warning-bg)', border: '1px solid var(--state-warning-border)', borderRadius: 'var(--radius-md)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {Object.entries(conflictHint).map(([key, value]) => {
+                  const labelMap: Record<string, string> = {
+                    has_conflict: '是否存在冲突',
+                    conflicting_count: '冲突数量',
+                    conflicts: '冲突项',
+                    reasons: '冲突原因',
+                    reason: '冲突原因',
+                    checked_at: '检查时间',
+                    matches: '匹配项',
+                    message: '说明',
+                    summary: '摘要',
+                  };
+                  const isBool = typeof value === 'boolean';
+                  const rendered = isBool ? (value ? '是' : '否') : Array.isArray(value)
+                    ? value.map((item, idx) => (
+                        <div key={idx} style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', padding: '3px 0' }}>
+                          {typeof item === 'object' && item !== null
+                            ? Object.entries(item as Record<string, unknown>).map(([k, v]) => `${k}：${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join(' · ')
+                            : String(item)}
+                        </div>
+                      ))
+                    : typeof value === 'object' && value !== null
+                      ? Object.entries(value as Record<string, unknown>).map(([k, v]) => `${k}：${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join(' · ')
+                      : String(value ?? '—');
+                  return (
+                    <div key={key} style={{ display: 'grid', gridTemplateColumns: '96px minmax(0, 1fr)', gap: 8, fontSize: 'var(--text-xs)' }}>
+                      <span style={{ color: 'var(--color-text-tertiary)' }}>{labelMap[key] ?? key}</span>
+                      <span style={{ color: 'var(--color-text-primary)', wordBreak: 'break-word' }}>{rendered}</span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

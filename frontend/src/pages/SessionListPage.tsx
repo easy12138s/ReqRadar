@@ -1,256 +1,209 @@
-import { useState, useMemo } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Spin, Empty } from 'antd';
+import { Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { Search } from 'lucide-react';
+import { Activity, Plus, RefreshCw, Search } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionResponse, SessionStatus } from '@/types';
-import { formatTimeAgo } from '@/utils/format';
+import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
+import { matchesSessionFilter } from '@/utils/dashboard';
+import { usePermission } from '@/hooks/usePermission';
 import PageHeader from '@/components/ui/PageHeader';
-import StatusTag from '@/components/ui/StatusTag';
 import Button from '@/components/ui/Button';
+import StatusBadge from '@/components/ui/StatusBadge';
+import EmptyState from '@/components/ui/EmptyState';
+import ErrorState from '@/components/ui/ErrorState';
+import Skeleton from '@/components/ui/Skeleton';
 
-/**
- * 分析会话列表页
- * 路由：/sessions
- * 拉取最近 100 条会话，支持按状态/关键词在客户端过滤，行点击进入详情
- */
+const FILTER_MAP: Record<string, string> = {
+  active: 'active',
+  pending: 'pending',
+  completed: 'completed',
+  error: 'error',
+};
+
 export default function SessionListPage({ projectId }: { projectId?: string }) {
   const navigate = useNavigate();
   const params = useParams<{ projectId?: string }>();
   const effectiveProjectId = projectId ?? params.projectId;
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<SessionStatus | ''>('');
+  const perm = usePermission(effectiveProjectId);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filterParam = searchParams.get('filter') ?? '';
+  const statusParam = (searchParams.get('status') ?? '') as SessionStatus | '';
+  const qParam = searchParams.get('q') ?? '';
+  const page = Math.max(1, Number.parseInt(searchParams.get('page') ?? '1', 10) || 1);
+  const [searchInput, setSearchInput] = useState(qParam);
+  const [debounced, setDebounced] = useState(qParam);
+  const [statusFilter, setStatusFilter] = useState<SessionStatus | ''>(statusParam);
 
-  const { data, isLoading } = useQuery({
+  useEffect(() => { setSearchInput(qParam); }, [qParam]);
+  useEffect(() => { setStatusFilter(statusParam); }, [statusParam]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(searchInput.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (debounced) next.set('q', debounced); else next.delete('q');
+    if (debounced !== qParam) next.delete('page');
+    if (next.toString() !== searchParams.toString()) setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debounced]);
+
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['sessions', effectiveProjectId ?? 'all'],
-    queryFn: () =>
-      listSessions({
-        limit: 100,
-        ...(effectiveProjectId ? { project_id: effectiveProjectId } : {}),
-      }),
+    queryFn: () => listSessions({ limit: 100, ...(effectiveProjectId ? { project_id: effectiveProjectId } : {}) }),
   });
 
   const allSessions = useMemo(() => data?.sessions ?? [], [data]);
-
-  // 客户端过滤：状态 + 关键词（匹配 session_id 与 requirement_text）
   const filteredSessions = useMemo(() => {
-    const keyword = search.trim().toLowerCase();
+    const keyword = qParam.trim().toLowerCase();
     return allSessions.filter((s) => {
       if (statusFilter && s.status !== statusFilter) return false;
-      if (keyword) {
-        const haystack = `${s.session_id} ${s.requirement_text ?? ''}`.toLowerCase();
-        if (!haystack.includes(keyword)) return false;
-      }
+      if (filterParam && FILTER_MAP[filterParam] && !matchesSessionFilter(s, filterParam as 'active' | 'pending' | 'completed' | 'error')) return false;
+      if (keyword && !`${s.session_id} ${s.requirement_text ?? ''}`.toLowerCase().includes(keyword)) return false;
       return true;
     });
-  }, [allSessions, search, statusFilter]);
+  }, [allSessions, qParam, statusFilter, filterParam]);
+  const totalPages = Math.max(1, Math.ceil(filteredSessions.length / 20));
+  const safePage = Math.min(page, totalPages);
+  const paged = filteredSessions.slice((safePage - 1) * 20, safePage * 20);
+
+  const updateParams = (updates: Record<string, string>) => {
+    const next = new URLSearchParams(searchParams);
+    Object.entries(updates).forEach(([k, v]) => { if (v) next.set(k, v); else next.delete(k); });
+    setSearchParams(next, { replace: true });
+  };
 
   const columns: ColumnsType<SessionResponse> = [
     {
       title: '需求摘要',
       dataIndex: 'requirement_text',
       key: 'requirement_text',
-      ellipsis: true,
-      render: (text: string | null) => (
-        <span style={{ color: 'var(--color-text-primary)' }}>
-          {text ? (text.length > 60 ? `${text.slice(0, 60)}...` : text) : '未命名会话'}
-        </span>
+      render: (text: string | null, record) => (
+        <Link to={`/sessions/${record.session_id}`} className="rr-clamp-2" style={{ color: 'var(--color-text-primary)', fontWeight: 500, lineHeight: 1.5 }} title={sanitizeDisplayText(text)}>
+          {sanitizeDisplayText(text) || '未命名会话'}
+        </Link>
       ),
     },
     {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 110,
+      width: 104,
       render: (status: SessionStatus) => {
         const cfg = sessionStatusConfig[status];
-        return <StatusTag color={cfg.color} bg={cfg.bg} label={cfg.label} size="small" />;
+        return <StatusBadge label={cfg?.label ?? status} tone={cfg?.tone ?? 'neutral'} size="small" />;
       },
     },
     {
       title: '推理步骤',
       dataIndex: 'total_reasoning_steps',
       key: 'total_reasoning_steps',
-      width: 100,
-      sorter: (a, b) => a.total_reasoning_steps - b.total_reasoning_steps,
-      render: (n: number) => (
-        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-text-secondary)' }}>{n}</span>
-      ),
+      width: 96,
+      render: (n: number) => <span className="mono">{n}</span>,
     },
     {
       title: '检查点版本',
       dataIndex: 'last_checkpoint_version',
       key: 'last_checkpoint_version',
-      width: 110,
-      sorter: (a, b) => a.last_checkpoint_version - b.last_checkpoint_version,
-      render: (v: number) => (
-        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--color-text-secondary)' }}>v{v}</span>
-      ),
+      width: 108,
+      render: (v: number) => <span className="mono">v{v}</span>,
     },
     {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 120,
-      sorter: (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-      render: (t: string) => (
-        <span style={{ color: 'var(--color-text-tertiary)', fontSize: 'var(--text-xs)' }}>{formatTimeAgo(t)}</span>
-      ),
+      width: 136,
+      render: (t: string) => <span title={formatDateTime(t)} style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>{formatTimeAgo(t)}</span>,
     },
     {
       title: '操作',
       key: 'action',
-      width: 90,
-      render: (_: unknown, record: SessionResponse) => (
-        // 阻止事件冒泡，避免触发整行点击跳转
-        <Button
-          variant="ghost"
-          size="small"
-          onClick={(e) => {
-            e.stopPropagation();
-            navigate(`/sessions/${record.session_id}`);
-          }}
-        >
-          详情
-        </Button>
+      width: 96,
+      render: (_: unknown, record) => (
+        <Button variant="ghost" size="small" onClick={() => navigate(`/sessions/${record.session_id}`)}>查看</Button>
       ),
     },
   ];
 
-  if (isLoading) {
-    return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '400px' }}>
-        <Spin size="large" />
-      </div>
-    );
-  }
-
   return (
-    <div>
+    <div className={`rr-page${effectiveProjectId ? '' : ' rr-page--workspace'}`}>
       <PageHeader
-        title={effectiveProjectId ? '项目分析' : '分析中心'}
-        subtitle={effectiveProjectId ? '查看当前项目的分析会话与结果' : '跨项目查看与管理需求评估会话'}
-        actions={
-          effectiveProjectId ? (
-            <Button
-              variant="accent"
-              size="small"
-              onClick={() => navigate(`/analysis/new?projectId=${effectiveProjectId}`)}
-            >
-              新建分析
-            </Button>
-          ) : undefined
-        }
+        level={effectiveProjectId ? 2 : 1}
+        title={effectiveProjectId ? '分析' : '全部分析（跨项目）'}
+        subtitle={effectiveProjectId ? '查看当前项目的需求影响分析会话与结果。' : '汇总所有可见项目的分析会话。'}
       />
 
-      {/* 过滤栏：状态 select + 搜索框 */}
-      <div style={filterBarStyle}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+      <div className="rr-filter-bar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
+            <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
+            <input
+              type="search"
+              aria-label="搜索需求摘要"
+              placeholder="搜索需求摘要…"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              className="knowledge-input"
+              style={{ width: '100%', paddingLeft: 32 }}
+            />
+          </div>
           <select
+            className="knowledge-select"
+            aria-label="会话状态"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as SessionStatus | '')}
-            style={filterSelectStyle}
+            onChange={(e) => {
+              const value = e.target.value as SessionStatus | '';
+              setStatusFilter(value);
+              updateParams({ status: value, filter: '', page: '' });
+            }}
           >
             <option value="">全部状态</option>
             {(Object.entries(sessionStatusConfig) as [SessionStatus, { label: string }][]).map(([key, cfg]) => (
               <option key={key} value={key}>{cfg.label}</option>
             ))}
           </select>
-          <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-            <Search
-              size={16}
-              style={{
-                position: 'absolute',
-                left: '10px',
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: 'var(--color-text-tertiary)',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              type="text"
-              placeholder="搜索需求摘要..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={searchInputStyle}
-              onFocus={(e) => { e.currentTarget.style.borderColor = 'var(--rr-accent)'; }}
-              onBlur={(e) => { e.currentTarget.style.borderColor = 'var(--color-border)'; }}
-            />
-          </div>
+          {(statusFilter || filterParam || qParam) && (
+            <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { setSearchInput(''); setStatusFilter(''); const next = new URLSearchParams(searchParams); ['q', 'status', 'filter', 'page'].forEach((k) => next.delete(k)); setSearchParams(next, { replace: true }); }}>清除筛选</Button>
+          )}
+          <span className="rr-muted" style={{ marginLeft: 'auto' }}>共 {filteredSessions.length} 条</span>
         </div>
       </div>
 
-      {/* 会话表格（antd Table，样式已被全局 CSS 覆盖） */}
-      <div style={tableBoxStyle}>
-        {filteredSessions.length === 0 ? (
-          <div style={{ padding: '48px 0' }}>
-            <Empty description="暂无会话" />
-          </div>
+      <div className="rr-panel rr-panel--flush">
+        {isLoading ? (
+          <div style={{ padding: 16 }}><Skeleton variant="table" rows={6} /></div>
+        ) : isError ? (
+          <ErrorState title="分析列表加载失败" description="暂时无法获取会话列表，请稍后重试。" onRetry={() => void refetch()} />
+        ) : filteredSessions.length === 0 ? (
+          <EmptyState
+            icon={<Activity size={22} />}
+            title={allSessions.length === 0 ? '暂无分析会话' : '没有符合筛选条件的会话'}
+            description={allSessions.length === 0 ? '提交需求变更描述后，ReqRadar 会生成分析过程、报告与证据。' : '可清除筛选查看全部会话。'}
+            actions={effectiveProjectId && perm.canWrite && allSessions.length === 0 ? <Button variant="secondary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${effectiveProjectId}`)}>新建分析</Button> : undefined}
+          />
         ) : (
           <Table<SessionResponse>
-            dataSource={filteredSessions}
+            dataSource={paged}
             columns={columns}
             rowKey="session_id"
             size="small"
-            pagination={{ pageSize: 20, showSizeChanger: false }}
-            onRow={(record) => ({
-              onClick: () => navigate(`/sessions/${record.session_id}`),
-              style: { cursor: 'pointer' },
-            })}
+            scroll={{ x: 760 }}
+            pagination={{
+              pageSize: 20,
+              current: safePage,
+              total: filteredSessions.length,
+              showSizeChanger: false,
+              onChange: (p) => updateParams({ page: p > 1 ? String(p) : '' }),
+              showTotal: (total) => `共 ${total} 条`,
+            }}
           />
         )}
       </div>
     </div>
   );
 }
-
-/* ===================== 共享样式 ===================== */
-
-const filterBarStyle = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-lg)',
-  padding: '16px',
-  marginBottom: '20px',
-} as const;
-
-const filterSelectStyle = {
-  height: '32px',
-  padding: '0 28px 0 10px',
-  fontSize: 'var(--text-xs)',
-  fontFamily: 'inherit',
-  background: 'var(--color-bg)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-sm)',
-  outline: 'none',
-  color: 'var(--color-text-primary)',
-  cursor: 'pointer',
-  appearance: 'none',
-  flexShrink: 0,
-} as const;
-
-const searchInputStyle = {
-  width: '100%',
-  height: '36px',
-  padding: '0 12px 0 34px',
-  fontSize: 'var(--text-sm)',
-  fontFamily: 'inherit',
-  background: 'var(--color-bg)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-md)',
-  outline: 'none',
-  color: 'var(--color-text-primary)',
-  boxSizing: 'border-box',
-  transition: 'border-color var(--transition-fast)',
-} as const;
-
-const tableBoxStyle = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-lg)',
-  overflow: 'hidden',
-} as const;

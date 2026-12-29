@@ -55,10 +55,10 @@ describe('SearchResultsPage', () => {
 
   it('renders projects, sessions and cross-project knowledge from /search', async () => {
     renderPage();
-    expect(await screen.findByText('支付平台')).toBeInTheDocument();
+    expect((await screen.findAllByText('支付平台')).length).toBeGreaterThan(0);
     expect(screen.getByText('统一支付登录改造')).toBeInTheDocument();
-    expect(screen.getByText(/登录需求/)).toBeInTheDocument();
-    expect(screen.getByText('知识资产')).toBeInTheDocument();
+    expect(screen.getByText('登录需求')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /知识 0/ })).toBeInTheDocument();
     expect(globalSearchMock).toHaveBeenCalledWith({ q: '支付', limit: 50 });
   });
 });

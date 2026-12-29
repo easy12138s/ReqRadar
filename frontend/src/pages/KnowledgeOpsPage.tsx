@@ -1,21 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Empty, Modal, Spin, message } from 'antd';
-import { useParams } from 'react-router-dom';
-import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Clock3,
-  Database,
-  GitBranch,
-  Layers,
-  RefreshCw,
-  RotateCcw,
-  Send,
-  Trash2,
-  Wrench,
-} from 'lucide-react';
+import { Table, message } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { Clock3, GitBranch, LockKeyhole, RefreshCw, Search, Trash2, Wrench } from 'lucide-react';
 import {
   cleanupKnowledgeOutbox,
   createKnowledgeReindex,
@@ -26,229 +14,110 @@ import {
   listKnowledgeOutbox,
   requeueKnowledgeOutbox,
 } from '@/api/knowledge';
-import type { KnowledgeEntry, KnowledgeReindexTask } from '@/types/knowledge';
+import type { KnowledgeEntry, KnowledgeOutboxItem, KnowledgeReindexTask } from '@/types/knowledge';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
+import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
+import StatusBadge from '@/components/ui/StatusBadge';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import EmptyState from '@/components/ui/EmptyState';
+import ErrorState from '@/components/ui/ErrorState';
+import Skeleton from '@/components/ui/Skeleton';
+import JsonViewer from '@/components/ui/JsonViewer';
 import TaskStatusBadge from '@/components/ui/TaskStatusBadge';
-import { useAuth } from '@/context/AuthContext';
+import { usePermission } from '@/hooks/usePermission';
+import { extractErrorMessage } from '@/utils/errors';
+import { formatDateTime, formatNumber, formatTimeAgo, shortId } from '@/utils/format';
 import { getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
-import { formatDateTime, formatNumber, formatTimeAgo, truncateId } from '@/utils/format';
 import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  if (typeof detail === 'string') return detail;
-  if (detail && typeof detail === 'object' && 'error' in detail) {
-    const inner = (detail as { error?: { message?: string } }).error;
-    if (inner?.message) return inner.message;
-  }
-  return fallback;
-}
-
-const OUTBOX_STATUS: Record<string, { color: string; label: string }> = {
-  pending: { color: '#CA8A04', label: '待投递' },
-  processing: { color: '#2563EB', label: '投递中' },
-  delivered: { color: '#16A34A', label: '已送达' },
-  dead_letter: { color: '#DC2626', label: '死信' },
+const OUTBOX_STATUS: Record<string, { label: string; tone: 'success' | 'warning' | 'error' | 'info' | 'neutral' }> = {
+  pending: { label: '待投递', tone: 'warning' },
+  processing: { label: '投递中', tone: 'accent' as never },
+  delivered: { label: '已送达', tone: 'success' },
+  dead_letter: { label: '死信', tone: 'error' },
 };
-
-function Panel({
-  title,
-  icon,
-  extra,
-  children,
-  style,
-}: {
-  title: string;
-  icon?: React.ReactNode;
-  extra?: React.ReactNode;
-  children: React.ReactNode;
-  style?: React.CSSProperties;
-}) {
-  return (
-    <div className="knowledge-panel" style={style}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12 }}>
-        <h3 style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-          {icon}
-          {title}
-        </h3>
-        {extra}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-function TaskProgress({ task }: { task: KnowledgeReindexTask }) {
-  const total = Math.max(task.total, 0);
-  const processed = Math.min(task.processed, total || task.processed);
-  const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : task.status === 'done' ? 100 : 0;
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-      <div style={{ width: 90, height: 5, background: 'var(--color-bg-tertiary)', borderRadius: 3, overflow: 'hidden', flexShrink: 0 }}>
-        <div
-          style={{
-            height: '100%',
-            width: `${pct}%`,
-            background: task.status === 'failed' ? 'var(--state-error)' : task.status === 'done' ? 'var(--state-success)' : 'var(--rr-accent)',
-            transition: 'width 200ms ease',
-          }}
-        />
-      </div>
-      <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
-        {processed}/{total || '—'}
-      </span>
-    </div>
-  );
-}
 
 export default function KnowledgeOpsPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const isAdmin = Boolean(user?.is_superuser || user?.role?.toLowerCase() === 'admin');
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const perm = usePermission(projectId);
+  const isAdmin = perm.isGlobalAdmin;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedNodeId = searchParams.get('node');
+  const [orphanKeyword, setOrphanKeyword] = useState('');
+  const [orphanLimit, setOrphanLimit] = useState(20);
   const [outboxStatus, setOutboxStatus] = useState('');
+  const [reindexConfirm, setReindexConfirm] = useState(false);
+  const [cleanupConfirm, setCleanupConfirm] = useState(false);
+  const [requeueTarget, setRequeueTarget] = useState<KnowledgeOutboxItem | null>(null);
   const prevRunningRef = useRef(false);
 
-  const overviewQuery = useQuery({
-    queryKey: ['knowledge-overview', projectId],
-    queryFn: () => getKnowledgeOverview(projectId),
-    enabled: !!projectId,
-  });
-
-  const knowledgeQuery = useQuery({
-    queryKey: ['knowledge', projectId],
-    queryFn: () => getProjectKnowledge(projectId),
-    enabled: !!projectId,
-  });
-
+  const overviewQuery = useQuery({ queryKey: ['knowledge-overview', projectId], queryFn: () => getKnowledgeOverview(projectId), enabled: !!projectId && perm.canManage, retry: false });
+  const knowledgeQuery = useQuery({ queryKey: ['knowledge', projectId], queryFn: () => getProjectKnowledge(projectId, { limit: 200 }), enabled: !!projectId && perm.canManage, retry: false });
   const reindexQuery = useQuery({
     queryKey: ['knowledge-reindex', projectId],
     queryFn: () => getKnowledgeReindexTasks(projectId, { limit: 20 }),
-    enabled: !!projectId,
-    refetchInterval: (query) => {
-      const items = query.state.data?.items ?? [];
+    enabled: !!projectId && perm.canManage,
+    retry: false,
+    refetchInterval: (q) => {
+      const items = q.state.data?.items ?? [];
       return items.some((t) => t.status === 'pending' || t.status === 'running') ? 3000 : false;
     },
   });
-
-  const outboxStatsQuery = useQuery({
-    queryKey: ['knowledge-outbox', 'stats', projectId],
-    queryFn: () => getKnowledgeOutboxStats(projectId),
-    enabled: isAdmin && !!projectId,
-    refetchInterval: 15_000,
-  });
-
+  const outboxStatsQuery = useQuery({ queryKey: ['knowledge-outbox', 'stats', projectId], queryFn: () => getKnowledgeOutboxStats(projectId), enabled: isAdmin && !!projectId, refetchInterval: 15_000 });
   const outboxListQuery = useQuery({
     queryKey: ['knowledge-outbox', 'list', projectId, outboxStatus],
-    queryFn: () =>
-      listKnowledgeOutbox({
-        project_id: projectId,
-        status: outboxStatus || undefined,
-        limit: 20,
-      }),
+    queryFn: () => listKnowledgeOutbox({ project_id: projectId, status: outboxStatus || undefined, limit: 20 }),
     enabled: isAdmin && !!projectId,
     refetchInterval: 15_000,
   });
 
   const nodeMap = useMemo(() => {
     const map = new Map<string, KnowledgeEntry>();
-    for (const item of knowledgeQuery.data?.items ?? []) {
-      map.set(item.knowledge_id, item);
-    }
+    for (const item of knowledgeQuery.data?.items ?? []) map.set(item.knowledge_id ?? item.id ?? '', item);
     return map;
   }, [knowledgeQuery.data]);
-
-  const reindexAllMutation = useMutation({
-    mutationFn: () => createKnowledgeReindex(projectId),
-    onSuccess: (res) => {
-      message.success(res.reused ? '已有进行中的全量向量重建任务，已复用该任务' : '已创建全量向量重建任务');
-      void queryClient.invalidateQueries({ queryKey: ['knowledge-reindex', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '创建向量重建任务失败')),
-  });
-
-  const requeueMutation = useMutation({
-    mutationFn: (id: string) => requeueKnowledgeOutbox(id),
-    onSuccess: () => {
-      message.success('已重新入队，等待 worker 投递');
-      void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '重新投递失败')),
-  });
-
-  const cleanupMutation = useMutation({
-    mutationFn: () => cleanupKnowledgeOutbox(),
-    onSuccess: () => {
-      message.success('已清理过期 outbox 任务');
-      void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '清理 outbox 失败')),
-  });
-
   const tasks = reindexQuery.data?.items ?? [];
   const hasRunningTask = tasks.some((t) => t.status === 'pending' || t.status === 'running');
 
   useEffect(() => {
-    if (prevRunningRef.current && !hasRunningTask) {
-      // 重建任务刚结束：刷新总览与知识列表中的向量就绪状态
-      invalidateProjectKnowledge(queryClient, projectId);
-    }
+    if (prevRunningRef.current && !hasRunningTask) invalidateProjectKnowledge(queryClient, projectId);
     prevRunningRef.current = hasRunningTask;
   }, [hasRunningTask, queryClient, projectId]);
 
-  const handleReindexAll = () => {
-    Modal.confirm({
-      title: '重建项目全部知识向量？',
-      content: '将为项目内所有已生效知识节点重新生成向量（后台任务执行），期间检索可继续使用已有向量。',
-      okText: '开始重建',
-      cancelText: '取消',
-      onOk: async () => {
-        try {
-          await reindexAllMutation.mutateAsync();
-        } catch {
-          // 错误提示已由 mutation onError 统一展示
-        }
-      },
-    });
-  };
+  const reindexAllMutation = useMutation({
+    mutationFn: () => createKnowledgeReindex(projectId),
+    onSuccess: (res) => { message.success(res.reused ? '已有进行中的全量向量重建任务，已复用该任务' : '已创建全量向量重建任务'); setReindexConfirm(false); void queryClient.invalidateQueries({ queryKey: ['knowledge-reindex', projectId] }); },
+    onError: (err) => message.error(extractErrorMessage(err, '创建向量重建任务失败')),
+  });
+  const requeueMutation = useMutation({
+    mutationFn: (id: string) => requeueKnowledgeOutbox(id),
+    onSuccess: () => { message.success('已重新入队，等待后台投递'); setRequeueTarget(null); void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] }); },
+    onError: (err) => message.error(extractErrorMessage(err, '重新投递失败')),
+  });
+  const cleanupMutation = useMutation({
+    mutationFn: () => cleanupKnowledgeOutbox(),
+    onSuccess: () => { message.success('已清理过期知识沉淀任务'); setCleanupConfirm(false); void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] }); },
+    onError: (err) => message.error(extractErrorMessage(err, '清理失败')),
+  });
 
-  const handleCleanup = () => {
-    Modal.confirm({
-      title: '清理过期 outbox 任务？',
-      content: '过期未完成的任务会转为 dead_letter，已完成的过期记录会被删除；该操作不可撤销。',
-      okText: '确认清理',
-      cancelText: '取消',
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        try {
-          await cleanupMutation.mutateAsync();
-        } catch {
-          // 错误提示已由 mutation onError 统一展示
-        }
-      },
-    });
-  };
+  const openNode = (id: string) => { const next = new URLSearchParams(searchParams); next.set('node', id); setSearchParams(next, { replace: true }); };
+  const closeNode = () => { const next = new URLSearchParams(searchParams); next.delete('node'); setSearchParams(next, { replace: true }); };
 
-  if (overviewQuery.isLoading) {
+  if (!perm.canManage) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 320 }}>
-        <Spin size="large" />
+      <div className="rr-page">
+        <PageHeader level={2} title="质量维护" />
+        <div className="rr-panel"><div className="rr-error" role="alert"><span className="rr-error-icon"><LockKeyhole size={20} /></span><div className="rr-error-title">无权限访问质量维护</div><div className="rr-error-desc">质量维护仅项目所有者、管理员与 PM（canManage）可用。</div></div></div>
       </div>
     );
   }
-
+  if (overviewQuery.isLoading) {
+    return <div className="rr-page"><Skeleton variant="cards" rows={4} /><Skeleton rows={6} /></div>;
+  }
   if (overviewQuery.isError || !overviewQuery.data) {
-    return (
-      <div className="knowledge-panel" style={{ padding: '48px 0' }}>
-        <Empty description="加载运维数据失败">
-          <Button variant="primary" onClick={() => void overviewQuery.refetch()}>
-            重试
-          </Button>
-        </Empty>
-      </div>
-    );
+    return <div className="rr-page"><PageHeader level={2} title="质量维护" /><div className="rr-panel"><ErrorState title="质量维护数据加载失败" description="暂时无法获取项目质量概览。" onRetry={() => void overviewQuery.refetch()} /></div></div>;
   }
 
   const overview = overviewQuery.data;
@@ -257,357 +126,161 @@ export default function KnowledgeOpsPage() {
   const readyPct = Math.round((overview.embeddings.ready_ratio ?? 0) * 100);
   const outboxStats = outboxStatsQuery.data?.stats;
   const outboxItems = outboxListQuery.data?.items ?? [];
+  const orphans = overview.quality.orphan_node_ids.filter((id) => {
+    if (!orphanKeyword.trim()) return true;
+    const node = nodeMap.get(id);
+    return `${node?.topic ?? ''} ${node?.knowledge_type ?? ''} ${id}`.toLowerCase().includes(orphanKeyword.trim().toLowerCase());
+  });
+
+  const taskColumns: ColumnsType<KnowledgeReindexTask> = [
+    { title: '任务', dataIndex: 'task_id', key: 'task', width: 130, render: (v: string) => <span className="mono" title={v}>{shortId(v, 12)}</span> },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 94, render: (s: string) => <TaskStatusBadge family="reindex" status={s} /> },
+    {
+      title: '进度', key: 'progress', width: 150,
+      render: (_: unknown, t) => {
+        const pct = t.total > 0 ? Math.min(100, Math.round((t.processed / t.total) * 100)) : t.status === 'done' ? 100 : 0;
+        return <div><div style={{ width: 100, height: 5, background: 'var(--color-bg-tertiary)', borderRadius: 3, overflow: 'hidden' }}><div style={{ width: `${pct}%`, height: '100%', background: t.status === 'failed' ? 'var(--state-error)' : t.status === 'done' ? 'var(--state-success)' : 'var(--rr-accent)' }} /></div><span className="rr-muted">{t.processed}/{t.total || '—'}</span></div>;
+      },
+    },
+    { title: '范围', key: 'scope', width: 96, render: (_: unknown, t) => t.target_node_ids.length > 0 ? `${t.target_node_ids.length} 个节点` : '全项目' },
+    { title: '创建', dataIndex: 'created_at', key: 'created', width: 150, render: (v: string, t) => <div><div className="rr-muted">{formatDateTime(v)}</div><div className="rr-muted">{t.created_by || '系统'}</div></div> },
+    { title: '说明', key: 'note', width: 170, render: (_: unknown, t) => <span style={{ color: t.error ? 'var(--state-error)' : 'var(--color-text-tertiary)', fontSize: 'var(--text-xs)' }}>{t.error || (t.status === 'done' ? '重建完成' : t.status === 'running' ? '执行中' : '—')}</span> },
+  ];
+
+  const outboxColumns: ColumnsType<KnowledgeOutboxItem> = [
+    { title: '操作标识', dataIndex: 'operation_id', key: 'op', width: 170, render: (v: string) => <span className="mono" title={v}>{shortId(v, 18)}</span> },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 96, render: (s: string) => { const cfg = OUTBOX_STATUS[s] ?? { label: s, tone: 'neutral' }; return <StatusBadge label={cfg.label} tone={cfg.tone as never} size="small" />; } },
+    { title: '重试', key: 'retry', width: 76, render: (_: unknown, r) => <span className="mono">{r.retry_count}/{r.max_retries}</span> },
+    { title: '最近错误', dataIndex: 'last_error', key: 'error', width: 220, render: (v: string | null) => v ? <span style={{ color: 'var(--state-error)', fontSize: 'var(--text-xs)' }} title={v}>{v.length > 50 ? `${v.slice(0, 50)}…` : v}</span> : <span className="rr-muted">—</span> },
+    { title: '更新时间', dataIndex: 'updated_at', key: 'updated', width: 130, render: (v: string) => <span className="rr-muted" title={formatDateTime(v)}>{formatTimeAgo(v)}</span> },
+    { title: '操作', key: 'action', width: 100, render: (_: unknown, r) => r.status === 'dead_letter' ? <Button variant="secondary" size="sm" icon={<Clock3 size={12} />} onClick={() => setRequeueTarget(r)}>重新投递</Button> : <span className="rr-muted">—</span> },
+  ];
 
   return (
-    <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`knowledge-badge ${embeddingOk ? 'success' : embedding.ok === false ? 'error' : 'default'}`}>
-            {embeddingOk ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
-            Embedding {embeddingOk ? '正常' : embedding.ok === false ? '不可达' : '未知'}
-            {embedding.model ? ` · ${embedding.model}` : ''}
-            {embedding.dimension ? ` · ${embedding.dimension} 维` : ''}
-          </span>
-          {embedding.has_rerank && <span className="knowledge-badge info">Rerank 已加载</span>}
-          <span className="knowledge-stat-pill">
-            <Database size={12} /> 向量就绪 {overview.embeddings.ready}/{overview.embeddings.total}（{readyPct}%）
-          </span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Button
-            variant="ghost"
-            size="small"
-            icon={<RefreshCw size={13} />}
-            onClick={() => {
-              invalidateProjectKnowledge(queryClient, projectId);
-              void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] });
-            }}
-          >
-            刷新
-          </Button>
-          <Button
-            variant="accent"
-            size="small"
-            icon={<Wrench size={13} />}
-            disabled={reindexAllMutation.isPending || hasRunningTask}
-            onClick={handleReindexAll}
-          >
-            {hasRunningTask ? '重建任务运行中...' : reindexAllMutation.isPending ? '提交中...' : '重建全部向量'}
-          </Button>
-        </div>
+    <div className="rr-page">
+      <PageHeader
+        level={2}
+        title="质量维护"
+        subtitle="查看向量检索服务、孤儿节点、重复分组与后台任务状态。"
+        actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { invalidateProjectKnowledge(queryClient, projectId); void queryClient.invalidateQueries({ queryKey: ['knowledge-outbox'] }); }}>刷新</Button>}
+      />
+
+      <div className="rr-metric-grid">
+        <div className="rr-panel"><div className="rr-metric-label">向量检索服务（Embedding）</div><div style={{ marginTop: 6 }}><StatusBadge label={embeddingOk ? '正常' : embedding.ok === false ? '不可达' : '未知'} tone={embeddingOk ? 'success' : embedding.ok === false ? 'error' : 'neutral'} dot /></div><div className="rr-metric-hint" style={{ marginTop: 6 }}>{embedding.model ? `${embedding.model} · ${embedding.dimension ?? '—'} 维` : '未返回模型信息'}</div></div>
+        <div className="rr-panel"><div className="rr-metric-label">重排序（Rerank）</div><div style={{ marginTop: 6 }}><StatusBadge label={embedding.has_rerank ? '已加载' : '未加载'} tone={embedding.has_rerank ? 'success' : 'neutral'} /></div><div className="rr-metric-hint" style={{ marginTop: 6 }}>用于知识检索结果精排</div></div>
+        <div className="rr-panel"><div className="rr-metric-label">向量就绪</div><div className="rr-metric-value">{overview.embeddings.ready}/{overview.embeddings.total}</div><div className="rr-metric-hint">{readyPct}% 知识节点已有向量</div></div>
+        <div className="rr-panel"><div className="rr-metric-label">孤儿节点 / 重复分组</div><div className="rr-metric-value" style={{ color: overview.quality.orphan_nodes > 0 ? 'var(--state-warning)' : undefined }}>{overview.quality.orphan_nodes} / {overview.quality.duplicate_groups_count}</div><div className="rr-metric-hint">无真实关系的节点 / 同名重复组</div></div>
       </div>
 
-      <div className="knowledge-grid-2" style={{ marginBottom: 16 }}>
-        <Panel
-          title="孤儿节点"
-          icon={<AlertTriangle size={14} color={overview.quality.orphan_nodes > 0 ? 'var(--state-error)' : 'var(--state-success)'} />}
-          extra={<span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>共 {overview.quality.orphan_nodes} 个</span>}
-        >
-          {overview.quality.orphan_node_ids.length === 0 ? (
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', padding: '12px 0' }}>
-              无孤儿节点，图谱连通性良好
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
-              {overview.quality.orphan_node_ids.slice(0, 12).map((id) => {
-                const node = nodeMap.get(id);
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className="knowledge-node-row"
-                    onClick={() => setSelectedNodeId(id)}
-                    title="查看节点详情"
-                  >
-                    <span style={{ fontSize: 10, color: 'var(--color-text-tertiary)', flexShrink: 0, minWidth: 56 }}>
-                      {getKnowledgeTypeLabel(node?.knowledge_type)}
-                    </span>
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 'var(--text-xs)', color: 'var(--color-text-primary)' }}>
-                      {node?.topic ?? truncateId(id, 14)}
-                    </span>
-                    {node && (
-                      <span style={{ fontSize: 10, color: 'var(--color-text-quaternary)', flexShrink: 0 }}>
-                        {node.freshness === 'active' ? '活跃' : node.freshness}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-              {overview.quality.orphan_nodes > 12 && (
-                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)', paddingTop: 4 }}>
-                  还有 {overview.quality.orphan_nodes - 12} 个孤儿节点未展示
-                </div>
-              )}
-            </div>
-          )}
-        </Panel>
+      <div className="rr-panel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <h2 className="rr-card-title">维护操作</h2>
+          <p className="rr-muted" style={{ marginTop: 2 }}>重建全部向量会在后台为项目所有已生效知识节点重新生成向量，期间检索可继续使用已有向量。</p>
+        </div>
+        <Button variant="primary" icon={<Wrench size={14} />} loading={reindexAllMutation.isPending} disabled={hasRunningTask} onClick={() => setReindexConfirm(true)}>
+          {hasRunningTask ? '重建任务运行中…' : '重建全部向量'}
+        </Button>
+      </div>
 
-        <Panel
-          title="重复分组"
-          icon={<Layers size={14} color={overview.quality.duplicate_groups_count > 0 ? 'var(--state-warning)' : 'var(--state-success)'} />}
-          extra={<span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>共 {overview.quality.duplicate_groups_count} 组 / {overview.quality.duplicate_node_count} 节点</span>}
-        >
-          {overview.quality.duplicate_groups.length === 0 ? (
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', padding: '12px 0' }}>
-              无重复标题节点，数据质量良好
+      <div className="rr-two-col">
+        <div className="rr-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+            <h2 className="rr-card-title">孤儿节点（{overview.quality.orphan_nodes}）</h2>
+            <div style={{ position: 'relative' }}>
+              <Search size={13} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
+              <input className="knowledge-input" style={{ height: 30, width: 180, paddingLeft: 26 }} placeholder="搜索孤儿节点…" value={orphanKeyword} onChange={(e) => { setOrphanKeyword(e.target.value); setOrphanLimit(20); }} aria-label="搜索孤儿节点" />
             </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 220, overflowY: 'auto' }}>
+          </div>
+          {overview.quality.orphan_node_ids.length === 0 ? <div className="rr-muted">无孤儿节点，图谱连通性良好。</div> : orphans.length === 0 ? <div className="rr-muted">没有匹配的孤儿节点。</div> : (
+            <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
+                {orphans.slice(0, orphanLimit).map((id) => {
+                  const node = nodeMap.get(id);
+                  return (
+                    <button key={id} type="button" className="knowledge-node-row" onClick={() => openNode(id)}>
+                      <StatusBadge label={getKnowledgeTypeLabel(node?.knowledge_type)} tone="neutral" size="small" />
+                      <span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{node?.topic ?? shortId(id, 14)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {orphans.length > orphanLimit && <button type="button" className="knowledge-link-btn" style={{ marginTop: 8 }} onClick={() => setOrphanLimit((v) => v + 20)}>显示更多（剩余 {orphans.length - orphanLimit}）</button>}
+            </>
+          )}
+        </div>
+
+        <div className="rr-panel">
+          <h2 className="rr-card-title" style={{ marginBottom: 10 }}>重复分组（{overview.quality.duplicate_groups_count} 组 / {overview.quality.duplicate_node_count} 节点）</h2>
+          {overview.quality.duplicate_groups.length === 0 ? <div className="rr-muted">无重复标题节点，数据质量良好。</div> : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 280, overflowY: 'auto' }}>
               {overview.quality.duplicate_groups.map((group) => (
-                <div
-                  key={`${group.type}-${group.title}`}
-                  style={{
-                    border: '1px solid var(--color-border-light)',
-                    borderRadius: 6,
-                    padding: '7px 9px',
-                    background: 'var(--color-bg)',
-                  }}
-                >
+                <div key={`${group.type}-${group.title}`} style={{ border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-md)', padding: '8px 10px', background: 'var(--color-bg)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)' }}>
-                    <span style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }}>
-                      {getKnowledgeTypeLabel(group.type)}
-                    </span>
-                    <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--color-text-primary)' }}>
-                      {group.title}
-                    </span>
-                    <span style={{ color: 'var(--state-warning)', flexShrink: 0 }}>×{group.count}</span>
+                    <StatusBadge label={getKnowledgeTypeLabel(group.type)} tone="neutral" size="small" />
+                    <span className="rr-truncate" style={{ flex: 1 }}>{group.title}</span>
+                    <span className="rr-muted">×{group.count}</span>
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5 }}>
-                    {group.node_ids.map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        className="knowledge-link-btn mono"
-                        style={{ fontSize: 10 }}
-                        onClick={() => setSelectedNodeId(id)}
-                      >
-                        {truncateId(id, 10)}
-                      </button>
-                    ))}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                    {group.node_ids.map((id) => <button key={id} type="button" className="knowledge-link-btn mono" onClick={() => openNode(id)}>{shortId(id, 8)}</button>)}
                   </div>
                 </div>
               ))}
             </div>
           )}
-        </Panel>
+        </div>
       </div>
 
-      <Panel
-        title="向量重建任务"
-        icon={<GitBranch size={14} />}
-        extra={
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-            {hasRunningTask && (
-              <>
-                <Activity size={12} color="var(--state-info)" /> 每 3 秒自动刷新
-              </>
-            )}
-            <button type="button" className="knowledge-link-btn" onClick={() => void reindexQuery.refetch()}>
-              <RotateCcw size={11} /> 刷新
-            </button>
-          </span>
-        }
-        style={{ marginBottom: 16 }}
-      >
-        {reindexQuery.isLoading ? (
-          <div style={{ padding: '20px 0', display: 'flex', justifyContent: 'center' }}>
-            <Spin size="small" />
-          </div>
+      <div className="rr-panel rr-panel--flush">
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--color-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h2 className="rr-card-title">向量重建任务</h2>
+          <span className="rr-muted">{hasRunningTask ? '任务运行中，每 3 秒自动刷新' : `共 ${tasks.length} 条`}</span>
+        </div>
+        {reindexQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton variant="table" rows={3} /></div> : reindexQuery.isError ? (
+          <ErrorState compact title="向量重建任务加载失败" onRetry={() => void reindexQuery.refetch()} />
         ) : tasks.length === 0 ? (
-          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', padding: '12px 0' }}>
-            暂无向量重建任务；可点击右上角“重建全部向量”或节点详情中的“重新嵌入”。
-          </div>
+          <EmptyState compact title="暂无向量重建任务" description="点击上方“重建全部向量”或在节点详情中重新嵌入后会出现在这里。" />
         ) : (
-          <div style={{ overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-xs)' }}>
-              <thead>
-                <tr style={{ color: 'var(--color-text-tertiary)', textAlign: 'left' }}>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>任务</th>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>状态</th>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>进度</th>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>范围</th>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>创建</th>
-                  <th style={{ padding: '6px 8px', fontWeight: 500 }}>说明</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tasks.map((task) => {
-                  return (
-                    <tr key={task.task_id} style={{ borderTop: '1px solid var(--color-divider)' }}>
-                      <td style={{ padding: '8px' }}>
-                        <code className="mono" title={task.task_id}>{truncateId(task.task_id, 12)}</code>
-                      </td>
-                      <td style={{ padding: '8px' }}>
-                        <TaskStatusBadge family="reindex" status={task.status} />
-                      </td>
-                      <td style={{ padding: '8px' }}>
-                        <TaskProgress task={task} />
-                        {task.reindexed > 0 && (
-                          <div style={{ fontSize: 10, color: 'var(--color-text-quaternary)', marginTop: 2 }}>
-                            已重嵌 {task.reindexed}
-                          </div>
-                        )}
-                      </td>
-                      <td style={{ padding: '8px', color: 'var(--color-text-secondary)' }}>
-                        {task.target_node_ids.length > 0 ? `${task.target_node_ids.length} 个节点` : '全项目'}
-                      </td>
-                      <td style={{ padding: '8px', color: 'var(--color-text-tertiary)' }}>
-                        <div>{formatDateTime(task.created_at)}</div>
-                        <div style={{ fontSize: 10, color: 'var(--color-text-quaternary)' }}>{task.created_by || '系统'}</div>
-                      </td>
-                      <td style={{ padding: '8px', color: task.error ? 'var(--state-error)' : 'var(--color-text-tertiary)', maxWidth: 240, wordBreak: 'break-word' }}>
-                        {task.error || (task.status === 'done' ? '重建完成' : task.status === 'running' ? '执行中' : '—')}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <Table<KnowledgeReindexTask> dataSource={tasks} columns={taskColumns} rowKey="task_id" size="small" scroll={{ x: 800 }} pagination={{ pageSize: 10, showSizeChanger: false }} />
         )}
-      </Panel>
+      </div>
 
-      <Panel
-        title="知识沉淀 Outbox"
-        icon={<Send size={14} />}
-        extra={
-          isAdmin ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <select
-                value={outboxStatus}
-                onChange={(e) => setOutboxStatus(e.target.value)}
-                className="knowledge-select"
-                style={{ height: 28 }}
-                aria-label="outbox 状态"
-              >
-                <option value="">全部状态</option>
-                <option value="dead_letter">死信</option>
-                <option value="pending">待投递</option>
-                <option value="processing">投递中</option>
-                <option value="delivered">已送达</option>
-              </select>
-              <button
-                type="button"
-                className="knowledge-link-btn"
-                onClick={() => void outboxListQuery.refetch()}
-              >
-                <RotateCcw size={11} /> 刷新
-              </button>
-              <Button
-                variant="ghost"
-                size="small"
-                icon={<Trash2 size={12} />}
-                disabled={cleanupMutation.isPending}
-                onClick={handleCleanup}
-              >
-                清理过期
-              </Button>
-            </div>
-          ) : undefined
-        }
-      >
-        {!isAdmin ? (
-          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', padding: '12px 0' }}>
-            仅管理员可查看与重投 outbox 任务。
-          </div>
-        ) : (
-          <>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
-              {(['delivered', 'pending', 'processing', 'dead_letter'] as const).map((key) => {
-                const cfg = OUTBOX_STATUS[key];
-                return (
-                  <span key={key} className="knowledge-stat-pill">
-                    <span style={{ width: 6, height: 6, borderRadius: '50%', background: cfg.color }} />
-                    {cfg.label} {outboxStats ? formatNumber(outboxStats[key]) : '—'}
-                  </span>
-                );
-              })}
-              {outboxStats && outboxStats.dead_letter > 0 && (
-                <span className="knowledge-badge error">
-                  <AlertTriangle size={11} /> 存在死信，请人工重投或排查
-                </span>
+      <details className="rr-panel">
+        <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <GitBranch size={14} /><strong style={{ fontSize: 'var(--text-base)' }}>知识沉淀队列（Outbox）</strong>
+          <span className="rr-muted">仅全局管理员可查看与重投；用于知识变更的事件投递与补偿</span>
+        </summary>
+        <div style={{ marginTop: 12 }}>
+          {!isAdmin ? <div className="rr-muted">仅全局管理员可查看、重投与清理知识沉淀队列任务。</div> : (
+            <>
+              <div className="rr-toolbar" style={{ marginBottom: 10 }}>
+                {(['delivered', 'pending', 'processing', 'dead_letter'] as const).map((key) => (
+                  <StatusBadge key={key} label={`${OUTBOX_STATUS[key].label} ${outboxStats ? formatNumber(outboxStats[key]) : '—'}`} tone={OUTBOX_STATUS[key].tone} size="small" />
+                ))}
+                <select className="knowledge-select" style={{ height: 28, marginLeft: 'auto' }} value={outboxStatus} onChange={(e) => setOutboxStatus(e.target.value)} aria-label="队列状态筛选">
+                  <option value="">全部状态</option><option value="dead_letter">死信</option><option value="pending">待投递</option><option value="processing">投递中</option><option value="delivered">已送达</option>
+                </select>
+                <Button variant="danger" size="sm" icon={<Trash2 size={12} />} disabled={cleanupMutation.isPending} onClick={() => setCleanupConfirm(true)}>清理过期</Button>
+              </div>
+              {outboxListQuery.isLoading ? <Skeleton variant="table" rows={3} /> : outboxListQuery.isError ? <ErrorState compact title="知识沉淀队列加载失败" onRetry={() => void outboxListQuery.refetch()} /> : outboxItems.length === 0 ? <div className="rr-muted">当前筛选条件下没有队列记录。</div> : (
+                <Table<KnowledgeOutboxItem> dataSource={outboxItems} columns={outboxColumns} rowKey="id" size="small" scroll={{ x: 860 }} pagination={{ pageSize: 10, showSizeChanger: false }} />
               )}
-            </div>
-            {outboxListQuery.isLoading ? (
-              <div style={{ padding: '16px 0', display: 'flex', justifyContent: 'center' }}>
-                <Spin size="small" />
-              </div>
-            ) : outboxListQuery.isError ? (
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--state-error)', padding: '10px 0' }}>
-                加载 outbox 列表失败
-                <button type="button" className="knowledge-link-btn" style={{ marginLeft: 8 }} onClick={() => void outboxListQuery.refetch()}>
-                  重试
-                </button>
-              </div>
-            ) : outboxItems.length === 0 ? (
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', padding: '12px 0' }}>
-                当前筛选条件下没有 outbox 记录
-              </div>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 'var(--text-xs)' }}>
-                  <thead>
-                    <tr style={{ color: 'var(--color-text-tertiary)', textAlign: 'left' }}>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>操作幂等键</th>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>状态</th>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>重试</th>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>最近错误</th>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>更新时间</th>
-                      <th style={{ padding: '6px 8px', fontWeight: 500 }}>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {outboxItems.map((item) => {
-                      return (
-                        <tr key={item.id} style={{ borderTop: '1px solid var(--color-divider)' }}>
-                          <td style={{ padding: '8px' }}>
-                            <code className="mono" title={item.operation_id}>{truncateId(item.operation_id, 42)}</code>
-                          </td>
-                          <td style={{ padding: '8px' }}>
-                            <TaskStatusBadge family="outbox" status={item.status} />
-                          </td>
-                          <td style={{ padding: '8px', color: 'var(--color-text-secondary)' }}>
-                            {item.retry_count}/{item.max_retries}
-                          </td>
-                          <td style={{ padding: '8px', color: item.last_error ? 'var(--state-error)' : 'var(--color-text-quaternary)', maxWidth: 260, wordBreak: 'break-word' }}>
-                            {item.last_error ? truncateId(item.last_error, 70) : '—'}
-                          </td>
-                          <td style={{ padding: '8px', color: 'var(--color-text-tertiary)', whiteSpace: 'nowrap' }}>
-                            <span title={formatDateTime(item.updated_at)}>{formatTimeAgo(item.updated_at)}</span>
-                          </td>
-                          <td style={{ padding: '8px' }}>
-                            {item.status === 'dead_letter' ? (
-                              <Button
-                                variant="ghost"
-                                size="small"
-                                icon={<Clock3 size={12} />}
-                                disabled={requeueMutation.isPending}
-                                onClick={() => requeueMutation.mutate(item.id)}
-                              >
-                                重新投递
-                              </Button>
-                            ) : (
-                              <span style={{ color: 'var(--color-text-quaternary)' }}>—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </>
-        )}
-      </Panel>
+            </>
+          )}
+        </div>
+      </details>
 
-      <NodeDetailDrawer
-        projectId={projectId}
-        nodeId={selectedNodeId}
-        open={selectedNodeId !== null}
-        onClose={() => setSelectedNodeId(null)}
-        onSelectNode={(id) => setSelectedNodeId(id)}
-      />
+      <details className="rr-panel">
+        <summary style={{ cursor: 'pointer', fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>技术说明与原始指标</summary>
+        <div style={{ marginTop: 10 }}>
+          <JsonViewer value={{ embeddings: overview.embeddings, quality: { ...overview.quality, orphan_node_ids: overview.quality.orphan_node_ids.slice(0, 5) }, health: overview.health }} summary="展开原始指标" maxLines={10} />
+        </div>
+      </details>
+
+      <ConfirmDialog open={reindexConfirm} title="重建项目全部知识向量？" description="将为项目内所有已生效知识节点重新生成向量（后台任务执行），期间检索可继续使用已有向量。" impact="全量重建可能占用较多计算资源，请确认当前无高负载任务。" confirmText="开始重建" loading={reindexAllMutation.isPending} onCancel={() => setReindexConfirm(false)} onConfirm={() => reindexAllMutation.mutate()} />
+      <ConfirmDialog open={cleanupConfirm} title="清理过期知识沉淀任务？" description="过期未完成的任务会转为死信，已完成的过期记录会被删除。" impact="该操作不可撤销。" confirmText="确认清理" danger loading={cleanupMutation.isPending} onCancel={() => setCleanupConfirm(false)} onConfirm={() => cleanupMutation.mutate()} />
+      <ConfirmDialog open={!!requeueTarget} title="重新投递该队列任务？" description="任务将重新进入待投递队列，由后台 worker 再次尝试。" confirmText="确认重新投递" loading={requeueMutation.isPending} onCancel={() => setRequeueTarget(null)} onConfirm={() => { if (requeueTarget) requeueMutation.mutate(requeueTarget.id); }} />
+
+      <NodeDetailDrawer projectId={projectId} nodeId={selectedNodeId} open={!!selectedNodeId} onClose={closeNode} onSelectNode={openNode} />
     </div>
   );
 }
