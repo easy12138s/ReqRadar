@@ -56,14 +56,15 @@ def _vector_literal(vec: list[float]) -> str:
     return "[" + ",".join(f"{float(x):.9g}" for x in vec) + "]"
 
 
-async def _apply_pg_vectors(
+async def _apply_pg_vectors_for(
     session: AsyncSession,
-    request: Request,
+    *,
+    is_postgres: bool,
     table: str,
     vectors_by_id: dict[str, list[float]],
 ) -> None:
     """PostgreSQL 专用：参数化写入 embedding_vector（vector_ip_ops 检索列）。"""
-    if not vectors_by_id or not getattr(request.app.state, "is_postgres", False):
+    if not vectors_by_id or not is_postgres:
         return
     from sqlalchemy import text
 
@@ -79,6 +80,20 @@ async def _apply_pg_vectors(
             ),
             {"ids": [row_id for row_id, _ in batch], "vecs": [vec for _, vec in batch]},
         )
+
+
+async def _apply_pg_vectors(
+    session: AsyncSession,
+    request: Request,
+    table: str,
+    vectors_by_id: dict[str, list[float]],
+) -> None:
+    await _apply_pg_vectors_for(
+        session,
+        is_postgres=bool(getattr(request.app.state, "is_postgres", False)),
+        table=table,
+        vectors_by_id=vectors_by_id,
+    )
 
 
 async def _clear_pg_vectors(
@@ -308,16 +323,27 @@ async def lifespan(app: FastAPI):
                 stop_event=stop_event,
             )
         )
+    chunk_reindex_task: asyncio.Task | None = None
+    if chunk_reindex_settings()[0]:
+        chunk_reindex_task = asyncio.create_task(
+            chunk_reindex_loop(
+                session_factory=app.state.db_session_factory,
+                vectorizer=app.state.vectorizer,
+                is_postgres=app.state.is_postgres,
+                stop_event=stop_event,
+            )
+        )
 
     logger.info("Ingestion Service 就绪: DB=%s", database_url[:50])
 
     yield
 
     stop_event.set()
-    if worker_task is not None:
-        worker_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
+    for task in (worker_task, chunk_reindex_task):
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
     await engine.dispose()
     logger.info("Ingestion Service 关闭")
 
@@ -773,29 +799,42 @@ async def _sync_code_dependencies(
     return resolution.stats
 
 
-@app.post("/internal/v2/reindex/chunks")
-async def reindex_chunks(
-    req: ChunkReindexRequest,
-    session: DBSession,
-    request: Request,
-):
+async def reindex_missing_chunk_vectors(
+    session: AsyncSession,
+    *,
+    vectorizer: IngestionVectorizer,
+    is_postgres: bool,
+    project_id: str | None = None,
+    limit: int = 500,
+) -> dict:
     """补建缺失或 embedding 签名过期的 chunk 向量（失败时保留旧数据等待下次重试）。"""
     from sqlalchemy import or_
 
     from reqradar.kernel.models import Chunk
 
-    vectorizer: IngestionVectorizer = request.app.state.vectorizer
     current_signature = getattr(vectorizer, "signature", None)
     stmt = select(Chunk).where(
         Chunk.is_stale.is_(False),
-        or_(Chunk.embedding.is_(None), Chunk.embedding_signature != current_signature),
+        or_(
+            Chunk.embedding.is_(None),
+            Chunk.embedding_signature.is_(None),
+            Chunk.embedding_signature != current_signature,
+        ),
     )
-    if req.project_id:
+    if project_id:
         try:
-            stmt = stmt.where(Chunk.project_id == UUID(req.project_id))
+            stmt = stmt.where(Chunk.project_id == UUID(project_id))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
-    chunks = list((await session.execute(stmt.order_by(Chunk.created_at.asc()).limit(req.limit))).scalars().all())
+    chunks = list(
+        (
+            await session.execute(
+                stmt.order_by(Chunk.created_at.asc()).limit(max(1, min(int(limit), 2000)))
+            )
+        )
+        .scalars()
+        .all()
+    )
     if not chunks:
         return {"checked": 0, "updated": 0, "failed": 0, "signature": current_signature}
     vector_inputs = [
@@ -835,7 +874,9 @@ async def reindex_chunks(
         updated += 1
     await session.flush()
     if vec_map:
-        await _apply_pg_vectors(session, request, "chunks", vec_map)
+        await _apply_pg_vectors_for(
+            session, is_postgres=is_postgres, table="chunks", vectors_by_id=vec_map
+        )
     await session.commit()
     return {
         "checked": len(chunks),
@@ -843,6 +884,81 @@ async def reindex_chunks(
         "failed": len(chunks) - updated,
         "signature": current_signature,
     }
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def chunk_reindex_settings() -> tuple[bool, float, int]:
+    enabled = _env_flag("CHUNK_VECTOR_REINDEX_ENABLED", True)
+    try:
+        interval = max(1.0, float(os.environ.get("CHUNK_VECTOR_REINDEX_INTERVAL_SECONDS", "60")))
+    except ValueError:
+        interval = 60.0
+    try:
+        limit = max(1, min(int(os.environ.get("CHUNK_VECTOR_REINDEX_BATCH_LIMIT", "500")), 2000))
+    except ValueError:
+        limit = 500
+    return enabled, interval, limit
+
+
+async def chunk_reindex_loop(
+    *,
+    session_factory,
+    vectorizer: IngestionVectorizer,
+    is_postgres: bool,
+    stop_event: asyncio.Event,
+    interval_seconds: float | None = None,
+    limit: int | None = None,
+) -> None:
+    """后台周期补建 chunk 向量；embedding 服务不可用时下一周期重试。"""
+    _enabled, configured_interval, configured_limit = chunk_reindex_settings()
+    interval = configured_interval if interval_seconds is None else max(0.01, float(interval_seconds))
+    batch_limit = configured_limit if limit is None else max(1, min(int(limit), 2000))
+    while not stop_event.is_set():
+        try:
+            async with session_factory() as session:
+                result = await reindex_missing_chunk_vectors(
+                    session,
+                    vectorizer=vectorizer,
+                    is_postgres=is_postgres,
+                    limit=batch_limit,
+                )
+            if result.get("updated") or result.get("failed"):
+                logger.info(
+                    "chunk 向量后台补建: checked=%s updated=%s failed=%s",
+                    result.get("checked"),
+                    result.get("updated"),
+                    result.get("failed"),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 后台循环不因单次失败退出
+            logger.warning("chunk 向量后台补建失败: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except TimeoutError:
+            pass
+
+
+@app.post("/internal/v2/reindex/chunks")
+async def reindex_chunks(
+    req: ChunkReindexRequest,
+    session: DBSession,
+    request: Request,
+):
+    """补建缺失或 embedding 签名过期的 chunk 向量（失败时保留旧数据等待下次重试）。"""
+    return await reindex_missing_chunk_vectors(
+        session,
+        vectorizer=request.app.state.vectorizer,
+        is_postgres=bool(getattr(request.app.state, "is_postgres", False)),
+        project_id=req.project_id,
+        limit=req.limit,
+    )
 
 
 @app.post("/internal/v2/ingest/code")

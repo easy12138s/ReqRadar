@@ -68,8 +68,9 @@ Agent 可以检索项目知识、探索实体关系、分析变更影响，并�
 - **草稿与版本**：`RequirementDocument` 保存需求稳定身份与工作草稿，`RequirementRelease` 保存不可变发布版本。再次分析已有需求时加载最新发布版本为基线，可仅分析当前版本或更新内容后分析；分析完成后由 PM 选择「发布为新版本」或「仅保存分析（不发布）」，未发布草稿不占版本号。
 - **需求发布**：发布内容以原始需求标题/正文为准，分析报告与发布说明单独保存；`release_code` 稳定代表需求，版本按需求递增并生成 `supersedes` 版本边；PM 可人工确认本次分析引用的历史证据/历史知识节点，发布阶段不会自动挂靠研发资产、ModuleProfile 或代码模块。
 - **Dev 开发后挂靠**：Dev 通过 MCP `propose_knowledge` 提交研发资产候选，传入 `requirement_id` 时会校验当前项目 Requirement 节点并生成真实关系边候选（默认 `relates_to`，可用 `relation_type` 指定注册表合法边），审批通过后写入 AGE；代码关联在开发完成后通过 ModuleProfile 关联及 `build_requirement_code_links` 建立。
-- **初始化/历史迁移**：数据源页「需求归档导入」仍用于新项目初始化批量导入；MemLake 迁移脚本仅用于历史数据迁移。
-- **配置**：需求文档默认单文件上限 20MB（`DOCUMENT_UPLOAD_MAX_BYTES` / `REQUIREMENT_DOCUMENT_MAX_BYTES`），`REQUIREMENT_PUBLISH_V2_ENABLED` 可关闭新发布入口回退旧流程；ingestion-service 需安装 `markitdown[pdf,docx,pptx,xlsx,html]`（见 `services/ingestion/requirements.txt` 与 `pyproject.toml` 的 `documents` extra）。
+- **分析上下文**：会话按 `raw_context_ids` 只注入本次绑定需求文档，主需求超长时按向量+关键词混合检索选段，补充附件仅在命中时按需检索（`analysis_focus` 作为查询指令）；旧会话可通过 `ANALYSIS_FULL_PROJECT_DOCUMENTS_ENABLED=true` 回退全项目文档注入，`ANALYSIS_QUERY_EMBEDDING_ENABLED=false` 可关闭查询向量降级纯关键词。
+- **初始化/历史迁移**：数据源页「需求归档导入」仍用于新项目初始化批量导入，zip 内支持旧 Markdown 归档及 PDF/DOCX/PPTX/XLSX/HTML/TXT（复用 ingestion markitdown 转换与图片资产链路）；MemLake 迁移脚本仅用于历史数据迁移。
+- **配置**：需求文档默认单文件上限 20MB（`DOCUMENT_UPLOAD_MAX_BYTES` / `REQUIREMENT_DOCUMENT_MAX_BYTES`），`REQUIREMENT_PUBLISH_V2_ENABLED` 可关闭新发布入口回退旧流程；ingestion-service 后台按 `CHUNK_VECTOR_REINDEX_ENABLED` / `CHUNK_VECTOR_REINDEX_INTERVAL_SECONDS` / `CHUNK_VECTOR_REINDEX_BATCH_LIMIT` 周期补建缺失或签名过期的 chunk 向量（也可调用 `POST /internal/v2/reindex/chunks`）；需安装 `markitdown[pdf,docx,pptx,xlsx,html]`（见 `services/ingestion/requirements.txt` 与 `pyproject.toml` 的 `documents` extra）。
 
 ## License
 

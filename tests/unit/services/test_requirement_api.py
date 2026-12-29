@@ -391,6 +391,200 @@ async def test_chunk_reindex_fills_missing_vectors(runtime_pg, seed_project):
         assert chunk.embedding["v"] == [0.5, 0.5]
 
 
+async def test_analysis_documents_retrieves_attachments_on_demand(
+    runtime_pg, seed_project, monkeypatch
+):
+    from reqradar.cognitive_rt.runtime.session_api import SessionService
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="analysis-docs")
+    project_uuid = uuid.UUID(pid)
+    raw_main = uuid.uuid4()
+    raw_attach = uuid.uuid4()
+    async with factory() as session:
+        session.add_all(
+            [
+                RawContext(
+                    id=raw_main,
+                    project_id=project_uuid,
+                    type="document",
+                    uri="/tmp/main.md",
+                    original_filename="主需求.md",
+                    size_bytes=1,
+                    content_hash="hash-main",
+                    metadata_={"role": "requirement"},
+                ),
+                RawContext(
+                    id=raw_attach,
+                    project_id=project_uuid,
+                    type="document",
+                    uri="/tmp/attach.md",
+                    original_filename="接口说明.md",
+                    size_bytes=1,
+                    content_hash="hash-attach",
+                    metadata_={"role": "attachment"},
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                Chunk(
+                    id=uuid.uuid4(),
+                    project_id=project_uuid,
+                    raw_context_id=raw_main,
+                    chunk_type="paragraph",
+                    content="主需求：退费时需要冲正",
+                    position=0,
+                    section_path="收费 / 退费",
+                ),
+                Chunk(
+                    id=uuid.uuid4(),
+                    project_id=project_uuid,
+                    raw_context_id=raw_main,
+                    chunk_type="paragraph",
+                    content="主需求：医保限价规则",
+                    position=1,
+                    section_path="收费 / 医保",
+                ),
+                Chunk(
+                    id=uuid.uuid4(),
+                    project_id=project_uuid,
+                    raw_context_id=raw_attach,
+                    chunk_type="paragraph",
+                    content="接口文档：医保结算返回字段",
+                    position=0,
+                    section_path="接口 / 医保",
+                    embedding={"v": [1.0, 0.0]},
+                ),
+                Chunk(
+                    id=uuid.uuid4(),
+                    project_id=project_uuid,
+                    raw_context_id=raw_attach,
+                    chunk_type="paragraph",
+                    content="接口文档：日志格式说明",
+                    position=1,
+                    section_path="接口 / 日志",
+                    embedding={"v": [0.0, 1.0]},
+                ),
+            ]
+        )
+        await session.commit()
+
+    service = SessionService(sync_db_session_factory=runtime_pg["sync_factory"])
+    docs = await service.get_analysis_documents(
+        pid,
+        raw_context_ids=[str(raw_main), str(raw_attach)],
+        requirement_raw_context_ids=[str(raw_main)],
+        query="医保结算",
+        attachment_limit=4,
+    )
+    assert len(docs) == 2
+    main_doc, attach_doc = docs
+    assert main_doc["role"] == "requirement"
+    assert main_doc["raw_context_id"] == str(raw_main)
+    assert len(main_doc["chunks"]) == 2
+    assert all(
+        chunk.get("chunk_id") and chunk.get("content_hash") == "hash-main"
+        for chunk in main_doc["chunks"]
+    )
+    assert attach_doc["role"] == "attachment"
+    assert [chunk["content"] for chunk in attach_doc["chunks"]] == ["接口文档：医保结算返回字段"]
+    assert attach_doc["chunks"][0]["section_path"] == "接口 / 医保"
+
+    # 查询未命中附件内容时不注入附件
+    no_hit = await service.get_analysis_documents(
+        pid,
+        raw_context_ids=[str(raw_main), str(raw_attach)],
+        requirement_raw_context_ids=[str(raw_main)],
+        query="毫不相关的关键词 xyz",
+    )
+    assert [doc["raw_context_id"] for doc in no_hit] == [str(raw_main)]
+
+    # 查询向量与关键词混合：空关键词时按向量命中附件
+    vector_docs = await service.get_analysis_documents(
+        pid,
+        raw_context_ids=[str(raw_main), str(raw_attach)],
+        requirement_raw_context_ids=[str(raw_main)],
+        query="",
+        query_vector=[1.0, 0.0],
+        attachment_limit=2,
+    )
+    vector_attach = next(doc for doc in vector_docs if doc["raw_context_id"] == str(raw_attach))
+    assert vector_attach["chunks"][0]["content"] == "接口文档：医保结算返回字段"
+
+    # 长主需求超过上限时按混合检索选段
+    long_docs = await service.get_analysis_documents(
+        pid,
+        raw_context_ids=[str(raw_main), str(raw_attach)],
+        requirement_raw_context_ids=[str(raw_main)],
+        query="退费",
+        max_main_chunks=1,
+    )
+    assert len(long_docs) == 1
+    assert len(long_docs[0]["chunks"]) == 1
+    assert "退费" in long_docs[0]["chunks"][0]["content"]
+
+    # 未绑定旧会话默认不全量注入项目文档；兼容开关可回退
+    assert await service.get_analysis_documents(pid) == []
+    monkeypatch.setenv("ANALYSIS_FULL_PROJECT_DOCUMENTS_ENABLED", "true")
+    fallback = await service.get_analysis_documents(pid)
+    assert {doc["raw_context_id"] for doc in fallback} == {str(raw_main), str(raw_attach)}
+
+
+async def test_chunk_reindex_loop_schedules_missing_vectors(runtime_pg, seed_project):
+    import asyncio
+
+    from reqradar.ingestion.vectorizer import VectorizeResult
+    from services.ingestion.app import chunk_reindex_loop
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="chunk-reindex-loop")
+    chunk_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            Chunk(
+                id=chunk_id,
+                project_id=uuid.UUID(pid),
+                chunk_type="paragraph",
+                content="后台补建向量内容",
+                position=0,
+            )
+        )
+        await session.commit()
+
+    stop_event = asyncio.Event()
+    running_loop = asyncio.get_running_loop()
+    calls: list[list[str]] = []
+
+    class FakeVectorizer:
+        model = "fake-model"
+        signature = "fake-sig-loop"
+
+        def vectorize(self, inputs):
+            calls.append([item.id for item in inputs])
+            running_loop.call_soon_threadsafe(stop_event.set)
+            return [VectorizeResult(id=item.id, vector=[0.25, 0.75]) for item in inputs]
+
+    await asyncio.wait_for(
+        chunk_reindex_loop(
+            session_factory=factory,
+            vectorizer=FakeVectorizer(),
+            is_postgres=False,
+            stop_event=stop_event,
+            interval_seconds=0.01,
+            limit=10,
+        ),
+        timeout=2,
+    )
+    assert calls and str(chunk_id) in calls[0]
+    async with factory() as session:
+        chunk = await session.get(Chunk, chunk_id)
+        assert chunk is not None
+        assert chunk.embedding_signature == "fake-sig-loop"
+        assert chunk.embedding and chunk.embedding["v"] == [0.25, 0.75]
+
+
 async def test_retrieve_requirement_chunks_hybrid_and_project_isolation(runtime_pg, seed_project):
     from reqradar.ingestion.requirement_retrieval import retrieve_requirement_chunks
 
