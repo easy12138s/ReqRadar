@@ -926,6 +926,11 @@ async def get_trace(session_id: str):
         ) from e
 
     events = _service.get_events(session_id) if hasattr(_service, "get_events") else []
+    if not events:
+        try:
+            events = await _service.load_events_from_pg(session_id, limit=0)
+        except Exception as e:  # noqa: BLE001 - trace 降级为空步骤
+            logger.debug("Trace 回查 PG 事件失败: session=%s error=%s", session_id, e)
 
     steps = []
     current_step = None

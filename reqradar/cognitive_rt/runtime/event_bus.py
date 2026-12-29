@@ -36,6 +36,7 @@ class InMemoryEventBus:
         self._channels: dict[str, list[BusMessage]] = defaultdict(list)
         self._subscribers: dict[str, list[object]] = defaultdict(list)
         self._connected = False
+        self._message_counter = 0
 
     async def connect(self) -> None:
         """连接 Redis，失败时降级为内存模式。"""
@@ -91,7 +92,7 @@ class InMemoryEventBus:
                     "timestamp": str(getattr(event_record, "timestamp", "")),
                     "payload": getattr(event_record, "payload", {}),
                 },
-                message_id=f"msg-{len(self._channels[channel])}",
+                message_id=self._next_message_id(),
             )
         elif message is None:
             logger.warning("publish 调用缺少 message 或 event_record")
@@ -99,12 +100,13 @@ class InMemoryEventBus:
 
         msg = message
         if not msg.message_id:
-            msg.message_id = f"msg-{len(self._channels[channel])}"
+            msg.message_id = self._next_message_id()
 
-        self._channels[channel].append(msg)
-
-        if len(self._channels[channel]) > self._max_len:
-            self._channels[channel] = self._channels[channel][-self._max_len :]
+        # Redis 已连接时不再在进程内保留全量 channel 消息，避免长期运行内存增长
+        if not (self._connected and self._redis):
+            self._channels[channel].append(msg)
+            if len(self._channels[channel]) > self._max_len:
+                self._channels[channel] = self._channels[channel][-self._max_len :]
 
         for subscriber in self._subscribers.get(channel, []):
             if hasattr(subscriber, "on_message"):
@@ -123,6 +125,10 @@ class InMemoryEventBus:
                 logger.warning("Redis xadd 失败: %s", e)
 
         return msg.message_id
+
+    def _next_message_id(self) -> str:
+        self._message_counter += 1
+        return f"msg-{self._message_counter}"
 
     def subscribe(self, channel: str, subscriber: object) -> None:
         """订阅频道。"""

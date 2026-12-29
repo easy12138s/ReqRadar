@@ -219,11 +219,13 @@ class EventPublisher:
         """获取指定 Session 的所有事件。"""
         return list(self._events.get(session_id, []))
 
-    def clear(self, session_id: str | None = None) -> None:
-        """清除事件记录。"""
+    def clear(self, session_id: str | None = None, *, clear_sequences: bool = True) -> None:
+        """清除事件记录；clear_sequences=False 时保留序号防止仍在运行的 Runner 碰撞。"""
         if session_id:
             self._events.pop(session_id, None)
-            self._sequences.pop(session_id, None)
+            if clear_sequences:
+                self._sequences.pop(session_id, None)
         else:
             self._events.clear()
-            self._sequences.clear()
+            if clear_sequences:
+                self._sequences.clear()

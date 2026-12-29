@@ -15,13 +15,15 @@ logger = logging.getLogger(__name__)
 class HotStateStorage:
     """热状态存储 — PG JSONB 模拟（内存字典）。"""
 
-    def __init__(self, max_hot: int = 3) -> None:
+    def __init__(self, max_hot: int = 3, max_sessions: int = 1000) -> None:
         """初始化热状态存储。
 
         Args:
             max_hot: 每个 Session 保留的热状态数量
+            max_sessions: 内存中最多保留的 Session 数量
         """
         self._max_hot = max_hot
+        self._max_sessions = max(1, int(max_sessions))
         self._hot_states: dict[str, list[dict]] = {}  # session_id -> list of states
 
     def save(self, checkpoint_record: object) -> None:
@@ -35,13 +37,18 @@ class HotStateStorage:
             "created_at": str(getattr(checkpoint_record, "created_at", "")),
         }
 
-        if session_id not in self._hot_states:
-            self._hot_states[session_id] = []
-        self._hot_states[session_id].append(state)
+        states = self._hot_states.pop(session_id, None)
+        if states is None:
+            if len(self._hot_states) >= self._max_sessions:
+                oldest = next(iter(self._hot_states))
+                self._hot_states.pop(oldest, None)
+            states = []
+        states.append(state)
 
         # 保留最近 N 个
-        if len(self._hot_states[session_id]) > self._max_hot:
-            self._hot_states[session_id] = self._hot_states[session_id][-self._max_hot :]
+        if len(states) > self._max_hot:
+            states = states[-self._max_hot :]
+        self._hot_states[session_id] = states
 
     def load(self, session_id: str, version: int | None = None) -> dict | None:
         """加载热状态。"""
@@ -63,13 +70,15 @@ class HotStateStorage:
 class ColdStateStorage:
     """冷状态存储 — MinIO 模拟（本地文件系统）。"""
 
-    def __init__(self, base_path: str | Path | None = None) -> None:
+    def __init__(self, base_path: str | Path | None = None, max_entries: int = 256) -> None:
         """初始化冷状态存储。
 
         Args:
             base_path: 冷状态存储根目录
+            max_entries: 无文件存储时内存中最多保留的状态数
         """
         self._base_path = Path(base_path) if base_path else None
+        self._max_entries = max(1, int(max_entries))
         self._cold_states: dict[str, dict] = {}  # checkpoint_id -> state
 
     def save(self, checkpoint_record: object) -> str | None:
@@ -84,9 +93,7 @@ class ColdStateStorage:
             "created_at": str(getattr(checkpoint_record, "created_at", "")),
         }
 
-        self._cold_states[checkpoint_id] = state
-
-        # 写入本地文件
+        # 写入本地文件（有文件存储时不再占用进程内存）
         if self._base_path:
             session_dir = self._base_path / session_id
             session_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +101,11 @@ class ColdStateStorage:
             file_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
             return str(file_path)
 
+        self._cold_states.pop(checkpoint_id, None)
+        if len(self._cold_states) >= self._max_entries:
+            oldest = next(iter(self._cold_states))
+            self._cold_states.pop(oldest, None)
+        self._cold_states[checkpoint_id] = state
         return f"memory://{checkpoint_id}"
 
     def load(self, uri: str) -> dict | None:

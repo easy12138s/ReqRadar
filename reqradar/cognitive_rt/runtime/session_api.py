@@ -355,9 +355,7 @@ class SessionService:
             self._update_pg_status_sync, session_id, SessionStatus.CANCELLED, sm.state
         )
 
-        # 从内存缓存移除（已持久化到 PG）
-        self._sessions.pop(session_id, None)
-
+        await self._cleanup_terminal_session(session_id)
         return self._to_info(sm)
 
     async def complete(self, session_id: str, persist: bool = True) -> SessionInfo:
@@ -394,9 +392,9 @@ class SessionService:
                 sm.state,
             )
 
-        # 从内存缓存移除（已持久化到 PG）
-        self._sessions.pop(session_id, None)
-
+        await self._cleanup_terminal_session(
+            session_id, keep_sequences=session_id in self._active_agents
+        )
         return self._to_info(sm)
 
     async def fail(
@@ -440,10 +438,19 @@ class SessionService:
             self._update_pg_status_sync, session_id, SessionStatus.FAILED, sm.state
         )
 
-        # 从内存缓存移除（已持久化到 PG）
-        self._sessions.pop(session_id, None)
-
+        await self._cleanup_terminal_session(session_id)
         return self._to_info(sm)
+
+    async def _cleanup_terminal_session(
+        self, session_id: str, *, keep_sequences: bool = False
+    ) -> None:
+        """终态 Session 落库后清理内存事件与状态机缓存，读取回查 PG。"""
+        try:
+            await self._publisher.drain(session_id)
+        except Exception as e:
+            logger.warning("终态事件持久化失败: session=%s error=%s", session_id, e)
+        self._publisher.clear(session_id, clear_sequences=not keep_sequences)
+        self._sessions.pop(session_id, None)
 
     async def checkpoint(
         self,
@@ -1243,6 +1250,8 @@ class SessionService:
                 logger.error("Session fail 转换也失败: session=%s", session_id, exc_info=True)
         finally:
             self._active_agents.pop(session_id, None)
+            if session_id not in self._sessions:
+                self._publisher.clear(session_id)
 
     async def _drain_quietly(self, session_id: str | None = None) -> None:
         """失败路径尽力清空待持久化任务，不掩盖原始异常。"""
@@ -1601,7 +1610,9 @@ class SessionService:
             try:
                 sm = await self._load_from_pg(session_id)
                 if sm:
-                    self._sessions[session_id] = sm
+                    # 终态 Session 不常驻内存，按需从 PG 加载
+                    if sm.status not in _TERMINAL_STATUSES:
+                        self._sessions[session_id] = sm
                     # 已存在的 Session 可能保留历史事件：对齐事件序号，避免重启/恢复后 UNIQUE 冲突
                     await self._publisher.ensure_session_sequence(session_id)
                     return sm
@@ -1891,6 +1902,7 @@ class SessionService:
                 SessionStatus.COMPLETED.value,
                 SessionStatus.FAILED.value,
                 SessionStatus.CANCELLED.value,
+                SessionStatus.TIMEOUT.value,
                 SessionStatus.ABORTED.value,
             }
 

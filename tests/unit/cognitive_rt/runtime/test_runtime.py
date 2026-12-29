@@ -403,6 +403,33 @@ class TestInMemoryEventBus:
         assert messages[0].data["event_id"] == "evt-002"
 
     @pytest.mark.asyncio
+    async def test_redis_mode_does_not_retain_local_channel_messages(self) -> None:
+        class _FakeRedis:
+            def __init__(self) -> None:
+                self.entries: list[tuple[str, dict]] = []
+
+            async def xadd(self, key: str, fields: dict) -> None:
+                self.entries.append((key, fields))
+
+        bus = InMemoryEventBus()
+        fake_redis = _FakeRedis()
+        bus._connected = True
+        bus._redis = fake_redis
+        mock_event = MagicMock()
+        mock_event.session_id = SESSION_ID
+        mock_event.event_id = "evt-redis"
+        mock_event.event_type = EventType.SESSION_CREATED
+        mock_event.sequence = 1
+        mock_event.timestamp = "2026-01-01T00:00:00Z"
+        mock_event.payload = {}
+
+        await bus.publish(event_record=mock_event)
+
+        assert bus.get_messages(SESSION_ID) == []
+        assert len(fake_redis.entries) == 1
+        assert fake_redis.entries[0][0] == f"reqradar:events:{SESSION_ID}"
+
+    @pytest.mark.asyncio
     async def test_subscribe_and_notify(self, event_bus: InMemoryEventBus) -> None:
         """订阅者应收到消息通知。"""
         subscriber = MagicMock()
@@ -606,6 +633,36 @@ class TestCheckpointStorage:
         assert len(states) == 2
         assert states[0]["version"] == 3
         assert states[1]["version"] == 4
+
+    def test_hot_storage_bounds_session_count(self) -> None:
+        storage = HotStateStorage(max_hot=1, max_sessions=2)
+        for session_id in ("s1", "s2", "s3"):
+            record = MagicMock()
+            record.session_id = session_id
+            record.checkpoint_id = f"cp-{session_id}"
+            record.version = 1
+            record.state_summary = StateSummary()
+            record.hot_state = {}
+            record.created_at = "2026-01-01T00:00:00Z"
+            storage.save(record)
+        assert storage.get_all("s1") == []
+        assert len(storage.get_all("s2")) == 1
+        assert len(storage.get_all("s3")) == 1
+
+    def test_cold_storage_memory_entries_are_bounded(self) -> None:
+        storage = ColdStateStorage(max_entries=2)
+        for i in range(3):
+            record = MagicMock()
+            record.checkpoint_id = f"cp-{i}"
+            record.session_id = SESSION_ID
+            record.version = i + 1
+            record.created_at = "2026-01-01T00:00:00Z"
+            record.state_summary = {}
+            record.hot_state = {}
+            storage.save(record)
+        assert storage.load("memory://cp-0") is None
+        assert storage.load("memory://cp-1") is not None
+        assert storage.load("memory://cp-2") is not None
 
     def test_cold_storage_memory_uri(
         self, cold_storage: ColdStateStorage, state_summary: StateSummary
@@ -1449,10 +1506,10 @@ class TestSessionPersistence:
         with contextlib.suppress(RuntimeError):
             await service._publisher.drain()
 
-        events = service._publisher.get_events(info.session_id)
-        event_types = [event.event_type for event in events]
-        assert EventType.SESSION_COMPLETED not in event_types
-        assert event_types.count(EventType.SESSION_FAILED) == 1
+        # 终态清理后内存事件为空，历史事件从 PG 回查；失败路径不应写入 SESSION_COMPLETED
+        assert service._publisher.get_events(info.session_id) == []
+        persisted_events = await service.load_events_from_pg(info.session_id, limit=0)
+        assert all(evt["event_type"] != EventType.SESSION_COMPLETED.value for evt in persisted_events)
 
         async with factory() as db:
             row = (
@@ -1785,8 +1842,12 @@ class TestReviewRegressions:
             assert row.status == SessionStatus.CANCELLED.value
             assert "final_report_data" not in (row.state or {})
 
-        event_types = [event.event_type for event in service._publisher.get_events(info.session_id)]
-        assert EventType.SESSION_COMPLETED not in event_types
+        assert service._publisher.get_events(info.session_id) == []
+        assert info.session_id not in service._sessions
+        persisted_events = await service.load_events_from_pg(info.session_id, limit=0)
+        event_types = [evt["event_type"] for evt in persisted_events]
+        assert EventType.SESSION_CANCELLED.value in event_types
+        assert EventType.SESSION_COMPLETED.value not in event_types
 
     async def test_cancel_between_completion_check_and_commit_keeps_cancelled(
         self, runtime_pg, seed_project, monkeypatch
