@@ -30,14 +30,102 @@ def _verify_password(password: str, hashed: str) -> bool:
 
 
 _start_time: float = 0.0
-JWT_SECRET = os.environ.get("JWT_SECRET", "")
-if not JWT_SECRET:
-    logging.getLogger("reqradar.auth").warning("JWT_SECRET 未配置，使用不安全的默认密钥")
-    JWT_SECRET = "dev-secret-not-for-production"
+_INSECURE_DEV_JWT_SECRET = "dev-secret-not-for-production"
+_INSECURE_DEV_ADMIN_PASSWORD = "admin123"
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-# 默认管理员账号：可通过环境变量覆盖（首次启动时创建）
-DEFAULT_ADMIN_EMAIL = os.environ.get("REQRADAR_DEFAULT_ADMIN_EMAIL", "admin@reqradar.local")
-DEFAULT_ADMIN_PASSWORD = os.environ.get("REQRADAR_DEFAULT_ADMIN_PASSWORD", "admin123")
+
+
+def _is_production() -> bool:
+    env = (os.environ.get("REQRADAR_ENV") or os.environ.get("APP_ENV") or "development").strip()
+    return env.lower() in {"prod", "production"}
+
+
+def _get_jwt_secret() -> str:
+    """读取 JWT 密钥；生产环境缺失时 fail-fast，开发环境允许本地回退。"""
+    secret = os.environ.get("JWT_SECRET", "").strip()
+    if secret:
+        return secret
+    if _is_production():
+        raise RuntimeError("JWT_SECRET 未配置，生产环境拒绝启动")
+    logger.warning("JWT_SECRET 未配置，使用不安全的开发默认密钥")
+    return _INSECURE_DEV_JWT_SECRET
+
+
+def _get_default_admin_password(*, seeding: bool) -> str:
+    """读取默认管理员初始密码；生产环境首次创建管理员时要求显式配置。"""
+    password = os.environ.get("REQRADAR_DEFAULT_ADMIN_PASSWORD", "").strip()
+    if password:
+        return password
+    if _is_production() and seeding:
+        raise RuntimeError("REQRADAR_DEFAULT_ADMIN_PASSWORD 未配置，生产环境拒绝创建默认管理员")
+    if seeding:
+        logger.warning("REQRADAR_DEFAULT_ADMIN_PASSWORD 未配置，使用开发默认密码")
+    return _INSECURE_DEV_ADMIN_PASSWORD
+
+
+def _default_admin_email() -> str:
+    return os.environ.get("REQRADAR_DEFAULT_ADMIN_EMAIL", "admin@reqradar.local")
+
+
+class _LoginThrottle:
+    """按 IP + 用户名记录登录失败并在阈值后指数退避。"""
+
+    def __init__(self, max_failures: int = 5, window_seconds: float = 300.0) -> None:
+        self._max_failures = max_failures
+        self._window_seconds = window_seconds
+        self._failures: dict[tuple[str, str], tuple[int, float, float]] = {}
+
+    def clear(self) -> None:
+        self._failures.clear()
+
+    def check(self, key: tuple[str, str], now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        entry = self._failures.get(key)
+        if entry is None:
+            return
+        count, first_at, blocked_until = entry
+        if now - first_at > self._window_seconds and now >= blocked_until:
+            self._failures.pop(key, None)
+            return
+        if blocked_until > now:
+            retry_after = max(1, int(blocked_until - now))
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": {
+                        "code": "TOO_MANY_ATTEMPTS",
+                        "message": "登录失败次数过多，请稍后重试",
+                    }
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    def record_failure(self, key: tuple[str, str], now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        entry = self._failures.get(key)
+        if entry is None or (now - entry[1] > self._window_seconds and now >= entry[2]):
+            count, first_at, blocked_until = 0, now, 0.0
+        else:
+            count, first_at, blocked_until = entry
+        count += 1
+        if count >= self._max_failures:
+            delay = min(30.0 * (2 ** (count - self._max_failures)), 900.0)
+            blocked_until = now + delay
+            first_at = now
+        self._failures[key] = (count, first_at, blocked_until)
+
+    def reset(self, key: tuple[str, str]) -> None:
+        self._failures.pop(key, None)
+
+
+_login_throttle = _LoginThrottle()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",", 1)[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 class VerifyRequest(BaseModel):
@@ -84,6 +172,7 @@ def _str_to_uuid(s: str) -> UUID:
 async def lifespan(app: FastAPI):
     global _start_time
     _start_time = time.time()
+    _get_jwt_secret()
     logger.info("Auth Service 启动")
     database_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///./reqradar_dev.db")
     engine = create_engine(database_url)
@@ -95,18 +184,19 @@ async def lifespan(app: FastAPI):
     async with session_factory() as session:
         existing = await session.get(User, uuid5(NAMESPACE_DNS, "admin"))
         if existing is None:
+            admin_password = _get_default_admin_password(seeding=True)
             session.add(
                 User(
                     id=uuid5(NAMESPACE_DNS, "admin"),
                     username="admin",
-                    email=DEFAULT_ADMIN_EMAIL,
-                    hashed_password=_hash_password(DEFAULT_ADMIN_PASSWORD),
+                    email=_default_admin_email(),
+                    hashed_password=_hash_password(admin_password),
                     is_active=True,
                     is_superuser=True,
                 )
             )
             await session.commit()
-            logger.info("已创建默认管理员用户: admin / %s", DEFAULT_ADMIN_PASSWORD)
+            logger.info("已创建默认管理员用户: admin（初始密码来自环境变量）")
 
     yield
     await engine.dispose()
@@ -149,32 +239,33 @@ async def health():
 
 
 @app.post("/api/v2/auth/login")
-async def login(req: LoginRequest):
+async def login(req: LoginRequest, request: Request):
     """用户登录：校验用户名密码，签发 JWT Token。"""
     from reqradar.infrastructure.auth import create_jwt_token
+
+    throttle_key = (_client_ip(request), req.username.strip().lower())
+    _login_throttle.check(throttle_key)
 
     async with app.state.db_session_factory() as session:
         # 通过 username 查询用户（username 有唯一约束）
         result = await session.execute(User.__table__.select().where(User.username == req.username))
         row = result.first()
 
-    if row is None or not row.is_active:
+    password_ok = (
+        row is not None and row.is_active and _verify_password(req.password, row.hashed_password)
+    )
+    if not password_ok:
+        _login_throttle.record_failure(throttle_key)
         raise HTTPException(
             status_code=401,
             detail={"error": {"code": "AUTH_FAILED", "message": "用户名或密码错误"}},
         )
 
-    # 校验密码（bcrypt 哈希比对）
-    if not _verify_password(req.password, row.hashed_password):
-        raise HTTPException(
-            status_code=401,
-            detail={"error": {"code": "AUTH_FAILED", "message": "用户名或密码错误"}},
-        )
-
+    _login_throttle.reset(throttle_key)
     token = create_jwt_token(
         user_id=str(row.id),
         username=row.username,
-        secret=JWT_SECRET,
+        secret=_get_jwt_secret(),
     )
     return {"access_token": token, "token_type": "bearer", "expires_in": 7200}
 
@@ -190,7 +281,7 @@ async def verify_token_public(request: Request):
 
     token = auth_header[7:]
     try:
-        payload = decode_jwt_token(token, JWT_SECRET)
+        payload = decode_jwt_token(token, _get_jwt_secret())
     except Exception:
         return {"valid": False, "user": None}
 
@@ -223,7 +314,7 @@ async def verify_token(req: VerifyRequest):
     from reqradar.infrastructure.auth import decode_jwt_token
 
     try:
-        payload = decode_jwt_token(req.token, JWT_SECRET)
+        payload = decode_jwt_token(req.token, _get_jwt_secret())
 
         user_id = payload.get("sub", "")
         async with app.state.db_session_factory() as session:
@@ -270,7 +361,7 @@ async def issue_token(req: IssueRequest):
     token = create_jwt_token(
         user_id=req.user_id,
         username=req.username,
-        secret=JWT_SECRET,
+        secret=_get_jwt_secret(),
     )
 
     async with app.state.db_session_factory() as session:
@@ -311,7 +402,7 @@ async def get_current_user(request: Request):
     try:
         from reqradar.infrastructure.auth import decode_jwt_token
 
-        user_info = decode_jwt_token(token, JWT_SECRET)
+        user_info = decode_jwt_token(token, _get_jwt_secret())
         if isinstance(user_info, dict) and not user_info.get("valid", True):
             raise HTTPException(
                 status_code=401,

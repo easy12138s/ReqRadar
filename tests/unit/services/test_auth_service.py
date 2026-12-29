@@ -9,8 +9,9 @@ from httpx import ASGITransport, AsyncClient
 @pytest.fixture
 async def app():
     from reqradar.kernel.database import Base, create_engine, create_session_factory
-    from services.auth.app import app
+    from services.auth.app import _login_throttle, app
 
+    _login_throttle.clear()
     engine = create_engine("sqlite+aiosqlite://")
     session_factory = create_session_factory(engine)
     async with engine.begin() as conn:
@@ -18,6 +19,7 @@ async def app():
     app.state.db_session_factory = session_factory
     app.state.db_engine = engine
     yield app
+    _login_throttle.clear()
     await engine.dispose()
 
 
@@ -50,6 +52,39 @@ class TestAuthHealth:
     async def test_health(self, client):
         resp = await client.get("/health")
         assert resp.status_code == 200
+
+
+class TestAuthSecurity:
+    @pytest.mark.anyio
+    async def test_login_throttled_after_repeated_failures(self, client):
+        for _ in range(5):
+            resp = await client.post(
+                "/api/v2/auth/login",
+                json={"username": "throttle-user", "password": "wrong"},
+            )
+            assert resp.status_code == 401
+        blocked = await client.post(
+            "/api/v2/auth/login",
+            json={"username": "throttle-user", "password": "wrong"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.headers.get("Retry-After")
+
+    def test_production_requires_jwt_secret(self, monkeypatch):
+        from services.auth.app import _get_jwt_secret
+
+        monkeypatch.setenv("REQRADAR_ENV", "production")
+        monkeypatch.delenv("JWT_SECRET", raising=False)
+        with pytest.raises(RuntimeError):
+            _get_jwt_secret()
+
+    def test_production_requires_admin_password_for_seeding(self, monkeypatch):
+        from services.auth.app import _get_default_admin_password
+
+        monkeypatch.setenv("REQRADAR_ENV", "production")
+        monkeypatch.delenv("REQRADAR_DEFAULT_ADMIN_PASSWORD", raising=False)
+        with pytest.raises(RuntimeError):
+            _get_default_admin_password(seeding=True)
 
 
 class TestAuthIssue:
