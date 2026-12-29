@@ -72,6 +72,8 @@ def test_parse_requirement_archive_supports_multiformat_documents():
     assert by_code["v2.20/02-流程"]["raw_bytes"] == b"%PDF-1.4 fake"
     assert by_code["v2.20/02-流程"]["content"] == ""
     assert by_code["v2.20/04-页面"]["source_format"] == "html"
+    assert by_code["v2.20/04-页面"]["title"] == "页面需求"
+    assert by_code["v2.20/02-流程"]["title"] == "02-流程"
     assert archive.archive_document_filename("v2.20/01-收费", ".pdf").endswith(".pdf")
 
 

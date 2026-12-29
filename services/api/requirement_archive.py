@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import io
 import logging
 import mimetypes
@@ -37,6 +38,7 @@ MAX_DOCS = 500
 _DOC_EXTENSIONS = frozenset(SUPPORTED_REQUIREMENT_EXTENSIONS)
 _MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown"})
 _PLAIN_TEXT_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
+_HTML_EXTENSIONS = frozenset({".html", ".htm"})
 logger = logging.getLogger(__name__)
 
 
@@ -123,6 +125,9 @@ def parse_requirement_archive(data: bytes) -> list[dict[str, Any]]:
                 raise ValueError(f"归档内存在重复需求标识: {release_code}")
             seen_release_codes.add(release_code)
             title = _extract_title(text, stem) if text else stem[:255]
+            if not text and suffix in _HTML_EXTENSIONS:
+                html_snippet = raw.decode("utf-8", errors="replace")[:65536]
+                title = _extract_title(html_snippet, stem)
             docs.append(
                 {
                     "relative_path": rel,
@@ -156,6 +161,17 @@ def _extract_title(text: str, fallback: str) -> str:
             title = stripped[2:].strip()
             if title:
                 return title[:255]
+    for pattern in (
+        r"<title\b[^>]*>(.*?)</title\s*>",
+        r"<h1\b[^>]*>(.*?)</h1\s*>",
+    ):
+        match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
+        if not match:
+            continue
+        cleaned = re.sub(r"<[^>]+>", " ", match.group(1))
+        title = re.sub(r"\s+", " ", html_lib.unescape(cleaned)).strip()
+        if title:
+            return title[:255]
     return fallback[:255]
 
 
