@@ -1005,6 +1005,44 @@ class SessionService:
             evidence = evidence[offset:]
         return evidence[:limit]
 
+    async def get_evidence_count(
+        self, session_id: str, evidence_type: str | None = None
+    ) -> int:
+        """返回证据总数（用于分页 total，不受单页 200 条上限影响）。"""
+        await self._get(session_id)
+        events = self._publisher.get_events(session_id)
+        count = 0
+        for evt in events:
+            evt_type = getattr(evt.event_type, "value", evt.event_type)
+            if evt_type != "EVIDENCE_ADDED":
+                continue
+            payload = evt.payload or {}
+            if evidence_type and payload.get("evidence_type") != evidence_type:
+                continue
+            count += 1
+        if count > 0 or not self._db_session_factory:
+            return count
+        session_uuid = _safe_uuid(session_id)
+        if session_uuid is None:
+            return 0
+        try:
+            from sqlalchemy import func, select
+
+            from reqradar.kernel.models import EvidenceRecord
+
+            statement = (
+                select(func.count())
+                .select_from(EvidenceRecord)
+                .where(EvidenceRecord.session_id == session_uuid)
+            )
+            if evidence_type:
+                statement = statement.where(EvidenceRecord.type == evidence_type)
+            async with self._db_session_factory() as db_session:
+                return int((await db_session.execute(statement)).scalar() or 0)
+        except Exception as e:
+            logger.warning("PG 证据计数失败: %s", e, exc_info=True)
+            return 0
+
     async def _query_evidence_from_pg(
         self, session_id: str, evidence_type: str | None, limit: int
     ) -> list[dict]:
@@ -1027,8 +1065,14 @@ class SessionService:
 
     @staticmethod
     def _evidence_row_to_payload(row) -> dict:
-        """将 EvidenceRecord 行转换为 API payload，保留原始 ev id。"""
+        """将 EvidenceRecord 行转换为 API payload，保留原始 ev id 与创建时间。"""
         detail = dict(getattr(row, "detail", None) or {})
+        created_at = getattr(row, "created_at", None)
+        created_iso = (
+            created_at.isoformat()
+            if hasattr(created_at, "isoformat")
+            else (str(created_at) if created_at else None)
+        )
         return {
             "evidence_id": detail.get("original_evidence_id", row.id),
             "id": row.id,
@@ -1039,6 +1083,7 @@ class SessionService:
             "confidence_score": row.confidence_score,
             "dimension_refs": list(getattr(row, "dimension_refs", None) or []),
             "status": row.status,
+            "created_at": created_iso,
         }
 
     async def get_dimensions(self, session_id: str) -> dict:

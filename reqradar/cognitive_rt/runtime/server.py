@@ -879,11 +879,12 @@ async def get_evidence(
         items = await _service.get_evidence(
             session_id, evidence_type=type, limit=limit, offset=offset
         )
+        total = await _service.get_evidence_count(session_id, evidence_type=type)
     except KeyError as e:
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
-    return {"session_id": session_id, "items": items, "total": len(items), "offset": offset}
+    return {"session_id": session_id, "items": items, "total": total, "offset": offset}
 
 
 @app.get("/internal/v2/sessions/{session_id}/dimensions")

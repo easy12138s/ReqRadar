@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -507,6 +508,7 @@ def _publish_new_evidence(
                     "dimension_refs": list(evidence.dimensions),
                     "step": step,
                     "tool": tool_name,
+                    "created_at": datetime.now(UTC).isoformat(),
                 },
             )
     except Exception as e:

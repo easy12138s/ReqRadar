@@ -192,6 +192,62 @@ class TestEvidence:
         resp = await client.get("/internal/v2/sessions/nonexistent/evidence")
         assert resp.status_code == 404
 
+    @pytest.mark.anyio
+    async def test_get_evidence_paginates_beyond_200_and_returns_total(self, client):
+        from datetime import UTC, datetime
+        from types import SimpleNamespace
+
+        from reqradar.cognitive_rt.runtime import server as server_module
+        from reqradar.cognitive_rt.runtime.session_api import SessionService
+        from reqradar.kernel.enums import EventLevel, EventType
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={"project_id": "test-project", "user_id": "test-user"},
+        )
+        session_id = create_resp.json()["session_id"]
+        for index in range(250):
+            server_module._service._publisher.publish(
+                session_id=session_id,
+                event_type=EventType.EVIDENCE_ADDED,
+                event_level=EventLevel.COGNITIVE,
+                producer="test",
+                payload={
+                    "evidence_id": f"ev-{index}",
+                    "evidence_type": "inference",
+                    "content": f"content-{index}",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                },
+            )
+
+        first = await client.get(f"/internal/v2/sessions/{session_id}/evidence?limit=200&offset=0")
+        assert first.status_code == 200
+        first_data = first.json()
+        assert first_data["total"] == 250
+        assert len(first_data["items"]) == 200
+        assert first_data["items"][0]["created_at"] == "2026-01-01T00:00:00+00:00"
+
+        second = await client.get(f"/internal/v2/sessions/{session_id}/evidence?limit=200&offset=200")
+        second_data = second.json()
+        assert second_data["total"] == 250
+        assert len(second_data["items"]) == 50
+        assert second_data["items"][0]["evidence_id"] == "ev-200"
+
+        row = SimpleNamespace(
+            id="row-1",
+            type="code_evidence",
+            content="c",
+            source_uri="file.py",
+            confidence_level="high",
+            confidence_score=0.9,
+            dimension_refs=["impact"],
+            status="verified",
+            detail={},
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        payload = SessionService._evidence_row_to_payload(row)
+        assert payload["created_at"] == "2026-01-01T00:00:00+00:00"
+
 
 class TestDimensions:
     @pytest.mark.anyio
