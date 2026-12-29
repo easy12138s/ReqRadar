@@ -32,6 +32,7 @@ from services.api import (
     project_profile,
     requirement_code_link_sync,
 )
+from services.api.actor_names import attach_actor_names
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -1227,14 +1228,14 @@ async def get_knowledge_pending(
     offset: int = Query(default=0, ge=0, description="偏移量"),
 ):
     """查询待审知识候选队列（含冲突摘要/重复标记/队列汇总）。"""
-    return await knowledge_proxy.list_pending_batches(
+    payload = await knowledge_proxy.list_pending_batches(
         user,
         project_id,
         batch_type=batch_type,
         limit=limit,
         offset=offset,
-        session=session,
     )
+    return await attach_actor_names(session, payload)
 
 
 @app.get("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}")
@@ -1245,7 +1246,8 @@ async def get_knowledge_batch(
     user: CurrentUser,
 ):
     """查询单个审批批次详情（含 conflict snapshot 与 items）。"""
-    return await knowledge_proxy.get_batch_detail(user, project_id, batch_id, session=session)
+    batch = await knowledge_proxy.get_batch_detail(user, project_id, batch_id)
+    return await attach_actor_names(session, batch)
 
 
 @app.post("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}/approve")

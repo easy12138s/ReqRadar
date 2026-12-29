@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from services.api import knowledge_proxy
+from services.api.actor_names import attach_actor_names
 from services.api.knowledge_proxy import (
     build_release_sync_payload,
     canonical_type,
@@ -791,7 +792,7 @@ async def test_attach_actor_names_resolves_user_ids():
             }
         ]
     }
-    out = await knowledge_proxy._attach_actor_names(FakeSession(), payload)
+    out = await attach_actor_names(FakeSession(), payload)
     batch = out["batches"][0]
     assert batch["submitted_by"] == str(uid)
     assert batch["submitted_by_name"] == "alice"
