@@ -266,7 +266,7 @@ export default function ProjectModulesPage() {
       ) : view === 'modules' ? (
         filteredModules.length === 0 ? (
           <div className="rr-panel">
-            <EmptyState icon={<Boxes size={22} />} title={businessModules.length === 0 ? '暂无业务模块' : '没有匹配的业务模块'} description={businessModules.length === 0 ? '可新建模块，或前往数据源触发认知构建。' : '可清除筛选查看全部模块。'} actions={perm.canWrite && businessModules.length === 0 ? <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button> : undefined} />
+            <EmptyState icon={<Boxes size={22} />} title={businessModules.length === 0 ? '暂无业务模块' : '没有匹配的业务模块'} description={businessModules.length === 0 ? (allModules.length > 0 ? '已归档的代码目录画像不计入业务模块；可新建业务模块，或前往数据源触发认知构建。' : '可新建模块，或前往数据源触发认知构建。') : '可清除筛选查看全部模块。'} actions={perm.canWrite && businessModules.length === 0 ? <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button> : undefined} />
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 }}>

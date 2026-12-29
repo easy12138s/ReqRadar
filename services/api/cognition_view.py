@@ -482,7 +482,7 @@ def _build_attention(
         _add(
             "profile_missing",
             1,
-            "尚未建立项目知识画像",
+            "尚未生成项目整体画像",
             f"/projects/{project_id}/cognition/profile",
             "查看画像",
         )
