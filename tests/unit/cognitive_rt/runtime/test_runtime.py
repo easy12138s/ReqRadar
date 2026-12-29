@@ -1520,6 +1520,28 @@ class TestSessionPersistence:
         with pytest.raises(ValueError):
             await broken_storage.drain()
 
+    async def test_manual_checkpoint_is_queryable_immediately_without_drain(
+        self, runtime_pg, seed_project
+    ) -> None:
+        from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
+
+        factory = runtime_pg["async_factory"]
+        service = _make_persistent_service(runtime_pg)
+        project_id = await seed_project(factory, name="checkpoint-immediate")
+        info = await service.create(
+            project_id=project_id,
+            user_id=USER_ID,
+            config={"depth": "quick"},
+            requirement_text=DEFAULT_REQUIREMENT_TEXT,
+        )
+
+        checkpoint_id = await service.checkpoint(info.session_id)
+
+        listed = await service.list_checkpoints(info.session_id)
+        assert listed["total"] == 1
+        detail = await service.get_checkpoint(info.session_id, listed["items"][0]["version"])
+        assert detail["checkpoint_id"] == checkpoint_id
+
     async def test_restart_restores_event_sequence_after_checkpoint_restore(
         self, runtime_pg, seed_project
     ) -> None:

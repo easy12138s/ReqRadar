@@ -172,6 +172,7 @@ class CheckpointStorage:
             async with self._db_session_factory() as db_session:
                 db_session.add(
                     CheckpointModel(
+                        checkpoint_id=UUID(str(getattr(checkpoint_record, "checkpoint_id", ""))),
                         session_id=UUID(session_id),
                         version=getattr(checkpoint_record, "version", 0),
                         previous_version=getattr(checkpoint_record, "previous_version", None),

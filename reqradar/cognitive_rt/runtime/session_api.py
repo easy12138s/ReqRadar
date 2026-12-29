@@ -501,6 +501,8 @@ class SessionService:
         )
         # create_checkpoint 内部已通过 self._storage.save() 持久化
         # 此处不再重复调用 save() 以避免双写导致 PG UNIQUE 冲突
+        # 手动创建检查点必须等待 PG 落库完成后才能返回，避免立即查询/恢复 404
+        await self._checkpoint_storage.drain(session_id)
 
         # 更新 session 的 checkpoint version
         sm.state.last_checkpoint_version = record.version

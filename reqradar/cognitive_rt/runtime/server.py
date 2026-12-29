@@ -498,6 +498,17 @@ async def create_checkpoint(session_id: str):
         raise HTTPException(
             status_code=404, detail={"error": {"code": "SESSION_NOT_FOUND", "message": str(e)}}
         ) from e
+    except Exception as e:
+        logger.error("Checkpoint 持久化失败: session=%s error=%s", session_id, e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": "CHECKPOINT_PERSIST_FAILED",
+                    "message": "检查点保存失败，请稍后重试",
+                }
+            },
+        ) from e
     return {"checkpoint_id": cp_id}
 
 
