@@ -170,6 +170,13 @@ class AuthorizationPolicy:
                 details={"project_id": str(project_id)},
             )
 
+    def _allowed_node_types_for(
+        self, principal: PrincipalContext, batch_type: str
+    ) -> frozenset[str] | None:
+        if principal.role == "service" and batch_type == "submit_knowledge":
+            return _SERVICE_SUBMIT_KNOWLEDGE_TYPES
+        return _ROLE_NODE_TYPES.get(principal.role)
+
     def can_submit(
         self,
         principal: PrincipalContext,
@@ -184,11 +191,7 @@ class AuthorizationPolicy:
         allowed = _ROLE_BATCH_TYPES.get(principal.role, frozenset())
         if batch_type not in allowed:
             return False
-        allowed_types = (
-            _SERVICE_SUBMIT_KNOWLEDGE_TYPES
-            if principal.role == "service" and batch_type == "submit_knowledge"
-            else _ROLE_NODE_TYPES.get(principal.role)
-        )
+        allowed_types = self._allowed_node_types_for(principal, batch_type)
         if allowed_types is not None:
             for node_type in node_types:
                 if node_type not in allowed_types:
@@ -205,12 +208,30 @@ class AuthorizationPolicy:
         self.require_project_view(principal, project_id)
         if principal.effective_read_only:
             raise ForbiddenError("当前主体为只读，禁止提交候选", code="READ_ONLY_FORBIDDEN")
-        if not self.can_submit(principal, project_id, batch_type, node_types):
+        allowed_batch_types = _ROLE_BATCH_TYPES.get(principal.role, frozenset())
+        if batch_type not in allowed_batch_types:
             raise ForbiddenError(
                 f"角色 {principal.role} 无权提交批次类型 {batch_type}",
                 code="SUBMIT_FORBIDDEN",
                 details={"batch_type": batch_type, "role": principal.role},
             )
+        allowed_types = self._allowed_node_types_for(principal, batch_type)
+        if allowed_types is not None:
+            rejected = list(
+                dict.fromkeys(node_type for node_type in node_types if node_type not in allowed_types)
+            )
+            if rejected:
+                raise ForbiddenError(
+                    f"角色 {principal.role} 无权在批次 {batch_type} 中提交节点类型: "
+                    f"{', '.join(rejected)}",
+                    code="SUBMIT_FORBIDDEN",
+                    details={
+                        "batch_type": batch_type,
+                        "role": principal.role,
+                        "rejected_node_types": rejected,
+                        "allowed_node_types": sorted(allowed_types),
+                    },
+                )
 
     def require_review(self, principal: PrincipalContext, project_id: uuid.UUID) -> None:
         self.require_project_view(principal, project_id)

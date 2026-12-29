@@ -100,6 +100,23 @@ def test_role_node_type_rules():
     assert not POLICY.can_submit(service, pid, "submit_knowledge", ["ProjectProfile"])
 
 
+def test_require_submit_reports_rejected_node_types():
+    pid = uuid.uuid4()
+    dev = _principal("dev", [pid])
+    with pytest.raises(ForbiddenError) as exc:
+        POLICY.require_submit(dev, pid, "submit_dev_artifacts", ["Constraint", "Glossary"])
+    assert exc.value.code == "SUBMIT_FORBIDDEN"
+    assert "Constraint" in str(exc.value)
+    assert "submit_dev_artifacts" in str(exc.value)
+    assert exc.value.details["rejected_node_types"] == ["Constraint"]
+    assert "Glossary" in exc.value.details["allowed_node_types"]
+
+    with pytest.raises(ForbiddenError) as batch_exc:
+        POLICY.require_submit(dev, pid, "profile_rebuild")
+    assert "批次类型 profile_rebuild" in str(batch_exc.value)
+    assert "rejected_node_types" not in (batch_exc.value.details or {})
+
+
 def test_review_only_admin_or_pm():
     pid = uuid.uuid4()
     assert POLICY.can_review(_principal("admin", [pid]), pid)
