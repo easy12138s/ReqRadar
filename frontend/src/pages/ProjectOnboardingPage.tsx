@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Checkbox, message } from 'antd';
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Database, FileArchive, FolderGit2, FolderOpen, Rocket, Sparkles } from 'lucide-react';
-import { createProject, createProjectUpload, indexProject, scanProjectProfile } from '@/api/projects';
+import { rebuildProjectKnowledge } from '@/api/knowledge';
+import { createCognitionBuildTask, createProject, createProjectUpload, scanProjectProfile } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import FormField from '@/components/ui/FormField';
@@ -107,22 +108,33 @@ export default function ProjectOnboardingPage() {
 
       const tasks: Array<{ key: string; title: string; status: string; message?: string }> = [];
       if (sourceType !== 'empty' && triggerIndex) {
-        setRunTasks([{ key: 'index', title: '代码索引', status: 'running' }]);
+        setRunTasks([{ key: 'index', title: '认知构建', status: 'running' }]);
         try {
-          const res = await indexProject(projectId);
-          tasks.push({ key: 'index', title: '代码索引', status: res.errors?.length ? 'warning' : 'success', message: res.errors?.length ? res.errors.slice(0, 2).join('；') : '代码索引完成' });
+          const task = await createCognitionBuildTask(projectId, { trigger: 'manual' });
+          tasks.push({ key: 'index', title: '认知构建', status: 'success', message: `任务 ${task.task_id.slice(0, 8)} 已创建，可在数据源页查看索引进度` });
         } catch (err) {
-          tasks.push({ key: 'index', title: '代码索引', status: 'error', message: extractErrorMessage(err, '代码索引失败，可稍后在数据源页重试') });
+          tasks.push({ key: 'index', title: '认知构建', status: 'error', message: extractErrorMessage(err, '创建认知构建任务失败，可稍后在数据源页重试') });
         }
         setRunTasks([...tasks]);
       }
       if (triggerScan) {
-        setRunTasks([...tasks, { key: 'scan', title: '扫描画像与认知构建', status: 'running' }]);
+        setRunTasks([...tasks, { key: 'scan', title: '扫描画像并生成候选', status: 'running' }]);
         try {
           const res = await scanProjectProfile(projectId);
-          tasks.push({ key: 'scan', title: '扫描画像与认知构建', status: res.warnings?.length ? 'warning' : 'success', message: res.warnings?.length ? res.warnings.slice(0, 2).join('；') : '画像扫描完成，可继续在数据源页启动认知构建' });
+          let scanStatus = res.warnings?.length ? 'warning' : 'success';
+          let message = res.warnings?.length ? `扫描完成，提示：${res.warnings.slice(0, 2).join('；')}` : '画像扫描完成';
+          try {
+            const rebuild = await rebuildProjectKnowledge(projectId);
+            if (rebuild.status === 'noop') message += '；画像候选已是最新';
+            else if (rebuild.pending) message += `；已生成 ${rebuild.pending} 条画像候选，待审批后展示`;
+            else if (rebuild.batch_id) message += '；画像候选已提交';
+          } catch (err) {
+            scanStatus = 'warning';
+            message += `；生成画像候选失败：${extractErrorMessage(err, '请稍后重试')}`;
+          }
+          tasks.push({ key: 'scan', title: '扫描画像并生成候选', status: scanStatus, message });
         } catch (err) {
-          tasks.push({ key: 'scan', title: '扫描画像与认知构建', status: 'error', message: extractErrorMessage(err, '画像扫描失败，可稍后在数据源页重试') });
+          tasks.push({ key: 'scan', title: '扫描画像并生成候选', status: 'error', message: extractErrorMessage(err, '画像扫描失败，可稍后在数据源页重试') });
         }
         setRunTasks([...tasks]);
       }
@@ -242,11 +254,11 @@ export default function ProjectOnboardingPage() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
                 <Checkbox checked={triggerIndex} disabled={sourceType === 'empty'} onChange={(e) => setTriggerIndex(e.target.checked)} />
-                <span><strong style={{ fontSize: 'var(--text-sm)' }}>触发代码索引</strong><span className="rr-muted" style={{ display: 'block' }}>{sourceType === 'empty' ? '暂不接入资料时不执行代码索引' : '解析仓库代码模块、依赖与符号位置'}</span></span>
+                <span><strong style={{ fontSize: 'var(--text-sm)' }}>启动认知构建</strong><span className="rr-muted" style={{ display: 'block' }}>{sourceType === 'empty' ? '暂不接入资料时不执行认知构建' : '创建异步构建任务：解析代码模块、依赖与 Git 历史'}</span></span>
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
                 <Checkbox checked={triggerScan} onChange={(e) => setTriggerScan(e.target.checked)} />
-                <span><strong style={{ fontSize: 'var(--text-sm)' }}>扫描画像与认知构建</strong><span className="rr-muted" style={{ display: 'block' }}>扫描项目画像基础数据；完整认知构建可在数据源页启动</span></span>
+                <span><strong style={{ fontSize: 'var(--text-sm)' }}>扫描画像并生成候选</strong><span className="rr-muted" style={{ display: 'block' }}>扫描项目画像基础数据，并提交知识画像候选等待审批</span></span>
               </label>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
@@ -270,7 +282,7 @@ export default function ProjectOnboardingPage() {
                     <dt>项目名称</dt><dd>{name}</dd>
                     <dt>项目描述</dt><dd>{description || '—'}</dd>
                     <dt>资料类型</dt><dd>{SOURCE_CARDS[sourceType].title}{sourceType === 'git' ? ` · ${gitUrl}` : sourceType === 'local' ? ` · ${localPath}` : sourceType === 'upload' && file ? ` · ${file.name}` : ''}</dd>
-                    <dt>初始化动作</dt><dd>{[sourceType !== 'empty' && triggerIndex ? '代码索引' : null, triggerScan ? '扫描画像' : null].filter(Boolean).join('、') || '暂不执行，稍后在数据源页初始化'}</dd>
+                    <dt>初始化动作</dt><dd>{[sourceType !== 'empty' && triggerIndex ? '认知构建' : null, triggerScan ? '扫描画像并生成候选' : null].filter(Boolean).join('、') || '暂不执行，稍后在数据源页初始化'}</dd>
                   </dl>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>

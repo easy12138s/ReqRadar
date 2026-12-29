@@ -5,7 +5,7 @@ import { Modal, message } from 'antd';
 import { ArrowRight, BookOpen, Database, Pencil, ShieldCheck } from 'lucide-react';
 import { getProject, getProjectProfile } from '@/api/projects';
 import { getCognition } from '@/api/cognition';
-import { getProjectKnowledge, putKnowledgeProfile } from '@/api/knowledge';
+import { getProjectKnowledge, putKnowledgeProfile, rebuildProjectKnowledge } from '@/api/knowledge';
 import type { KnowledgeEntry } from '@/types/knowledge';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import PageHeader from '@/components/ui/PageHeader';
@@ -119,6 +119,19 @@ export default function ProjectProfilePage() {
     onError: (err) => message.error(extractErrorMessage(err, '提交画像编辑失败')),
   });
 
+  const rebuildMutation = useMutation({
+    mutationFn: () => rebuildProjectKnowledge(projectId),
+    onSuccess: (res) => {
+      if (res.status === 'noop') message.info('画像候选已是最新，无需重建');
+      else if (res.pending) message.success(`已生成 ${res.pending} 条画像候选，请前往待审批`);
+      else message.success('画像候选已提交');
+      void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['knowledge-pending', projectId] });
+    },
+    onError: (err) => message.error(extractErrorMessage(err, '生成画像候选失败')),
+  });
+
   const openNode = (id: string) => {
     const next = new URLSearchParams(searchParams);
     next.set('node', id);
@@ -217,6 +230,7 @@ export default function ProjectProfilePage() {
         actions={
           <>
             {perm.canReview && <Link to={`/projects/${projectId}/knowledge/pending`}><Button variant="secondary" size="sm">去待审批</Button></Link>}
+            {perm.canManage && <Button variant="secondary" size="sm" loading={rebuildMutation.isPending} onClick={() => rebuildMutation.mutate()}>重建知识画像</Button>}
             {perm.canManage && <Button variant="primary" size="sm" icon={<Pencil size={13} />} onClick={openEdit}>编辑画像</Button>}
             <Link to={`/projects/${projectId}/sources`}><Button variant="ghost" size="sm" icon={<Database size={13} />}>去数据源构建</Button></Link>
           </>
@@ -248,7 +262,7 @@ export default function ProjectProfilePage() {
                 </div>
               </div>
             ) : (
-              <div className="rr-muted">暂无已审批的项目画像；可从数据源触发扫描与认知构建。</div>
+              <div className="rr-muted">{perm.canManage ? '暂无已审批的项目画像；点击“重建知识画像”生成候选，审批通过后展示。' : '暂无已审批的项目画像。'}</div>
             )}
           </section>
 

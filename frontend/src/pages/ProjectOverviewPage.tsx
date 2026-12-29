@@ -79,7 +79,7 @@ export default function ProjectOverviewPage() {
   return (
     <div className="rr-page">
       <div className="rr-metric-grid">
-        <MetricCard label="项目状态" value={pStatus.label} hint={`来源类型：${sourceLabel}`} tone={project.status === 'ready' ? 'success' : project.status === 'error' ? 'warning' : 'default'} />
+        <MetricCard label="项目状态" value={pStatus.label} hint={`来源类型：${sourceLabel}`} tone={project.status === 'ready' ? 'success' : project.status === 'error' || project.status === 'failed' || project.status === 'stale' ? 'warning' : 'default'} />
         <MetricCard label="认知覆盖" value={`${readyDimensions}/${dimensions.length || 7}`} hint="已就绪的认知维度" to={`/projects/${projectId}/cognition`} tone="accent" />
         <MetricCard label="知识资产" value={overview?.nodes.total ?? '—'} hint={`待审批 ${pendingCount} 批次`} to={`/projects/${projectId}/knowledge/assets`} />
         <MetricCard label="需要关注" value={attention.length} hint="认知缺口、冲突或数据源异常" tone={attention.length > 0 ? 'warning' : 'success'} to={`/projects/${projectId}/cognition`} />
@@ -121,7 +121,7 @@ export default function ProjectOverviewPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--color-divider)', fontSize: 'var(--text-sm)' }}>
             <Database size={14} style={{ color: 'var(--color-text-tertiary)' }} />
             <span>{cognition.sources.length} 个数据源</span>
-            {latestSource?.index_status && <StatusBadge label={`索引${indexStatusConfig[latestSource.index_status]?.label ?? latestSource.index_status}`} tone={indexStatusConfig[latestSource.index_status]?.tone ?? 'neutral'} size="small" />}
+            {latestSource?.index_status && <StatusBadge label={indexStatusConfig[latestSource.index_status]?.label ?? latestSource.index_status} tone={indexStatusConfig[latestSource.index_status]?.tone ?? 'neutral'} size="small" />}
             {latestSource?.indexed_at && <span className="rr-muted" title={formatDateTime(latestSource.indexed_at)}>最近索引 {formatDateTime(latestSource.indexed_at)}</span>}
             <Link to={`/projects/${projectId}/sources`} style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)' }}>查看数据源 <ArrowRight size={12} /></Link>
           </div>

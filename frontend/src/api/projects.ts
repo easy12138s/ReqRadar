@@ -63,11 +63,6 @@ export async function deleteProject(projectId: string): Promise<void> {
   await client.delete(`/projects/${projectId}`);
 }
 
-export async function indexProject(projectId: string): Promise<{ project_id: string; status: string; indexed_at: string; errors: string[] }> {
-  const { data } = await client.post(`/projects/${projectId}/index`);
-  return data;
-}
-
 export interface ProjectProfileHealth {
   total: number;
   active: number;

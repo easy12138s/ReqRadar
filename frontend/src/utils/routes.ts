@@ -20,6 +20,7 @@ export function projectStatusLabel(status: string | null | undefined): string {
     creating: '创建中',
     indexing: '索引中',
     archived: '已归档',
+    stale: '已过期',
     error: '异常',
     failed: '异常',
   };

@@ -2368,17 +2368,16 @@ class TestCognitionRoutes:
         assert kwargs["limit"] == 10 and kwargs["offset"] == 0
 
 
-class TestIndexReconcileFreshness:
-    """T1.6：索引成功 best-effort 调用 freshness reconcile，失败不影响索引返回。"""
+class TestIndexQueuesCognitionBuild:
+    """兼容索引入口改为入队异步认知构建任务，不再同步等待 ingestion。"""
 
-    def test_index_success_calls_reconcile(
+    def test_index_enqueues_build_task(
         self, mock_knowledge: AsyncMock, client: TestClient, tmp_path, monkeypatch
     ):
         import uuid
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from services.api import knowledge_proxy
         from services.api.app import app, get_db_session
 
         repo = tmp_path / "repo"
@@ -2393,7 +2392,9 @@ class TestIndexReconcileFreshness:
             indexed_revision=None,
             index_metadata=None,
             profile_data=None,
+            source_type="local",
         )
+
         def _scalars_result(rows):
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(rows)))
 
@@ -2402,34 +2403,15 @@ class TestIndexReconcileFreshness:
             SimpleNamespace(scalar_one_or_none=lambda: project),
             _scalars_result([]),
         ]
+        fake_session.add = MagicMock()
         fake_session.commit = AsyncMock()
-        fake_session.refresh = AsyncMock()
 
         async def _override_db():
             yield fake_session
 
-        fake_response = SimpleNamespace(status_code=200, text="ok")
-
-        class _FakeAsyncClient:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
-                return False
-
-            async def post(self, *args, **kwargs):
-                return fake_response
-
-        reconcile = AsyncMock(return_value={"degraded": True})
+        enqueue = AsyncMock(return_value={"task_id": "task-1", "status": "pending"})
         app.dependency_overrides[get_db_session] = _override_db
-        with (
-            patch("services.api.app._git_head_revision", return_value="rev-abc"),
-            patch("services.api.app.httpx.AsyncClient", _FakeAsyncClient),
-            patch.object(knowledge_proxy, "reconcile_source_freshness", reconcile),
-        ):
+        with patch("services.api.app._enqueue_cognition_build_task", enqueue):
             try:
                 resp = client.post(
                     f"/api/v2/projects/{PROJECT_ID}/index", headers=AUTH_HEADER
@@ -2438,12 +2420,12 @@ class TestIndexReconcileFreshness:
                 app.dependency_overrides.pop(get_db_session, None)
 
         assert resp.status_code == 200, resp.text
-        assert resp.json()["indexed_revision"] == "rev-abc"
-        reconcile.assert_awaited_once()
-        args = reconcile.call_args.args
-        assert args[0]["user_id"] == VALID_USER["user_id"]
-        assert args[1] == PROJECT_ID
-        assert args[2] == {f"repo:{PROJECT_ID}:main": "rev-abc"}
+        body = resp.json()
+        assert body["queued"] is True
+        assert body["task_id"] == "task-1"
+        assert body["status"] == "indexing"
+        assert body["errors"] == []
+        enqueue.assert_awaited_once()
 
 
 @pytest.mark.asyncio

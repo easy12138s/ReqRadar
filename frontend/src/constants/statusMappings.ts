@@ -209,7 +209,9 @@ export const projectStatusConfig: Record<string, ToneConfig> = {
   indexing: { label: '索引中', tone: 'accent' },
   indexing_ready: { label: '就绪', tone: 'success' },
   archived: { label: '已归档', tone: 'neutral' },
+  stale: { label: '已过期', tone: 'warning' },
   error: { label: '异常', tone: 'error' },
+  failed: { label: '异常', tone: 'error' },
 };
 
 export const indexStatusConfig: Record<string, ToneConfig> = {
@@ -313,14 +315,11 @@ export const batchStatusConfig: Record<string, ToneConfig> = {
 };
 
 export const taskStepLabels: Record<string, string> = {
-  code_index: '代码索引',
-  dependency_extract: '依赖提取',
-  git_history: 'Git 历史',
-  requirement_link: '需求关联',
-  profile_scan: '画像扫描',
-  governance_recompute: '治理重算',
-  knowledge_build: '知识构建',
-  embed: '向量生成',
+  index_code: '代码索引',
+  ingest_git: 'Git 历史',
+  build_requirement_code_links: '需求关联',
+  recompute_governance: '治理重算',
+  audit: '审计归档',
 };
 
 export const evaluationCategoryLabels: Record<string, string> = {

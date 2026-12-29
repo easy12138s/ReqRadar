@@ -4,13 +4,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Checkbox, Drawer, Dropdown, message } from 'antd';
 import { AlertTriangle, Clock3, Copy, Database, FileArchive, MoreHorizontal, Plus, RefreshCw, Rocket, Trash2, Upload } from 'lucide-react';
 import { getCognition } from '@/api/cognition';
+import { rebuildProjectKnowledge } from '@/api/knowledge';
 import {
   cancelCognitionBuildTask,
   createCognitionBuildTask,
   createProjectSource,
   deleteProjectSource,
   importRequirementArchive,
-  indexProject,
   listCognitionBuildTasks,
   listProjectSources,
   previewRequirementArchive,
@@ -88,16 +88,36 @@ export default function ProjectSourcesPage() {
   const nowLabel = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
   const scanMutation = useMutation({
-    mutationFn: () => scanProjectProfile(projectId),
+    mutationFn: async () => {
+      const scan = await scanProjectProfile(projectId);
+      try {
+        const rebuild = await rebuildProjectKnowledge(projectId);
+        return { scan, rebuild, rebuildError: '' };
+      } catch (err) {
+        return { scan, rebuild: null, rebuildError: extractErrorMessage(err, '生成画像候选失败') };
+      }
+    },
     onMutate: () => setTaskFeedback({ family: 'profile_scan', status: 'running', title: '扫描项目画像', startedAt: nowLabel() }),
-    onSuccess: (res) => { setTaskFeedback({ family: 'profile_scan', status: res.warnings?.length ? 'warning' : 'success', title: '扫描项目画像', message: res.warnings?.length ? `扫描完成，提示：${res.warnings.join('；')}` : '扫描完成', startedAt: taskFeedback?.startedAt, finishedAt: nowLabel() }); invalidate(); },
+    onSuccess: ({ scan, rebuild, rebuildError }) => {
+      const warnings = scan.warnings ?? [];
+      const rebuildMessage = rebuildError || (rebuild?.status === 'noop'
+        ? '画像候选已是最新'
+        : rebuild?.pending
+          ? `已生成 ${rebuild.pending} 条画像候选，待审批后展示`
+          : rebuild?.batch_id ? '画像候选已提交' : '');
+      const parts = [rebuildMessage, warnings.length ? `提示：${warnings.join('；')}` : ''].filter(Boolean);
+      setTaskFeedback({
+        family: 'profile_scan',
+        status: warnings.length || rebuildError ? 'warning' : 'success',
+        title: '扫描项目画像',
+        message: parts.join('；') || '扫描完成',
+        startedAt: taskFeedback?.startedAt,
+        finishedAt: nowLabel(),
+      });
+      invalidate();
+      void queryClient.invalidateQueries({ queryKey: ['knowledge-pending', projectId] });
+    },
     onError: (err) => { setTaskFeedback({ family: 'profile_scan', status: 'error', title: '扫描项目画像', message: extractErrorMessage(err, '扫描项目画像失败'), startedAt: taskFeedback?.startedAt, finishedAt: nowLabel() }); message.error('扫描项目画像失败'); },
-  });
-  const indexMutation = useMutation({
-    mutationFn: () => indexProject(projectId),
-    onMutate: () => setTaskFeedback({ family: 'index', status: 'running', title: '代码索引', startedAt: nowLabel() }),
-    onSuccess: (res) => { setTaskFeedback({ family: 'index', status: res.errors?.length ? 'error' : 'success', title: '代码索引', message: res.errors?.length ? res.errors[0] : '代码索引完成', startedAt: taskFeedback?.startedAt, finishedAt: nowLabel() }); invalidate(); },
-    onError: (err) => { setTaskFeedback({ family: 'index', status: 'error', title: '代码索引', message: extractErrorMessage(err, '触发代码索引失败'), startedAt: taskFeedback?.startedAt, finishedAt: nowLabel() }); message.error('触发代码索引失败'); },
   });
   const buildMutation = useMutation({
     mutationFn: () => createCognitionBuildTask(projectId, { trigger: 'manual' }),
@@ -252,15 +272,14 @@ export default function ProjectSourcesPage() {
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <div>
             <h2 className="rr-section-title" style={{ marginBottom: 3 }}>构建与索引</h2>
-            <p className="rr-muted">认知构建依次执行代码索引、依赖提取、Git 历史、需求关联与治理重算；扫描画像与代码索引作为流水线辅助操作。</p>
+            <p className="rr-muted">认知构建异步执行代码索引、Git 历史、需求关联与治理重算；扫描画像会同时生成待审批的画像候选。</p>
           </div>
           {canManage && (
             <div className="rr-toolbar">
               <Button variant="accent" icon={<Rocket size={14} />} loading={buildMutation.isPending} disabled={hasRunningTask || sources.length === 0} onClick={() => { setTaskFeedback(null); buildMutation.mutate(); }}>
                 {hasRunningTask ? '构建任务运行中…' : '启动认知构建'}
               </Button>
-              <Button variant="secondary" icon={<RefreshCw size={13} />} loading={scanMutation.isPending} disabled={scanMutation.isPending || indexMutation.isPending} onClick={() => { setTaskFeedback(null); scanMutation.mutate(); }}>扫描画像</Button>
-              <Button variant="secondary" disabled={indexMutation.isPending || scanMutation.isPending} loading={indexMutation.isPending} onClick={() => { setTaskFeedback(null); indexMutation.mutate(); }}>代码索引</Button>
+              <Button variant="secondary" icon={<RefreshCw size={13} />} loading={scanMutation.isPending} disabled={scanMutation.isPending} onClick={() => { setTaskFeedback(null); scanMutation.mutate(); }}>扫描画像</Button>
             </div>
           )}
         </div>
@@ -297,7 +316,7 @@ export default function ProjectSourcesPage() {
                       <Button variant="danger" size="sm" onClick={() => setCancelTarget(task)}>取消任务</Button>
                     )}
                     {canManage && task.status === 'failed' && (
-                      <Button variant="secondary" size="sm" loading={scanMutation.isPending || indexMutation.isPending} onClick={() => { setTaskFeedback(null); scanMutation.mutate(); }}>重试扫描</Button>
+                      <Button variant="secondary" size="sm" loading={scanMutation.isPending} onClick={() => { setTaskFeedback(null); scanMutation.mutate(); }}>重试扫描</Button>
                     )}
                   </div>
                   {task.error && <div role="alert" style={{ marginTop: 6, color: 'var(--state-error)', fontSize: 'var(--text-xs)' }}>失败原因：{task.error}</div>}

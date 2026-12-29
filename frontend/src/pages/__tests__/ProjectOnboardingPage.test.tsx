@@ -11,8 +11,11 @@ vi.mock('@/context/AuthContext', () => ({
 vi.mock('@/api/projects', () => ({
   createProject: vi.fn(),
   createProjectUpload: vi.fn(),
-  indexProject: vi.fn(),
+  createCognitionBuildTask: vi.fn(),
   scanProjectProfile: vi.fn(),
+}));
+vi.mock('@/api/knowledge', () => ({
+  rebuildProjectKnowledge: vi.fn(),
 }));
 
 import ProjectOnboardingPage, { availableSourceTypes } from '@/pages/ProjectOnboardingPage';

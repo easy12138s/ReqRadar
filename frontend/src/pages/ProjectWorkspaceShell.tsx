@@ -9,7 +9,8 @@ import { getKnowledgeOverview } from '@/api/knowledge';
 import { usePermission } from '@/hooks/usePermission';
 import { extractErrorMessage } from '@/utils/errors';
 import { formatDateTime } from '@/utils/format';
-import { indexStatusLabel, projectStatusLabel, sourceTypeLabel } from '@/utils/routes';
+import { projectStatusLabel, sourceTypeLabel } from '@/utils/routes';
+import { indexStatusConfig } from '@/constants/statusMappings';
 import StatusBadge from '@/components/ui/StatusBadge';
 import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import IconButton from '@/components/ui/IconButton';
@@ -137,14 +138,14 @@ export default function ProjectWorkspaceShell() {
           <div style={{ minWidth: 0, flex: 1 }}>
             <div className="project-title-line">
               <h1 title={project?.name}>{project?.name ?? '项目工作空间'}</h1>
-              <StatusBadge label={projectStatusLabel(status)} tone={status === 'ready' ? 'success' : status === 'error' ? 'error' : status === 'indexing' ? 'accent' : 'neutral'} dot />
+              <StatusBadge label={projectStatusLabel(status)} tone={status === 'ready' ? 'success' : status === 'failed' || status === 'error' ? 'error' : status === 'indexing' ? 'accent' : status === 'stale' ? 'warning' : 'neutral'} dot />
               <span className="rr-muted">{sourceTypeLabel(project?.source_type)}</span>
             </div>
             <div className="project-subline">
               {project?.description && <span title={project.description} className="rr-truncate" style={{ maxWidth: 420 }}>{project.description}</span>}
               {project?.description && <span>·</span>}
               <span>{cognition ? `${cognition.sources.length} 个数据源` : '数据源加载中'}</span>
-              {latestSource?.index_status && <span>· 索引{indexStatusLabel(latestSource.index_status)}</span>}
+              {latestSource?.index_status && <span>· {indexStatusConfig[latestSource.index_status]?.label ?? latestSource.index_status}</span>}
               {latestSource?.indexed_at && <span title={formatDateTime(latestSource.indexed_at)}>· {formatDateTime(latestSource.indexed_at)} 更新</span>}
               {knowledge && <span>· {knowledge.nodes.total} 知识</span>}
               {attentionCount > 0 && <span style={{ color: 'var(--state-warning)' }}>· {attentionCount} 个关注项</span>}

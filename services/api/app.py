@@ -3565,6 +3565,41 @@ async def delete_project_source(
     )
 
 
+async def _enqueue_cognition_build_task(
+    session: Any,
+    *,
+    project_id: Any,
+    user: dict[str, Any],
+    trigger: str,
+    options: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    from reqradar.cognition.tasks import create_cognition_build_task, task_to_dict
+    from reqradar.kernel.models import CognitionBuildStep
+
+    task = await create_cognition_build_task(
+        session,
+        project_id=project_id,
+        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        trigger=trigger,
+        options=options,
+        idempotency_key=idempotency_key,
+    )
+    await session.commit()
+    steps = list(
+        (
+            await session.execute(
+                select(CognitionBuildStep)
+                .where(CognitionBuildStep.task_id == task.id)
+                .order_by(CognitionBuildStep.step_order.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return task_to_dict(task, steps)
+
+
 @app.post("/api/v2/projects/{project_id}/cognition-build/tasks", status_code=201)
 async def create_cognition_build_task_api(
     project_id: str,
@@ -3575,8 +3610,7 @@ async def create_cognition_build_task_api(
     """创建认知构建任务（索引/依赖/Git/关联/治理异步执行）。"""
     from uuid import UUID
 
-    from reqradar.cognition.tasks import create_cognition_build_task, task_to_dict
-    from reqradar.kernel.models import CognitionBuildStep, Project
+    from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="创建认知构建任务")
     try:
@@ -3595,27 +3629,14 @@ async def create_cognition_build_task_api(
             status_code=400,
             detail="项目未配置启用的数据源，请先在项目数据源中配置至少一个仓库",
         )
-    task = await create_cognition_build_task(
+    return await _enqueue_cognition_build_task(
         session,
         project_id=pid,
-        actor=str(user.get("user_id") or user.get("username") or "unknown"),
+        user=user,
         trigger=req.trigger,
         options=req.options,
         idempotency_key=req.idempotency_key,
     )
-    await session.commit()
-    steps = list(
-        (
-            await session.execute(
-                select(CognitionBuildStep)
-                .where(CognitionBuildStep.task_id == task.id)
-                .order_by(CognitionBuildStep.step_order.asc())
-            )
-        )
-        .scalars()
-        .all()
-    )
-    return task_to_dict(task, steps)
 
 
 @app.get("/api/v2/projects/{project_id}/cognition-build/tasks")
@@ -5033,12 +5054,9 @@ async def index_project(
     session: DBSession,
     user: CurrentUser,
 ):
-    """触发代码索引 — 按项目数据源逐源调用 ingestion-service 摄取代码和 Git 历史。"""
-    import hashlib
-    import json
+    """兼容入口：将代码索引委托给异步认知构建任务，不再同步等待 ingestion。"""
     from uuid import UUID
 
-    from reqradar.ingestion.sources import cleanup_source_tree, materialize_source
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="索引项目")
@@ -5046,173 +5064,33 @@ async def index_project(
         pid = UUID(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
-    stmt = select(Project).where(Project.id == pid)
-    result = await session.execute(stmt)
-    project = result.scalar_one_or_none()
+    project = (
+        await session.execute(select(Project).where(Project.id == pid))
+    ).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
-
     sources = await _ensure_default_project_source(session, project)
-    active_sources = [src for src in sources if src.is_active]
-    if not active_sources:
+    if not any(src.is_active for src in sources):
         raise HTTPException(
             status_code=400,
             detail="项目未配置启用的数据源，请先在项目数据源中配置至少一个仓库",
         )
-
-    ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
-    internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-
-    project.status = "indexing"
-    await session.commit()
-
-    indexing_errors: list[str] = []
-    source_revisions: dict[str, str] = {}
-    work_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")) / "projects" / project_id / "work"
-    for source in active_sources:
-        source_key = str(source.source_key)
-        materialized = None
-        source_ok = True
-        try:
-            location = await _validate_project_source_location(
-                str(source.source_type), str(source.location or ""), project_id
-            )
-            if "://" in location:
-                materialized = await asyncio.to_thread(
-                    materialize_source,
-                    source_key=source.source_key,
-                    source_type=source.source_type,
-                    location=location,
-                    pinned_commit=source.pinned_commit,
-                    branch=source.branch,
-                    work_root=work_root,
-                )
-                repo_path = str(materialized["work_dir"])
-                git_repo_path = materialized.get("git_repo_path")
-            else:
-                repo_path = location
-                git_repo_path = (
-                    repo_path
-                    if repo_path and (Path(repo_path) / ".git").exists()
-                    else None
-                )
-            if not repo_path or not Path(repo_path).exists():
-                indexing_errors.append(f"{source_key}: 数据源路径不存在")
-                continue
-            code_payload: dict[str, object] = {
-                "project_id": project_id,
-                "repo_path": repo_path,
-                "source_id": str(source.id) if source.id is not None else None,
-                "path_prefix": source_key,
-            }
-            if source.include_patterns:
-                code_payload["include_patterns"] = list(source.include_patterns)
-            if source.exclude_patterns:
-                code_payload["exclude_patterns"] = list(source.exclude_patterns)
-            try:
-                async with httpx.AsyncClient(timeout=300) as client:
-                    resp = await client.post(
-                        f"{ingestion_url}/internal/v2/ingest/code",
-                        json=code_payload,
-                        headers={"X-Internal-API-Key": internal_key},
-                    )
-                    if resp.status_code >= 400:
-                        indexing_errors.append(f"{source_key}: 代码索引失败: {resp.text}")
-                        source_ok = False
-            except Exception as e:
-                indexing_errors.append(f"{source_key}: ingestion 不可用: {e}")
-                source_ok = False
-
-            if source.index_git and git_repo_path:
-                try:
-                    async with httpx.AsyncClient(timeout=300) as client:
-                        resp = await client.post(
-                            f"{ingestion_url}/internal/v2/ingest/git",
-                            json={
-                                "project_id": project_id,
-                                "repo_path": git_repo_path,
-                                "source_id": str(source.id) if source.id is not None else None,
-                            },
-                            headers={"X-Internal-API-Key": internal_key},
-                        )
-                        if resp.status_code >= 400:
-                            indexing_errors.append(f"{source_key}: Git 索引失败: {resp.text}")
-                            source_ok = False
-                except Exception as e:
-                    indexing_errors.append(f"{source_key}: ingestion Git 不可用: {e}")
-                    source_ok = False
-
-            revision = (
-                (materialized or {}).get("commit")
-                or _git_head_revision(git_repo_path or repo_path)
-                or project_profile.repo_content_revision(repo_path)
-            )
-            if source_ok:
-                source.last_indexed_commit = revision
-                source.last_indexed_at = datetime.now(UTC)
-                if revision:
-                    source_revisions[f"repo:{project_id}:{source_key}"] = str(revision)
-        finally:
-            if materialized is not None:
-                await asyncio.to_thread(cleanup_source_tree, materialized)
-
-    attempted_revision = None
-    if len(source_revisions) == 1:
-        attempted_revision = next(iter(source_revisions.values()))
-    elif source_revisions:
-        attempted_revision = hashlib.sha256(
-            json.dumps(source_revisions, sort_keys=True).encode("utf-8")
-        ).hexdigest()[:64]
-
-    now = datetime.now(UTC)
-    index_ok = not indexing_errors
-    project.status = "ready" if index_ok or project.indexed_at else "failed"
-    if index_ok:
-        project.indexed_at = now
-        project.indexed_revision = attempted_revision or project.indexed_revision
-    project.index_metadata = {
-        "status": "ready" if index_ok else "failed",
-        "errors": indexing_errors[:20],
-        "revision": attempted_revision,
-        "source_revisions": source_revisions,
-        "attempted_at": now.isoformat(),
-    }
-    await session.commit()
-    await session.refresh(project)
-
-    if index_ok and source_revisions:
-        try:
-            reconcile_result = await knowledge_proxy.reconcile_source_freshness(
-                user, project_id, source_revisions
-            )
-            if not isinstance(reconcile_result, dict) or not reconcile_result.get("degraded"):
-                try:
-                    await knowledge_proxy.create_watermark(
-                        user,
-                        project_id,
-                        {
-                            "label": f"index:{(attempted_revision or '')[:40]}",
-                            "source_revisions": source_revisions,
-                            "indexed_revision": attempted_revision,
-                        },
-                    )
-                except Exception as wm_exc:  # noqa: BLE001 - 水位失败不影响索引
-                    logger.warning(
-                        "index create cognition watermark failed: project=%s error=%s",
-                        project_id,
-                        wm_exc,
-                    )
-        except Exception as exc:  # noqa: BLE001 - best-effort，不影响索引结果
-            logger.warning(
-                "index reconcile source freshness failed: project=%s error=%s", project_id, exc
-            )
-
+    indexed_at = project.indexed_at.isoformat() if project.indexed_at else None
+    indexed_revision = project.indexed_revision
+    task = await _enqueue_cognition_build_task(
+        session,
+        project_id=pid,
+        user=user,
+        trigger="manual",
+    )
     return {
         "project_id": project_id,
-        "status": project.status,
-        "indexed_at": project.indexed_at.isoformat() if project.indexed_at else None,
-        "indexed_revision": project.indexed_revision,
-        "errors": indexing_errors,
+        "status": "indexing",
+        "task_id": task.get("task_id"),
+        "queued": True,
+        "indexed_at": indexed_at,
+        "indexed_revision": indexed_revision,
+        "errors": [],
     }
 
 
