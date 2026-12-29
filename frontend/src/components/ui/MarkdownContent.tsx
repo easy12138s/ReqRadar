@@ -1,11 +1,50 @@
-import { Children, Fragment, isValidElement, cloneElement } from 'react';
+import { Children, Fragment, isValidElement, cloneElement, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
+import client from '@/api/client';
 
 interface MarkdownContentProps {
   content: string;
   onCitationClick?: (code: string) => void;
   className?: string;
+  projectId?: string;
+}
+
+function AssetImage({ src, alt, projectId }: { src?: string; alt?: string; projectId?: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const assetId = src?.startsWith('asset://') ? src.slice('asset://'.length) : '';
+  useEffect(() => {
+    if (!assetId || !projectId || assetId === 'unavailable') {
+      setUrl(null);
+      return undefined;
+    }
+    let revoked = false;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    client.get(`/projects/${projectId}/documents/assets/${assetId}`, { responseType: 'blob' })
+      .then((res) => {
+        if (revoked) return;
+        objectUrl = URL.createObjectURL(res.data as Blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => { if (!revoked) setFailed(true); });
+    return () => {
+      revoked = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [assetId, projectId]);
+  if (assetId && projectId && url) {
+    return <img src={url} alt={alt || '需求文档图片'} style={{ maxWidth: '100%', borderRadius: 6, margin: '8px 0' }} />;
+  }
+  if (assetId) {
+    return (
+      <span className="rr-muted" style={{ display: 'inline-block', padding: '4px 8px', border: '1px dashed var(--color-border)', borderRadius: 4, fontSize: 'var(--text-xs)' }}>
+        {failed || assetId === 'unavailable' ? '图片加载失败' : '图片'}：{alt || assetId}
+      </span>
+    );
+  }
+  return <img src={src} alt={alt || ''} style={{ maxWidth: '100%' }} />;
 }
 
 interface MarkdownTableBlock {
@@ -127,7 +166,7 @@ function renderCitations(children: ReactNode, onCitationClick?: (code: string) =
 }
 
 /** 全站统一 Markdown 渲染器（报告/发布说明/知识正文）。 */
-export default function MarkdownContent({ content, onCitationClick, className }: MarkdownContentProps) {
+export default function MarkdownContent({ content, onCitationClick, className, projectId }: MarkdownContentProps) {
   const blocks = splitMarkdownBlocks(content);
   const headingMeta = extractMarkdownHeadings(content);
   // 标题 id 在父组件渲染阶段按文档顺序确定性分配，不在子组件渲染中累加，兼容 StrictMode。
@@ -157,6 +196,7 @@ export default function MarkdownContent({ content, onCitationClick, className }:
                 {children}
               </a>
             ),
+            img: ({ src, alt }) => <AssetImage src={src} alt={alt} projectId={projectId} />,
           }}
         >
           {chunk}

@@ -304,3 +304,138 @@ export async function importRequirementArchive(
   });
   return data;
 }
+
+export interface RequirementDocumentSummary {
+  id: number;
+  project_id: string;
+  title: string;
+  content: string;
+  release_code: string | null;
+  status: string;
+  version: number;
+  source_files: Array<Record<string, unknown>>;
+  latest_release_id: number | null;
+  latest_version: number;
+  latest_release_status: string | null;
+  latest_published_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RequirementDocumentDetail extends RequirementDocumentSummary {
+  releases: Array<RequirementReleaseRecord>;
+  latest_release: RequirementReleaseRecord | null;
+}
+
+export interface RequirementReleaseRecord {
+  id: number;
+  project_id: string;
+  release_code: string;
+  version: number;
+  title: string;
+  content: string;
+  status: string;
+  context_json: Record<string, unknown>;
+  published_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RequirementAssetPreview {
+  asset_id: string;
+  filename?: string;
+  mime?: string;
+  size_bytes?: number;
+  extraction_status?: string;
+}
+
+export interface RequirementParsePreview {
+  project_id: string;
+  role: 'requirement' | 'attachment';
+  requirement_document_id?: number;
+  document?: RequirementDocumentSummary;
+  raw_context_id?: string;
+  content_hash?: string;
+  document_id?: string;
+  source_id?: string;
+  filename?: string;
+  title: string;
+  markdown_preview: string;
+  markdown_text?: string;
+  chunk_count?: number;
+  section_count?: number;
+  embedding_ids?: string[];
+  assets: RequirementAssetPreview[];
+  warnings: string[];
+  converted_uri?: string;
+  converter?: string;
+  converter_version?: string;
+}
+
+export async function parseRequirementDocument(
+  projectId: string,
+  file: File,
+  options: {
+    role?: 'requirement' | 'attachment';
+    requirementDocumentId?: number;
+    title?: string;
+    releaseCode?: string;
+  } = {},
+): Promise<RequirementParsePreview> {
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('role', options.role ?? 'requirement');
+  if (options.requirementDocumentId != null) formData.append('requirement_document_id', String(options.requirementDocumentId));
+  if (options.title) formData.append('title', options.title);
+  if (options.releaseCode) formData.append('release_code', options.releaseCode);
+  const { data } = await client.post(`/projects/${projectId}/requirements/documents/parse`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 180_000,
+  });
+  return data;
+}
+
+export async function createRequirementTextDraft(
+  projectId: string,
+  req: { title: string; content: string; requirement_document_id?: number; release_code?: string },
+): Promise<{ requirement_document_id: number; document: RequirementDocumentSummary; markdown_text: string; title: string }> {
+  const { data } = await client.post(`/projects/${projectId}/requirements/documents`, req);
+  return data;
+}
+
+export async function listProjectRequirements(projectId: string): Promise<{ items: RequirementDocumentSummary[]; total: number }> {
+  const { data } = await client.get(`/projects/${projectId}/requirements`, { params: { limit: 200 } });
+  return data;
+}
+
+export async function getProjectRequirement(projectId: string, documentId: number): Promise<RequirementDocumentDetail> {
+  const { data } = await client.get(`/projects/${projectId}/requirements/${documentId}`);
+  return data;
+}
+
+export interface RequirementPublishRequest {
+  requirement_document_id: number;
+  session_id?: string | null;
+  base_release_id?: number | null;
+  title?: string | null;
+  content?: string | null;
+  priority?: string | null;
+  module?: string | null;
+  acceptance_criteria?: string | null;
+  source_doc?: string | null;
+  release_code?: string | null;
+  analysis_summary?: string | null;
+  confirmed_evidence?: Array<Record<string, unknown>>;
+  confirmed_doc_refs?: Array<Record<string, unknown>>;
+  confirmed_knowledge_node_ids?: Array<string | Record<string, unknown>>;
+}
+
+export interface RequirementPublishResult extends RequirementReleaseRecord {
+  knowledge_sync_operation_id: string;
+  requirement_key: string;
+  base_release_id: number | null;
+}
+
+export async function publishRequirement(projectId: string, req: RequirementPublishRequest): Promise<RequirementPublishResult> {
+  const { data } = await client.post(`/projects/${projectId}/requirements/publish`, req, { timeout: 120_000 });
+  return data;
+}

@@ -172,7 +172,7 @@ export default function ReportPage() {
           <>
             <StatusBadge label={statusCfg?.label ?? '未生成'} tone={statusCfg?.tone ?? 'neutral'} />
             <Button variant="secondary" size="sm" icon={<Download size={14} />} disabled={!rawContent} onClick={handleDownload}>下载 Markdown</Button>
-            <Button variant="primary" size="sm" icon={<Rocket size={14} />} onClick={() => navigate(`/sessions/${sessionId}/report/release`)}>版本发布</Button>
+            <Button variant="primary" size="sm" icon={<Rocket size={14} />} onClick={() => navigate(`/sessions/${sessionId}/report/release`)}>需求发布</Button>
           </>
         }
       />
