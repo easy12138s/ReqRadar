@@ -178,7 +178,11 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "budget_tokens": {
                     "type": "integer",
                     "minimum": 256,
-                    "maximum": 16000,
+                    "maximum": 4096,
+                    "description": (
+                        "期望的上下文 token 预算（按 4 字符/token 折算），"
+                        "受服务端 MCP_RESPONSE_BUDGET_CHARS 硬上限约束"
+                    ),
                 },
                 "detail_level": _DETAIL,
                 "fast_mode": {
