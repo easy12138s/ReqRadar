@@ -15,7 +15,11 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from reqradar.knowledge_svc.approval.executor import _build_conflict_query_vectors, _to_uuid
+from reqradar.knowledge_svc.approval.executor import (
+    _build_conflict_query_vectors,
+    _to_uuid,
+    detect_update_conflicts,
+)
 from reqradar.knowledge_svc.approval.models import (
     ApprovalBatch,
     collect_created_node_ids,
@@ -29,9 +33,7 @@ from reqradar.knowledge_svc.approval.snapshot import (
     snapshot_to_auto_hint,
 )
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient
-from reqradar.knowledge_svc.knowledge.embed import build_embed_text
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
-from reqradar.knowledge_svc.knowledge.repository import get_nodes_by_ids
 from reqradar.knowledge_svc.observability.metrics import APPROVAL_BATCHES
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
@@ -112,26 +114,6 @@ def batch_allows_auto_approval(batch: ApprovalBatch) -> bool:
         )
         for item in batch.items
     )
-
-
-def _is_content_update(item: Any) -> bool:
-    """update item 是否改变向量相关字段（纯 tags/归属变更不算）。"""
-    if item.item_type != "node" or item.action != "update":
-        return False
-    payload = item.payload or {}
-    return any(key in payload for key in ("title", "content", "properties", "properties_patch"))
-
-
-def _prospective_update(payload: dict[str, Any], node: Any) -> tuple[str, str, dict[str, Any]]:
-    """计算 update item 执行后的预期 title/content/properties（只读）。"""
-    title = payload["title"] if payload.get("title") is not None else node.title
-    content = payload["content"] if payload.get("content") is not None else node.content
-    properties = dict(node.properties or {})
-    if payload.get("properties") is not None:
-        properties = dict(payload["properties"])
-    elif payload.get("properties_patch"):
-        properties.update(payload["properties_patch"])
-    return title, content, properties
 
 
 async def auto_process_batch(
@@ -252,51 +234,13 @@ async def auto_process_batch(
         )
 
     # 2b. node+update 内容变更同样做冲突检测（纯 tags 更新不查；归属变更不查）。
-    update_items = [item for item in batch.items if _is_content_update(item)]
-    if update_items:
-        node_ids = [
-            nid
-            for nid in (_to_uuid(item.payload.get("node_id")) for item in update_items)
-            if nid is not None
-        ]
-        nodes = await get_nodes_by_ids(session, node_ids=node_ids, status="approved")
-        node_map = {node.id: node for node in nodes}
-        checkable: list[tuple[Any, Any, str, str, dict[str, Any]]] = []
-        query_texts: list[str] = []
-        for item in update_items:
-            node_id = _to_uuid(item.payload.get("node_id"))
-            node = node_map.get(node_id) if node_id is not None else None
-            if node is None:
-                continue
-            title, content, properties = _prospective_update(item.payload, node)
-            checkable.append((item, node, title, content, properties))
-            query_texts.append(build_embed_text(node.type, title, content, properties))
-        update_vectors = (
-            await embedding_client.embed(query_texts, prompt_name="query") if query_texts else []
-        )
-        for idx, (_item, node, title, content, properties) in enumerate(checkable):
-            checked_updates += 1
-            conflict_result = await _svc.detect_conflicts(
-                session,
-                vector_searcher=vector_searcher,
-                project_id=node.project_id,
-                node_type=node.type,
-                title=title,
-                content=content,
-                properties=properties,
-                tags=list((_item.payload or {}).get("tags") or node.tags or []),
-                exclude_node_id=node.id,
-                query_vector=update_vectors[idx],
-            )
-            candidates_total += conflict_result.get("candidates_examined", 0)
-            update_results.append(
-                {
-                    "item_seq": item_seqs[id(_item)],
-                    "node_id": str(node.id),
-                    "title": title,
-                    "conflict": conflict_result,
-                }
-            )
+    update_results, checked_updates, update_candidates = await detect_update_conflicts(
+        session,
+        batch=batch,
+        embedding_client=embedding_client,
+        vector_searcher=vector_searcher,
+    )
+    candidates_total += update_candidates
 
     snapshot = build_conflict_snapshot(
         source="auto_process",

@@ -85,6 +85,94 @@ async def _build_conflict_query_vectors(
     )
 
 
+def is_content_update(item: Any) -> bool:
+    """update item 是否改变向量相关字段（纯 tags/归属变更不算）。"""
+    if item.item_type != "node" or item.action != "update":
+        return False
+    payload = item.payload or {}
+    return any(key in payload for key in ("title", "content", "properties", "properties_patch"))
+
+
+def prospective_update(payload: dict[str, Any], node: Any) -> tuple[str, str, dict[str, Any]]:
+    """计算 update item 执行后的预期 title/content/properties（只读）。"""
+    title = payload["title"] if payload.get("title") is not None else node.title
+    content = payload["content"] if payload.get("content") is not None else node.content
+    properties = dict(node.properties or {})
+    if payload.get("properties") is not None:
+        properties = dict(payload["properties"])
+    elif payload.get("properties_patch"):
+        properties.update(payload["properties_patch"])
+    return title, content, properties
+
+
+async def detect_update_conflicts(
+    session: AsyncSession,
+    *,
+    batch: ApprovalBatch,
+    embedding_client: EmbeddingClient,
+    vector_searcher: VectorSearcher,
+    existing_nodes: list[Any] | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """对批次中的内容型 update 做冲突检测（人工审批与自动审批共用）。"""
+    update_items = [item for item in batch.items if is_content_update(item)]
+    if not update_items:
+        return [], 0, 0
+    if existing_nodes is None:
+        node_ids = [
+            nid
+            for nid in (_to_uuid((item.payload or {}).get("node_id")) for item in update_items)
+            if nid is not None
+        ]
+        existing_nodes = list(
+            await get_nodes_by_ids(session, node_ids=node_ids, status="approved")
+        )
+    node_map = {node.id: node for node in existing_nodes}
+    checkable: list[tuple[Any, Any, str, str, dict[str, Any]]] = []
+    query_texts: list[str] = []
+    for item in update_items:
+        node_id = _to_uuid((item.payload or {}).get("node_id"))
+        node = node_map.get(node_id) if node_id is not None else None
+        if node is None:
+            continue
+        title, content, properties = prospective_update(item.payload or {}, node)
+        checkable.append((item, node, title, content, properties))
+        query_texts.append(build_embed_text(node.type, title, content, properties))
+    if not checkable:
+        return [], 0, 0
+    vectors = (
+        await embedding_client.embed(query_texts, prompt_name="query") if query_texts else []
+    )
+    item_seqs = {
+        id(item): (item.seq if isinstance(getattr(item, "seq", None), int) else idx)
+        for idx, item in enumerate(batch.items)
+    }
+    results: list[dict[str, Any]] = []
+    candidates_total = 0
+    for idx, (item, node, title, content, properties) in enumerate(checkable):
+        conflict_result = await detect_conflicts(
+            session,
+            vector_searcher=vector_searcher,
+            project_id=node.project_id,
+            node_type=node.type,
+            title=title,
+            content=content,
+            properties=properties,
+            tags=list((item.payload or {}).get("tags") or node.tags or []),
+            exclude_node_id=node.id,
+            query_vector=vectors[idx],
+        )
+        candidates_total += int(conflict_result.get("candidates_examined", 0))
+        results.append(
+            {
+                "item_seq": item_seqs[id(item)],
+                "node_id": str(node.id),
+                "title": title,
+                "conflict": conflict_result,
+            }
+        )
+    return results, len(results), candidates_total
+
+
 async def review_approve(
     session: AsyncSession,
     *,
@@ -145,14 +233,29 @@ async def review_approve(
         )
         if nid is not None
     ]
+    existing_nodes: list[Any] = []
     if update_ids:
-        existing = await get_nodes_by_ids(
-            session, node_ids=update_ids, status=None, include_deleted=False
+        existing_nodes = list(
+            await get_nodes_by_ids(
+                session, node_ids=update_ids, status=None, include_deleted=False
+            )
         )
-        existing_ids = {node.id for node in existing}
+        existing_ids = {node.id for node in existing_nodes}
         missing = [str(nid) for nid in update_ids if nid not in existing_ids]
         if missing:
             raise PayloadValidationError(f"审批目标节点不存在或已删除: {missing}")
+
+    update_results: list[dict[str, Any]] = []
+    checked_updates = 0
+    update_candidates = 0
+    if reuse_snapshot is None:
+        update_results, checked_updates, update_candidates = await detect_update_conflicts(
+            session,
+            batch=batch,
+            embedding_client=embedding_client,
+            vector_searcher=vector_searcher,
+            existing_nodes=existing_nodes,
+        )
 
     # 1. 遍历 items 执行写入
     dirty_nodes: list[Any] = []
@@ -244,17 +347,6 @@ async def review_approve(
         )
 
     # 3. 构建/回填冲突快照（v2，含旧 approve 形状兼容键）
-    # review_approve 只对新建节点做冲突检测；内容型 update 未检测，必须显式标注，
-    # 避免回执 has_conflict=false 被误读为「已查过」。
-    has_content_update = any(
-        item.item_type == "node"
-        and item.action == "update"
-        and any(
-            key in (item.payload or {})
-            for key in ("title", "content", "properties", "properties_patch")
-        )
-        for item in batch.items
-    )
     if reuse_snapshot is not None:
         snapshot = copy.deepcopy(reuse_snapshot)
         for result in snapshot.get("node_results", []):
@@ -280,14 +372,15 @@ async def review_approve(
         snapshot = build_conflict_snapshot(
             source="approve",
             checked_nodes=len(node_results),
-            checked_updates=precomputed_checked_updates or 0,
+            checked_updates=max(precomputed_checked_updates or 0, checked_updates),
             candidates_examined=sum(
                 int((r.get("conflict") or {}).get("candidates_examined", 0)) for r in node_results
-            ),
+            )
+            + update_candidates,
             node_results=node_results,
-            update_results=[],
+            update_results=update_results,
             payload_hash=current_hash,
-            conflict_checked=(precomputed_checked_updates is not None or not has_content_update),
+            conflict_checked=True,
         )
     batch.conflict_hint = snapshot
 

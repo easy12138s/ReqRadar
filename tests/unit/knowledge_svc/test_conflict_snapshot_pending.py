@@ -196,6 +196,79 @@ def test_prepare_items_enforces_project_actor_and_provenance():
         raise AssertionError("expected UserInputError")
 
 
+def test_detect_update_conflicts_checks_prospective_content():
+    import asyncio
+    from types import SimpleNamespace
+
+    from reqradar.knowledge_svc.approval import executor
+
+    node = SimpleNamespace(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        type="Glossary",
+        title="旧标题",
+        content="旧正文",
+        properties={"term": "旧标题", "definition": "旧定义"},
+        tags=["old"],
+    )
+    item = _item(
+        action="update",
+        payload={
+            "node_id": str(node.id),
+            "title": "新标题",
+            "content": "新正文",
+            "properties_patch": {"definition": "新定义"},
+        },
+    )
+    batch = _batch([item])
+    captured: list[dict] = []
+
+    async def fake_detect(session, **kwargs):
+        captured.append(kwargs)
+        return {"has_conflict": True, "candidates_examined": 2}
+
+    class FakeEmbedding:
+        async def embed(self, texts, prompt_name="query"):
+            assert prompt_name == "query" and len(texts) == 1
+            assert "新标题" in texts[0] and "新正文" in texts[0]
+            return [[0.1, 0.2]]
+
+    original = executor.detect_conflicts
+    executor.detect_conflicts = fake_detect
+    try:
+        results, checked, candidates = asyncio.run(
+            executor.detect_update_conflicts(
+                None,
+                batch=batch,
+                embedding_client=FakeEmbedding(),
+                vector_searcher=object(),
+                existing_nodes=[node],
+            )
+        )
+    finally:
+        executor.detect_conflicts = original
+
+    assert checked == 1 and candidates == 2
+    assert results[0]["node_id"] == str(node.id)
+    assert results[0]["title"] == "新标题"
+    assert captured[0]["exclude_node_id"] == node.id
+    assert captured[0]["properties"]["definition"] == "新定义"
+
+    tags_only = _batch(
+        [_item(action="update", payload={"node_id": str(node.id), "tags": ["new"]})]
+    )
+    results, checked, candidates = asyncio.run(
+        executor.detect_update_conflicts(
+            None,
+            batch=tags_only,
+            embedding_client=FakeEmbedding(),
+            vector_searcher=object(),
+            existing_nodes=[node],
+        )
+    )
+    assert results == [] and checked == 0 and candidates == 0
+
+
 def test_update_payload_schema_validated_at_submission():
     """node+update 非法属性在提交阶段即拒绝，避免候选进入队列后审批才失败。"""
     import pytest

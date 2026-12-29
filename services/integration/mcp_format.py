@@ -929,8 +929,10 @@ def compact_conflict_hint(hint: Any) -> dict[str, Any] | None:
     for key in (
         "has_conflict",
         "source",
+        "conflict_checked",
         "checked_nodes",
         "checked_updates",
+        "candidates_examined",
         "nodes_with_conflict",
     ):
         if key in hint:
