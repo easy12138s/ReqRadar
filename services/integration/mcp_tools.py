@@ -3397,7 +3397,7 @@ def register_tools(
                 if node_type == "Requirement":
                     # 仅 1 跳（depth<=1）属于直接关联需求；depth>=2 是间接需求。
                     try:
-                        depth_num = int(str(item_depth))
+                        depth_num = int(float(str(item_depth)))
                     except (TypeError, ValueError):
                         depth_num = 1
                     if depth_num <= 1:
