@@ -405,11 +405,21 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
 
     # 查询项目源码路径与已摄取文档，注入到 ReAct 工具与系统上下文
     repo_path = await _service.get_project_repo_path(str(project_id))
-    project_documents = await _service.get_project_documents(str(project_id))
+    bound_raw_context_ids = merged_config.get("raw_context_ids")
+    project_documents = await _service.get_project_documents(
+        str(project_id),
+        raw_context_ids=bound_raw_context_ids if isinstance(bound_raw_context_ids, list) else None,
+    )
+    analysis_focus = str(merged_config.get("analysis_focus") or "").strip()
+    requirement_text_for_agent = requirement_text
+    if analysis_focus:
+        requirement_text_for_agent = (
+            f"{requirement_text}\n\n[分析重点/变更说明]\n{analysis_focus}"
+        )
 
     agent, llm_client, tool_registry = create_runner_components(
         session_id=session_id,
-        requirement_text=requirement_text,
+        requirement_text=requirement_text_for_agent,
         project_id=str(project_id),
         user_id=str(user_id),
         config=merged_config,

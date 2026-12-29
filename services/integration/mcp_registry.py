@@ -440,7 +440,14 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "file_path": {"type": "string"},
                 "line_range": {"type": "string"},
                 "branch": {"type": "string"},
-                "requirement_id": {"type": "string"},
+                "requirement_id": {
+                    "type": "string",
+                    "description": "已有 Requirement 节点 ID；提供时为提交资产生成真实关系边候选",
+                },
+                "relation_type": {
+                    "type": "string",
+                    "description": "资产到 Requirement 的关系边类型，默认 relates_to（需符合注册表）",
+                },
                 "source": {
                     "type": "object",
                     "description": (

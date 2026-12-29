@@ -44,8 +44,12 @@ from reqradar.knowledge_svc.errors import ConflictError, NotFoundError, UserInpu
 from reqradar.knowledge_svc.knowledge.graph_store import GraphStore
 from reqradar.knowledge_svc.knowledge.models import KnowledgeNode
 from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
-from reqradar.knowledge_svc.knowledge.repository import get_node_ids_with_vectors
+from reqradar.knowledge_svc.knowledge.repository import get_node, get_node_ids_with_vectors
 from reqradar.knowledge_svc.knowledge.revisions import record_revision
+from reqradar.knowledge_svc.knowledge.schema import (
+    SchemaValidationError,
+    validate_edge_endpoints,
+)
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 logger = logging.getLogger(__name__)
@@ -332,6 +336,7 @@ async def sync_requirement(
         "source_doc",
         "version",
         "source_document_id",
+        "external_id",
         "supersedes_external_id",
         "version_of_external_id",
     ):
@@ -344,6 +349,8 @@ async def sync_requirement(
     }
     if requirement.get("release_id"):
         source["release_id"] = str(requirement["release_id"])
+    if requirement.get("analysis_session_id"):
+        source["analysis_session_id"] = str(requirement["analysis_session_id"])
     # 稳定需求身份：同一 release_code 的所有版本共享 source.document_id；
     # 版本身份由 requirement_key = "{release_code}:v{version}" 区分。
     document_id = str(requirement.get("document_id") or "").strip()
@@ -474,6 +481,52 @@ async def sync_requirement(
                     },
                 }
             )
+
+        # PM 人工确认的历史认知/证据引用关系（默认 relates_to 等注册表合法边）
+        raw_relations = requirement.get("related_relations")
+        if isinstance(raw_relations, list):
+            from reqradar.knowledge_svc.knowledge.repository import NodeNotFoundError
+
+            for relation in raw_relations[:50]:
+                if not isinstance(relation, dict):
+                    continue
+                edge_type = str(relation.get("edge_type") or "relates_to").strip()
+                target_raw = relation.get("target_node_id") or relation.get("node_id")
+                try:
+                    target_uuid = uuid.UUID(str(target_raw))
+                except (ValueError, TypeError):
+                    continue
+                try:
+                    target_node = await get_node(session, target_uuid)
+                except NodeNotFoundError:
+                    continue
+                if target_node.project_id != project_id or target_node.status != "approved":
+                    continue
+                if target_node.is_deleted:
+                    continue
+                try:
+                    validate_edge_endpoints(edge_type, "Requirement", target_node.type)
+                except SchemaValidationError:
+                    continue
+                items.append(
+                    {
+                        "item_type": "edge",
+                        "action": "create",
+                        "entity_type": edge_type,
+                        "payload": {
+                            "from_ref": "requirement-current"
+                            if existing is None
+                            else str(existing.id),
+                            "to_ref": str(target_node.id),
+                            "properties": {
+                                "relation_basis": str(
+                                    relation.get("relation_basis") or "analysis_confirmed"
+                                )[:64],
+                                "external_id": external_id,
+                            },
+                        },
+                    }
+                )
 
         result = await submit_knowledge(
             session,

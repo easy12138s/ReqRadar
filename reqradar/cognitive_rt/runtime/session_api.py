@@ -1710,17 +1710,30 @@ class SessionService:
             logger.debug("查询 Project.repo_path 失败: %s", e)
             return None
 
-    async def get_project_documents(self, project_id: str) -> list[dict[str, Any]]:
-        """查询项目已摄取文档（RawContext + Chunks），供非代码分析读取。"""
+    async def get_project_documents(
+        self,
+        project_id: str,
+        raw_context_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """查询项目已摄取文档（RawContext + Chunks），供非代码分析读取。
+
+        raw_context_ids 非空时只加载本次需求绑定的文档，避免全量注入项目文档。
+        """
         if not self._sync_db_session_factory or not project_id:
             return []
         try:
-            return await asyncio.to_thread(self._query_project_documents_sync, project_id)
+            return await asyncio.to_thread(
+                self._query_project_documents_sync, project_id, raw_context_ids
+            )
         except Exception as e:
             logger.debug("查询项目文档失败: %s", e)
             return []
 
-    def _query_project_documents_sync(self, project_id: str) -> list[dict[str, Any]]:
+    def _query_project_documents_sync(
+        self,
+        project_id: str,
+        raw_context_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         try:
             from sqlalchemy import select
 
@@ -1729,18 +1742,27 @@ class SessionService:
             project_uuid = _safe_uuid(project_id)
             if project_uuid is None:
                 return []
+            bound_ids = [
+                parsed
+                for parsed in (_safe_uuid(str(item)) for item in (raw_context_ids or []))
+                if parsed is not None
+            ]
             with self._sync_db_session_factory() as db_session:
+                raw_stmt = select(
+                    RawContext.id,
+                    RawContext.original_filename,
+                    RawContext.content_hash,
+                    RawContext.metadata_,
+                ).where(
+                    RawContext.project_id == project_uuid,
+                    RawContext.type == "document",
+                )
+                if raw_context_ids is not None:
+                    if not bound_ids:
+                        return []
+                    raw_stmt = raw_stmt.where(RawContext.id.in_(bound_ids))
                 raw_rows = db_session.execute(
-                    select(
-                        RawContext.id,
-                        RawContext.original_filename,
-                        RawContext.content_hash,
-                    )
-                    .where(
-                        RawContext.project_id == project_uuid,
-                        RawContext.type == "document",
-                    )
-                    .order_by(RawContext.ingested_at.desc())
+                    raw_stmt.order_by(RawContext.ingested_at.desc())
                 ).all()
                 if not raw_rows:
                     return []
@@ -1756,6 +1778,7 @@ class SessionService:
                     .where(
                         Chunk.project_id == project_uuid,
                         Chunk.raw_context_id.in_(raw_ids),
+                        Chunk.is_stale.is_(False),
                     )
                     .order_by(Chunk.raw_context_id, Chunk.position)
                 ).all()
@@ -1774,6 +1797,7 @@ class SessionService:
                         "raw_context_id": str(row[0]),
                         "filename": row[1] or "document",
                         "content_hash": row[2] or "",
+                        "role": (row[3] or {}).get("role") if isinstance(row[3], dict) else None,
                         "chunks": chunks_by_raw.get(row[0], []),
                     }
                     for row in raw_rows

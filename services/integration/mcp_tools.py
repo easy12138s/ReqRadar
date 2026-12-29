@@ -4010,11 +4010,14 @@ def register_tools(
         branch: str | None = None,
         requirement_id: str | None = None,
         source: dict | None = None,
+        relation_type: str | None = None,
     ) -> dict:
         """提交单个/批量开发资产或知识候选（operation_id 幂等，默认进入待审）。
 
         source 支持结构化证据链：code_ref/code_refs、doc_ref/doc_refs、evidence；
         items 模式下每项也可自带 source（优先级：item.source > 共享 source > 顶层字段）。
+        提供 requirement_id 时会校验当前项目 Requirement 节点，并为每个资产节点
+        生成真实的关系边候选（默认 relates_to，可通过 relation_type 指定注册表合法边）。
         """
         tool_name = "propose_knowledge"
         started = time.monotonic()
@@ -4025,6 +4028,8 @@ def register_tools(
             "title": title,
             "items": len(items or []),
             "file_path": file_path,
+            "requirement_id": requirement_id,
+            "relation_type": relation_type,
             "has_source": bool(source),
         }
         key = None
@@ -4033,6 +4038,39 @@ def register_tools(
             key, effective, principal = _access(tool_name, project_id)
             if not operation_id or not str(operation_id).strip():
                 raise ValueError("operation_id 必填")
+            relation_edge_type = str(relation_type or "relates_to").strip() or "relates_to"
+            requirement_uuid: str | None = None
+            if requirement_id not in (None, ""):
+                from reqradar.knowledge_svc.knowledge.schema import (
+                    SchemaValidationError,
+                    validate_edge_endpoints,
+                    validate_edge_type,
+                )
+
+                try:
+                    validate_edge_type(relation_edge_type)
+                except SchemaValidationError as exc:
+                    raise ValueError(str(exc)) from exc
+                requirement_uuid = str(requirement_id).strip()
+                try:
+                    requirement_node = await service_client.get_knowledge_node(
+                        principal, requirement_uuid
+                    )
+                except Exception as exc:  # noqa: BLE001 - 明确映射为无效需求引用
+                    raise ValueError(f"requirement_id 无效或不属于当前项目: {requirement_uuid}") from exc
+                if (
+                    str(requirement_node.get("project_id") or "") != effective
+                    or str(requirement_node.get("node_type") or requirement_node.get("type") or "")
+                    != "Requirement"
+                    or str(requirement_node.get("status") or "approved") != "approved"
+                    or bool(requirement_node.get("is_deleted"))
+                ):
+                    raise ValueError(
+                        f"requirement_id 必须是当前项目内有效且未删除的 Requirement 节点: {requirement_uuid}"
+                    )
+                endpoint_validator = validate_edge_endpoints
+            else:
+                endpoint_validator = None
             if source is not None and not isinstance(source, dict):
                 raise ValueError("source 必须为对象")
             shared_source: dict[str, Any] = dict(source or {})
@@ -4069,7 +4107,8 @@ def register_tools(
                     }
                 )
             knowledge_items = []
-            for raw in raw_items:
+            relation_refs: list[tuple[str, str]] = []
+            for idx, raw in enumerate(raw_items):
                 item_source = raw.get("source")
                 merged_source: dict[str, Any] = {}
                 merged_source.update(source_extra)
@@ -4080,20 +4119,58 @@ def register_tools(
                 merged_source["agent_key_id"] = key.key_id
                 if request_id:
                     merged_source["request_id"] = request_id
+                entity_type = raw.get("entity_type")
+                item_ref = f"item-{idx}"
+                node_payload: dict[str, Any] = {
+                    "title": raw.get("title"),
+                    "content": raw.get("content") or "",
+                    "properties": raw.get("properties") or {},
+                    "tags": raw.get("tags") or [],
+                    "source": merged_source,
+                }
+                if requirement_uuid:
+                    node_payload["ref"] = item_ref
+                    try:
+                        assert endpoint_validator is not None
+                        endpoint_validator(
+                            relation_edge_type, str(entity_type or ""), "Requirement"
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        from reqradar.knowledge_svc.knowledge.schema import SchemaValidationError
+
+                        if isinstance(exc, SchemaValidationError):
+                            raise ValueError(str(exc)) from exc
+                        raise ValueError(
+                            f"资产类型 {entity_type!r} 与 Requirement 不兼容: {exc}"
+                        ) from exc
+                    relation_refs.append((item_ref, str(entity_type or "")))
                 knowledge_items.append(
                     {
                         "item_type": "node",
                         "action": "create",
-                        "entity_type": raw.get("entity_type"),
-                        "payload": {
-                            "title": raw.get("title"),
-                            "content": raw.get("content") or "",
-                            "properties": raw.get("properties") or {},
-                            "tags": raw.get("tags") or [],
-                            "source": merged_source,
-                        },
+                        "entity_type": entity_type,
+                        "payload": node_payload,
                     }
                 )
+            if requirement_uuid and relation_refs:
+                for item_ref, _entity_type in relation_refs:
+                    knowledge_items.append(
+                        {
+                            "item_type": "edge",
+                            "action": "create",
+                            "entity_type": relation_edge_type,
+                            "payload": {
+                                "from_ref": item_ref,
+                                "to_ref": requirement_uuid,
+                                "properties": {
+                                    "relation_basis": "mcp_dev_attachment",
+                                    "operation_id": str(operation_id),
+                                    "request_id": request_id or "",
+                                    "agent_key_id": key.key_id,
+                                },
+                            },
+                        }
+                    )
             batch_type = "submit_dev_artifacts" if key.role == "dev" else "submit_knowledge"
             result = await service_client.submit_knowledge(
                 principal,

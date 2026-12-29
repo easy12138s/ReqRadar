@@ -30,11 +30,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from reqradar.ingestion.chunking.chunker import MarkdownChunker
+from reqradar.ingestion.chunking.chunker import MARKDOWN_CHUNKER_VERSION, MarkdownChunker
 from reqradar.ingestion.parsers.code_parser import CodeParser
-from reqradar.ingestion.parsers.document_parser import DocumentParser
 from reqradar.ingestion.parsers.git_parser import GitParser
+from reqradar.ingestion.requirement_docs import (
+    ImageInterpreter,
+    convert_requirement_document,
+    public_asset,
+    safe_storage_path,
+)
 from reqradar.ingestion.vectorizer import IngestionVectorizer, VectorizeInput, VectorizeResult
+from reqradar.kernel.exceptions import IngestionException
 from reqradar.kernel.observability import (
     configure_service_logging,
     observe_request,
@@ -134,6 +140,13 @@ class IngestCleanupRequest(BaseModel):
     )
 
 
+class ChunkReindexRequest(BaseModel):
+    """chunk 向量补建请求。"""
+
+    project_id: str | None = Field(default=None, description="可选项目 ID")
+    limit: int = Field(default=500, ge=1, le=2000, description="单次最多处理 chunk 数")
+
+
 class IngestResponse(BaseModel):
     """摄取响应。"""
 
@@ -147,6 +160,17 @@ class IngestResponse(BaseModel):
     source_id: str | None = Field(default=None, description="文档 freshness 稳定 source_id")
     stats: dict | None = Field(default=None, description="摄取统计（文件/依赖等）")
     dependencies: dict | None = Field(default=None, description="依赖提取统计")
+    role: str | None = Field(default=None, description="文档角色: requirement/attachment")
+    title: str | None = Field(default=None, description="解析出的需求标题")
+    markdown_preview: str | None = Field(default=None, description="转换 Markdown 预览")
+    markdown_text: str | None = Field(default=None, description="转换 Markdown 全文（按需返回）")
+    chunk_count: int | None = Field(default=None, description="切分 chunk 数量")
+    section_count: int | None = Field(default=None, description="标题章节数量")
+    assets: list[dict] = Field(default_factory=list, description="图片资产公开元数据")
+    warnings: list[str] = Field(default_factory=list, description="转换/图片处理告警")
+    converted_uri: str | None = Field(default=None, description="转换 Markdown 存储路径")
+    converter: str | None = Field(default=None, description="转换器标识")
+    converter_version: str | None = Field(default=None, description="转换器版本")
 
 
 def build_document_identity(project_id: str, filename: str) -> tuple[str, str]:
@@ -499,15 +523,17 @@ async def ingest_document(
     project_id: str = Form(description="项目 ID"),
     file: UploadFile | None = None,
     embed: bool = Form(default=True, description="是否同步生成 chunk 向量（批量导入可延迟）"),
+    role: str = Form(default="requirement", description="文档角色: requirement/attachment"),
+    return_markdown: bool = Form(default=False, description="响应是否返回转换 Markdown 全文"),
 ):
-    """文档摄取 — 解析 → 切分 → 向量化 → PG 写入。
-
-    支持格式: .md, .txt, .pdf, .docx, .html 等 (markitdown)
-    """
+    """文档摄取 — markitdown 转换 → 图片资产保存 → 切分 → 向量化 → PG 写入。"""
     from reqradar.kernel.models import Chunk, RawContext
 
     if file is None:
         raise HTTPException(status_code=400, detail="请上传文档文件")
+    role_value = str(role if isinstance(role, str) and role else "requirement").strip().lower()
+    if role_value not in {"requirement", "attachment"}:
+        raise HTTPException(status_code=400, detail="role 仅支持 requirement 或 attachment")
 
     project_uuid = UUID(project_id)
 
@@ -528,7 +554,8 @@ async def ingest_document(
     if not filename or filename in {".", ".."}:
         filename = "document"
 
-    raw_dir = l0_path / project_id / datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    raw_id = uuid4()
+    raw_dir = (l0_path / project_id / str(raw_id)).resolve()
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_file = (raw_dir / filename).resolve()
     try:
@@ -537,11 +564,45 @@ async def ingest_document(
         raise HTTPException(status_code=400, detail="非法文件名") from exc
     raw_file.write_bytes(content)
 
-    # 2. 注册 raw_context 元数据
+    # 2. markitdown 转换 + 图片资产提取（失败时清理本次 L0 文件）
+    try:
+        interpreter = getattr(request.app.state, "image_interpreter", None)
+        if interpreter is None:
+            interpreter = ImageInterpreter()
+        converted = await asyncio.to_thread(
+            convert_requirement_document,
+            raw_file,
+            l0_root=l0_path,
+            project_id=project_id,
+            raw_context_id=str(raw_id),
+            filename=filename,
+            interpreter=interpreter,
+        )
+    except IngestionException as exc:
+        import shutil as _shutil
+
+        _shutil.rmtree(raw_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=422,
+            detail={"error": {"code": "DOCUMENT_CONVERSION_FAILED", "message": exc.message}},
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        import shutil as _shutil
+
+        _shutil.rmtree(raw_dir, ignore_errors=True)
+        raise HTTPException(status_code=422, detail=f"文档转换失败: {exc}") from exc
+
+    converted_file = raw_dir / "converted.md"
+    converted_file.write_text(converted.markdown, encoding="utf-8")
+    try:
+        converted_rel = converted_file.resolve().relative_to(l0_path.resolve()).as_posix()
+    except ValueError:
+        converted_rel = str(converted_file)
+
+    # 3. 注册 raw_context 元数据
     # 文档版本身份使用 (project_id, original_filename) 稳定派生，raw_context_id 仅作定位字段；
     # 重新上传同名文档时 content_hash 变化可被 freshness reconcile 命中。
     document_id, document_source_id = build_document_identity(project_id, filename)
-    raw_id = uuid4()
     raw_context = RawContext(
         id=raw_id,
         project_id=project_uuid,
@@ -551,17 +612,24 @@ async def ingest_document(
         size_bytes=len(content),
         content_hash=content_hash,
         source="upload",
-        metadata_={"document_id": document_id, "source_id": document_source_id},
+        metadata_={
+            "document_id": document_id,
+            "source_id": document_source_id,
+            "role": role_value,
+            "converted_storage_path": converted_rel,
+            "converter": converted.converter,
+            "converter_version": converted.converter_version,
+            "source_format": converted.source_format,
+            "assets": converted.assets,
+            "conversion_warnings": converted.warnings,
+            "chunker_version": MARKDOWN_CHUNKER_VERSION,
+        },
     )
     session.add(raw_context)
 
-    # 3. 解析文档（CPU/文件解析放线程池）
-    parser = DocumentParser()
-    markdown_text = await asyncio.to_thread(parser.parse_file, raw_file)
-
-    # 4. 切分
+    # 4. 切分（使用转换后的 Markdown）
     chunker = MarkdownChunker()
-    chunk_datas = chunker.chunk(markdown_text)
+    chunk_datas = chunker.chunk(converted.markdown)
 
     # 5. 向量化（失败时降级，embedding 留空，后续可补索引；embed=False 支持批量导入延迟向量）
     chunk_ids: list[str] = []
@@ -631,6 +699,17 @@ async def ingest_document(
         content_hash=content_hash,
         document_id=document_id,
         source_id=document_source_id,
+        role=role_value,
+        title=converted.title,
+        markdown_preview=converted.markdown[:500],
+        markdown_text=converted.markdown if return_markdown else None,
+        chunk_count=len(chunk_datas),
+        section_count=converted.section_count,
+        assets=[public_asset(asset) for asset in converted.assets],
+        warnings=list(converted.warnings),
+        converted_uri=converted_rel,
+        converter=converted.converter,
+        converter_version=converted.converter_version,
     )
 
 
@@ -692,6 +771,78 @@ async def _sync_code_dependencies(
                 dep.is_stale = True
                 dep.updated_at = now
     return resolution.stats
+
+
+@app.post("/internal/v2/reindex/chunks")
+async def reindex_chunks(
+    req: ChunkReindexRequest,
+    session: DBSession,
+    request: Request,
+):
+    """补建缺失或 embedding 签名过期的 chunk 向量（失败时保留旧数据等待下次重试）。"""
+    from sqlalchemy import or_
+
+    from reqradar.kernel.models import Chunk
+
+    vectorizer: IngestionVectorizer = request.app.state.vectorizer
+    current_signature = getattr(vectorizer, "signature", None)
+    stmt = select(Chunk).where(
+        Chunk.is_stale.is_(False),
+        or_(Chunk.embedding.is_(None), Chunk.embedding_signature != current_signature),
+    )
+    if req.project_id:
+        try:
+            stmt = stmt.where(Chunk.project_id == UUID(req.project_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    chunks = list((await session.execute(stmt.order_by(Chunk.created_at.asc()).limit(req.limit))).scalars().all())
+    if not chunks:
+        return {"checked": 0, "updated": 0, "failed": 0, "signature": current_signature}
+    vector_inputs = [
+        VectorizeInput(
+            id=str(chunk.id),
+            content=str(chunk.content or ""),
+            metadata={
+                "project_id": str(chunk.project_id),
+                "chunk_type": chunk.chunk_type,
+                "section_path": chunk.section_path or "",
+            },
+        )
+        for chunk in chunks
+    ]
+    try:
+        results = await asyncio.to_thread(vectorizer.vectorize, vector_inputs)
+    except Exception as exc:  # noqa: BLE001 - 补建失败可重试
+        logger.warning("chunk 向量补建失败: %s", exc)
+        return {
+            "checked": len(chunks),
+            "updated": 0,
+            "failed": len(chunks),
+            "signature": current_signature,
+        }
+    vec_by_id = {vr.id: vr.vector for vr in results if getattr(vr, "vector", None)}
+    model_name = getattr(vectorizer, "model", None) if results else None
+    updated = 0
+    vec_map: dict[str, list[float]] = {}
+    for chunk in chunks:
+        vec = vec_by_id.get(str(chunk.id))
+        if not vec:
+            continue
+        chunk.embedding = {"v": vec, "model": model_name, "signature": current_signature}
+        chunk.embedding_model = model_name
+        chunk.embedding_signature = current_signature
+        vec_map[str(chunk.id)] = vec
+        updated += 1
+    await session.flush()
+    if vec_map:
+        await _apply_pg_vectors(session, request, "chunks", vec_map)
+    await session.commit()
+    return {
+        "checked": len(chunks),
+        "updated": updated,
+        "failed": len(chunks) - updated,
+        "signature": current_signature,
+    }
 
 
 @app.post("/internal/v2/ingest/code")
@@ -973,9 +1124,38 @@ async def ingest_cleanup(
                     {"raw_context_id": str(row.id), "reason": "outside_l0_root"}
                 )
                 continue
-            if raw_file.is_file():
-                raw_file.unlink()
-                deleted_files += 1
+            paths_to_delete: list[Path] = [raw_file]
+            metadata = row.metadata_ if isinstance(row.metadata_, dict) else {}
+            converted_rel = metadata.get("converted_storage_path")
+            if isinstance(converted_rel, str) and converted_rel.strip():
+                try:
+                    paths_to_delete.append(safe_storage_path(l0_path, converted_rel))
+                except ValueError:
+                    failed_files.append(
+                        {"raw_context_id": str(row.id), "reason": "invalid_converted_path"}
+                    )
+                    continue
+            assets = metadata.get("assets") if isinstance(metadata.get("assets"), list) else []
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                storage_path = asset.get("storage_path")
+                if not isinstance(storage_path, str) or not storage_path.strip():
+                    continue
+                try:
+                    paths_to_delete.append(safe_storage_path(l0_path, storage_path))
+                except ValueError:
+                    failed_files.append(
+                        {"raw_context_id": str(row.id), "reason": "invalid_asset_path"}
+                    )
+                    paths_to_delete = []
+                    break
+            if not paths_to_delete and assets:
+                continue
+            for target in dict.fromkeys(paths_to_delete):
+                if target.is_file():
+                    target.unlink()
+                    deleted_files += 1
             removable_ids.append(row.id)
         except (OSError, RuntimeError, ValueError) as exc:
             failed_files.append(

@@ -151,6 +151,8 @@ class RequirementSyncRequest(BaseModel):
     doc_ref: dict[str, Any] | None = None
     doc_refs: list[dict[str, Any]] | None = None
     evidence: list[dict[str, Any]] | None = None
+    related_relations: list[dict[str, Any]] | None = None
+    analysis_session_id: str | None = None
     source_document_id: str | None = None
     supersedes_external_id: str | None = None
     version_of_external_id: str | None = None

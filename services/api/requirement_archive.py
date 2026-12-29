@@ -372,26 +372,43 @@ async def import_archive(
                 ingested_raw_context_ids.append(raw_context_id)
             document_identity = str(ingested.get("document_id") or "")
             source_id = str(ingested.get("source_id") or "")
-            requirement_document = RequirementDocument(
-                project_id=project_id,
-                user_id=user_uuid,
-                title=doc["title"],
-                consolidated_text=doc["content"],
-                source_files=[
-                    {
-                        "relative_path": doc["relative_path"],
-                        "release_code": release_code,
-                        "content_hash": content_hash,
-                        "raw_context_id": raw_context_id,
-                        "document_id": document_identity,
-                        "source_id": source_id,
-                        "raw_context_ref": ingested.get("raw_context_id"),
-                    }
-                ],
-                status="ready",
-                version=version,
-            )
-            session.add(requirement_document)
+            source_files = [
+                {
+                    "relative_path": doc["relative_path"],
+                    "release_code": release_code,
+                    "content_hash": content_hash,
+                    "raw_context_id": raw_context_id,
+                    "document_id": document_identity,
+                    "source_id": source_id,
+                    "raw_context_ref": ingested.get("raw_context_id"),
+                }
+            ]
+            requirement_document = (
+                await session.execute(
+                    select(RequirementDocument).where(
+                        RequirementDocument.project_id == project_id,
+                        RequirementDocument.release_code == release_code,
+                    )
+                )
+            ).scalar_one_or_none()
+            if requirement_document is None:
+                requirement_document = RequirementDocument(
+                    project_id=project_id,
+                    user_id=user_uuid,
+                    title=doc["title"],
+                    consolidated_text=doc["content"],
+                    source_files=source_files,
+                    status="ready",
+                    version=version,
+                    release_code=release_code,
+                )
+                session.add(requirement_document)
+            else:
+                requirement_document.title = doc["title"]
+                requirement_document.consolidated_text = doc["content"]
+                requirement_document.source_files = source_files
+                requirement_document.status = "ready"
+                requirement_document.version = version
             await session.flush()
             context_json: dict[str, Any] = {
                 "relative_path": doc["relative_path"],

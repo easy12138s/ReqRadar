@@ -320,6 +320,7 @@ class RequirementDocument(Base):
     source_files: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(32), server_default="ready", nullable=False)
     version: Mapped[int] = mapped_column(Integer, server_default="1", nullable=False)
+    release_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )
@@ -328,6 +329,14 @@ class RequirementDocument(Base):
     )
 
     project: Mapped[Project] = relationship(backref="requirement_documents")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "release_code",
+            name="uq_requirement_document_project_release_code",
+        ),
+    )
     user: Mapped[User] = relationship(backref="requirement_documents")
 
 

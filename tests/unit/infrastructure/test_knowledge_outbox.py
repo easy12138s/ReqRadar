@@ -159,6 +159,10 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
             "version": "2",
             "release_id": "42",
             "source_document_id": "doc-42",
+            "acceptance_criteria": "满足限价规则",
+            "related_relations": [
+                {"target_node_id": "node-risk-1", "edge_type": "relates_to"}
+            ],
             "supersedes_external_id": "41",
         },
         "items": [],
@@ -179,6 +183,8 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
     assert call["requirement"]["supersedes_external_id"] == "41"
     assert call["requirement"]["source_document_id"] == "doc-42"
     assert call["requirement"]["release_id"] == "42"
+    assert call["requirement"]["acceptance_criteria"] == "满足限价规则"
+    assert call["requirement"]["related_relations"][0]["target_node_id"] == "node-risk-1"
 
 
 @pytest.mark.asyncio

@@ -421,16 +421,21 @@ async def _deliver_requirement_sync(
             "content": raw_payload.get("content"),
             "priority": props.get("priority"),
             "module": props.get("module"),
-            "acceptance_criteria": props.get("acceptance_criteria"),
             "source_doc": props.get("source_doc"),
             "source_ref": source.get("source_ref"),
             "version": props.get("version"),
+            "acceptance_criteria": props.get("acceptance_criteria")
+            or raw_payload.get("acceptance_criteria"),
             "tags": raw_payload.get("tags") or [],
             "release_id": source.get("release_id"),
             "document_id": source.get("document_id"),
             "doc_ref": source.get("doc_ref"),
             "doc_refs": source.get("doc_refs"),
             "evidence": source.get("evidence"),
+            "related_relations": raw_payload.get("related_relations")
+            or props.get("related_relations"),
+            "analysis_session_id": raw_payload.get("analysis_session_id")
+            or source.get("analysis_session_id"),
             "requirement_key": raw_payload.get("requirement_key") or source.get("requirement_key"),
             "source_document_id": props.get("source_document_id")
             or source.get("source_document_id"),

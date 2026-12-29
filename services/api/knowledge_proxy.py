@@ -1837,11 +1837,19 @@ def build_release_sync_payload(
         for item in (context_map.get("doc_refs") or [])
         if isinstance(item, dict)
     ]
+    if doc_ref is None and doc_refs:
+        doc_ref = dict(doc_refs[0])
     evidence = [
         dict(item)
         for item in (context_map.get("evidence") or [])
         if isinstance(item, dict)
     ]
+    related_relations = [
+        dict(item)
+        for item in (context_map.get("related_relations") or [])
+        if isinstance(item, dict)
+    ]
+    acceptance_criteria = context_map.get("acceptance_criteria")
     properties: dict[str, Any] = {
         "priority": priority,
         "module": module,
@@ -1864,6 +1872,8 @@ def build_release_sync_payload(
         source["doc_refs"] = doc_refs
     if evidence:
         source["evidence"] = evidence
+    if context_map.get("analysis_session_id"):
+        source["analysis_session_id"] = str(context_map["analysis_session_id"])
     if context_map.get("relative_path"):
         source["source_path"] = str(context_map["relative_path"])
     if supersedes_external_id:
@@ -1891,6 +1901,12 @@ def build_release_sync_payload(
         requirement_sync["evidence"] = evidence
     if context_map.get("requirement_document_id"):
         requirement_sync["source_document_id"] = str(context_map["requirement_document_id"])
+    if acceptance_criteria not in (None, ""):
+        requirement_sync["acceptance_criteria"] = str(acceptance_criteria)
+    if related_relations:
+        requirement_sync["related_relations"] = related_relations
+    if context_map.get("analysis_session_id"):
+        requirement_sync["analysis_session_id"] = str(context_map["analysis_session_id"])
     if supersedes_external_id:
         requirement_sync["supersedes_external_id"] = str(supersedes_external_id)
     return {

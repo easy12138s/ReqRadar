@@ -1351,6 +1351,132 @@ async def test_propose_and_update_knowledge_support_structured_source_and_closur
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_propose_knowledge_with_requirement_id_creates_real_edge_candidates():
+    class RequirementClient(FakeServiceClient):
+        async def get_knowledge_node(self, principal, node_id):
+            self.calls.append(("node", node_id, principal))
+            if node_id == "missing":
+                raise ServiceClientError("NODE_NOT_FOUND", "not found", status_code=404)
+            if node_id == "req-other":
+                return {
+                    "node_id": "req-other",
+                    "project_id": "22222222-2222-2222-2222-222222222222",
+                    "type": "Requirement",
+                    "status": "approved",
+                }
+            if node_id == "glossary-node":
+                return {
+                    "node_id": "glossary-node",
+                    "project_id": PROJECT_A,
+                    "type": "Glossary",
+                    "status": "approved",
+                }
+            return {
+                "node_id": node_id,
+                "project_id": PROJECT_A,
+                "type": "Requirement",
+                "status": "approved",
+                "is_deleted": False,
+                "version": 1,
+            }
+
+    client = RequirementClient()
+    tools, _, _ = _register(client)
+    tokens = _context()
+    try:
+        result = await tools["propose_knowledge"](
+            operation_id="op-link-1",
+            entity_type="Pitfall",
+            title="限价踩坑",
+            content="通用词导致误报",
+            properties={"symptom": "误报", "root_cause": "通用词", "solution": "过滤"},
+            requirement_id="req-1",
+        )
+        assert result["submission_id"] == "sub-1"
+        items = client.calls[-1][3]
+        assert len(items) == 2
+        assert items[0]["item_type"] == "node"
+        assert items[0]["payload"]["ref"] == "item-0"
+        assert items[1]["item_type"] == "edge"
+        assert items[1]["entity_type"] == "relates_to"
+        assert items[1]["payload"]["from_ref"] == "item-0"
+        assert items[1]["payload"]["to_ref"] == "req-1"
+        assert items[1]["payload"]["properties"]["relation_basis"] == "mcp_dev_attachment"
+
+        multi = await tools["propose_knowledge"](
+            operation_id="op-link-2",
+            items=[
+                {
+                    "entity_type": "Glossary",
+                    "title": "术语",
+                    "content": "定义",
+                    "properties": {"term": "术语", "definition": "定义"},
+                },
+                {
+                    "entity_type": "Solution",
+                    "title": "方案",
+                    "content": "方案内容",
+                    "properties": {"approach": "方案", "version": "v1"},
+                },
+            ],
+            requirement_id="req-1",
+            relation_type="relates_to",
+        )
+        assert multi["submission_id"] == "sub-1"
+        multi_items = client.calls[-1][3]
+        assert len(multi_items) == 4
+        assert [item["payload"].get("from_ref") for item in multi_items if item["item_type"] == "edge"] == [
+            "item-0",
+            "item-1",
+        ]
+
+        missing = await tools["propose_knowledge"](
+            operation_id="op-link-3",
+            entity_type="Glossary",
+            title="术语",
+            content="定义",
+            properties={"term": "术语", "definition": "定义"},
+            requirement_id="missing",
+        )
+        assert "error" in missing
+        assert "requirement_id" in missing["error"]["message"]
+
+        other = await tools["propose_knowledge"](
+            operation_id="op-link-4",
+            entity_type="Glossary",
+            title="术语",
+            content="定义",
+            properties={"term": "术语", "definition": "定义"},
+            requirement_id="req-other",
+        )
+        assert "error" in other
+
+        wrong_type = await tools["propose_knowledge"](
+            operation_id="op-link-5",
+            entity_type="Glossary",
+            title="术语",
+            content="定义",
+            properties={"term": "术语", "definition": "定义"},
+            requirement_id="glossary-node",
+        )
+        assert "error" in wrong_type
+        # 非法的边类型（Constraint 不能通过 violates 之外类型，且 describes_by 目标不支持 Requirement）
+        bad_edge = await tools["propose_knowledge"](
+            operation_id="op-link-6",
+            entity_type="Glossary",
+            title="术语",
+            content="定义",
+            properties={"term": "术语", "definition": "定义"},
+            requirement_id="req-1",
+            relation_type="described_by",
+        )
+        assert "error" in bad_edge
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
 async def test_get_knowledge_batch_full_includes_payload_diff_and_created():
     class BatchClient(FakeServiceClient):
         async def get_knowledge_batch(self, principal, batch_id):

@@ -61,6 +61,16 @@ ReqRadar 通过建立统一、可追溯、持续演进的项目认知，帮助�
 
 Agent 可以检索项目知识、探索实体关系、分析变更影响，并在开发过程中使用项目专属上下文。
 
+## 需求分析与发布流程
+
+- **核心入口**：PM 在「分析 → 新建分析」录入原始需求（上传一个主需求文档，或直接填写原始需求正文，二选一）。分析重点/变更说明只作为分析指令，补充附件只作为分析证据，均不进入 Requirement 正文。
+- **文档解析**：支持 `.md/.markdown/.txt/.pdf/.docx/.pptx/.xlsx/.html/.htm` 及图片资产；docx/pptx/xlsx 内嵌图片与独立图片保存到 L0，Markdown 中使用 `asset://<asset_id>` 引用并通过鉴权接口访问。图片 OCR/VLM 默认关闭，配置 `REQUIREMENT_IMAGE_OCR_ENABLED=true` 与 `REQUIREMENT_VISION_*` 后启用；纯图片/扫描件无可用文字时会提示启用 OCR 或手动填写正文。
+- **草稿与版本**：`RequirementDocument` 保存需求稳定身份与工作草稿，`RequirementRelease` 保存不可变发布版本。再次分析已有需求时加载最新发布版本为基线，可仅分析当前版本或更新内容后分析；分析完成后由 PM 选择「发布为新版本」或「仅保存分析（不发布）」，未发布草稿不占版本号。
+- **需求发布**：发布内容以原始需求标题/正文为准，分析报告与发布说明单独保存；`release_code` 稳定代表需求，版本按需求递增并生成 `supersedes` 版本边；PM 可人工确认本次分析引用的历史证据/历史知识节点，发布阶段不会自动挂靠研发资产、ModuleProfile 或代码模块。
+- **Dev 开发后挂靠**：Dev 通过 MCP `propose_knowledge` 提交研发资产候选，传入 `requirement_id` 时会校验当前项目 Requirement 节点并生成真实关系边候选（默认 `relates_to`，可用 `relation_type` 指定注册表合法边），审批通过后写入 AGE；代码关联在开发完成后通过 ModuleProfile 关联及 `build_requirement_code_links` 建立。
+- **初始化/历史迁移**：数据源页「需求归档导入」仍用于新项目初始化批量导入；MemLake 迁移脚本仅用于历史数据迁移。
+- **配置**：需求文档默认单文件上限 20MB（`DOCUMENT_UPLOAD_MAX_BYTES` / `REQUIREMENT_DOCUMENT_MAX_BYTES`），`REQUIREMENT_PUBLISH_V2_ENABLED` 可关闭新发布入口回退旧流程；ingestion-service 需安装 `markitdown[pdf,docx,pptx,xlsx,html]`（见 `services/ingestion/requirements.txt` 与 `pyproject.toml` 的 `documents` extra）。
+
 ## License
 
 MIT License，详见 [LICENSE](LICENSE)。

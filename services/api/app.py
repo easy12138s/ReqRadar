@@ -4406,6 +4406,372 @@ def _release_to_dict(release) -> dict:
     }
 
 
+class RequirementDocumentDraftRequest(BaseModel):
+    """直接填写原始需求正文创建/更新草稿请求。"""
+
+    title: str = Field(description="原始需求标题")
+    content: str = Field(description="原始需求正文")
+    requirement_document_id: int | None = Field(default=None, description="已有需求文档 ID")
+    release_code: str | None = Field(default=None, description="可选稳定需求标识")
+
+
+class RequirementPublishRequest(BaseModel):
+    """需求发布请求：发布原始需求，不自动挂靠研发资产/代码。"""
+
+    requirement_document_id: int
+    session_id: str | None = None
+    base_release_id: int | None = None
+    title: str | None = None
+    content: str | None = None
+    priority: str | None = None
+    module: str | None = None
+    acceptance_criteria: str | None = None
+    source_doc: str | None = None
+    release_code: str | None = None
+    analysis_summary: str | None = None
+    confirmed_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    confirmed_doc_refs: list[dict[str, Any]] = Field(default_factory=list)
+    confirmed_knowledge_node_ids: list[Any] = Field(default_factory=list)
+
+
+@app.get("/api/v2/projects/{project_id}/requirements")
+async def list_project_requirements(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """列出项目需求文档（草稿/已发布版本摘要）。"""
+    from uuid import UUID
+
+    from services.api import requirement_workflow
+
+    authz.require_project_access(user, project_id, action="查看需求列表")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    return await requirement_workflow.list_requirements(
+        session, pid, limit=limit, offset=offset
+    )
+
+
+@app.get("/api/v2/projects/{project_id}/requirements/{requirement_document_id}")
+async def get_project_requirement(
+    project_id: str,
+    requirement_document_id: int,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """获取需求详情、工作草稿与已发布版本历史。"""
+    from uuid import UUID
+
+    from services.api import requirement_workflow
+
+    authz.require_project_access(user, project_id, action="查看需求详情")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    return await requirement_workflow.get_requirement_detail(
+        session, pid, requirement_document_id
+    )
+
+
+@app.post("/api/v2/projects/{project_id}/requirements/documents", status_code=201)
+async def create_requirement_document_draft(
+    project_id: str,
+    req: RequirementDocumentDraftRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """直接填写原始需求正文并创建/更新 RequirementDocument 草稿。"""
+    from uuid import UUID
+
+    from reqradar.kernel.models import Project
+    from services.api import requirement_workflow
+
+    authz.require_project_access(user, project_id, write=True, action="创建需求草稿")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    if not await session.get(Project, pid):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    doc = await requirement_workflow.create_text_requirement_draft(
+        session,
+        project_id=pid,
+        user=user,
+        title=req.title,
+        content=req.content,
+        requirement_document_id=req.requirement_document_id,
+        release_code=req.release_code,
+    )
+    await session.commit()
+    await session.refresh(doc)
+    return {
+        "requirement_document_id": doc.id,
+        "document": requirement_workflow.requirement_document_to_dict(doc),
+        "markdown_text": doc.consolidated_text or "",
+        "title": doc.title or "",
+    }
+
+
+@app.post("/api/v2/projects/{project_id}/requirements/documents/parse", status_code=201)
+async def parse_requirement_document(
+    project_id: str,
+    session: DBSession,
+    user: CurrentUser,
+    file: UploadFile | None = None,
+    role: str = Form(default="requirement"),
+    requirement_document_id: int | None = Form(default=None),
+    title: str | None = Form(default=None),
+    release_code: str | None = Form(default=None),
+):
+    """上传主需求文档/补充附件：markitdown 转换、图片资产保存、chunk/向量化并返回解析预览。"""
+    from uuid import UUID
+
+    from reqradar.ingestion.requirement_docs import public_asset, requirement_document_max_bytes
+    from reqradar.kernel.models import Project
+    from services.api import requirement_workflow
+
+    authz.require_project_access(user, project_id, write=True, action="解析需求文档")
+    if not requirement_workflow.is_publish_v2_enabled():
+        raise HTTPException(status_code=503, detail="需求发布新流程未启用")
+    if file is None:
+        raise HTTPException(status_code=400, detail="请上传需求文档")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    if not await session.get(Project, pid):
+        raise HTTPException(status_code=404, detail="项目不存在")
+    safe_filename = _sanitize_upload_filename(file.filename or "requirement")
+    max_doc_bytes = min(
+        requirement_document_max_bytes(),
+        int(os.environ.get("DOCUMENT_UPLOAD_MAX_BYTES", str(20 * 1024 * 1024))),
+    )
+    content = await file.read(max_doc_bytes + 1)
+    if len(content) > max_doc_bytes:
+        raise HTTPException(
+            status_code=413, detail=f"需求文档过大（上限 {max_doc_bytes // (1024 * 1024)}MB）"
+        )
+    ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
+    internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    try:
+        async with httpx.AsyncClient(timeout=180) as client:
+            resp = await client.post(
+                f"{ingestion_url}/internal/v2/ingest/document",
+                data={
+                    "project_id": project_id,
+                    "role": role,
+                    "return_markdown": "true",
+                },
+                files={
+                    "file": (
+                        safe_filename,
+                        content,
+                        file.content_type or "application/octet-stream",
+                    )
+                },
+                headers={"X-Internal-API-Key": internal_key},
+            )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"文档解析服务不可用: {exc}") from exc
+    if resp.status_code >= 400:
+        try:
+            error_body = resp.json()
+        except ValueError:
+            error_body = {"detail": resp.text[:500]}
+        detail = error_body.get("detail") if isinstance(error_body, dict) else resp.text[:500]
+        raise HTTPException(status_code=resp.status_code, detail=detail)
+    try:
+        parsed_response = resp.json()
+    except ValueError:
+        parsed_response = {}
+    ingested = parsed_response if isinstance(parsed_response, dict) else {}
+    role_value = str(ingested.get("role") or role or "requirement").strip().lower()
+    preview: dict[str, Any] = {
+        "project_id": project_id,
+        "role": role_value,
+        "raw_context_id": ingested.get("raw_context_id"),
+        "content_hash": ingested.get("content_hash"),
+        "document_id": ingested.get("document_id"),
+        "source_id": ingested.get("source_id"),
+        "filename": safe_filename,
+        "title": ingested.get("title") or Path(safe_filename).stem,
+        "markdown_preview": ingested.get("markdown_preview") or "",
+        "markdown_text": ingested.get("markdown_text") or "",
+        "chunk_count": ingested.get("chunk_count"),
+        "section_count": ingested.get("section_count"),
+        "embedding_ids": ingested.get("embedding_ids") or [],
+        "assets": [
+            public_asset(asset)
+            for asset in (ingested.get("assets") or [])
+            if isinstance(asset, dict)
+        ],
+        "warnings": ingested.get("warnings") or [],
+        "converted_uri": ingested.get("converted_uri"),
+        "converter": ingested.get("converter"),
+        "converter_version": ingested.get("converter_version"),
+    }
+    if role_value == "requirement":
+        markdown_text = str(ingested.get("markdown_text") or "").strip()
+        if not markdown_text:
+            raise HTTPException(status_code=502, detail="文档解析未返回 Markdown 正文")
+        doc_title = str(title or ingested.get("title") or Path(safe_filename).stem).strip()
+        source_file = {
+            "role": "requirement",
+            "raw_context_id": ingested.get("raw_context_id"),
+            "content_hash": ingested.get("content_hash"),
+            "document_id": ingested.get("document_id"),
+            "source_id": ingested.get("source_id"),
+            "filename": safe_filename,
+            "relative_path": safe_filename,
+            "converted_uri": ingested.get("converted_uri"),
+            "converter": ingested.get("converter"),
+            "converter_version": ingested.get("converter_version"),
+            "source_format": Path(safe_filename).suffix.lower().lstrip("."),
+            "assets": [
+                {
+                    key: asset.get(key)
+                    for key in (
+                        "asset_id",
+                        "filename",
+                        "mime",
+                        "size_bytes",
+                        "sha256",
+                        "extraction_status",
+                    )
+                    if isinstance(asset, dict) and asset.get(key) is not None
+                }
+                for asset in (ingested.get("assets") or [])
+                if isinstance(asset, dict)
+            ],
+            "conversion_warnings": ingested.get("warnings") or [],
+        }
+        try:
+            doc = await requirement_workflow.create_parsed_requirement_draft(
+                session,
+                project_id=pid,
+                user=user,
+                title=doc_title,
+                content=markdown_text,
+                source_file=source_file,
+                requirement_document_id=requirement_document_id,
+                release_code=release_code,
+            )
+            await session.commit()
+        except HTTPException:
+            raise
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="release_code 已存在") from exc
+        await session.refresh(doc)
+        preview["requirement_document_id"] = doc.id
+        preview["title"] = doc.title or doc_title
+        preview["document"] = requirement_workflow.requirement_document_to_dict(doc)
+    return preview
+
+
+@app.post("/api/v2/projects/{project_id}/requirements/publish", status_code=201)
+async def publish_requirement(
+    project_id: str,
+    req: RequirementPublishRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """发布原始需求为 RequirementRelease/Requirement 节点（不自动挂资产/代码）。"""
+    from uuid import UUID
+
+    from services.api import requirement_workflow
+
+    authz.require_project_access(user, project_id, write=True, action="发布需求")
+    if not requirement_workflow.is_publish_v2_enabled():
+        raise HTTPException(status_code=503, detail="需求发布新流程未启用")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    try:
+        return await requirement_workflow.publish_requirement_for_project(
+            session,
+            project_id=pid,
+            user=user,
+            body=req.model_dump(),
+            knowledge_detail_loader=knowledge_proxy.get_knowledge_detail,
+        )
+    except HTTPException:
+        raise
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail="需求发布版本冲突") from exc
+
+
+@app.get("/api/v2/projects/{project_id}/documents/assets/{asset_id}")
+async def get_requirement_document_asset(
+    project_id: str,
+    asset_id: str,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """鉴权访问需求文档图片资产。"""
+    import re as _re
+    from uuid import UUID
+
+    from fastapi.responses import FileResponse
+
+    from reqradar.ingestion.requirement_docs import default_l0_root, safe_storage_path
+    from reqradar.kernel.models import RawContext
+
+    authz.require_project_access(user, project_id, action="查看需求文档图片")
+    if not _re.fullmatch(r"[a-f0-9]{24}", str(asset_id or "")):
+        raise HTTPException(status_code=404, detail="图片资产不存在")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    rows = (
+        await session.execute(
+            select(RawContext.metadata_)
+            .where(RawContext.project_id == pid, RawContext.type == "document")
+            .order_by(RawContext.ingested_at.desc())
+            .limit(500)
+        )
+    ).scalars().all()
+    matched: dict[str, Any] | None = None
+    for metadata in rows:
+        if not isinstance(metadata, dict):
+            continue
+        assets = metadata.get("assets")
+        if not isinstance(assets, list):
+            continue
+        for asset in assets:
+            if isinstance(asset, dict) and str(asset.get("asset_id") or "") == asset_id:
+                matched = asset
+                break
+        if matched is not None:
+            break
+    if matched is None:
+        raise HTTPException(status_code=404, detail="图片资产不存在")
+    storage_path = str(matched.get("storage_path") or "")
+    try:
+        resolved = safe_storage_path(default_l0_root(), storage_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="图片资产不存在") from exc
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="图片资产不存在")
+    return FileResponse(
+        path=str(resolved),
+        media_type=str(matched.get("mime") or "application/octet-stream"),
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
 @app.get("/api/v2/projects/{project_id}/releases")
 async def list_releases(
     project_id: str,

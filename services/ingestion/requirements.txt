@@ -6,6 +6,8 @@ aiosqlite>=0.20
 asyncpg>=0.30
 psycopg2-binary>=2.9
 markitdown[pdf,docx,pptx,xlsx,html]>=0.1
+# 可选：图片 OCR/VLM 插件（需同时配置 REQUIREMENT_IMAGE_OCR_ENABLED 与 vision LLM）
+# markitdown-ocr>=0.1
 pydantic>=2.10
 pydantic-settings>=2.0
 python-multipart>=0.0.9
