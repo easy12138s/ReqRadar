@@ -52,7 +52,18 @@ def test_local_source_requires_allowed_root_and_rejects_urls(tmp_path, monkeypat
     with pytest.raises(SourceAccessError):
         validate_source_location("local", str(outside / "repo"))
     with pytest.raises(SourceAccessError):
+        validate_source_location("local", str(allowed))
+    with pytest.raises(SourceAccessError):
         validate_source_location("local", "https://github.com/example/repo.git")
+
+
+def test_git_source_rejects_unresolvable_host(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise OSError("dns failure")
+
+    monkeypatch.setattr("reqradar.kernel.url_safety.socket.getaddrinfo", _fail)
+    with pytest.raises(SourceAccessError):
+        validate_source_location("git", "https://github.com/example/repo.git")
 
 
 def test_prepare_repo_validates_url_before_clone(tmp_path, monkeypatch):

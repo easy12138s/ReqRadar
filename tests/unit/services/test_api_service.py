@@ -1726,7 +1726,7 @@ class TestSettingsRoutes:
                 "/api/v2/settings/llm/test",
                 json={
                     "provider": "custom",
-                    "base_url": "https://invalid.example.com/v1",
+                    "base_url": "https://api.openai.com/v1",
                     "api_key": "sk-test",
                     "model": "gpt-4",
                 },
@@ -2372,7 +2372,7 @@ class TestIndexReconcileFreshness:
     """T1.6：索引成功 best-effort 调用 freshness reconcile，失败不影响索引返回。"""
 
     def test_index_success_calls_reconcile(
-        self, mock_knowledge: AsyncMock, client: TestClient, tmp_path
+        self, mock_knowledge: AsyncMock, client: TestClient, tmp_path, monkeypatch
     ):
         import uuid
         from types import SimpleNamespace
@@ -2383,6 +2383,7 @@ class TestIndexReconcileFreshness:
 
         repo = tmp_path / "repo"
         repo.mkdir()
+        monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(tmp_path))
         project = SimpleNamespace(
             id=uuid.UUID(PROJECT_ID),
             name="p",

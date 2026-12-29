@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 import re
 import shutil
@@ -46,7 +45,9 @@ def _is_url(value: str) -> bool:
 def _ensure_allowed(location: Path) -> Path:
     resolved = location.expanduser().resolve()
     roots = allowed_source_roots()
-    if roots and not any(resolved == root or resolved.is_relative_to(root) for root in roots):
+    if roots and not any(
+        resolved != root and resolved.is_relative_to(root) for root in roots
+    ):
         raise SourceAccessError(f"本地数据源路径不在 PROJECT_SOURCE_ROOTS 允许范围内: {resolved}")
     if not roots:
         raise SourceAccessError(
@@ -58,6 +59,7 @@ def _ensure_allowed(location: Path) -> Path:
 def _run_git(args: list[str], *, cwd: Path | None = None) -> str:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ALLOW_PROTOCOL"] = "http:https"
     timeout = max(5.0, float(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "120")))
     try:
         result = subprocess.run(
@@ -153,7 +155,18 @@ def _prepare_repo(location: str, cache_dir: Path) -> Path:
         cache_dir.mkdir(parents=True, exist_ok=True)
         if (cache_dir / "HEAD").exists() or (cache_dir / ".git").exists():
             try:
-                _run_git(["-C", str(cache_dir), "fetch", "--all", "--tags", "--prune"])
+                _run_git(
+                    [
+                        "-c",
+                        "http.followRedirects=false",
+                        "-C",
+                        str(cache_dir),
+                        "fetch",
+                        "--all",
+                        "--tags",
+                        "--prune",
+                    ]
+                )
             except subprocess.SubprocessError:
                 pass
         else:
@@ -161,7 +174,16 @@ def _prepare_repo(location: str, cache_dir: Path) -> Path:
                 shutil.rmtree(cache_dir, ignore_errors=True)
             try:
                 _run_git(
-                    ["clone", "--no-checkout", "--quiet", "--", safe_location, str(cache_dir)]
+                    [
+                        "-c",
+                        "http.followRedirects=false",
+                        "clone",
+                        "--no-checkout",
+                        "--quiet",
+                        "--",
+                        safe_location,
+                        str(cache_dir),
+                    ]
                 )
             except subprocess.SubprocessError as exc:
                 from reqradar.kernel.redaction import redact_location
@@ -183,15 +205,43 @@ def _prepare_repo(location: str, cache_dir: Path) -> Path:
 
 
 def _archive_commit(repo_path: Path, commit: str, dest_dir: Path) -> None:
-    result = subprocess.run(
-        ["git", "-C", str(repo_path), "archive", "--format=tar", commit],
-        capture_output=True,
-        check=True,
-    )
+    timeout = max(5.0, float(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "120")))
+    max_bytes = int(os.environ.get("GIT_CLONE_MAX_BYTES", str(500 * 1024 * 1024)))
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:") as archive:
-        # Python >=3.12 使用 data filter 拒绝危险成员（路径穿越/越界链接/设备文件）
-        archive.extractall(dest_dir, filter="data")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="rr-archive-", suffix=".tar", dir=str(dest_dir.parent), delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            env = dict(os.environ)
+            env["GIT_TERMINAL_PROMPT"] = "0"
+            env["GIT_ALLOW_PROTOCOL"] = "http:https"
+            try:
+                subprocess.run(
+                    ["git", "-C", str(repo_path), "archive", "--format=tar", commit],
+                    stdout=tmp,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=True,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise SourceAccessError(f"Git archive 超时（>{timeout:.0f}s）") from exc
+            except subprocess.SubprocessError as exc:
+                raise SourceAccessError("Git archive 失败") from exc
+        if tmp_path.stat().st_size > max_bytes:
+            raise SourceAccessError("仓库归档体积超过限制")
+        with tarfile.open(tmp_path, mode="r:") as archive:
+            members = archive.getmembers()
+            extracted_size = sum(member.size for member in members if member.isfile())
+            if extracted_size > max_bytes:
+                raise SourceAccessError("仓库解压体积超过限制")
+            # Python >=3.12 使用 data filter 拒绝危险成员（路径穿越/越界链接/设备文件）
+            archive.extractall(dest_dir, filter="data")
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def materialize_source(
@@ -209,19 +259,21 @@ def materialize_source(
         raise SourceAccessError(f"不支持的数据源类型: {source_type}")
     location = validate_source_location(source_type, location)
     validate_source_key(source_key)
-    cache_base = cache_root or (Path(tempfile.gettempdir()) / "reqradar_source_cache")
-    cache_base = cache_base.expanduser().resolve()
-    cache_base.mkdir(parents=True, exist_ok=True)
-    cache_name = f"{source_key}-{hashlib.sha256(location.encode('utf-8')).hexdigest()[:12]}"
-    cache_dir = (cache_base / cache_name).resolve()
-    if cache_dir.parent != cache_base:
-        raise SourceAccessError("非法缓存目录")
     if work_root is not None:
         work_root.mkdir(parents=True, exist_ok=True)
     temp_root = Path(
         tempfile.mkdtemp(prefix=f"rr-src-{source_key}-", dir=str(work_root) if work_root else None)
     )
     try:
+        # 未显式指定缓存目录时放入本次临时目录，随 cleanup_source_tree 一起清理；
+        # 显式缓存目录（测试/调用方）仍在 temp_root 外由调用方管理。
+        cache_base = cache_root if cache_root is not None else (temp_root / "source-cache")
+        cache_base = cache_base.expanduser().resolve()
+        cache_base.mkdir(parents=True, exist_ok=True)
+        cache_name = f"{source_key}-{hashlib.sha256(location.encode('utf-8')).hexdigest()[:12]}"
+        cache_dir = (cache_base / cache_name).resolve()
+        if cache_dir.parent != cache_base:
+            raise SourceAccessError("非法缓存目录")
         if source_type == "git" or (
             source_type in {"local", "upload"}
             and not _is_url(location)

@@ -109,12 +109,15 @@ async def test_remote_url_blocks_private_targets():
 
 
 @pytest.mark.asyncio
-async def test_ensure_default_project_source_creates_main_source(runtime_pg, tmp_path):
+async def test_ensure_default_project_source_creates_main_source(
+    runtime_pg, tmp_path, monkeypatch
+):
     from reqradar.kernel.models import Project, ProjectSource
     from services.api.app import _ensure_default_project_source
 
     repo = tmp_path / "repo"
     repo.mkdir()
+    monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(tmp_path))
     factory = runtime_pg["async_factory"]
     async with factory() as session:
         project = Project(
@@ -146,6 +149,24 @@ async def test_ensure_default_project_source_creates_main_source(runtime_pg, tmp
             .all()
         )
         assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_source_local_path_cannot_escape_project(tmp_path, monkeypatch):
+    from services.api.app import _validate_project_source_location
+
+    data_root = tmp_path / "data"
+    own = data_root / "projects" / "p1" / "source"
+    other = data_root / "projects" / "other" / "source"
+    own.mkdir(parents=True)
+    other.mkdir(parents=True)
+    monkeypatch.setenv("PROJECT_DATA_DIR", str(data_root))
+    monkeypatch.setenv("PROJECT_SOURCE_ROOTS", str(data_root))
+
+    assert await _validate_project_source_location("local", str(own), "p1") == str(own)
+    with pytest.raises(HTTPException) as exc:
+        await _validate_project_source_location("local", str(other), "p1")
+    assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio

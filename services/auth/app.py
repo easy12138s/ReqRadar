@@ -70,16 +70,39 @@ def _default_admin_email() -> str:
 class _LoginThrottle:
     """按 IP + 用户名记录登录失败并在阈值后指数退避。"""
 
-    def __init__(self, max_failures: int = 5, window_seconds: float = 300.0) -> None:
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_seconds: float = 300.0,
+        max_entries: int = 10000,
+    ) -> None:
         self._max_failures = max_failures
         self._window_seconds = window_seconds
+        self._max_entries = max(1, int(max_entries))
         self._failures: dict[tuple[str, str], tuple[int, float, float]] = {}
 
     def clear(self) -> None:
         self._failures.clear()
 
+    def _prune(self, now: float) -> None:
+        expired = [
+            key
+            for key, (count, first_at, blocked_until) in self._failures.items()
+            if now - first_at > self._window_seconds and now >= blocked_until
+        ]
+        for key in expired:
+            self._failures.pop(key, None)
+        while len(self._failures) >= self._max_entries:
+            oldest = min(
+                self._failures,
+                key=lambda item: self._failures[item][1],
+            )
+            self._failures.pop(oldest, None)
+
     def check(self, key: tuple[str, str], now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
+        if len(self._failures) > self._max_entries // 2:
+            self._prune(now)
         entry = self._failures.get(key)
         if entry is None:
             return
@@ -104,6 +127,8 @@ class _LoginThrottle:
         now = time.monotonic() if now is None else now
         entry = self._failures.get(key)
         if entry is None or (now - entry[1] > self._window_seconds and now >= entry[2]):
+            if entry is None and len(self._failures) >= self._max_entries:
+                self._prune(now)
             count, first_at, blocked_until = 0, now, 0.0
         else:
             count, first_at, blocked_until = entry
@@ -122,9 +147,12 @@ _login_throttle = _LoginThrottle()
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
+    # 仅显式开启可信代理时读取转发头，避免直连 auth-service 伪造 IP 绕过限流
+    trusted_proxy = os.environ.get("REQRADAR_TRUST_PROXY_HEADERS", "").strip().lower()
+    if trusted_proxy in {"1", "true", "yes", "on"}:
+        forwarded = request.headers.get("X-Real-IP") or request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
     return request.client.host if request.client else "unknown"
 
 

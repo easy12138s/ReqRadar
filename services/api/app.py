@@ -2298,13 +2298,35 @@ async def _validate_remote_url(url: str, *, label: str = "URL") -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _validate_project_source_location(source_type: str, location: str) -> str:
+async def _validate_project_source_location(
+    source_type: str, location: str, project_id: str | None = None
+) -> str:
     from reqradar.ingestion.sources import SourceAccessError, validate_source_location
 
     try:
-        return await asyncio.to_thread(validate_source_location, source_type, location)
+        validated = await asyncio.to_thread(validate_source_location, source_type, location)
     except SourceAccessError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if "://" not in validated:
+        data_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")).expanduser().resolve()
+        resolved = Path(validated).expanduser().resolve()
+        if resolved.is_relative_to(data_root):
+            if resolved == data_root:
+                raise HTTPException(status_code=400, detail="数据源路径不能是数据根目录本身")
+            if project_id:
+                own_root = (data_root / "projects" / str(project_id)).resolve()
+                allowed_roots = _local_source_roots()
+                in_own_project = resolved.is_relative_to(own_root)
+                in_import_root = any(
+                    resolved != root and resolved.is_relative_to(root)
+                    for root in allowed_roots
+                )
+                if not in_own_project and not in_import_root:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="本地数据源路径仅允许项目自身目录或配置的导入根目录",
+                    )
+    return validated
 
 
 def _validate_git_url(git_url: str) -> str:
@@ -2344,12 +2366,13 @@ async def _create_from_git(data_dir: Path, source_config: dict) -> str:
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
 
-    cmd = ["git", "clone"]
+    cmd = ["git", "-c", "http.followRedirects=false", "clone"]
     if branch:
         cmd.extend(["-b", branch])
     cmd.extend(["--", git_url, str(dest)])
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ALLOW_PROTOCOL"] = "http:https"
     timeout = max(5.0, float(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "120")))
     try:
         process = await asyncio.to_thread(
@@ -3115,11 +3138,15 @@ async def _ensure_default_project_source(session: AsyncSession, project: Any) ->
     repo_path = getattr(project, "repo_path", None)
     if not repo_path:
         return []
+    source_type = _default_project_source_type(project)
+    validated_location = await _validate_project_source_location(
+        source_type, str(repo_path), str(project.id)
+    )
     source = ProjectSource(
         project_id=project.id,
         source_key=_DEFAULT_PROJECT_SOURCE_KEY,
-        source_type=_default_project_source_type(project),
-        location=str(repo_path),
+        source_type=source_type,
+        location=validated_location,
         is_active=True,
         index_git=True,
     )
@@ -3223,9 +3250,27 @@ async def list_project_sources(
     if not rows:
         project = await session.get(Project, pid)
         if project is not None:
-            rows = await _ensure_default_project_source(session, project)
-            if rows:
-                await session.commit()
+            try:
+                rows = await _ensure_default_project_source(session, project)
+                if rows:
+                    await session.commit()
+            except IntegrityError:
+                # 并发 GET/index 同时补默认数据源时回滚并读取已创建行
+                await session.rollback()
+                rows = list(
+                    (
+                        await session.execute(
+                            select(ProjectSource)
+                            .where(ProjectSource.project_id == pid)
+                            .order_by(ProjectSource.source_key.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            except HTTPException:
+                await session.rollback()
+                rows = []
     return {"items": [_project_source_to_dict(row) for row in rows]}
 
 
@@ -3261,7 +3306,9 @@ async def create_project_source(
         )
     if req.source_type not in {"git", "local", "upload"}:
         raise HTTPException(status_code=400, detail="source_type 仅支持 git/local/upload")
-    location = await _validate_project_source_location(req.source_type, req.location)
+    location = await _validate_project_source_location(
+        req.source_type, req.location, project_id
+    )
     if req.pinned_commit and not _re.match(r"^[0-9a-fA-F]{7,64}$", req.pinned_commit):
         raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
     existing = (
@@ -3353,7 +3400,7 @@ async def update_project_source(
         if "***@" in location_value or "***" in location_value:
             raise HTTPException(status_code=400, detail="不能回写脱敏后的数据源地址")
         patch["location"] = await _validate_project_source_location(
-            str(source.source_type), location_value
+            str(source.source_type), location_value, project_id
         )
     was_active = bool(source.is_active)
     index_identity_changed = any(
@@ -4603,7 +4650,9 @@ async def index_project(
         materialized = None
         source_ok = True
         try:
-            location = str(source.location or "").strip()
+            location = await _validate_project_source_location(
+                str(source.source_type), str(source.location or ""), project_id
+            )
             if "://" in location:
                 materialized = await asyncio.to_thread(
                     materialize_source,

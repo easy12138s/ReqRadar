@@ -64,8 +64,10 @@ def validate_public_url(
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-        except OSError:
-            infos = []
+        except OSError as exc:
+            raise UnsafeUrlError(f"{label} 主机名无法解析") from exc
+        if not infos:
+            raise UnsafeUrlError(f"{label} 主机名无法解析")
         for info in infos:
             _ensure_public_ip(str(info[4][0]), label=label)
     return raw.rstrip("/") if parts.path in ("", "/") else raw
