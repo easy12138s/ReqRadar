@@ -111,6 +111,8 @@ export default function ReportPage() {
   const generating = generateMutation.isPending || status === 'pending' || status === 'running';
   const failed = status === 'failed' || generateMutation.isError;
   const contentError = contentQuery.isError && !content;
+  const sessionStatus = String(session?.status ?? '').toUpperCase();
+  const reportable = ['COMPLETED', 'FAILED', 'CANCELLED', 'TIMEOUT', 'ABORTED'].includes(sessionStatus);
   const canonicalTaskId = effectiveTaskId;
 
   // 本地存储/内嵌的旧 task id 返回 404 时视为未生成，避免误报失败或重复生成。
@@ -233,8 +235,8 @@ export default function ReportPage() {
               <EmptyState
                 icon={<FileText size={24} />}
                 title="报告尚未生成"
-                description="进入本页不会自动生成报告。点击下方按钮后，AI 将结合会话过程与证据生成结构化报告。"
-                actions={<Button variant="accent" icon={<RefreshCw size={14} />} loading={generateMutation.isPending} onClick={() => generateMutation.mutate()}>生成报告</Button>}
+                description={!reportable && session ? `会话尚未结束（当前状态 ${sessionStatus || 'UNKNOWN'}），分析结束后可生成报告。` : '进入本页不会自动生成报告。点击下方按钮后，AI 将结合会话过程与证据生成结构化报告。'}
+                actions={<Button variant="accent" icon={<RefreshCw size={14} />} loading={generateMutation.isPending} disabled={!reportable} onClick={() => generateMutation.mutate()}>生成报告</Button>}
               />
             </div>
           )}

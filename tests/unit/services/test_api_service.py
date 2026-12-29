@@ -1306,6 +1306,11 @@ class TestTraceRoutes:
 
 class TestReportRoutes:
     def test_generate_report(self, mock_client: AsyncMock, client: TestClient):
+        mock_client.get_session.return_value = {
+            "session_id": "s-001",
+            "project_id": "p-001",
+            "status": "COMPLETED",
+        }
         resp = client.post(
             "/api/v2/reports/generate",
             json={"session_id": "s-001"},
@@ -1318,6 +1323,18 @@ class TestReportRoutes:
         mock_client.generate_report.assert_called_once()
         args = mock_client.generate_report.call_args[0]
         assert args[0] == "s-001"
+
+    def test_generate_report_rejects_running_session(
+        self, mock_client: AsyncMock, client: TestClient
+    ):
+        resp = client.post(
+            "/api/v2/reports/generate",
+            json={"session_id": "s-001"},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["error"]["code"] == "SESSION_NOT_TERMINAL"
+        mock_client.generate_report.assert_not_called()
 
     def test_report_content_proxy(self, mock_client: AsyncMock, admin_client: TestClient):
         resp = admin_client.get(

@@ -2094,6 +2094,22 @@ async def generate_report(
     jwt = _extract_jwt(request)
     await _authorize_session(user, req.session_id, jwt, write=True)
     try:
+        session_data = await service_client.get_session(req.session_id, jwt)
+    except httpx.HTTPStatusError as exc:
+        raise await _proxy_error(exc) from exc
+    status = str((session_data or {}).get("status") or "").upper()
+    if status not in {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "ABORTED"}:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "SESSION_NOT_TERMINAL",
+                    "message": f"会话尚未结束（当前状态 {status or 'UNKNOWN'}），"
+                    "请等待分析结束后再生成报告",
+                }
+            },
+        )
+    try:
         return await service_client.generate_report(
             req.session_id, req.template_id, req.output_format, jwt
         )
