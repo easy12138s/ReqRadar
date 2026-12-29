@@ -222,75 +222,92 @@ def _evidence_entry(ev: dict[str, Any], session_id: str, observed_at: str) -> di
 def build_candidate_outbox_entries(
     candidates: list[dict[str, Any]], *, session_id: str
 ) -> list[tuple[str, dict[str, Any]]]:
-    """把一次分析会话提取的候选知识聚合为单条确定性 outbox（单审批批次）。
+    """把一次分析会话提取的候选知识聚合为确定性 outbox（按批次上限分片）。
 
-    同一 session 的所有节点候选合并提交，避免每条候选生成一个待审批次；
-    operation_id 由候选集合指纹生成，重复沉淀幂等。
+    同一 session 的节点候选合并提交，避免每条候选生成一个待审批次；节点数超过
+    单批上限时按节点+关系总数安全分片。关系只能引用同批次内节点，跨分片关系不生成。
+    operation_id 由候选集合指纹生成，重复沉淀幂等；多分片仅追加分片后缀。
     """
     if not candidates:
         return []
-    items: list[dict[str, Any]] = []
+    from reqradar.knowledge_svc.config import get_settings
+
+    batch_limit = max(2, int(get_settings().MAX_ITEMS_PER_BATCH or 50))
+    # 每个分片保留一半配额给关系边（星形关系最多 n-1 条），保证节点+边不超上限。
+    nodes_per_chunk = max(1, batch_limit // 2)
     fingerprints: list[str] = []
     for candidate in candidates:
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                {
-                    "type": candidate["entity_type"],
-                    "title": candidate["title"],
-                    "content": candidate["content"],
-                    "properties": candidate["properties"],
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:16]
-        fingerprints.append(fingerprint)
-        items.append(
-            {
-                "item_type": "node",
-                "action": "create",
-                "entity_type": candidate["entity_type"],
-                "payload": {
-                    "ref": f"cand-{len(items)}",
-                    "title": candidate["title"],
-                    "content": candidate["content"],
-                    "properties": candidate["properties"],
-                    "tags": candidate["tags"],
-                    "source": candidate["source"],
-                },
-            }
+        fingerprints.append(
+            hashlib.sha256(
+                json.dumps(
+                    {
+                        "type": candidate["entity_type"],
+                        "title": candidate["title"],
+                        "content": candidate["content"],
+                        "properties": candidate["properties"],
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()[:16]
         )
-    # 同一分析会话提取的候选通过 relates_to 形成可追溯关系（真实边，不伪造跨会话关系）
-    if len(candidates) > 1:
-        hub_index = next(
-            (
-                idx
-                for idx, candidate in enumerate(candidates)
-                if candidate.get("entity_type") in {"Decision", "ModuleProfile"}
-            ),
-            0,
-        )
-        for idx, candidate in enumerate(candidates):
-            if idx == hub_index:
-                continue
+    hub_index = next(
+        (
+            idx
+            for idx, candidate in enumerate(candidates)
+            if candidate.get("entity_type") in {"Decision", "ModuleProfile"}
+        ),
+        0,
+    )
+    combined = hashlib.sha256(":".join(sorted(fingerprints)).encode("utf-8")).hexdigest()[:16]
+    base_operation_id = f"analysis:{session_id}:{combined}"
+
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for chunk_no, start in enumerate(range(0, len(candidates), nodes_per_chunk)):
+        chunk = list(enumerate(candidates))[start : start + nodes_per_chunk]
+        chunk_indexes = {idx for idx, _ in chunk}
+        local_refs = {idx: f"cand-{offset}" for offset, (idx, _) in enumerate(chunk)}
+        items: list[dict[str, Any]] = []
+        for idx, candidate in chunk:
             items.append(
                 {
-                    "item_type": "edge",
+                    "item_type": "node",
                     "action": "create",
-                    "entity_type": "relates_to",
+                    "entity_type": candidate["entity_type"],
                     "payload": {
-                        "from_ref": f"cand-{idx}",
-                        "to_ref": f"cand-{hub_index}",
-                        "properties": {
-                            "relation_basis": "same_analysis_session",
-                            "source_entity_type": candidate.get("entity_type"),
-                        },
+                        "ref": local_refs[idx],
+                        "title": candidate["title"],
+                        "content": candidate["content"],
+                        "properties": candidate["properties"],
+                        "tags": candidate["tags"],
+                        "source": candidate["source"],
                     },
                 }
             )
-    combined = hashlib.sha256(":".join(sorted(fingerprints)).encode("utf-8")).hexdigest()[:16]
-    operation_id = f"analysis:{session_id}:{combined}"
-    return [(operation_id, {"batch_type": "submit_knowledge", "items": items})]
+        if len(candidates) > 1:
+            for idx, candidate in chunk:
+                if idx == hub_index or hub_index not in chunk_indexes:
+                    continue
+                if len(items) >= batch_limit:
+                    break
+                items.append(
+                    {
+                        "item_type": "edge",
+                        "action": "create",
+                        "entity_type": "relates_to",
+                        "payload": {
+                            "from_ref": local_refs[idx],
+                            "to_ref": local_refs[hub_index],
+                            "properties": {
+                                "relation_basis": "same_analysis_session",
+                                "source_entity_type": candidate.get("entity_type"),
+                            },
+                        },
+                    }
+                )
+        operation_id = base_operation_id if chunk_no == 0 else f"{base_operation_id}:p{chunk_no + 1}"
+        entries.append((operation_id, {"batch_type": "submit_knowledge", "items": items}))
+    return entries
 
 
 async def enqueue_candidate_outbox(

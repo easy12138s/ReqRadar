@@ -351,6 +351,50 @@ async def test_precipitate_keeps_pending_when_service_unavailable_then_worker_de
 
 
 @pytest.mark.asyncio
+async def test_build_candidate_outbox_entries_splits_over_batch_limit(monkeypatch):
+    from reqradar.cognitive_rt.cognition.knowledge_precipitator import (
+        build_candidate_outbox_entries,
+    )
+    from reqradar.knowledge_svc.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "MAX_ITEMS_PER_BATCH", 10)
+    candidates = [
+        {
+            "entity_type": "Decision" if index == 0 else "Constraint",
+            "title": f"候选 {index}",
+            "content": f"内容 {index}",
+            "properties": {},
+            "tags": [],
+            "source": {"origin": "analysis"},
+        }
+        for index in range(12)
+    ]
+    entries = build_candidate_outbox_entries(candidates, session_id="session-large")
+    assert len(entries) == 3
+    assert len({operation_id for operation_id, _ in entries}) == 3
+    all_node_refs: list[str] = []
+    for operation_id, payload in entries:
+        items = payload["items"]
+        assert len(items) <= 10
+        refs = {
+            item["payload"]["ref"]
+            for item in items
+            if item["item_type"] == "node"
+        }
+        all_node_refs.extend(sorted(refs))
+        for edge in (item for item in items if item["item_type"] == "edge"):
+            assert edge["payload"]["from_ref"] in refs
+            assert edge["payload"]["to_ref"] in refs
+        assert operation_id.startswith("analysis:session-large:")
+    expected_refs = (
+        [f"cand-{index}" for index in range(5)]
+        + [f"cand-{index}" for index in range(5)]
+        + [f"cand-{index}" for index in range(2)]
+    )
+    assert sorted(all_node_refs) == sorted(expected_refs)
+
+
+@pytest.mark.asyncio
 async def test_precipitate_empty_or_missing_session_factory():
     p = KnowledgePrecipitator(client=FakeClient(), deliver_now=False)
     assert await p.precipitate("p", "s", {"evidence_list": []}) is True
