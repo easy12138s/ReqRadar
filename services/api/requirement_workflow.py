@@ -637,6 +637,7 @@ async def publish_requirement_for_project(
         raise HTTPException(status_code=409, detail="已归档需求不允许发布")
 
     snapshot: dict[str, Any] = {}
+    session_row: CognitiveSession | None = None
     session_id = str(body.get("session_id") or "").strip()
     if session_id:
         try:
@@ -797,6 +798,12 @@ async def publish_requirement_for_project(
     session.add(release)
     await session.flush()
     operation_id = await publish_requirement_release(session, release, user)
+    if session_row is not None:
+        updated_config = dict(session_row.config or {})
+        updated_config["base_release_id"] = release.id
+        updated_config["latest_release_id"] = release.id
+        updated_config["published_version"] = version
+        session_row.config = updated_config
     doc.title = title[:255]
     doc.consolidated_text = content
     doc.source_files = snapshot_files if isinstance(snapshot_files, list) else doc.source_files

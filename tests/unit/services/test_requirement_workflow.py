@@ -289,6 +289,12 @@ async def test_publish_uses_session_requirement_draft_snapshot(runtime_pg, seed_
     assert result["content"] == "会话快照中的原始需求正文"
     assert result["context_json"]["priority"] == "P0"
     assert result["context_json"]["analysis_summary"] == "这是分析摘要，不是需求正文"
+    async with factory() as session:
+        saved = await session.get(CognitiveSession, uuid.UUID(session_id))
+        assert saved is not None
+        assert saved.config["base_release_id"] == result["id"]
+        assert saved.config["latest_release_id"] == result["id"]
+        assert saved.config["published_version"] == 1
 
 
 async def _publish(
