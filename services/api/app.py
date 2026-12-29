@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
-import ipaddress
 import logging
 import os
-import socket
 import subprocess
 import time
 from contextlib import asynccontextmanager
@@ -25,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
+from reqradar.kernel.url_safety import UnsafeUrlError, blocked_host, validate_public_url
 from services.api import authz, code_links, cognition_view, knowledge_proxy, project_profile
 from services.api.client import ServiceClient
 
@@ -2265,49 +2264,24 @@ def _local_source_roots() -> list[Path]:
     return [(data_dir / "imports").resolve()]
 
 
-def _blocked_host(host: str) -> bool:
-    lowered = host.strip().lower().rstrip(".")
-    if lowered in {"localhost", "metadata.google.internal", "metadata"}:
-        return True
-    return lowered.endswith((".localhost", ".local", ".internal", ".localdomain"))
+_blocked_host = blocked_host
 
 
 async def _validate_remote_url(url: str, *, label: str = "URL") -> str:
     """校验外呼 URL：仅允许 http/https 公网目标，阻断内网/回环/链路本地/凭据注入。"""
-    raw = str(url or "").strip()
-    if not raw:
-        raise HTTPException(status_code=400, detail=f"{label} 不能为空")
-    parts = urlsplit(raw)
-    if parts.scheme not in {"http", "https"}:
-        raise HTTPException(status_code=400, detail=f"{label} 仅支持 http/https 协议")
-    if not parts.hostname:
-        raise HTTPException(status_code=400, detail=f"{label} 缺少合法主机名")
-    if parts.username or parts.password:
-        raise HTTPException(status_code=400, detail=f"{label} 不允许包含用户名/密码")
-    host = parts.hostname
-    if _blocked_host(host):
-        raise HTTPException(status_code=400, detail=f"{label} 不允许指向本机或内网主机")
     try:
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"{label} 端口无效") from exc
+        return await asyncio.to_thread(validate_public_url, url, label=label)
+    except UnsafeUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    def _ensure_public_ip(address: str) -> None:
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            return
-        if not ip.is_global:
-            raise HTTPException(status_code=400, detail=f"{label} 不允许指向内网/保留地址")
 
-    _ensure_public_ip(host)
+async def _validate_project_source_location(source_type: str, location: str) -> str:
+    from reqradar.ingestion.sources import SourceAccessError, validate_source_location
+
     try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
-    except OSError:
-        infos = []
-    for info in infos:
-        _ensure_public_ip(str(info[4][0]))
-    return raw.rstrip("/") if parts.path in ("", "/") else raw
+        return await asyncio.to_thread(validate_source_location, source_type, location)
+    except SourceAccessError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _validate_git_url(git_url: str) -> str:
@@ -3152,8 +3126,7 @@ async def create_project_source(
         )
     if req.source_type not in {"git", "local", "upload"}:
         raise HTTPException(status_code=400, detail="source_type 仅支持 git/local/upload")
-    if not req.location.strip():
-        raise HTTPException(status_code=400, detail="location 不能为空")
+    location = await _validate_project_source_location(req.source_type, req.location)
     if req.pinned_commit and not _re.match(r"^[0-9a-fA-F]{7,64}$", req.pinned_commit):
         raise HTTPException(status_code=400, detail="pinned_commit 必须为合法 commit SHA")
     existing = (
@@ -3170,7 +3143,7 @@ async def create_project_source(
         project_id=pid,
         source_key=key,
         source_type=req.source_type,
-        location=req.location.strip(),
+        location=location,
         branch=req.branch,
         pinned_commit=req.pinned_commit,
         include_patterns=list(req.include_patterns or []),
@@ -3244,6 +3217,9 @@ async def update_project_source(
             raise HTTPException(status_code=400, detail="location 不能为空")
         if "***@" in location_value or "***" in location_value:
             raise HTTPException(status_code=400, detail="不能回写脱敏后的数据源地址")
+        patch["location"] = await _validate_project_source_location(
+            str(source.source_type), location_value
+        )
     was_active = bool(source.is_active)
     index_identity_changed = any(
         key in patch and patch.get(key) != getattr(source, key)

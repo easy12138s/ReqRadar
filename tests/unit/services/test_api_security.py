@@ -106,3 +106,19 @@ async def test_remote_url_blocks_private_targets():
     ):
         with pytest.raises(HTTPException):
             await _validate_remote_url(bad, label="test")
+
+
+@pytest.mark.asyncio
+async def test_project_source_location_validation_blocks_ssrf():
+    from services.api.app import _validate_project_source_location
+
+    for bad_type, bad_location in (
+        ("git", "http://169.254.169.254/latest/meta-data"),
+        ("git", "ssh://git@github.com/example/repo.git"),
+        ("git", "git://github.com/example/repo.git"),
+        ("git", "file:///etc/passwd"),
+        ("local", "https://github.com/example/repo.git"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await _validate_project_source_location(bad_type, bad_location)
+        assert exc.value.status_code == 400

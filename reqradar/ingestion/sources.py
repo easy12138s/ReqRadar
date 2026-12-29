@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
+from reqradar.kernel.url_safety import UnsafeUrlError, validate_public_url
+
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
 _DEFAULT_IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", ".venv", "venv", "node_modules", ".mypy_cache", ".pytest_cache"
@@ -54,16 +56,69 @@ def _ensure_allowed(location: Path) -> Path:
 
 
 def _run_git(args: list[str], *, cwd: Path | None = None) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    timeout = max(5.0, float(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "120")))
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SourceAccessError(f"Git 操作超时（>{timeout:.0f}s）") from exc
     return result.stdout.strip()
+
+
+def _validate_git_allowed_host(url: str, *, label: str = "Git 仓库地址") -> str:
+    raw = validate_public_url(url, label=label)
+    parsed = urlparse(raw)
+    allowed_env = os.environ.get("GIT_ALLOWED_HOSTS", "").strip()
+    if allowed_env:
+        allowed_hosts = {h.strip().lower() for h in allowed_env.split(",") if h.strip()}
+        if (parsed.hostname or "").lower() not in allowed_hosts:
+            raise SourceAccessError(f"{label} 主机不在允许列表中")
+    return raw
+
+
+def validate_source_location(source_type: str, location: str | None) -> str:
+    """统一校验 ProjectSource 地址：git 仅允许公网 http/https，本地路径受允许根目录约束。"""
+    if source_type not in {"git", "local", "upload"}:
+        raise SourceAccessError(f"不支持的数据源类型: {source_type}")
+    raw = str(location or "").strip()
+    if not raw:
+        raise SourceAccessError("数据源 location 不能为空")
+    if source_type == "git":
+        parsed = urlparse(raw)
+        if parsed.scheme in {"http", "https"}:
+            try:
+                return _validate_git_allowed_host(raw)
+            except UnsafeUrlError as exc:
+                raise SourceAccessError(str(exc)) from exc
+        if "://" in raw or raw.startswith("git@"):
+            raise SourceAccessError("Git 仓库地址仅支持 http/https 协议")
+        _ensure_allowed(Path(raw))
+        return raw
+    if _is_url(raw) or "://" in raw:
+        raise SourceAccessError("仅 git 类型数据源支持 URL 地址")
+    _ensure_allowed(Path(raw))
+    return raw
+
+
+def _check_clone_size(cache_dir: Path) -> None:
+    max_bytes = int(os.environ.get("GIT_CLONE_MAX_BYTES", str(500 * 1024 * 1024)))
+    total = 0
+    for item in cache_dir.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            total += item.stat().st_size
+            if total > max_bytes:
+                raise SourceAccessError("仓库体积超过限制")
 
 
 def resolve_git_commit(repo_path: Path, ref: str | None) -> str:
@@ -90,7 +145,11 @@ def validate_source_key(source_key: str) -> str:
 
 
 def _prepare_repo(location: str, cache_dir: Path) -> Path:
-    if _is_url(location):
+    if _is_url(location) or "://" in location:
+        try:
+            safe_location = _validate_git_allowed_host(location)
+        except UnsafeUrlError as exc:
+            raise SourceAccessError(str(exc)) from exc
         cache_dir.mkdir(parents=True, exist_ok=True)
         if (cache_dir / "HEAD").exists() or (cache_dir / ".git").exists():
             try:
@@ -101,13 +160,21 @@ def _prepare_repo(location: str, cache_dir: Path) -> Path:
             if cache_dir.exists():
                 shutil.rmtree(cache_dir, ignore_errors=True)
             try:
-                _run_git(["clone", "--no-checkout", "--quiet", location, str(cache_dir)])
+                _run_git(
+                    ["clone", "--no-checkout", "--quiet", "--", safe_location, str(cache_dir)]
+                )
             except subprocess.SubprocessError as exc:
                 from reqradar.kernel.redaction import redact_location
 
+                shutil.rmtree(cache_dir, ignore_errors=True)
                 raise SourceAccessError(
                     f"Git 仓库克隆失败: {redact_location(location)}"
                 ) from exc
+        try:
+            _check_clone_size(cache_dir)
+        except SourceAccessError:
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            raise
         return cache_dir
     path = _ensure_allowed(Path(location))
     if not path.exists():
@@ -140,8 +207,7 @@ def materialize_source(
     """按固定 commit 物化只读工作目录（同步执行；调用方负责 cleanup_source_tree）。"""
     if source_type not in {"git", "local", "upload"}:
         raise SourceAccessError(f"不支持的数据源类型: {source_type}")
-    if not location:
-        raise SourceAccessError("数据源 location 不能为空")
+    location = validate_source_location(source_type, location)
     validate_source_key(source_key)
     cache_base = cache_root or (Path(tempfile.gettempdir()) / "reqradar_source_cache")
     cache_base = cache_base.expanduser().resolve()

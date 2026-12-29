@@ -131,7 +131,7 @@ export default function ProjectSourcesPage() {
     const errs: Record<string, string> = {};
     if (!form.source_key.trim()) errs.sourceKey = '请填写数据源标识';
     if (!(form.location ?? '').trim()) errs.location = '请填写仓库地址或本地路径';
-    if (form.source_type === 'git' && !/^(https?:\/\/|git@|ssh:\/\/)/.test((form.location ?? '').trim())) errs.location = 'Git 仓库地址需以 http(s)://、git@ 或 ssh:// 开头';
+    if (form.source_type === 'git' && !/^https?:\/\//.test((form.location ?? '').trim())) errs.location = 'Git 仓库地址需以 http:// 或 https:// 开头';
     setFormErrors(errs);
     if (Object.keys(errs).length) return;
     createSourceMutation.mutate();
@@ -380,7 +380,7 @@ export default function ProjectSourcesPage() {
             </select>
           </FormField>
           <FormField label={form.source_type === 'git' ? '仓库地址' : '本地 / 上传路径'} required error={formErrors.location} htmlFor="source-location">
-            <input id="source-location" className="knowledge-input" value={form.location ?? ''} onChange={(e) => { setForm((f) => ({ ...f, location: e.target.value })); setFormErrors((er) => ({ ...er, location: '' })); }} placeholder={form.source_type === 'git' ? 'https://… 或 git@…' : '/repos/…'} />
+            <input id="source-location" className="knowledge-input" value={form.location ?? ''} onChange={(e) => { setForm((f) => ({ ...f, location: e.target.value })); setFormErrors((er) => ({ ...er, location: '' })); }} placeholder={form.source_type === 'git' ? 'https://…' : '/repos/…'} />
           </FormField>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <FormField label="分支" htmlFor="source-branch"><input id="source-branch" className="knowledge-input" value={form.branch ?? ''} onChange={(e) => setForm((f) => ({ ...f, branch: e.target.value }))} placeholder="可选，如 main" /></FormField>
