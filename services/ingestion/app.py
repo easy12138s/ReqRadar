@@ -815,11 +815,7 @@ async def reindex_missing_chunk_vectors(
     current_signature = getattr(vectorizer, "signature", None)
     stmt = select(Chunk).where(
         Chunk.is_stale.is_(False),
-        or_(
-            Chunk.embedding.is_(None),
-            Chunk.embedding_signature.is_(None),
-            Chunk.embedding_signature != current_signature,
-        ),
+        or_(Chunk.embedding.is_(None), Chunk.embedding_signature != current_signature),
     )
     if project_id:
         try:
