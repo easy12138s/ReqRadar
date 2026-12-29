@@ -132,9 +132,13 @@ async def test_analyze_impact_scope_preserves_core_sections_and_separates_low_co
                     requirement_key="v2.20-限价助手:v1",
                     code_module_id=module.id,
                     link_type="rule_match",
-                    confidence=0.9,
-                    evidence=f"ModuleProfile 关联命中 {idx}",
-                    evidence_json={"signal": "module_profile_related_requirements"},
+                    confidence=0.95,
+                    evidence=f"已确认需求关联研发资产 {idx}",
+                    evidence_json={
+                        "signal": "confirmed_requirement_asset",
+                        "source_kind": "derived",
+                    },
+                    rule_version="derive-asset-binding-v1",
                 )
             )
         for idx, module in enumerate(modules[3:12], start=3):
@@ -144,10 +148,14 @@ async def test_analyze_impact_scope_preserves_core_sections_and_separates_low_co
                     requirement_node_id=req_id,
                     requirement_key="v2.20-限价助手:v1",
                     code_module_id=module.id,
-                    link_type="annotation",
-                    confidence=0.7,
-                    evidence=f"需求文本标识符命中 {idx}",
-                    evidence_json={"signal": "identifier_match"},
+                    link_type="rule_match",
+                    confidence=0.95,
+                    evidence=f"已确认需求关联研发资产 {idx}",
+                    evidence_json={
+                        "signal": "confirmed_requirement_asset",
+                        "source_kind": "derived",
+                    },
+                    rule_version="derive-asset-binding-v1",
                 )
             )
         session.add(
@@ -901,7 +909,8 @@ async def test_get_knowledge_context_includes_requirement_code_links(
     assert first["node_type"] == "CodeModule"
     assert first["link_type"] == "rule_match"
     assert first["confidence"] == 0.9
-    assert first["classification"] == "confirmed"
+    assert first["classification"] == "candidate"
+    assert first["source_kind"] == "rule_candidate_legacy"
     assert first["file_path"] == "billing/limit_service.py"
     assert "ModuleProfile" in first["evidence"]
     assert result["groups"]["CodeModule"] == 1

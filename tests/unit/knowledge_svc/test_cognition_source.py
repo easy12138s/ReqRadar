@@ -124,7 +124,6 @@ def test_normalize_code_ref_valid_and_normalizes_path():
         "not-dict",
         {},
         {"source_id": "", "file_path": "a.py", "symbol_kind": "file"},
-        {"source_id": "repo:p1", "file_path": "", "symbol_kind": "file"},
         {"source_id": "repo:p1", "file_path": "./", "symbol_kind": "file"},
         {"source_id": "repo:p1", "file_path": "a.py", "symbol_kind": "unknown"},
         {"source_id": "repo:p1", "file_path": "a.py", "symbol_kind": "file", "line_start": -1},
@@ -160,8 +159,12 @@ def test_normalize_source_code_ref_and_code_refs_dedupe_and_cap():
     assert len(out["code_refs"]) == CODE_REFS_MAX_ITEMS
     assert out["code_refs"][0]["line_start"] == 0
 
+    # 不完整绑定允许缺 source_id/symbol_kind，保留仍可用于代码绑定的字段
+    partial = normalize_source({"code_ref": {"source_id": "repo:p1", "file_path": "a.py"}})
+    assert partial["code_ref"] == {"source_id": "repo:p1", "file_path": "a.py"}
+    assert normalize_source({"code_ref": {"file_path": "a.py"}})["code_ref"] == {"file_path": "a.py"}
     with pytest.raises(UserInputError):
-        normalize_source({"code_ref": {"source_id": "repo:p1", "file_path": "a.py"}})
+        normalize_source({"code_ref": {"line_start": 1}})
     with pytest.raises(UserInputError):
         normalize_source({"code_refs": "not-a-list"})
     with pytest.raises(UserInputError):

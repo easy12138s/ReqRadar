@@ -60,7 +60,8 @@ async def test_read_code_impact_uses_requirement_node_links(runtime_pg, seed_pro
     assert len(result["direct"]) == 1
     item = result["direct"][0]
     assert item["code_module_id"] == str(module_id)
-    assert item["classification"] == "confirmed"
+    # 规则匹配只产生候选，不再作为已确认关联
+    assert item["classification"] == "candidate"
     assert item["requirement_node_id"] == str(req_id)
     assert item["requirement_key"] == "v2.20-医保三期/01-收费:v1"
     assert item["evidence_detail"]["signal"] == "module_profile_related_requirements"
@@ -474,7 +475,8 @@ async def test_read_requirement_code_context_prefers_new_model_links(
     item = context["items"][0]
     assert item["node_type"] == "CodeModule"
     assert item["link_type"] == "annotation"
-    assert item["classification"] == "derived"
+    assert item["classification"] == "candidate"
+    assert item["source_kind"] == "rule_candidate_legacy"
     assert item["evidence_detail"]["signal"] == "identifier_match"
     assert item["legacy"] is False
 
@@ -484,7 +486,7 @@ async def test_read_requirement_code_context_prefers_new_model_links(
     assert linked["total"] == 1
     assert linked["truncated"] is False
     assert linked["items"][0]["requirement_key"] == "REQ-CTX:v1"
-    assert linked["items"][0]["classification"] == "derived"
+    assert linked["items"][0]["classification"] == "candidate"
 
 
 async def test_read_code_impact_filters_generic_annotation_tokens(runtime_pg, seed_project):

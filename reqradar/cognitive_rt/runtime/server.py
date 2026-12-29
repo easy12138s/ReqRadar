@@ -436,8 +436,22 @@ async def start_session(session_id: str, body: StartSessionRequest, request: Req
         project_documents=project_documents,
     )
     from reqradar.cognitive_rt.cognition.project_documents import format_documents_for_prompt
+    from reqradar.cognitive_rt.cognition.requirement_code_evidence import (
+        format_requirement_code_evidence,
+    )
 
+    code_evidence = await _service.get_requirement_code_evidence(
+        str(project_id),
+        merged_config.get("requirement_document_id"),
+        knowledge_client=getattr(request.app.state, "knowledge_client", None),
+    )
+    agent.requirement_code_evidence = code_evidence
     agent.project_documents_text = format_documents_for_prompt(project_documents)
+    code_evidence_text = format_requirement_code_evidence(code_evidence)
+    if code_evidence_text:
+        agent.project_documents_text = "\n\n".join(
+            part for part in (agent.project_documents_text, code_evidence_text) if part
+        )
 
     # 从检查点恢复后再启动时，把检查点快照注入新的 Agent，保证恢复真正生效
     try:

@@ -75,6 +75,8 @@ def build_requirement_links(
                 "evidence": evidence,
                 "evidence_json": evidence_json,
                 "rule_version": LINK_RULE_VERSION,
+                "candidate": True,
+                "source_kind": "rule_candidate",
             }
 
     req_by_key: dict[str, dict[str, Any]] = {}
@@ -267,3 +269,146 @@ async def sync_requirement_code_links(
             link.updated_at = now
             stale += 1
     return {"created": created, "updated": updated, "stale": stale, "generated": len(generated)}
+
+
+DERIVED_LINK_TYPE = "rule_match"
+DERIVED_LINK_VERSION = "derive-asset-binding-v1"
+
+
+def _is_derived_link(link: Any) -> bool:
+    evidence_json = link.evidence_json if isinstance(link.evidence_json, dict) else {}
+    return (
+        str(link.rule_version or "") == DERIVED_LINK_VERSION
+        or str(evidence_json.get("source_kind") or "") == "derived"
+    )
+
+
+async def derive_requirement_code_links(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    relations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """由已确认需求—资产关系与资产 code_ref 幂等派生代码模块关联。
+
+    规则生成的旧链接不删除也不触碰；只维护 link_type=asset_binding 的派生行，
+    不再成立的行标 stale 保留历史。
+    """
+    from reqradar.ingestion.code_asset_binding import (
+        normalize_code_ref,
+        resolve_module_for_ref_async,
+    )
+    from reqradar.kernel.models import RequirementCodeLink
+
+    generated_links: dict[tuple[uuid.UUID, uuid.UUID, str], dict[str, Any]] = {}
+    for relation in relations:
+        req_raw = relation.get("requirement_node_id")
+        try:
+            req_id = uuid.UUID(str(req_raw))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        raw_ref = relation.get("code_ref")
+        try:
+            ref = normalize_code_ref(raw_ref)
+        except ValueError:
+            continue
+        if not ref:
+            continue
+        module = await resolve_module_for_ref_async(session, project_id, ref)
+        if module is None:
+            continue
+        key = (req_id, module.id, DERIVED_LINK_TYPE)
+        if key in generated_links:
+            continue
+        asset_node_id = str(relation.get("asset_node_id") or "")
+        file_path = module.file_path
+        generated_links[key] = {
+            "requirement_node_id": req_id,
+            "requirement_key": relation.get("requirement_key"),
+            "code_module_id": module.id,
+            "link_type": DERIVED_LINK_TYPE,
+            "confidence": 0.95,
+            "evidence": (
+                f"已确认需求关联研发资产 {asset_node_id or 'unknown'}，"
+                f"资产绑定代码 {file_path}:{module.line_start}-{module.line_end or module.line_start}"
+            ),
+            "evidence_json": {
+                "signal": "confirmed_requirement_asset",
+                "source_kind": "derived",
+                "asset_node_id": asset_node_id or None,
+                "code_ref": ref,
+                "requirement_key": relation.get("requirement_key"),
+            },
+            "rule_version": DERIVED_LINK_VERSION,
+        }
+
+    existing = [
+        link
+        for link in (
+            (
+                await session.execute(
+                    select(RequirementCodeLink).where(
+                        RequirementCodeLink.project_id == project_id,
+                        RequirementCodeLink.link_type == DERIVED_LINK_TYPE,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if _is_derived_link(link)
+    ]
+    existing_by_key = {
+        (
+            link.requirement_node_id
+            if isinstance(link.requirement_node_id, uuid.UUID)
+            else uuid.UUID(str(link.requirement_node_id)),
+            link.code_module_id,
+            link.link_type,
+        ): link
+        for link in existing
+        if link.requirement_node_id is not None and link.code_module_id is not None
+    }
+    now = datetime.now(UTC)
+    created = 0
+    updated = 0
+    for key, row in generated_links.items():
+        link = existing_by_key.get(key)
+        if link is None:
+            link = RequirementCodeLink(
+                id=uuid.uuid4(),
+                project_id=project_id,
+                requirement_node_id=row["requirement_node_id"],
+                code_module_id=row["code_module_id"],
+                link_type=row["link_type"],
+            )
+            session.add(link)
+            created += 1
+        else:
+            updated += 1
+        link.requirement_key = row.get("requirement_key") or link.requirement_key
+        link.confidence = float(row["confidence"])
+        link.evidence = str(row["evidence"])
+        link.evidence_json = dict(row["evidence_json"])
+        link.rule_version = row["rule_version"]
+        link.is_stale = False
+        link.updated_at = now
+
+    stale = 0
+    for key, link in existing_by_key.items():
+        if key in generated_links:
+            continue
+        if not link.is_stale:
+            link.is_stale = True
+            link.updated_at = now
+            stale += 1
+    module_count = 0
+    if generated_links:
+        module_count = len({key[1] for key in generated_links})
+    return {
+        "generated": len(generated_links),
+        "created": created,
+        "updated": updated,
+        "stale": stale,
+        "modules": module_count,
+    }

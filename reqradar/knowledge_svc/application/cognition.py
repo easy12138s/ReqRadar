@@ -11,7 +11,13 @@ EVIDENCE_MAX_ITEMS = 20
 EVIDENCE_EXCERPT_MAX = 500
 CODE_REFS_MAX_ITEMS = 50
 CODE_REF_SYMBOL_KINDS = frozenset({"file", "directory", "module", "class", "function", "method"})
-_CODE_REF_OPTIONAL_STR_KEYS = ("repo_revision", "qualified_name", "code_module_id")
+_CODE_REF_OPTIONAL_STR_KEYS = (
+    "repo_revision",
+    "qualified_name",
+    "code_module_id",
+    "content_hash",
+    "git_commit",
+)
 DOC_REFS_MAX_ITEMS = 50
 _DOC_REF_OPTIONAL_STR_KEYS = ("source_id", "document_id", "chunk_id", "section_path")
 
@@ -80,21 +86,23 @@ def normalize_code_ref(ref: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(ref, dict):
         raise UserInputError("code_ref 必须为对象")
 
-    source_id = ref.get("source_id")
-    if not isinstance(source_id, str) or not source_id.strip():
-        raise UserInputError("code_ref.source_id 必须为非空字符串")
-    file_path = _normalize_repo_file_path(ref.get("file_path"))
-    symbol_kind = ref.get("symbol_kind")
-    if not isinstance(symbol_kind, str) or symbol_kind.strip().lower() not in CODE_REF_SYMBOL_KINDS:
-        raise UserInputError(
-            f"code_ref.symbol_kind 非法: {symbol_kind!r}，合法值: {sorted(CODE_REF_SYMBOL_KINDS)}"
-        )
-
-    normalized: dict[str, Any] = {
-        "source_id": source_id.strip(),
-        "file_path": file_path,
-        "symbol_kind": symbol_kind.strip().lower(),
-    }
+    normalized: dict[str, Any] = {}
+    if "source_id" in ref:
+        source_id = ref.get("source_id")
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise UserInputError("code_ref.source_id 必须为非空字符串")
+        normalized["source_id"] = source_id.strip()
+    if "file_path" in ref and ref.get("file_path") not in (None, ""):
+        normalized["file_path"] = _normalize_repo_file_path(ref.get("file_path"))
+    if "symbol_kind" in ref:
+        symbol_kind = ref.get("symbol_kind")
+        if not isinstance(symbol_kind, str) or symbol_kind.strip().lower() not in CODE_REF_SYMBOL_KINDS:
+            raise UserInputError(
+                f"code_ref.symbol_kind 非法: {symbol_kind!r}，合法值: {sorted(CODE_REF_SYMBOL_KINDS)}"
+            )
+        normalized["symbol_kind"] = symbol_kind.strip().lower()
+    if not any(key in normalized for key in ("file_path", "code_module_id")):
+        raise UserInputError("code_ref 至少包含 file_path 或 code_module_id 之一")
     for key in _CODE_REF_OPTIONAL_STR_KEYS:
         if key not in ref or ref[key] is None:
             continue
@@ -133,10 +141,11 @@ def _normalize_code_refs_list(value: Any) -> list[dict[str, Any]]:
     for item in value:
         ref = normalize_code_ref(item)
         key = (
-            ref["source_id"],
-            ref["file_path"],
+            ref.get("source_id"),
+            ref.get("file_path"),
             ref.get("qualified_name"),
-            ref["symbol_kind"],
+            ref.get("symbol_kind"),
+            ref.get("code_module_id"),
         )
         if key in seen:
             continue

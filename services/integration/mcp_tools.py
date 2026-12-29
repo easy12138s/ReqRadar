@@ -520,6 +520,9 @@ async def _search_impl(
     min_score: float | None = None,
     top_k: int | None = DEFAULT_TOP_K,
     detail_level: str = "summary",
+    db_session_factory: Any = None,
+    expand_links: bool = True,
+    link_limit: int = 5,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     preset_value = str(preset or "all").strip().lower()
     if preset_value not in _PRESETS:
@@ -633,6 +636,24 @@ async def _search_impl(
         payload["freshness_filter"] = effective_freshness
     if warnings:
         payload["warnings"] = warnings
+    if expand_links and db_session_factory is not None and items:
+        try:
+            payload["relations"] = await _expand_relation_context(
+                service_client,
+                principal,
+                project_id,
+                [item for item in fused if isinstance(item, dict)],
+                db_session_factory,
+                limit=link_limit,
+            )
+        except Exception:  # noqa: BLE001 - 关系展开失败不影响检索
+            payload["relations"] = {
+                "confirmed": [],
+                "candidates": [],
+                "stale": [],
+                "truncated": False,
+                "limit": max(1, min(int(link_limit), 20)),
+            }
     payload = enforce_budget(payload)
     if payload.get("budget_truncated"):
         merged_warnings = list(payload.get("warnings") or [])
@@ -711,6 +732,7 @@ def _slim_context_code_link(item: dict[str, Any]) -> dict[str, Any]:
         "link_type",
         "confidence",
         "classification",
+        "source_kind",
         "legacy",
         "source",
     ):
@@ -733,6 +755,7 @@ def _compact_code_link(link: dict[str, Any]) -> dict[str, Any]:
         "link_type": link.get("link_type"),
         "confidence": link.get("confidence"),
         "classification": link.get("classification"),
+        "source_kind": link.get("source_kind"),
         "legacy": bool(link.get("legacy")),
         "evidence": evidence[:120],
     }
@@ -886,6 +909,467 @@ async def _load_requirement_code_links(
     return [
         item for item in (result.get("items") or []) if isinstance(item, dict)
     ][:limit]
+
+
+def _item_code_ref(item: dict[str, Any]) -> dict[str, Any] | None:
+    source = _item_source(item)
+    ref = source.get("code_ref")
+    return ref if isinstance(ref, dict) else None
+
+
+async def _binding_state(
+    db_session_factory: Any, project_id: str, ref: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if db_session_factory is None or not isinstance(ref, dict):
+        return None
+    try:
+        states = await asyncio.to_thread(
+            mcp_project_data.read_code_binding_states, db_session_factory, project_id, [ref]
+        )
+        return states[0] if states and isinstance(states[0], dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _recent_commits_for_modules(
+    db_session_factory: Any,
+    project_id: str,
+    module_ids: list[str],
+    file_paths: list[str] | None = None,
+    *,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    if db_session_factory is None or (not module_ids and not file_paths):
+        return []
+    try:
+        result = await asyncio.to_thread(
+            mcp_project_data.read_module_recent_commits,
+            db_session_factory,
+            project_id,
+            module_ids=module_ids,
+            file_paths=file_paths or [],
+            limit=limit,
+        )
+        return [item for item in (result.get("items") or []) if isinstance(item, dict)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def _fetch_graph_neighbors(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    node_id: str,
+    *,
+    limit: int,
+) -> dict[str, Any]:
+    """兼容真实客户端（get_knowledge_context）与测试替身（graph_neighbors）。"""
+    fn = getattr(service_client, "graph_neighbors", None)
+    if fn is None:
+        fn = getattr(service_client, "get_knowledge_context", None)
+    if fn is None:
+        return {}
+    try:
+        result = await fn(
+            principal,
+            project_id=project_id,
+            node_id=node_id,
+            depth=1,
+            limit=limit,
+        )
+        return result if isinstance(result, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _compact_binding(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(state, dict):
+        return None
+    return {
+        "status": state.get("status"),
+        "stale": bool(state.get("stale")),
+        "reason": state.get("reason") or "",
+    }
+
+
+def _compact_module(module: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(module, dict):
+        return None
+    keys = (
+        "code_module_id",
+        "qualified_name",
+        "short_name",
+        "file_path",
+        "line_start",
+        "line_end",
+    )
+    return {key: module.get(key) for key in keys if module.get(key) not in (None, "")}
+
+
+def _commits_with_status(
+    commits: list[dict[str, Any]], requirement: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    requirement_keys: set[str] = set()
+    if requirement:
+        props = _as_dict(requirement.get("properties"))
+        for value in (requirement.get("requirement_key"), props.get("external_id")):
+            if value not in (None, ""):
+                requirement_keys.add(str(value))
+    out: list[dict[str, Any]] = []
+    for commit in commits:
+        matched_keys = sorted(requirement_keys & set(commit.get("requirement_keys") or []))
+        matched = bool(matched_keys)
+        out.append(
+            {
+                "commit_hash": commit.get("commit_hash"),
+                "committed_at": commit.get("committed_at"),
+                "author": commit.get("author"),
+                "summary": str(commit.get("summary") or "")[:160],
+                "requirement_keys": list(commit.get("requirement_keys") or [])[:5],
+                "status": "confirmed" if matched else "candidate",
+                "requirement_evidence": (
+                    f"Requirement-Key 显式匹配: {matched_keys}"
+                    if matched
+                    else "由代码模块变更间接推导"
+                ),
+            }
+        )
+    return out
+
+
+async def _expand_relation_context(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    items: list[dict[str, Any]],
+    db_session_factory: Any,
+    *,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """需求/资产/代码模块/提交双向展开（只读、限条数、失败降级）。"""
+    result: dict[str, Any] = {
+        "confirmed": [],
+        "candidates": [],
+        "stale": [],
+        "truncated": False,
+        "limit": max(1, min(int(limit), 20)),
+    }
+    if db_session_factory is None or not items:
+        return result
+    effective_limit = result["limit"]
+    for seed in items[:3]:
+        if not isinstance(seed, dict):
+            continue
+        seed_id = str(seed.get("node_id") or seed.get("id") or "")
+        seed_type = str(seed.get("node_type") or seed.get("type") or "")
+        if not seed_id or seed_type not in {"Requirement", "CodeSnippet"}:
+            continue
+        if seed_type == "Requirement":
+            links = await _load_requirement_code_links(
+                db_session_factory,
+                project_id,
+                _seed_identifiers(seed),
+                limit=effective_limit,
+            )
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+                classification = str(link.get("classification") or "candidate")
+                status = "confirmed" if classification == "confirmed" else "candidate"
+                entry = {
+                    "seed_id": seed_id,
+                    "relation_kind": "requirement_code_module",
+                    "status": status,
+                    "requirement_node_id": seed_id,
+                    "requirement_key": link.get("requirement_key") or seed.get("requirement_key"),
+                    "code_module": {
+                        "code_module_id": link.get("code_module_id"),
+                        "qualified_name": link.get("qualified_name"),
+                        "short_name": link.get("short_name"),
+                        "file_path": link.get("file_path"),
+                        "line_start": link.get("line_start"),
+                        "line_end": link.get("line_end"),
+                    },
+                    "confidence": link.get("confidence"),
+                    "source_kind": link.get("source_kind"),
+                    "evidence": str(link.get("evidence") or "")[:200],
+                }
+                module_id = str(link.get("code_module_id") or "")
+                commits = await _recent_commits_for_modules(
+                    db_session_factory,
+                    project_id,
+                    [module_id] if module_id else [],
+                    [str(link.get("file_path") or "")] if link.get("file_path") else [],
+                    limit=3,
+                )
+                entry["commits"] = _commits_with_status(commits, seed)
+                bucket = result["confirmed"] if status == "confirmed" else result["candidates"]
+                if len(bucket) < effective_limit:
+                    bucket.append(entry)
+                else:
+                    result["truncated"] = True
+            neighbors = await _fetch_graph_neighbors(
+                service_client, principal, project_id, seed_id, limit=effective_limit
+            )
+            for neighbor in neighbors.get("items") or [] if isinstance(neighbors, dict) else []:
+                if not isinstance(neighbor, dict):
+                    continue
+                if str(neighbor.get("node_type") or neighbor.get("type") or "") != "CodeSnippet":
+                    continue
+                ref = _item_code_ref(neighbor)
+                state = await _binding_state(db_session_factory, project_id, ref)
+                modules = (state or {}).get("code_module") or {}
+                module_id = str(modules.get("code_module_id") or "")
+                commits = await _recent_commits_for_modules(
+                    db_session_factory,
+                    project_id,
+                    [module_id] if module_id else [],
+                    [str((ref or {}).get("file_path") or "")] if ref else [],
+                    limit=3,
+                )
+                asset_node_id = neighbor.get("node_id") or neighbor.get("id")
+                asset_entry: dict[str, Any] = {
+                    "seed_id": seed_id,
+                    "relation_kind": "requirement_asset",
+                    "status": "confirmed",
+                    "requirement_node_id": seed_id,
+                    "requirement_key": seed.get("requirement_key"),
+                    "relation_types": neighbor.get("edge_types") or [],
+                    "asset": {
+                        "node_id": asset_node_id,
+                        "title": neighbor.get("title"),
+                        "node_type": "CodeSnippet",
+                        "code_ref": ref,
+                    },
+                    "code_module": _compact_module(modules) if state else None,
+                    "code_binding": _compact_binding(state),
+                    "stale": bool((state or {}).get("stale")),
+                    "commits": _commits_with_status(commits, seed),
+                }
+                if state and state.get("stale"):
+                    result["stale"].append(
+                        {
+                            "asset_node_id": asset_node_id,
+                            "reason": state.get("reason"),
+                            "code_ref": ref,
+                        }
+                    )
+                if len(result["confirmed"]) < effective_limit:
+                    result["confirmed"].append(asset_entry)
+                else:
+                    result["truncated"] = True
+        else:
+            ref = _item_code_ref(seed)
+            state = await _binding_state(db_session_factory, project_id, ref)
+            modules = (state or {}).get("code_module") or {}
+            module_id = str(modules.get("code_module_id") or "")
+            commits = await _recent_commits_for_modules(
+                db_session_factory,
+                project_id,
+                [module_id] if module_id else [],
+                [str((ref or {}).get("file_path") or "")] if ref else [],
+                limit=3,
+            )
+            neighbors = await _fetch_graph_neighbors(
+                service_client, principal, project_id, seed_id, limit=effective_limit
+            )
+            requirements: list[dict[str, Any]] = []
+            for neighbor in neighbors.get("items") or [] if isinstance(neighbors, dict) else []:
+                if not isinstance(neighbor, dict):
+                    continue
+                if str(neighbor.get("node_type") or neighbor.get("type") or "") != "Requirement":
+                    continue
+                requirements.append(
+                    {
+                        "node_id": neighbor.get("node_id") or neighbor.get("id"),
+                        "title": neighbor.get("title"),
+                        "requirement_key": neighbor.get("requirement_key"),
+                        "relation_types": neighbor.get("edge_types") or [],
+                    }
+                )
+            if state and state.get("stale"):
+                result["stale"].append(
+                    {
+                        "asset_node_id": seed_id,
+                        "reason": state.get("reason"),
+                        "code_ref": ref,
+                    }
+                )
+            entry = {
+                "seed_id": seed_id,
+                "relation_kind": "asset_context",
+                "status": "confirmed",
+                "asset": {
+                    "node_id": seed_id,
+                    "title": seed.get("title"),
+                    "node_type": "CodeSnippet",
+                    "code_ref": ref,
+                },
+                "code_module": _compact_module(modules) if state else None,
+                "code_binding": _compact_binding(state),
+                "stale": bool((state or {}).get("stale")),
+                "requirements": requirements[:effective_limit],
+                "commits": _commits_with_status(commits, None),
+            }
+            if len(result["confirmed"]) < effective_limit:
+                result["confirmed"].append(entry)
+            else:
+                result["truncated"] = True
+    return result
+
+
+async def _expand_code_module_relations(
+    service_client: Any,
+    principal: Any,
+    project_id: str,
+    code_modules: list[dict[str, Any]],
+    db_session_factory: Any,
+    *,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """代码模块→绑定资产→相关需求→提交 的展开。"""
+    result: dict[str, Any] = {
+        "confirmed": [],
+        "candidates": [],
+        "stale": [],
+        "truncated": False,
+        "limit": max(1, min(int(limit), 20)),
+    }
+    if db_session_factory is None or not code_modules:
+        return result
+    effective_limit = result["limit"]
+    snippet_nodes: list[dict[str, Any]] = []
+    try:
+        listed = await service_client.list_knowledge(
+            principal,
+            project_id,
+            params={
+                "project_id": project_id,
+                "node_type": "CodeSnippet",
+                "status": "approved",
+                "limit": 100,
+            },
+        )
+        snippet_nodes = [
+            n for n in (listed.get("items") or []) if isinstance(n, dict)
+        ]
+    except Exception:  # noqa: BLE001
+        snippet_nodes = []
+    module_ids = [
+        str(m.get("code_module_id") or m.get("id") or "")
+        for m in code_modules
+        if isinstance(m, dict) and (m.get("code_module_id") or m.get("id"))
+    ]
+    if module_ids:
+        try:
+            reverse = await asyncio.to_thread(
+                mcp_project_data.read_requirement_links_for_modules,
+                db_session_factory,
+                project_id,
+                module_ids,
+                limit=effective_limit,
+            )
+            for link in reverse.get("items") or [] if isinstance(reverse, dict) else []:
+                if not isinstance(link, dict):
+                    continue
+                classification = str(link.get("classification") or "candidate")
+                bucket = result["confirmed"] if classification == "confirmed" else result["candidates"]
+                if len(bucket) < effective_limit:
+                    bucket.append(
+                        {
+                            "relation_kind": "module_requirement_link",
+                            "status": "confirmed" if classification == "confirmed" else "candidate",
+                            "code_module_id": link.get("code_module_id"),
+                            "requirement_node_id": link.get("node_id") or link.get("node_id"),
+                            "requirement_key": link.get("requirement_key"),
+                            "link_type": link.get("link_type"),
+                            "source_kind": link.get("source_kind"),
+                            "confidence": link.get("confidence"),
+                            "evidence": str(link.get("evidence") or "")[:200],
+                        }
+                    )
+                else:
+                    result["truncated"] = True
+        except Exception:  # noqa: BLE001
+            pass
+    for module in code_modules[:3]:
+        if not isinstance(module, dict):
+            continue
+        module_id = str(module.get("code_module_id") or module.get("id") or "")
+        file_path = str(module.get("file_path") or "")
+        matched_assets = [
+            node
+            for node in snippet_nodes
+            if _code_ref_matches_module(_item_code_ref(node), module_id, file_path)
+        ][:effective_limit]
+        commits = await _recent_commits_for_modules(
+            db_session_factory,
+            project_id,
+            [module_id] if module_id else [],
+            [file_path] if file_path else [],
+            limit=3,
+        )
+        for node in matched_assets:
+            node_id = str(node.get("node_id") or node.get("id") or "")
+            ref = _item_code_ref(node)
+            state = await _binding_state(db_session_factory, project_id, ref)
+            neighbors = await _fetch_graph_neighbors(
+                service_client, principal, project_id, node_id, limit=effective_limit
+            )
+            requirements = [
+                {
+                    "node_id": n.get("node_id") or n.get("id"),
+                    "title": n.get("title"),
+                    "requirement_key": n.get("requirement_key"),
+                    "relation_types": n.get("edge_types") or [],
+                }
+                for n in (neighbors.get("items") or [] if isinstance(neighbors, dict) else [])
+                if isinstance(n, dict)
+                and str(n.get("node_type") or n.get("type") or "") == "Requirement"
+            ]
+            entry = {
+                "relation_kind": "code_module_asset",
+                "status": "confirmed",
+                "code_module_id": module_id,
+                "asset": {
+                    "node_id": node_id,
+                    "title": node.get("title"),
+                    "node_type": "CodeSnippet",
+                    "code_ref": ref,
+                },
+                "code_module": _compact_module(state.get("code_module") if state else None),
+                "code_binding": _compact_binding(state),
+                "stale": bool((state or {}).get("stale")),
+                "requirements": requirements[:effective_limit],
+                "commits": _commits_with_status(commits, None),
+            }
+            if state and state.get("stale"):
+                result["stale"].append(
+                    {"asset_node_id": node_id, "reason": state.get("reason"), "code_ref": ref}
+                )
+            if len(result["confirmed"]) < effective_limit:
+                result["confirmed"].append(entry)
+            else:
+                result["truncated"] = True
+    return result
+
+
+def _code_ref_matches_module(
+    ref: dict[str, Any] | None, module_id: str, file_path: str
+) -> bool:
+    if not isinstance(ref, dict):
+        return False
+    if module_id and str(ref.get("code_module_id") or "") == module_id:
+        return True
+    ref_path = str(ref.get("file_path") or "").replace("\\", "/")
+    module_path = str(file_path or "").replace("\\", "/")
+    if not ref_path or not module_path:
+        return False
+    return (
+        ref_path == module_path
+        or ref_path.endswith("/" + module_path)
+        or module_path.endswith("/" + ref_path)
+    )
 
 
 async def _fetch_source_revisions(
@@ -1422,6 +1906,7 @@ def register_tools(
         budget_tokens: int | None = None,
         detail_level: str = "standard",
         fast_mode: bool = False,
+        link_limit: int = 5,
     ) -> dict:
         """按任务组装项目认知上下文（模块/需求/约束/代码/证据），无匹配项列入 unknown。"""
         tool_name = "get_task_context"
@@ -1434,6 +1919,7 @@ def register_tools(
             "budget_tokens": budget_tokens,
             "detail_level": detail_level,
             "fast_mode": fast_mode,
+            "link_limit": link_limit,
         }
         key = None
         effective = ""
@@ -1831,6 +2317,61 @@ def register_tools(
                     warnings.append("code_module_dependencies_truncated")
             if not code_modules:
                 unknown.append("code_modules")
+            relation_limit = max(1, min(int(link_limit or 5), 20))
+            relations: dict[str, Any] = {
+                "confirmed": [],
+                "candidates": [],
+                "stale": [],
+                "truncated": False,
+                "limit": relation_limit,
+            }
+            if db_session_factory is not None:
+                try:
+                    seeds = [*raw_requirements, *raw_snippets]
+                    expanded = await _expand_relation_context(
+                        service_client,
+                        principal,
+                        effective,
+                        seeds,
+                        db_session_factory,
+                        limit=relation_limit,
+                    )
+                    module_expanded = await _expand_code_module_relations(
+                        service_client,
+                        principal,
+                        effective,
+                        code_modules,
+                        db_session_factory,
+                        limit=relation_limit,
+                    )
+                    for bucket in ("confirmed", "candidates"):
+                        merged = [*(expanded.get(bucket) or []), *(module_expanded.get(bucket) or [])]
+                        relations[bucket] = merged[:relation_limit]
+                        if len(merged) > relation_limit:
+                            relations["truncated"] = True
+                    merged_stale: list[dict[str, Any]] = []
+                    seen_stale: set[str] = set()
+                    for item in [
+                        *(expanded.get("stale") or []),
+                        *(module_expanded.get("stale") or []),
+                    ]:
+                        if not isinstance(item, dict):
+                            continue
+                        asset_id = str(item.get("asset_node_id") or "")
+                        if asset_id in seen_stale:
+                            continue
+                        seen_stale.add(asset_id)
+                        merged_stale.append(item)
+                    relations["stale"] = merged_stale[:relation_limit]
+                    relations["truncated"] = bool(
+                        relations["truncated"]
+                        or expanded.get("truncated")
+                        or module_expanded.get("truncated")
+                    )
+                except Exception:  # noqa: BLE001 - 关联展开失败不影响任务上下文
+                    pass
+            if relations["stale"]:
+                warnings.append("code_asset_stale_present")
             if budget_tokens is not None and int(budget_tokens) * 4 > response_budget_chars():
                 warnings.append(
                     f"budget_tokens_capped: requested_chars={int(budget_tokens) * 4} "
@@ -1897,6 +2438,7 @@ def register_tools(
                 "pitfalls": pitfalls,
                 "code_snippets": snippets,
                 "code_modules": code_modules,
+                "relations": relations,
                 "evidence": evidence,
                 "evidence_refs": evidence_refs,
                 "freshness": {
@@ -2181,6 +2723,8 @@ def register_tools(
         min_score: float | None = None,
         top_k: int = DEFAULT_TOP_K,
         detail_level: str = "summary",
+        expand_links: bool = True,
+        link_limit: int = 5,
     ) -> dict:
         """统一检索项目知识/需求，支持 preset、紧凑输出与预算截断。"""
         tool_name = "search_knowledge"
@@ -2196,6 +2740,8 @@ def register_tools(
             "min_score": min_score,
             "top_k": top_k,
             "detail_level": detail_level,
+            "expand_links": expand_links,
+            "link_limit": link_limit,
         }
         key = None
         effective = ""
@@ -2214,6 +2760,9 @@ def register_tools(
                 min_score=min_score,
                 top_k=top_k,
                 detail_level=detail_level,
+                db_session_factory=db_session_factory,
+                expand_links=expand_links,
+                link_limit=link_limit,
             )
             return _success(
                 audit_log,
@@ -4119,6 +4668,20 @@ def register_tools(
                 merged_source["agent_key_id"] = key.key_id
                 if request_id:
                     merged_source["request_id"] = request_id
+                if "code_ref" in merged_source and merged_source.get("code_ref") is not None:
+                    raw_code_ref = merged_source.get("code_ref")
+                    if isinstance(raw_code_ref, dict):
+                        raw_code_ref = dict(raw_code_ref)
+                        if not raw_code_ref.get("file_path") and file_path:
+                            raw_code_ref["file_path"] = file_path
+                        if not raw_code_ref.get("git_commit") and git_commit:
+                            raw_code_ref["git_commit"] = git_commit
+                    merged_source["code_ref"] = await asyncio.to_thread(
+                        mcp_project_data.validate_code_ref,
+                        db_session_factory,
+                        effective,
+                        raw_code_ref,
+                    )
                 entity_type = raw.get("entity_type")
                 item_ref = f"item-{idx}"
                 node_payload: dict[str, Any] = {
@@ -4167,6 +4730,16 @@ def register_tools(
                                     "operation_id": str(operation_id),
                                     "request_id": request_id or "",
                                     "agent_key_id": key.key_id,
+                                    **(
+                                        {"git_commit": str(git_commit)}
+                                        if git_commit not in (None, "")
+                                        else {}
+                                    ),
+                                    **(
+                                        {"file_path": str(file_path)}
+                                        if file_path not in (None, "")
+                                        else {}
+                                    ),
                                 },
                             },
                         }

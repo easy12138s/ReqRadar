@@ -180,6 +180,7 @@ services:
       AGE_GRAPH_NAME: reqradar_knowledge
       INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-internal-key}
       KNOWLEDGE_SERVICE_CREDENTIALS: ${KNOWLEDGE_SERVICE_CREDENTIALS:-null}
+      API_SERVICE_URL: http://api-service:8000
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
       HEALTH_REQUIRE_EMBEDDING: "true"
       LOG_LEVEL: ${LOG_LEVEL:-INFO}

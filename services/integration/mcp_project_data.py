@@ -635,8 +635,28 @@ def _is_legacy_link(link: RequirementCodeLink) -> bool:
     return link.requirement_node_id is None and not link.requirement_key
 
 
+def _is_rule_candidate_link(link: RequirementCodeLink) -> bool:
+    evidence_json = link.evidence_json if isinstance(link.evidence_json, dict) else {}
+    signal = str(evidence_json.get("signal") or "")
+    if signal in {"module_profile_related_requirements", "identifier_match"}:
+        return True
+    return str(link.rule_version or "") == "links-v1"
+
+
+def _link_source_kind(link: RequirementCodeLink) -> str:
+    evidence_json = link.evidence_json if isinstance(link.evidence_json, dict) else {}
+    explicit = str(evidence_json.get("source_kind") or "")
+    if explicit:
+        return explicit
+    if _is_rule_candidate_link(link):
+        return "rule_candidate_legacy"
+    return "unknown"
+
+
 def _link_classification(link: RequirementCodeLink) -> str:
     if _is_legacy_link(link):
+        return "candidate"
+    if _is_rule_candidate_link(link):
         return "candidate"
     confidence = float(link.confidence or 0.5)
     if confidence >= 0.85:
@@ -1190,6 +1210,7 @@ def read_requirement_code_context(
                     "link_type": link.link_type,
                     "confidence": float(link.confidence or 0.5),
                     "classification": _link_classification(link),
+                    "source_kind": _link_source_kind(link),
                     "legacy": False,
                     "source": "requirement_code_links",
                     "evidence": link.evidence or "",
@@ -1336,6 +1357,7 @@ def read_requirement_links_for_modules(
                         "link_type": link.link_type,
                         "confidence": float(link.confidence or 0.5),
                         "classification": _link_classification(link),
+                        "source_kind": _link_source_kind(link),
                         "legacy": False,
                         "source": "requirement_code_links",
                         "evidence": link.evidence or "",
@@ -1356,3 +1378,197 @@ def read_requirement_links_for_modules(
             "fetched_links": fetched_links,
             "truncated": truncated,
         }
+
+
+def validate_code_ref(sync_factory: Any, project_id: str, raw: Any) -> dict[str, Any]:
+    """校验并规范化资产 code_ref（同项目 code_module_id）。"""
+    from reqradar.ingestion.code_asset_binding import enrich_code_ref
+
+    pid = _safe_uuid(project_id)
+    if pid is None:
+        raise ValueError("无效的项目 ID")
+    if sync_factory is None:
+        from reqradar.ingestion.code_asset_binding import normalize_code_ref
+
+        return normalize_code_ref(raw)
+    with sync_factory() as session:
+        return enrich_code_ref(session, pid, raw)
+
+
+def read_code_binding_states(
+    sync_factory: Any, project_id: str, refs: list[Any]
+) -> list[dict[str, Any]]:
+    """批量计算资产代码绑定状态（读时计算，不写库）。"""
+    from reqradar.ingestion.code_asset_binding import compute_asset_binding_states
+
+    pid = _safe_uuid(project_id)
+    if pid is None or sync_factory is None:
+        return [
+            {"status": "unverified", "stale": False, "reason": "db_unavailable", "code_ref": {}}
+            for _ in refs
+        ]
+    with sync_factory() as session:
+        return compute_asset_binding_states(session, pid, refs)
+
+
+_COMMIT_REQUIREMENT_KEY_RE = re.compile(
+    r"^\s*Requirement-Key\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE
+)
+
+
+def parse_requirement_keys(message: str | None) -> list[str]:
+    """解析提交信息中的显式需求键 trailer（Requirement-Key: KEY）。"""
+    keys: list[str] = []
+    for match in _COMMIT_REQUIREMENT_KEY_RE.finditer(str(message or "")):
+        for part in re.split(r"[,;\s]+", match.group(1)):
+            value = part.strip()
+            if value and value not in keys:
+                keys.append(value)
+    return keys
+
+
+def _commit_author_display(author: str | None) -> str:
+    text = str(author or "").strip()
+    if "@" in text:
+        text = text.split("@", 1)[0]
+    return text[:80]
+
+
+def _commit_path_matches(commit_path: str, module_path: str) -> bool:
+    left = str(commit_path or "").strip().replace("\\", "/").lstrip("./")
+    right = str(module_path or "").strip().replace("\\", "/").lstrip("./")
+    if not left or not right:
+        return False
+    return left == right or left.endswith("/" + right) or right.endswith("/" + left)
+
+
+def read_module_recent_commits(
+    sync_factory: Any,
+    project_id: str,
+    *,
+    module_ids: list[str] | None = None,
+    file_paths: list[str] | None = None,
+    limit: int = 5,
+    max_scan: int = 500,
+) -> dict[str, Any]:
+    """按代码模块文件路径读取近期提交；仅使用已存 git_commits，不访问仓库。"""
+    pid = _safe_uuid(project_id)
+    empty = {"items": [], "total": 0, "truncated": False}
+    if pid is None or sync_factory is None:
+        return empty
+    effective_limit = max(1, min(int(limit), 20))
+    module_uuids = [
+        parsed for parsed in (_safe_uuid(value) for value in (module_ids or [])) if parsed is not None
+    ]
+    clean_paths = _normalize_changed_paths(list(file_paths or []))
+    with sync_factory() as session:
+        paths: list[str] = []
+        if module_uuids:
+            for row in (
+                session.execute(
+                    select(CodeModule.file_path).where(
+                        CodeModule.project_id == pid,
+                        CodeModule.is_stale.is_(False),
+                        CodeModule.id.in_(module_uuids),
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                if row and row not in paths:
+                    paths.append(row)
+        for path in clean_paths:
+            if path and path not in paths:
+                paths.append(path)
+        if not paths:
+            return empty
+        rows = (
+            session.execute(
+                select(GitCommit)
+                .where(GitCommit.project_id == pid, GitCommit.is_stale.is_(False))
+                .order_by(GitCommit.committed_at.desc(), GitCommit.id.asc())
+                .limit(max(1, int(max_scan)))
+            )
+            .scalars()
+            .all()
+        )
+        items: list[dict[str, Any]] = []
+        for commit in rows:
+            changed = commit.changed_files if isinstance(commit.changed_files, list) else []
+            matched: list[dict[str, Any]] = []
+            matched_paths: list[str] = []
+            for change in changed:
+                if not isinstance(change, dict):
+                    continue
+                path = str(change.get("path") or "")
+                if any(_commit_path_matches(path, module_path) for module_path in paths):
+                    matched_paths.append(path)
+                    matched.append(
+                        {
+                            "path": path,
+                            "additions": int(change.get("additions") or 0),
+                            "deletions": int(change.get("deletions") or 0),
+                        }
+                    )
+            if not matched:
+                continue
+            message = str(commit.message or "")
+            items.append(
+                {
+                    "commit_hash": commit.commit_hash,
+                    "committed_at": (
+                        commit.committed_at.isoformat() if commit.committed_at else None
+                    ),
+                    "author": _commit_author_display(commit.author),
+                    "summary": message.strip().splitlines()[0][:200] if message.strip() else "",
+                    "changed_files": matched[:5],
+                    "additions": sum(item["additions"] for item in matched),
+                    "deletions": sum(item["deletions"] for item in matched),
+                    "requirement_keys": parse_requirement_keys(message),
+                }
+            )
+            if len(items) >= effective_limit:
+                break
+        total = len(items)
+        return {"items": items[:effective_limit], "total": total, "truncated": total > effective_limit}
+
+
+def match_commit_requirement_signals(
+    commits: list[dict[str, Any]], requirement_nodes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """将提交中的需求键匹配到当前项目有效需求；仅显式键可匹配。"""
+    by_key: dict[str, dict[str, Any]] = {}
+    for node in requirement_nodes:
+        node_id = str(node.get("node_id") or node.get("id") or "")
+        if not node_id:
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        for value in (node.get("requirement_key"), props.get("external_id")):
+            if value not in (None, ""):
+                by_key.setdefault(str(value), node)
+    matched: list[dict[str, Any]] = []
+    for commit in commits:
+        if not isinstance(commit, dict):
+            continue
+        signals: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for key in commit.get("requirement_keys") or []:
+            node = by_key.get(str(key))
+            if node is None:
+                continue
+            node_id = str(node.get("node_id") or node.get("id") or "")
+            if node_id in seen:
+                continue
+            seen.add(node_id)
+            signals.append(
+                {
+                    "requirement_node_id": node_id,
+                    "requirement_key": node.get("requirement_key") or key,
+                    "status": "confirmed",
+                    "evidence": f"commit:{commit.get('commit_hash')} Requirement-Key:{key}",
+                }
+            )
+        item = dict(commit)
+        item["requirement_signals"] = signals
+        matched.append(item)
+    return matched

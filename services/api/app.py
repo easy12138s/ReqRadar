@@ -24,7 +24,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import func
 
 from reqradar.kernel.url_safety import UnsafeUrlError, blocked_host, validate_public_url
-from services.api import authz, code_links, cognition_view, knowledge_proxy, project_profile
+from services.api import (
+    authz,
+    code_links,
+    cognition_view,
+    knowledge_proxy,
+    project_profile,
+    requirement_code_link_sync,
+)
 from services.api.client import ServiceClient
 
 logger = logging.getLogger(__name__)
@@ -1031,6 +1038,7 @@ async def get_session_wiki_revisions(
 @app.get("/api/v2/projects/{project_id}/knowledge")
 async def get_knowledge(
     project_id: str,
+    session: DBSession,
     user: CurrentUser,
     freshness: str = Query(default="all", description="新鲜度过滤，all 表示全部"),
     min_confidence: float = Query(default=0.0, description="最低置信度"),
@@ -1047,6 +1055,7 @@ async def get_knowledge(
         knowledge_types=knowledge_types,
         limit=limit,
         offset=offset,
+        db=session,
     )
 
 
@@ -1054,11 +1063,34 @@ async def get_knowledge(
 async def search_knowledge(
     project_id: str,
     req: KnowledgeSearchRequest,
+    session: DBSession,
     user: CurrentUser,
 ):
     """混合检索项目知识（代理 knowledge-service /search）。"""
     return await knowledge_proxy.search_project_knowledge(
-        user, project_id, req.model_dump(exclude_none=True)
+        user, project_id, req.model_dump(exclude_none=True), db=session
+    )
+
+
+class AssetCodeSummaryRequest(BaseModel):
+    node_ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/asset-code-summary")
+async def knowledge_asset_code_summary(
+    project_id: str,
+    req: AssetCodeSummaryRequest,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """知识资产页汇总：代码位置、关联需求、近期提交与待复核状态。"""
+    authz.require_project_access(user, project_id, action="查看知识资产")
+    return await requirement_code_link_sync.build_asset_code_summary(
+        session,
+        project_id,
+        req.node_ids,
+        knowledge_proxy.knowledge_client,
+        principal=knowledge_proxy.user_principal(user, project_id=project_id),
     )
 
 
@@ -2892,6 +2924,32 @@ async def get_project_cognition(
     """项目认知读模型（七维度状态/attention/活动/数据源）。"""
     authz.require_project_access(user, project_id, action="查看项目认知")
     return await cognition_view.build_cognition_view(session, user, project_id)
+
+
+@app.post("/internal/v2/projects/{project_id}/requirement-code-links/recompute")
+async def internal_recompute_requirement_code_links(
+    project_id: str,
+    request: Request,
+    session: DBSession,
+):
+    """内部入口：由已审批知识关系重算项目需求—代码模块派生关联（幂等）。"""
+    expected_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+    provided_key = request.headers.get("X-Internal-API-Key", "")
+    if not provided_key or not hmac.compare_digest(provided_key, expected_key):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": "UNAUTHORIZED", "message": "Inner API Key 无效"}},
+        )
+    try:
+        result = await requirement_code_link_sync.recompute_requirement_code_links(
+            session,
+            project_id,
+            knowledge_proxy.knowledge_client,
+        )
+        await session.commit()
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/internal/v2/projects/{project_id}/cognition")

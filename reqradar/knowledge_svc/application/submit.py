@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import uuid
 from typing import Any
 
@@ -69,6 +71,54 @@ from reqradar.knowledge_svc.knowledge.schema import (
 from reqradar.knowledge_svc.search.vector import VectorSearcher
 
 logger = logging.getLogger("reqradar.knowledge_svc.application.submit")
+
+
+def _batch_affects_requirement_code_links(batch: Any) -> bool:
+    for item in getattr(batch, "items", None) or []:
+        if getattr(item, "item_type", "") == "edge":
+            return True
+        if getattr(item, "entity_type", "") in {"Requirement", "CodeSnippet"}:
+            return True
+    return False
+
+
+async def _safe_notify_code_links_recompute(project_id: uuid.UUID, batch: Any) -> bool:
+    """审批提交后尽力触发派生关联重算；失败不影响审批结果。"""
+    api_url = os.environ.get("API_SERVICE_URL", "").strip().rstrip("/")
+    if not api_url or not _batch_affects_requirement_code_links(batch):
+        return False
+    if os.environ.get("REQUIREMENT_CODE_LINKS_SYNC_ENABLED", "true").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+    url = f"{api_url}/internal/v2/projects/{project_id}/requirement-code-links/recompute"
+    headers = {"X-Internal-API-Key": os.environ.get("INTERNAL_API_KEY", "dev-internal-key")}
+    for attempt in range(2):
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(url, headers=headers)
+            if resp.status_code < 400:
+                return True
+            logger.warning(
+                "派生关联重算触发失败: project=%s status=%s attempt=%s",
+                project_id,
+                resp.status_code,
+                attempt + 1,
+            )
+        except Exception as exc:  # noqa: BLE001 - 审批已提交，重算失败仅记录
+            logger.warning(
+                "派生关联重算出错: project=%s error=%s attempt=%s",
+                project_id,
+                type(exc).__name__,
+                attempt + 1,
+            )
+        await asyncio.sleep(0.1)
+    return False
 
 _DEFAULT_ORIGIN_BY_CALLER = {
     "integration-service": "mcp",
@@ -835,6 +885,7 @@ async def approve_batch(
             session_factory=session_factory,
             embedding_client=embedding_client,
         )
+    await _safe_notify_code_links_recompute(batch.project_id, batch)
     return approval_result_to_dict(batch, conflict_hint=batch.conflict_hint)
 
 
@@ -907,6 +958,7 @@ async def auto_process_batch_service(
             session_factory=session_factory,
             embedding_client=embedding_client,
         )
+    await _safe_notify_code_links_recompute(approved_batch.project_id, approved_batch)
     return approval_result_to_dict(
         approved_batch,
         decision=result["decision"],
@@ -965,6 +1017,7 @@ async def review_submission(
     targets = [(b.id, b.project_id) for b in pending]
     results: list[dict[str, Any]] = []
     created_by_project: dict[uuid.UUID, list[uuid.UUID]] = {}
+    approved_batches: list[tuple[uuid.UUID, Any]] = []
 
     for batch_id, project_id in targets:
         try:
@@ -984,6 +1037,7 @@ async def review_submission(
                     created_by_project.setdefault(project_id, []).extend(
                         res.get("created_node_ids") or []
                     )
+                    approved_batches.append((project_id, batch))
                 results.append(
                     approval_result_to_dict(
                         batch,
@@ -1005,6 +1059,7 @@ async def review_submission(
                 created_by_project.setdefault(project_id, []).extend(
                     collect_created_node_ids(batch)
                 )
+                approved_batches.append((project_id, batch))
                 results.append(approval_result_to_dict(batch, conflict_hint=batch.conflict_hint))
             else:
                 batch = await review_reject(
@@ -1047,6 +1102,12 @@ async def review_submission(
                     session_factory=session_factory,
                     embedding_client=embedding_client,
                 )
+    notified_projects: set[uuid.UUID] = set()
+    for project_id, batch in approved_batches:
+        if project_id in notified_projects:
+            continue
+        notified_projects.add(project_id)
+        await _safe_notify_code_links_recompute(project_id, batch)
     return {
         "submission_id": str(submission_id) if submission_id else None,
         "action": action,

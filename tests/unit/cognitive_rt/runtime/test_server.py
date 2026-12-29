@@ -192,6 +192,96 @@ class TestSessionConfiguration:
         assert session_resp.json()["requirement_text"] == "必须支持医保限流"
 
     @pytest.mark.anyio
+    async def test_start_appends_confirmed_requirement_code_evidence(self, client, app, monkeypatch):
+        from reqradar.cognitive_rt.runtime import server as server_module
+
+        captured: dict = {}
+
+        async def fake_docs(project_id, **kwargs):
+            return [
+                {
+                    "raw_context_id": "raw-1",
+                    "filename": "主需求.md",
+                    "content_hash": "hash-1",
+                    "role": "requirement",
+                    "chunks": [{"content": "登录需求原文", "section_path": "正文"}],
+                }
+            ]
+
+        async def fake_evidence(project_id, requirement_document_id, **kwargs):
+            assert requirement_document_id == 7
+            return [
+                {
+                    "requirement_node_id": "req-1",
+                    "requirement_key": "REL-1:v2",
+                    "provenance": "confirmed_requirement_asset",
+                    "stale": True,
+                    "asset": {
+                        "node_id": "asset-1",
+                        "title": "verify_token",
+                        "code_ref": {
+                            "file_path": "pkg/auth.py",
+                            "line_start": 1,
+                            "line_end": 30,
+                        },
+                    },
+                    "code_binding": {
+                        "status": "stale",
+                        "stale": True,
+                        "reason": "content_hash_mismatch",
+                    },
+                    "code_module": {
+                        "file_path": "pkg/auth.py",
+                        "line_start": 1,
+                        "line_end": 30,
+                    },
+                    "commits": [
+                        {"commit_hash": "abcdef123456", "summary": "fix login", "author": "Alice"}
+                    ],
+                }
+            ]
+
+        class FakeAgent:
+            project_documents_text = ""
+
+        def fake_factory(**kwargs):
+            captured.update(kwargs)
+            agent = FakeAgent()
+            return agent, app.state.llm_client, MagicMock()
+
+        async def fake_start(*args, **kwargs):
+            session_id = kwargs.get("session_id") or args[0]
+            return await server_module._service.get(session_id)
+
+        monkeypatch.setattr(server_module._service, "get_analysis_documents", fake_docs)
+        monkeypatch.setattr(server_module._service, "get_requirement_code_evidence", fake_evidence)
+        monkeypatch.setattr(server_module, "create_runner_components", fake_factory)
+        monkeypatch.setattr(server_module._service, "start", fake_start)
+
+        create_resp = await client.post(
+            "/internal/v2/sessions",
+            json={
+                "project_id": "test-project",
+                "user_id": "test-user",
+                "requirement_text": "登录需求原文",
+                "config": {"depth": "quick", "requirement_document_id": 7},
+            },
+        )
+        session_id = create_resp.json()["session_id"]
+        start_resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
+        assert start_resp.status_code == 200
+        # create_runner_components 收到的是原始文档；代码证据在返回 agent 上追加，不覆盖需求原文
+        assert captured["project_documents"][0]["chunks"][0]["content"] == "登录需求原文"
+        from reqradar.cognitive_rt.runtime import server as server_module_again
+
+        started = server_module_again._service._sessions[session_id]
+        agent = getattr(started, "agent", None)
+        if agent is not None:
+            assert "登录需求原文" in getattr(agent, "project_documents_text", "")
+            assert "待复核" in getattr(agent, "project_documents_text", "")
+            assert len(getattr(agent, "requirement_code_evidence", [])) == 1
+
+    @pytest.mark.anyio
     async def test_session_response_contains_requirement_config_and_report_fields(self, client):
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT
 

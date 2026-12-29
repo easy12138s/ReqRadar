@@ -1784,6 +1784,33 @@ class SessionService:
             logger.debug("查询分析文档上下文失败: %s", e)
             return []
 
+    async def get_requirement_code_evidence(
+        self,
+        project_id: str,
+        requirement_document_id: Any,
+        *,
+        knowledge_client: Any = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """读取需求最新已发布版本对应的已确认研发资产与代码证据（失败降级为空）。"""
+        if not self._sync_db_session_factory or not project_id or requirement_document_id in (None, ""):
+            return []
+        from reqradar.cognitive_rt.cognition.requirement_code_evidence import (
+            collect_requirement_code_evidence,
+        )
+
+        try:
+            return await collect_requirement_code_evidence(
+                sync_db_session_factory=self._sync_db_session_factory,
+                knowledge_client=knowledge_client,
+                project_id=project_id,
+                requirement_document_id=requirement_document_id,
+                limit=limit,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug("查询需求代码证据失败: %s", e)
+            return []
+
     def _query_analysis_documents_sync(
         self,
         project_id: str,

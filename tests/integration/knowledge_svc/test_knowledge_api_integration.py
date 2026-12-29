@@ -2320,7 +2320,13 @@ def test_code_ref_validation_and_persistence(client, settings, project_id):
                             "file_path": "src/a.py",
                         },
                         "tags": ["code"],
-                        "source": {"code_ref": {"source_id": "repo:p", "file_path": "a.py"}},
+                        "source": {
+                            "code_ref": {
+                                "source_id": "repo:p",
+                                "file_path": "a.py",
+                                "symbol_kind": "unknown",
+                            }
+                        },
                     },
                 }
             ],

@@ -20,10 +20,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognition.tasks import touch_task_step, write_operation_audit
-from reqradar.ingestion.linking import (
-    build_requirement_links,
-    sync_requirement_code_links,
-)
+from reqradar.ingestion.linking import build_requirement_links
 from reqradar.ingestion.sources import cleanup_source_tree, materialize_source
 from reqradar.kernel.models import (
     CodeDependency,
@@ -545,29 +542,158 @@ async def _step_build_links(
                 "module_type": m.module_type,
                 "line_start": m.line_start,
                 "line_end": m.line_end,
+                "signature": m.signature,
+                "docstring": m.docstring,
+                "content_hash": m.content_hash,
             }
             for m in modules
         ]
         links = build_requirement_links(requirements, module_dicts, profiles)
-        stats = await sync_requirement_code_links(
-            session, project_id, requirement_links=links
+        module_by_id = {item["id"]: item for item in module_dicts}
+        candidate_items, candidate_count = _build_rule_candidate_items(
+            project_id, links, module_by_id, cap=20
         )
         task = await _lock_task(session, task_id)
         if _lease_state(task, lease_owner) is not None:
             await session.rollback()
             raise _LeaseAbortedError("cognition build lease lost before link commit")
         await session.commit()
+
+    warnings = [] if requirements else ["项目暂无 Requirement 知识节点，关联为空"]
+    submitted = 0
+    submit_status = "skipped"
+    if candidate_items and hasattr(knowledge_client, "submit"):
+        digest = hashlib.sha256(
+            "|".join(sorted(str(item.get("key") or "") for item in candidate_items if item.get("key")))
+            .encode("utf-8")
+        ).hexdigest()[:16]
+        payload_items = [
+            {k: v for k, v in item.items() if k != "key"} for item in candidate_items
+        ]
+        try:
+            result = await knowledge_client.submit(
+                principal,
+                project_id=str(project_id),
+                operation_id=f"cognition-rule-candidates-{project_id}-{digest}",
+                items=payload_items,
+                batch_type="submit_knowledge",
+            )
+            submitted = len(payload_items)
+            submit_status = str(result.get("status") or "submitted")
+        except Exception as exc:  # noqa: BLE001 - 候选提审失败不影响构建步骤完成
+            logger.warning("规则关联候选提审失败: %s", exc)
+            warnings.append(f"rule_candidate_submit_failed: {type(exc).__name__}")
+            submit_status = "failed"
     return (
         {
             "requirements": len(requirements),
             "module_profiles": len(profiles),
             "code_modules": len(modules),
-            **stats,
+            "candidates": candidate_count,
+            "submitted_items": submitted,
+            "submit_status": submit_status,
         },
-        [] if requirements else ["项目暂无 Requirement 知识节点，关联为空"],
+        warnings,
         len(requirements),
         len(requirements),
     )
+
+
+def _build_rule_candidate_items(
+    project_id: uuid.UUID,
+    links: list[dict[str, Any]],
+    module_by_id: dict[str, dict[str, Any]],
+    *,
+    cap: int = 20,
+) -> tuple[list[dict[str, Any]], int]:
+    """把规则候选转为待审批 CodeSnippet 节点 + 需求关系边（不直接写有效链接）。"""
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    count = 0
+    for link in links:
+        if count >= cap:
+            break
+        req_id = str(link.get("requirement_node_id") or "")
+        module_id = str(link.get("code_module_id") or "")
+        module = module_by_id.get(module_id)
+        if not req_id or module is None:
+            continue
+        dedupe_key = (req_id, module_id)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        count += 1
+        ref = f"cand-{count}"
+        module_type = str(module.get("module_type") or "module")
+        snippet_type = "function" if module_type == "method" else module_type
+        if snippet_type not in {"class", "function", "module"}:
+            snippet_type = "module"
+        responsibility = (
+            str(module.get("docstring") or "").strip()
+            or f"{module.get('qualified_name') or module.get('short_name')} @ {module.get('file_path')}:"
+            f"{module.get('line_start')}-{module.get('line_end') or module.get('line_start')}"
+        )
+        code_ref: dict[str, Any] = {
+            "code_module_id": module_id,
+            "file_path": module.get("file_path"),
+            "line_start": module.get("line_start"),
+            "line_end": module.get("line_end"),
+        }
+        if module.get("content_hash"):
+            code_ref["content_hash"] = module.get("content_hash")
+        properties: dict[str, Any] = {
+            "name": module.get("short_name") or module.get("qualified_name"),
+            "type": snippet_type,
+            "responsibility": responsibility[:500],
+            "file_path": module.get("file_path"),
+        }
+        if module.get("signature"):
+            properties["signature"] = str(module.get("signature"))[:2000]
+        items.append(
+            {
+                "key": f"{req_id}:{module_id}",
+                "item_type": "node",
+                "action": "create",
+                "entity_type": "CodeSnippet",
+                "ref": ref,
+                "payload": {
+                    "title": f"{module.get('short_name') or module_id} ({module.get('file_path')})"[:200],
+                    "content": responsibility[:2000],
+                    "properties": properties,
+                    "source": {
+                        "origin": "cognition_build_rule",
+                        "project_id": str(project_id),
+                        "code_ref": code_ref,
+                        "rule_candidate": {
+                            "requirement_node_id": req_id,
+                            "requirement_key": link.get("requirement_key"),
+                            "link_type": link.get("link_type"),
+                            "confidence": link.get("confidence"),
+                            "evidence": link.get("evidence"),
+                        },
+                    },
+                },
+            }
+        )
+        items.append(
+            {
+                "item_type": "edge",
+                "action": "create",
+                "entity_type": "relates_to",
+                "payload": {
+                    "from_ref": ref,
+                    "to_ref": req_id,
+                    "properties": {
+                        "relation_basis": "rule_candidate_requires_review",
+                        "link_type": link.get("link_type"),
+                        "confidence": link.get("confidence"),
+                        "evidence": link.get("evidence"),
+                        "rule_version": link.get("rule_version"),
+                    },
+                },
+            }
+        )
+    return items, count
 
 
 async def _step_recompute_governance(

@@ -39,6 +39,7 @@ class _FakeKnowledgeClient:
     def __init__(self, requirement_id: str):
         self.requirement_id = requirement_id
         self.recompute_calls = 0
+        self.submissions: list[dict] = []
 
     async def list_nodes(self, principal, *, params=None):
         node_type = (params or {}).get("node_type")
@@ -61,6 +62,17 @@ class _FakeKnowledgeClient:
     async def recompute_governance(self, principal, project_id, *, dry_run=False, limit=500):
         self.recompute_calls += 1
         return {"checked": 1, "changed": 0, "dry_run": dry_run}
+
+    async def submit(self, principal, *, project_id, operation_id, items, batch_type="submit_knowledge"):
+        self.submissions.append(
+            {
+                "project_id": project_id,
+                "operation_id": operation_id,
+                "items": items,
+                "batch_type": batch_type,
+            }
+        )
+        return {"status": "pending_review", "batch_id": "b-candidate"}
 
     async def close(self):
         pass
@@ -174,9 +186,19 @@ async def test_execute_build_task_runs_all_steps(runtime_pg, seed_project, tmp_p
         )
         assert commits == 1
         links = list((await session.execute(select(RequirementCodeLink))).scalars().all())
-        assert links
-        assert all(link.requirement_node_id == uuid.UUID(requirement_id) for link in links)
-        assert any(link.link_type == "annotation" for link in links)
+        assert links == []
+        assert client.submissions
+        submitted_items = client.submissions[-1]["items"]
+        assert any(
+            item["item_type"] == "node" and item["entity_type"] == "CodeSnippet"
+            for item in submitted_items
+        )
+        assert any(
+            item["item_type"] == "edge"
+            and item["payload"]["to_ref"] == requirement_id
+            and item["payload"]["properties"]["relation_basis"] == "rule_candidate_requires_review"
+            for item in submitted_items
+        )
         source_row = (
             await session.execute(
                 select(ProjectSource).where(ProjectSource.project_id == uuid.UUID(project_id))

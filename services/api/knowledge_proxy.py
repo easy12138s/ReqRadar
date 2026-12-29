@@ -203,6 +203,42 @@ def search_item_to_entry(item: dict[str, Any], *, project_id: str) -> dict[str, 
     }
 
 
+async def hydrate_code_bindings(
+    db: Any, project_id: str, items: list[dict[str, Any]]
+) -> None:
+    """为知识条目附加只读代码绑定状态（不修改节点 freshness）。"""
+    if db is None:
+        return
+    try:
+        pid = uuid.UUID(str(project_id))
+    except (ValueError, TypeError):
+        return
+    refs: list[Any] = []
+    targets: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        source = item.get("source")
+        raw_ref = source.get("code_ref") if isinstance(source, dict) else None
+        if raw_ref is None:
+            continue
+        targets.append(item)
+        refs.append(raw_ref)
+    if not refs:
+        return
+    from reqradar.ingestion.code_asset_binding import compute_asset_binding_states
+
+    try:
+        states = await db.run_sync(
+            lambda sync_session: compute_asset_binding_states(sync_session, pid, refs)
+        )
+    except Exception:  # noqa: BLE001 - 附加信息失败不阻断知识读取
+        return
+    for item, state in zip(targets, states):
+        item["code_binding"] = state
+        item["code_stale"] = bool(state.get("stale"))
+
+
 async def list_project_knowledge(
     user: dict[str, Any],
     project_id: str,
@@ -212,6 +248,7 @@ async def list_project_knowledge(
     knowledge_types: str | list[str] | None = None,
     limit: int = 200,
     offset: int = 0,
+    db: Any = None,
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     page_limit = max(1, min(int(limit), 200))
@@ -236,6 +273,7 @@ async def list_project_knowledge(
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
     items = [node_to_entry(n, project_id=project_id) for n in data.get("items") or []]
+    await hydrate_code_bindings(db, project_id, items)
     # 类型/新鲜度汇总取全项目统计（分页后不能只统计当前页）
     summaries: dict[str, int] = {}
     freshness_summary: dict[str, int] = {}
@@ -265,7 +303,7 @@ async def list_project_knowledge(
 
 
 async def search_project_knowledge(
-    user: dict[str, Any], project_id: str, body: dict[str, Any]
+    user: dict[str, Any], project_id: str, body: dict[str, Any], *, db: Any = None
 ) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     query = str(body.get("query") or "").strip()
@@ -296,6 +334,7 @@ async def search_project_knowledge(
         raise _http_error(exc) from exc
     fused = data.get("fused") or []
     items = [search_item_to_entry(item, project_id=project_id) for item in fused]
+    await hydrate_code_bindings(db, project_id, items)
     return {
         "project_id": project_id,
         "items": items,
