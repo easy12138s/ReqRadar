@@ -92,8 +92,10 @@ export default function ProjectModulesPage() {
     const params = new URLSearchParams(searchParams);
     if (next === 'modules') params.delete('view'); else params.set('view', next);
     setSearchParams(params, { replace: true });
+    setCodePage(1);
   };
   const [keyword, setKeyword] = useState('');
+  const [codePage, setCodePage] = useState(1);
   const [domainFilter, setDomainFilter] = useState('');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
@@ -106,9 +108,13 @@ export default function ProjectModulesPage() {
     enabled: !!projectId,
   });
   const codeQuery = useQuery({
-    queryKey: ['code-modules', projectId],
-    queryFn: () => listCodeModules(projectId, { limit: 500 }),
-    enabled: !!projectId,
+    queryKey: ['code-modules', projectId, codePage, keyword],
+    queryFn: () => listCodeModules(projectId, {
+      limit: 20,
+      offset: (codePage - 1) * 20,
+      q: keyword.trim() || undefined,
+    }),
+    enabled: !!projectId && view === 'code',
   });
 
   const allModules = useMemo(() => modulesQuery.data?.items ?? [], [modulesQuery.data]);
@@ -124,10 +130,7 @@ export default function ProjectModulesPage() {
     });
   }, [businessModules, keyword, domainFilter]);
 
-  const codeItems = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    return (codeQuery.data?.items ?? []).filter((m) => !kw || `${m.qualified_name} ${m.short_name} ${m.file_path} ${m.module_type}`.toLowerCase().includes(kw));
-  }, [codeQuery.data, keyword]);
+  const codeTotal = codeQuery.data?.total ?? 0;
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -245,7 +248,7 @@ export default function ProjectModulesPage() {
           <div className="rr-toolbar">
             <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 380 }}>
               <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
-              <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder={view === 'modules' ? '搜索模块名称、职责或代码路径…' : '搜索符号名、路径或类型…'} aria-label="搜索模块或代码" />
+              <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} value={keyword} onChange={(e) => { setKeyword(e.target.value); setCodePage(1); }} placeholder={view === 'modules' ? '搜索模块名称、职责或代码路径…' : '搜索符号名、路径或类型…'} aria-label="搜索模块或代码" />
             </div>
             {view === 'modules' && (
               <select className="knowledge-select" value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)} aria-label="按业务领域筛选">
@@ -253,8 +256,8 @@ export default function ProjectModulesPage() {
                 {domains.map((d) => <option key={d} value={d}>{d}</option>)}
               </select>
             )}
-            <span className="rr-muted" style={{ marginLeft: 'auto' }}>{view === 'modules' ? `共 ${filteredModules.length} 个业务模块` : `共 ${codeItems.length} 个代码模块`}</span>
-            {(keyword || domainFilter) && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDomainFilter(''); }}>清除筛选</Button>}
+            <span className="rr-muted" style={{ marginLeft: 'auto' }}>{view === 'modules' ? `共 ${filteredModules.length} 个业务模块` : `共 ${codeTotal} 个代码模块`}</span>
+            {(keyword || domainFilter) && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDomainFilter(''); setCodePage(1); }}>清除筛选</Button>}
           </div>
         </div>
       )}
@@ -296,10 +299,10 @@ export default function ProjectModulesPage() {
         )
       ) : view === 'code' ? (
         <div className="rr-panel rr-panel--flush">
-          {codeItems.length === 0 ? (
-            <EmptyState icon={<FileCode2 size={22} />} title={(codeQuery.data?.items ?? []).length === 0 ? '暂无代码模块' : '没有匹配的代码模块'} description="代码索引完成后会展示类、函数、文件与行号信息。" />
+          {codeTotal === 0 ? (
+            <EmptyState icon={<FileCode2 size={22} />} title={keyword.trim() ? '没有匹配的代码模块' : '暂无代码模块'} description="代码索引完成后会展示类、函数、文件与行号信息。" />
           ) : (
-            <Table<CodeModuleItem> dataSource={codeItems} columns={codeColumns} rowKey="id" size="small" scroll={{ x: 820 }} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 个代码模块` }} />
+            <Table<CodeModuleItem> dataSource={codeQuery.data?.items ?? []} columns={codeColumns} rowKey="id" size="small" scroll={{ x: 820 }} pagination={{ current: codePage, pageSize: 20, total: codeTotal, onChange: setCodePage, showSizeChanger: false, showTotal: (t) => `共 ${t} 个代码模块` }} />
           )}
         </div>
       ) : (

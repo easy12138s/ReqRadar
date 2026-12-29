@@ -1352,10 +1352,11 @@ async def list_project_code_modules(
     session: DBSession,
     user: CurrentUser,
     path_prefix: str | None = Query(default=None, description="仓库相对路径前缀"),
+    q: str | None = Query(default=None, max_length=200, description="符号/路径/类型关键词"),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ):
-    """查询项目代码模块列表（只读聚合，支持路径前缀过滤）。"""
+    """查询项目代码模块列表（只读聚合，支持路径前缀与关键词过滤）。"""
     from uuid import UUID
 
     authz.require_project_access(user, project_id, action="查看代码模块")
@@ -1364,7 +1365,7 @@ async def list_project_code_modules(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
     return await code_links.list_code_modules(
-        session, pid, path_prefix=path_prefix, limit=limit, offset=offset
+        session, pid, path_prefix=path_prefix, q=q, limit=limit, offset=offset
     )
 
 

@@ -136,6 +136,13 @@ async def test_list_code_modules_empty_prefix_returns_all_non_stale(runtime_pg, 
         page = await code_links.list_code_modules(session, pid, limit=1, offset=1)
         assert page["total"] == 3 and len(page["items"]) == 1
 
+        filtered = await code_links.list_code_modules(session, pid, q="OTHER", limit=20)
+        assert filtered["total"] == 1
+        assert filtered["items"][0]["file_path"] == "src/a2/x.py"
+        paged = await code_links.list_code_modules(session, pid, q="run", limit=1, offset=2)
+        assert paged["total"] == 3
+        assert len(paged["items"]) == 1
+
 
 @pytest.mark.asyncio
 async def test_module_code_view_aggregates_modules_and_edges(runtime_pg, seed_project):

@@ -70,6 +70,7 @@ async def list_code_modules(
     project_id: uuid.UUID | str,
     *,
     path_prefix: str | None = None,
+    q: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -82,6 +83,17 @@ async def list_code_modules(
     prefix = normalize_path_prefix(path_prefix)
     if prefix:
         clauses.append(_path_clause(prefix))
+    keyword = str(q or "").strip()
+    if keyword:
+        pattern = f"%{_escape_like(keyword)}%"
+        clauses.append(
+            or_(
+                CodeModule.qualified_name.ilike(pattern, escape="\\"),
+                CodeModule.short_name.ilike(pattern, escape="\\"),
+                CodeModule.file_path.ilike(pattern, escape="\\"),
+                CodeModule.module_type.ilike(pattern, escape="\\"),
+            )
+        )
     total = int(
         (
             await session.execute(

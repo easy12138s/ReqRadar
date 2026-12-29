@@ -151,7 +151,7 @@ export async function getPortfolio(params?: { limit?: number; offset?: number })
 
 export async function listCodeModules(
   projectId: string,
-  params?: { path_prefix?: string; limit?: number; offset?: number },
+  params?: { path_prefix?: string; q?: string; limit?: number; offset?: number },
 ): Promise<{ items: CodeModuleItem[]; total: number }> {
   const { data } = await client.get(`/projects/${projectId}/code/modules`, { params });
   return data;
