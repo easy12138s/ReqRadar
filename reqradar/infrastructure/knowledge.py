@@ -1,6 +1,6 @@
 """knowledge-service 内部 HTTP 客户端（统一服务级签名 + PrincipalContext）。
 
-所有调用方（api-service / cognitive-rt / integration-service / index-service）通过
+所有调用方（api-service / cognitive-rt / integration-service）通过
 本客户端访问 `/internal/v2/knowledge/*`，不直接 SQL 读写 knowledge schema。
 
 - 服务凭据：优先读取 `KNOWLEDGE_SERVICE_CREDENTIALS` JSON（{service_id: secret}）；

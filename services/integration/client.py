@@ -53,7 +53,6 @@ class ServiceClient:
             "/"
         )
         self._cognitive_rt_url = os.environ.get("COGNITIVE_RT_URL", "http://localhost:8002")
-        self._index_url = os.environ.get("INDEX_SERVICE_URL", "http://localhost:8003")
         self._output_url = os.environ.get("OUTPUT_SERVICE_URL", "http://localhost:8004")
         self._client: httpx.AsyncClient | None = None
         self._knowledge = KnowledgeServiceClient(service_id="integration-service")

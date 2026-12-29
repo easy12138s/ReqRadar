@@ -31,7 +31,6 @@ class ServiceClient:
         self._internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
         self._auth_url = os.environ.get("AUTH_SERVICE_URL", "http://localhost:8001")
         self._cognitive_rt_url = os.environ.get("COGNITIVE_RT_URL", "http://localhost:8002")
-        self._index_url = os.environ.get("INDEX_SERVICE_URL", "http://localhost:8003")
         self._output_url = os.environ.get("OUTPUT_SERVICE_URL", "http://localhost:8004")
         self._integration_url = os.environ.get("INTEGRATION_SERVICE_URL", "http://localhost:8005")
         self._client: httpx.AsyncClient | None = None

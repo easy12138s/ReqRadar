@@ -3,7 +3,6 @@ FROM python:3.12-slim
 WORKDIR /app
 
 COPY reqradar/kernel/ reqradar/kernel/
-COPY reqradar/index_svc/ reqradar/index_svc/
 COPY reqradar/infrastructure/ reqradar/infrastructure/
 COPY reqradar/knowledge_svc/ reqradar/knowledge_svc/
 COPY services/integration/ services/integration/
