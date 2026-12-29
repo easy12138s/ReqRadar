@@ -213,6 +213,39 @@ def _item_source(item: dict[str, Any]) -> dict[str, Any]:
     return source if source else _as_dict(item.get("node_source"))
 
 
+def _merge_item_source(
+    shared_source: dict[str, Any], item_source: dict[str, Any] | None
+) -> dict[str, Any]:
+    """合并共享 source 与单项 source；doc_ref/code_ref 做嵌套合并并补齐身份字段。"""
+    merged: dict[str, Any] = dict(shared_source)
+    if isinstance(item_source, dict):
+        for key, value in item_source.items():
+            if (
+                key in {"doc_ref", "code_ref"}
+                and isinstance(value, dict)
+                and isinstance(merged.get(key), dict)
+            ):
+                nested = dict(merged[key])
+                nested.update(value)
+                merged[key] = nested
+            else:
+                merged[key] = value
+    doc_ref = merged.get("doc_ref")
+    if isinstance(doc_ref, dict):
+        shared_doc_ref = shared_source.get("doc_ref")
+        shared_doc_map = shared_doc_ref if isinstance(shared_doc_ref, dict) else {}
+        inherited: dict[str, Any] = {}
+        for key in ("document_id", "source_id"):
+            if doc_ref.get(key):
+                continue
+            value = shared_source.get(key) or shared_doc_map.get(key)
+            if value:
+                inherited[key] = value
+        if inherited:
+            merged["doc_ref"] = {**inherited, **doc_ref}
+    return merged
+
+
 def _compact_evidence(
     item: dict[str, Any], *, max_items: int = 5
 ) -> list[dict[str, Any]]:
@@ -244,6 +277,8 @@ def _compact_evidence(
                 "kind": "document",
                 "source_uri": ref.get("section_path")
                 or ref.get("source_uri")
+                or ref.get("source_id")
+                or ref.get("document_id")
                 or ref.get("raw_context_id"),
                 "raw_context_id": ref.get("raw_context_id"),
                 "content_hash": ref.get("content_hash"),
@@ -4691,9 +4726,10 @@ def register_tools(
                 item_source = raw.get("source")
                 merged_source: dict[str, Any] = {}
                 merged_source.update(source_extra)
-                merged_source.update(shared_source)
-                if isinstance(item_source, dict):
-                    merged_source.update(item_source)
+                merged_source = _merge_item_source(
+                    merged_source | shared_source,
+                    item_source if isinstance(item_source, dict) else None,
+                )
                 merged_source["origin"] = "mcp"
                 merged_source["agent_key_id"] = key.key_id
                 if request_id:

@@ -1327,7 +1327,10 @@ async def test_propose_and_update_knowledge_support_structured_source_and_closur
                     "title": "限价",
                     "content": "价格上限",
                     "properties": {"term": "限价", "definition": "价格上限"},
-                    "source": {"evidence": [{"evidence_id": "ev-2", "kind": "note"}]},
+                    "source": {
+                        "doc_ref": {"content_hash": "hash-item"},
+                        "evidence": [{"evidence_id": "ev-2", "kind": "note"}],
+                    },
                 },
                 {
                     "entity_type": "Glossary",
@@ -1336,13 +1339,43 @@ async def test_propose_and_update_knowledge_support_structured_source_and_closur
                     "properties": {"term": "医保", "definition": "医保"},
                 },
             ],
-            source={"doc_ref": {"raw_context_id": "ctx-shared"}},
+            source={
+                "document_id": "doc-shared",
+                "source_id": "src-shared",
+                "doc_ref": {
+                    "raw_context_id": "ctx-shared",
+                    "document_id": "doc-shared",
+                    "source_id": "src-shared",
+                    "content_hash": "hash-shared",
+                },
+            },
         )
         items = client.calls[-1][3]
-        assert items[0]["payload"]["source"]["doc_ref"]["raw_context_id"] == "ctx-shared"
+        item0_doc_ref = items[0]["payload"]["source"]["doc_ref"]
+        assert item0_doc_ref["raw_context_id"] == "ctx-shared"
+        assert item0_doc_ref["content_hash"] == "hash-item"
+        assert item0_doc_ref["document_id"] == "doc-shared"
+        assert item0_doc_ref["source_id"] == "src-shared"
         assert items[0]["payload"]["source"]["evidence"][0]["evidence_id"] == "ev-2"
         assert items[1]["payload"]["source"]["doc_ref"]["raw_context_id"] == "ctx-shared"
+        assert items[1]["payload"]["source"]["doc_ref"]["document_id"] == "doc-shared"
         assert multi["submission_id"] == "sub-1"
+
+        from services.integration.mcp_tools import _compact_evidence
+
+        evidence_view = _compact_evidence(
+            {
+                "source": {
+                    "doc_ref": {
+                        "source_id": "doc:stable",
+                        "raw_context_id": "rc-1",
+                        "content_hash": "hash-1",
+                    }
+                }
+            }
+        )
+        assert evidence_view[0]["source_uri"] == "doc:stable"
+        assert evidence_view[0]["source_id"] == "doc:stable"
 
         updated = await tools["update_knowledge"](
             node_id="n-1",
