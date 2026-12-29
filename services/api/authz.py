@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 MANAGE_ROLES: frozenset[str] = frozenset({"owner", "admin", "pm"})
@@ -156,7 +156,10 @@ async def load_project_roles_for_user(
                     ProjectMember.user_id == uid,
                 ),
             )
-            .where(Project.is_active == True)  # noqa: E712
+            .where(
+                Project.is_active == True,  # noqa: E712
+                or_(Project.owner_id == uid, ProjectMember.id.isnot(None)),
+            )
         )
     ).all()
     roles: dict[str, str] = {}
