@@ -146,6 +146,21 @@ async def submit_batch(
         raise
 
 
+def summarize_batch_items(items: list[dict[str, Any]]) -> str:
+    """生成批次摘要；更新类节点单独标明，避免与新建候选混淆。"""
+    node_count = sum(1 for i in items if i.get("item_type") == "node")
+    edge_count = sum(1 for i in items if i.get("item_type") == "edge")
+    updated_count = sum(
+        1
+        for i in items
+        if i.get("item_type") == "node" and i.get("action") == "update"
+    )
+    node_summary = f"{node_count} 个节点"
+    if updated_count:
+        node_summary += f"（含 {updated_count} 个更新）"
+    return f"{node_summary} + {edge_count} 个关系"
+
+
 async def _create_batch(
     session: AsyncSession,
     *,
@@ -173,9 +188,7 @@ async def _create_batch(
         _validate_item_payload(item, idx)
 
     # 4. 生成 summary
-    node_count = sum(1 for i in items if i["item_type"] == "node")
-    edge_count = sum(1 for i in items if i["item_type"] == "edge")
-    summary = f"{node_count} 个节点 + {edge_count} 个关系"
+    summary = summarize_batch_items(items)
 
     # 5. 创建 ApprovalBatch + ApprovalItem
     batch = ApprovalBatch(

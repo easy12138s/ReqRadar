@@ -5035,7 +5035,7 @@ def register_tools(
                 "entity_type": entity_type,
                 "payload": payload_update,
             }
-            batch_type = "submit_dev_artifacts" if key.role == "dev" else "submit_knowledge"
+            batch_type = "update_node"
             result = await service_client.submit_knowledge(
                 principal,
                 project_id=effective,

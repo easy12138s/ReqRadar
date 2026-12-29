@@ -113,6 +113,7 @@ export const auditActionConfig: Record<string, { color: string; label: string }>
 
 export const batchTypeConfig: Record<string, { color: string; label: string }> = {
   submit_knowledge: { color: 'var(--state-info)', label: '知识提交' },
+  submit_dev_artifacts: { color: 'var(--state-success)', label: '研发资产' },
   sync_requirement: { color: 'var(--state-warning)', label: '需求同步' },
   publish_requirement: { color: 'var(--state-warning)', label: '需求发布' },
   update_requirement_relations: { color: 'var(--state-info)', label: '关系更新' },

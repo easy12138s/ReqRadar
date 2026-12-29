@@ -8,6 +8,19 @@ from types import SimpleNamespace
 from reqradar.knowledge_svc.application.submit import _build_item_diff
 
 
+def test_summarize_batch_items_marks_updates():
+    from reqradar.knowledge_svc.approval.repository import summarize_batch_items
+
+    assert summarize_batch_items([{"item_type": "node", "action": "create"}]) == "1 个节点 + 0 个关系"
+    summary = summarize_batch_items(
+        [
+            {"item_type": "node", "action": "update"},
+            {"item_type": "edge", "action": "create"},
+        ]
+    )
+    assert summary == "1 个节点（含 1 个更新） + 1 个关系"
+
+
 def test_build_item_diff_for_node_update_fields_and_patch():
     node_id = uuid.uuid4()
     target = SimpleNamespace(

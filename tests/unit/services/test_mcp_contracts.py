@@ -535,7 +535,7 @@ class TestDevTools:
             assert item["payload"]["node_id"] == "n-1"
             assert item["payload"]["base_version"] == 2
             assert item["payload"]["properties_patch"] == {"definition": "新定义"}
-            assert call[5] == "submit_dev_artifacts"
+            assert call[5] == "update_node"
             assert audit.query(tool_name="update_knowledge")[-1]["detail"]["batch_id"] == "b-1"
         finally:
             reset_mcp_context(tokens)
