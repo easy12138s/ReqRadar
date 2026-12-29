@@ -249,14 +249,17 @@ async def mark_stale_nodes(
         raise ForbiddenError(
             "仅管理员/服务主体可执行 freshness 标记任务", code="GOVERNANCE_FORBIDDEN"
         )
+    scoped_project_ids: set[uuid.UUID] | None = None
     if project_id is not None:
         policy.require_project_view(principal, project_id)
     elif not (principal.role == "admin" and principal.project_scope is None):
         policy.require_any_project(principal)
+        scoped_project_ids = set(principal.project_scope or ())
     result = await governance_app.mark_stale_nodes(
         session,
         stale_after_days=stale_after_days,
         project_id=project_id,
+        project_ids=scoped_project_ids,
         limit=limit,
     )
     await session.commit()
@@ -272,7 +275,7 @@ async def recompute_governance(
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
     if principal.role == "service":
-        policy.require_project_view(principal, project_id)
+        policy.require_write(principal, project_id)
     else:
         policy.require_manage(principal, project_id)
     result = await governance_app.recompute_governance(
@@ -357,7 +360,7 @@ async def reconcile_source_freshness(
     session: AsyncSession = Depends(get_session),
     policy: AuthorizationPolicy = Depends(get_policy),
 ) -> dict[str, Any]:
-    policy.require_project_view(principal, project_id)
+    policy.require_write(principal, project_id)
     result = await governance_app.reconcile_source_freshness(
         session,
         project_id=project_id,

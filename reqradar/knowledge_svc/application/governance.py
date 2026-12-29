@@ -279,6 +279,7 @@ async def mark_stale_nodes(
     *,
     stale_after_days: int | None = None,
     project_id: uuid.UUID | None = None,
+    project_ids: set[uuid.UUID] | frozenset[uuid.UUID] | None = None,
     limit: int = 500,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -308,6 +309,8 @@ async def mark_stale_nodes(
     ]
     if project_id is not None:
         clauses.append(KnowledgeNode.project_id == project_id)
+    elif project_ids is not None:
+        clauses.append(KnowledgeNode.project_id.in_(tuple(project_ids)))
 
     nodes = list(
         (
