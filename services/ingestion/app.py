@@ -498,11 +498,17 @@ async def ingest_document(
 
     project_uuid = UUID(project_id)
 
+    # 1. 保存原始文件到 L0（仅保留 basename，拒绝路径穿越；有界读取防止内存耗尽）
+    max_doc_bytes = int(os.environ.get("DOCUMENT_UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
+    content = await file.read(max_doc_bytes + 1)
+    if len(content) > max_doc_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文档过大（上限 {max_doc_bytes // (1024 * 1024)}MB）",
+        )
+
     vectorizer: IngestionVectorizer = request.app.state.vectorizer
     l0_path: Path = request.app.state.l0_storage_path
-
-    # 1. 保存原始文件到 L0（仅保留 basename，拒绝路径穿越）
-    content = await file.read()
     content_hash = hashlib.sha256(content).hexdigest()
     raw_name = str(file.filename or "document").replace("\\", "/").replace("\x00", "")
     filename = raw_name.rsplit("/", 1)[-1].strip()

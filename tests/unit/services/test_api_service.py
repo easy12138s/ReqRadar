@@ -2532,6 +2532,32 @@ class TestDocumentIngestFreshness:
         assert source_revisions[f"doc:{new_raw_id}"] == "hash-v2"
         assert source_revisions[f"doc:{old_raw_id}"] == "hash-v2"
 
+    def test_upload_rejects_oversized_document(self, client: TestClient, monkeypatch):
+        import uuid
+        from types import SimpleNamespace
+
+        from services.api.app import app, get_db_session
+
+        monkeypatch.setenv("DOCUMENT_UPLOAD_MAX_BYTES", "10")
+        project = SimpleNamespace(id=uuid.UUID(PROJECT_ID), name="p")
+        project_result = SimpleNamespace(scalar_one_or_none=lambda: project)
+        fake_session = AsyncMock()
+        fake_session.execute.return_value = project_result
+
+        async def _override_db():
+            yield fake_session
+
+        app.dependency_overrides[get_db_session] = _override_db
+        try:
+            resp = client.post(
+                f"/api/v2/projects/{PROJECT_ID}/ingest",
+                headers=AUTH_HEADER,
+                files={"file": ("big.md", b"x" * 11, "text/markdown")},
+            )
+        finally:
+            app.dependency_overrides.pop(get_db_session, None)
+        assert resp.status_code == 413
+
 
 class TestKnowledgeNodeUpdateRoute:
     """T1.4 ModuleProfile 更新候选 API（权限/版本/冲突）。"""

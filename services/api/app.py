@@ -2438,11 +2438,11 @@ async def _create_from_upload(data_dir: Path, file: UploadFile) -> str:
     """压缩包上传场景 — 解压 zip/tar.gz（安全成员校验 + 流式大小/数量限制）。"""
     import shutil
 
-    content = await file.read()
+    content = await file.read(_ARCHIVE_MAX_BYTES + 1)
     if len(content) > _ARCHIVE_MAX_BYTES:
         raise HTTPException(
-            status_code=400,
-            detail=f"文件过大: {len(content)} bytes (最大 {_ARCHIVE_MAX_BYTES} bytes)",
+            status_code=413,
+            detail=f"文件过大（上限 {_ARCHIVE_MAX_BYTES // (1024 * 1024)}MB）",
         )
 
     filename = _sanitize_upload_filename(file.filename or "archive.zip")
@@ -4671,6 +4671,13 @@ async def ingest_document_to_project(
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
     if file is None:
         raise HTTPException(status_code=400, detail="请上传文档文件")
+    max_doc_bytes = int(os.environ.get("DOCUMENT_UPLOAD_MAX_BYTES", str(10 * 1024 * 1024)))
+    content = await file.read(max_doc_bytes + 1)
+    if len(content) > max_doc_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文档过大（上限 {max_doc_bytes // (1024 * 1024)}MB）",
+        )
 
     ingestion_url = os.environ.get("INGESTION_SERVICE_URL", "http://localhost:8007")
     internal_key = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
@@ -4685,7 +4692,7 @@ async def ingest_document_to_project(
                 files={
                     "file": (
                         safe_filename,
-                        await file.read(),
+                        content,
                         file.content_type or "application/octet-stream",
                     )
                 },
