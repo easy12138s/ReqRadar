@@ -16,6 +16,7 @@ from reqradar.ingestion.requirement_docs import requirement_publish_v2_enabled
 from reqradar.kernel.enums import ReleaseStatus
 from reqradar.kernel.models import (
     CognitiveSession,
+    RawContext,
     RequirementDocument,
     RequirementRelease,
 )
@@ -441,6 +442,71 @@ def _normalize_doc_refs(source_files: Any) -> list[dict[str, Any]]:
     return refs
 
 
+async def _resolve_doc_refs(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    refs: list[dict[str, Any]],
+    *,
+    strict: bool,
+) -> list[dict[str, Any]]:
+    """补齐并校验文档引用（knowledge-service 要求 raw_context_id + content_hash）。"""
+    resolved: list[dict[str, Any]] = []
+    for ref in refs:
+        raw_id = str(ref.get("raw_context_id") or "").strip()
+        if not raw_id:
+            if strict:
+                raise HTTPException(status_code=400, detail="确认的需求文档引用缺少 raw_context_id")
+            continue
+        content_hash = str(ref.get("content_hash") or "").strip()
+        row: RawContext | None = None
+        try:
+            raw_uuid = uuid.UUID(raw_id)
+        except ValueError:
+            raw_uuid = None
+        if raw_uuid is not None:
+            row = (
+                await session.execute(
+                    select(RawContext).where(
+                        RawContext.id == raw_uuid,
+                        RawContext.project_id == project_id,
+                        RawContext.type == "document",
+                    )
+                )
+            ).scalar_one_or_none()
+        if row is None and strict:
+            raise HTTPException(
+                status_code=400,
+                detail=f"确认的需求文档引用无效或不属于当前项目: {raw_id}",
+            )
+        if row is not None:
+            metadata = row.metadata_ if isinstance(row.metadata_, dict) else {}
+            content_hash = content_hash or str(row.content_hash or "").strip()
+            cleaned: dict[str, Any] = {
+                "raw_context_id": raw_id,
+                "content_hash": content_hash,
+            }
+            filename = str(ref.get("filename") or row.original_filename or "").strip()
+            if filename:
+                cleaned["filename"] = filename
+            for key in ("document_id", "source_id", "section_path"):
+                value = ref.get(key) or metadata.get(key)
+                if value not in (None, ""):
+                    cleaned[key] = str(value)
+        else:
+            cleaned = dict(ref)
+            cleaned["raw_context_id"] = raw_id
+            cleaned["content_hash"] = content_hash
+        if not cleaned.get("content_hash"):
+            if strict:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"确认的需求文档引用缺少 content_hash: {raw_id}",
+                )
+            continue
+        resolved.append(cleaned)
+    return resolved
+
+
 def _sanitize_evidence(items: Any) -> list[dict[str, Any]]:
     allowed = (
         "evidence_id",
@@ -645,9 +711,21 @@ async def publish_requirement_for_project(
         if isinstance(snapshot.get("source_files"), list)
         else doc.source_files
     )
-    doc_refs = _normalize_doc_refs(snapshot_files)
+    doc_refs = await _resolve_doc_refs(
+        session,
+        project_id,
+        _normalize_doc_refs(snapshot_files),
+        strict=False,
+    )
     if isinstance(body.get("confirmed_doc_refs"), list):
-        doc_refs.extend(_normalize_doc_refs(body.get("confirmed_doc_refs")))
+        doc_refs.extend(
+            await _resolve_doc_refs(
+                session,
+                project_id,
+                _normalize_doc_refs(body.get("confirmed_doc_refs")),
+                strict=True,
+            )
+        )
     # 去重
     unique_refs: list[dict[str, Any]] = []
     seen_refs: set[str] = set()

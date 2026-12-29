@@ -319,6 +319,84 @@ async def _publish(
         )
 
 
+async def test_publish_enriches_confirmed_doc_ref_and_requires_project_scope(
+    runtime_pg, seed_project, monkeypatch
+):
+    from reqradar.kernel.models import RawContext
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="req-flow-doc-ref")
+    project_uuid = uuid.UUID(pid)
+    user = await _seed_user(factory)
+    raw_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            RawContext(
+                id=raw_id,
+                project_id=project_uuid,
+                type="document",
+                uri="/tmp/attach.html",
+                original_filename="attach.html",
+                size_bytes=1,
+                content_hash="hash-attach",
+                metadata_={
+                    "role": "attachment",
+                    "document_id": "doc-attach",
+                    "source_id": "doc:doc-attach",
+                },
+            )
+        )
+        doc = await wf.create_text_requirement_draft(
+            session,
+            project_id=project_uuid,
+            user=user,
+            title="需求",
+            content="足够长的原始需求正文内容",
+        )
+        await session.commit()
+        doc_id = doc.id
+
+    monkeypatch.setattr(
+        "services.api.knowledge_proxy.create_watermark", AsyncMock(return_value={"id": "wm"})
+    )
+    async with factory() as session:
+        result = await wf.publish_requirement_for_project(
+            session,
+            project_id=project_uuid,
+            user=user,
+            body={
+                "requirement_document_id": doc_id,
+                "confirmed_doc_refs": [
+                    {"raw_context_id": str(raw_id), "filename": "attach.html"}
+                ],
+            },
+            knowledge_detail_loader=AsyncMock(),
+        )
+    doc_refs = result["context_json"]["doc_refs"]
+    assert len(doc_refs) == 1
+    assert doc_refs[0]["raw_context_id"] == str(raw_id)
+    assert doc_refs[0]["content_hash"] == "hash-attach"
+    assert doc_refs[0]["document_id"] == "doc-attach"
+    assert doc_refs[0]["source_id"] == "doc:doc-attach"
+    async with factory() as session:
+        outbox = (
+            await session.execute(
+                select(KnowledgeOutbox).where(KnowledgeOutbox.project_id == project_uuid)
+            )
+        ).scalars().first()
+        assert outbox is not None
+        sync_refs = outbox.payload["requirement_sync"]["doc_refs"]
+        assert sync_refs == doc_refs
+        with pytest.raises(HTTPException) as exc:
+            await wf._resolve_doc_refs(
+                session,
+                project_uuid,
+                [{"raw_context_id": str(uuid.uuid4()), "content_hash": "h"}],
+                strict=True,
+            )
+    assert exc.value.status_code == 400
+
+
 async def test_publish_rejects_invalid_related_knowledge_node(runtime_pg, seed_project, monkeypatch):
     factory = runtime_pg["async_factory"]
     pid = await seed_project(factory, name="req-flow-invalid-link")
