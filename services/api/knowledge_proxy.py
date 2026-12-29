@@ -20,6 +20,8 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.infrastructure.knowledge import (
     KnowledgeServiceClient,
@@ -1670,6 +1672,41 @@ async def verify_knowledge(
     return entry
 
 
+async def _attach_actor_names(
+    session: AsyncSession | None, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """把审批批次中的用户 UUID 补充为可读用户名（保留原始 actor_id）。"""
+    if session is None:
+        return payload
+    batches = payload.get("batches")
+    targets = batches if isinstance(batches, list) else [payload]
+    raw_ids: set[uuid.UUID] = set()
+    for batch in targets:
+        if not isinstance(batch, dict):
+            continue
+        for key in ("submitted_by", "reviewed_by"):
+            try:
+                raw_ids.add(uuid.UUID(str(batch.get(key) or "")))
+            except (ValueError, TypeError, AttributeError):
+                continue
+    if not raw_ids:
+        return payload
+    from reqradar.kernel.models import User
+
+    rows = (
+        await session.execute(select(User.id, User.username).where(User.id.in_(raw_ids)))
+    ).all()
+    names = {str(row.id): row.username for row in rows}
+    for batch in targets:
+        if not isinstance(batch, dict):
+            continue
+        for key in ("submitted_by", "reviewed_by"):
+            resolved = names.get(str(batch.get(key) or ""))
+            if resolved:
+                batch[f"{key}_name"] = resolved
+    return payload
+
+
 async def list_pending_batches(
     user: dict[str, Any],
     project_id: str,
@@ -1677,6 +1714,7 @@ async def list_pending_batches(
     batch_type: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    session: AsyncSession | None = None,
 ) -> dict[str, Any]:
     """待审队列（含 conflict 摘要/重复标记/队列汇总，透传 knowledge-service）。"""
     principal = user_principal(user, project_id=project_id)
@@ -1688,12 +1726,19 @@ async def list_pending_batches(
     if batch_type:
         params["batch_type"] = batch_type
     try:
-        return await knowledge_client.list_pending(principal, params=params)
+        payload = await knowledge_client.list_pending(principal, params=params)
+        return await _attach_actor_names(session, payload)
     except KnowledgeServiceError as exc:
         raise _http_error(exc) from exc
 
 
-async def get_batch_detail(user: dict[str, Any], project_id: str, batch_id: str) -> dict[str, Any]:
+async def get_batch_detail(
+    user: dict[str, Any],
+    project_id: str,
+    batch_id: str,
+    *,
+    session: AsyncSession | None = None,
+) -> dict[str, Any]:
     principal = user_principal(user, project_id=project_id)
     try:
         batch = await knowledge_client.get_batch(principal, batch_id)
@@ -1704,7 +1749,7 @@ async def get_batch_detail(user: dict[str, Any], project_id: str, batch_id: str)
             status_code=404,
             detail={"error": {"code": "BATCH_NOT_FOUND", "message": "审批批次不存在"}},
         )
-    return batch
+    return await _attach_actor_names(session, batch)
 
 
 async def approve_batch(

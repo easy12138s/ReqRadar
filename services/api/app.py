@@ -1220,6 +1220,7 @@ async def put_project_knowledge_profile(
 @app.get("/api/v2/projects/{project_id}/knowledge/pending")
 async def get_knowledge_pending(
     project_id: str,
+    session: DBSession,
     user: CurrentUser,
     batch_type: str | None = Query(default=None, description="按批次类型过滤"),
     limit: int = Query(default=50, ge=1, le=200, description="返回条数上限"),
@@ -1232,6 +1233,7 @@ async def get_knowledge_pending(
         batch_type=batch_type,
         limit=limit,
         offset=offset,
+        session=session,
     )
 
 
@@ -1239,10 +1241,11 @@ async def get_knowledge_pending(
 async def get_knowledge_batch(
     project_id: str,
     batch_id: str,
+    session: DBSession,
     user: CurrentUser,
 ):
     """查询单个审批批次详情（含 conflict snapshot 与 items）。"""
-    return await knowledge_proxy.get_batch_detail(user, project_id, batch_id)
+    return await knowledge_proxy.get_batch_detail(user, project_id, batch_id, session=session)
 
 
 @app.post("/api/v2/projects/{project_id}/knowledge/batches/{batch_id}/approve")

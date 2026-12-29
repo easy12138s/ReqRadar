@@ -278,8 +278,10 @@ export interface PendingKnowledgeBatch {
   status: string;
   operation_id?: string | null;
   submitted_by?: string;
+  submitted_by_name?: string;
   submitted_at?: string;
   reviewed_by?: string | null;
+  reviewed_by_name?: string;
   reviewed_at?: string | null;
   review_comment?: string | null;
   title?: string | null;

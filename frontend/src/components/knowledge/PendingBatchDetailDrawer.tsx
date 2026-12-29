@@ -438,7 +438,7 @@ export default function PendingBatchDetailDrawer({
           >
             <div>
               <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>提交人</div>
-              <div>{batch.submitted_by || '—'}</div>
+              <div>{batch.submitted_by_name || batch.submitted_by || '—'}</div>
             </div>
             <div>
               <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>提交时间</div>
@@ -471,7 +471,7 @@ export default function PendingBatchDetailDrawer({
             {batch.reviewed_by && (
               <div>
                 <div style={{ color: 'var(--color-text-quaternary)', marginBottom: 2 }}>审核人</div>
-                <div>{batch.reviewed_by}</div>
+                <div>{batch.reviewed_by_name || batch.reviewed_by}</div>
               </div>
             )}
             {batch.reviewed_at && (

@@ -767,3 +767,33 @@ async def test_list_pagination_and_search_freshness_fields(mock_k):
     assert entry["freshness"] == "stale"
     assert entry["created_at"] == "2026-12-01T00:00:00+00:00"
     assert entry["updated_at"] == "2026-12-02T00:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_attach_actor_names_resolves_user_ids():
+    uid = uuid.uuid4()
+    rid = uuid.uuid4()
+
+    class FakeResult:
+        def all(self):
+            return [SimpleNamespace(id=uid, username="alice"), SimpleNamespace(id=rid, username="bob")]
+
+    class FakeSession:
+        async def execute(self, _stmt):
+            return FakeResult()
+
+    payload = {
+        "batches": [
+            {
+                "batch_id": "b1",
+                "submitted_by": str(uid),
+                "reviewed_by": str(rid),
+            }
+        ]
+    }
+    out = await knowledge_proxy._attach_actor_names(FakeSession(), payload)
+    batch = out["batches"][0]
+    assert batch["submitted_by"] == str(uid)
+    assert batch["submitted_by_name"] == "alice"
+    assert batch["reviewed_by"] == str(rid)
+    assert batch["reviewed_by_name"] == "bob"

@@ -73,7 +73,7 @@ export default function KnowledgePendingPage() {
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
     if (!kw) return batches;
-    return batches.filter((b) => `${b.title ?? ''} ${b.summary ?? ''} ${b.submitted_by ?? ''} ${b.operation_id ?? ''} ${(b.entity_types ?? []).join(' ')}`.toLowerCase().includes(kw));
+    return batches.filter((b) => `${b.title ?? ''} ${b.summary ?? ''} ${b.submitted_by_name ?? ''} ${b.submitted_by ?? ''} ${b.operation_id ?? ''} ${(b.entity_types ?? []).join(' ')}`.toLowerCase().includes(kw));
   }, [batches, q]);
   const conflictCount = batches.filter((b) => b.conflict?.has_conflict).length;
   const allVisibleSelected = filtered.length > 0 && filtered.every((b) => selectedIds.has(b.batch_id));
@@ -209,7 +209,7 @@ export default function KnowledgePendingPage() {
                   </button>
                   {batch.summary && <div className="rr-clamp-2" style={{ marginTop: 4, fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{batch.summary}</div>}
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 6, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-                    <span>{batch.submitted_by || '系统提交'}</span>
+                    <span>{batch.submitted_by_name || batch.submitted_by || '系统提交'}</span>
                     <span title={formatDateTime(batch.submitted_at)}>{batch.submitted_at ? formatTimeAgo(batch.submitted_at) : '—'}</span>
                     <span>{batch.item_count ?? batch.items?.length ?? 0} 个候选项</span>
                   </div>
