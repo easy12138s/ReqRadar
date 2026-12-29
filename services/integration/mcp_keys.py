@@ -283,6 +283,13 @@ class KeyManager:
             session = self._db_session_factory()
             ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
             if ak_db is None or not ak_db.is_active:
+                if ak_db is not None:
+                    revoked_at = ak_db.revoked_at or datetime.now(UTC)
+                    if ak is None:
+                        ak = self._access_key_from_row(ak_db)
+                        self._keys[key_id] = ak
+                    ak.status = "revoked"
+                    ak.revoked_at = revoked_at
                 return False
             revoked_at = datetime.now(UTC)
             ak_db.is_active = False
@@ -315,6 +322,12 @@ class KeyManager:
                 session = self._db_session_factory()
                 old_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
                 if old_db is None or not old_db.is_active:
+                    if old_db is not None:
+                        if old is None:
+                            old = self._access_key_from_row(old_db)
+                            self._keys[key_id] = old
+                        old.status = "revoked"
+                        old.revoked_at = old_db.revoked_at or datetime.now(UTC)
                     return None
                 if old is None:
                     old = self._access_key_from_row(old_db)
