@@ -22,6 +22,7 @@ from reqradar.knowledge_svc.approval.snapshot import (
     snapshot_is_complete,
     snapshot_to_auto_hint,
 )
+from reqradar.knowledge_svc.application.serializers import batch_to_dict
 from reqradar.knowledge_svc.errors import UserInputError
 
 
@@ -53,6 +54,13 @@ def _item(**kw) -> ApprovalItem:
         payload=kw.get("payload", {}),
         created_at=datetime.now(UTC),
     )
+
+
+def test_batch_to_dict_keeps_item_count_without_items():
+    batch = _batch([_item(payload={"title": "t"})])
+    data = batch_to_dict(batch, include_items=False)
+    assert "items" not in data
+    assert data["item_count"] == 1
 
 
 def test_snapshot_build_and_reuse():

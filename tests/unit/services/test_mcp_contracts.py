@@ -1039,3 +1039,10 @@ class TestKeyRotation:
         assert km2.verify_key(raw) is not None
         assert km2.revoke_key(ak.key_id) is True
         assert km1.verify_key(raw) is None
+
+
+def test_compact_batch_uses_reported_item_count():
+    out = compact_batch({'batch_id': 'b', 'items': None, 'item_count': 3}, 'summary')
+    assert out['item_count'] == 3
+    assert 'items' not in out
+

@@ -170,6 +170,11 @@ def batch_to_dict(
     }
     if include_items:
         data["items"] = [approval_item_to_dict(it) for it in (batch.items or [])]
+        data["item_count"] = len(batch.items or [])
+    elif "items" in batch.__dict__:
+        # 已加载 items（如 list_batches_by_submission 的 selectinload）时
+        # 无需展开明细也能给出准确条目数，供 MCP 摘要与分页展示使用。
+        data["item_count"] = len(batch.items or [])
     if extra:
         data.update(extra)
     return data
