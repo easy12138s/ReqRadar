@@ -86,7 +86,7 @@ class MCPAuthMiddleware:
         raw_key = auth[7:]
         access_key = None
         if self.key_manager is not None:
-            access_key = self.key_manager.verify_key(raw_key)
+            access_key = await asyncio.to_thread(self.key_manager.verify_key, raw_key)
 
         if access_key is None:
             if client_host:

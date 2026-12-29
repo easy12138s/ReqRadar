@@ -10,7 +10,7 @@ COPY services/integration/ services/integration/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
-    fastapi uvicorn httpx fastmcp "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary pydantic pydantic-settings prometheus-client
+    fastapi uvicorn httpx fastmcp "sqlalchemy[asyncio]>=2.0,<2.1" aiosqlite asyncpg psycopg2-binary pydantic pydantic-settings prometheus-client "bcrypt>=4.0"
 
 EXPOSE 8005
 

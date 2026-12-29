@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,13 +16,12 @@ try:
 
     _HAS_BCRYPT = True
 except ImportError:
-    import hashlib
-
     _HAS_BCRYPT = False
 
 logger = logging.getLogger(__name__)
 
 _KEY_PREFIX = "rr_mcp_"
+_KEY_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 def _sort_timestamp(value: datetime | None) -> float:
@@ -102,13 +104,44 @@ class KeyManager:
 
     @staticmethod
     def _match_hash(raw_key: str, key_hash: str) -> bool:
-        """检查原始密钥是否匹配给定哈希。
+        """检查原始密钥是否匹配给定哈希；兼容历史 SHA-256 与 bcrypt 哈希。"""
+        if key_hash.startswith("$2"):
+            if not _HAS_BCRYPT:
+                return False
+            try:
+                return bcrypt.checkpw(raw_key.encode(), key_hash.encode())
+            except ValueError:
+                return False
+        return hmac.compare_digest(
+            hashlib.sha256(raw_key.encode()).hexdigest(), key_hash
+        )
 
-        bcrypt 不可反查，只能对候选哈希逐个调用 checkpw 比对。
-        """
-        if _HAS_BCRYPT:
-            return bcrypt.checkpw(raw_key.encode(), key_hash.encode())
-        return hashlib.sha256(raw_key.encode()).hexdigest() == key_hash
+    @staticmethod
+    def _access_key_from_row(pg_key: object) -> AccessKey:
+        return AccessKey(
+            key_id=str(getattr(pg_key, "key_id", "")),
+            name=str(getattr(pg_key, "name", "") or ""),
+            key_hash=str(getattr(pg_key, "key_hash", "") or ""),
+            key_prefix=str(getattr(pg_key, "key_prefix", "") or _KEY_PREFIX),
+            scopes=list(getattr(pg_key, "scopes", None) or []),
+            status="active" if getattr(pg_key, "is_active", False) else "revoked",
+            created_at=getattr(pg_key, "created_at", datetime.now(UTC)),
+            revoked_at=getattr(pg_key, "revoked_at", None),
+            last_used_at=getattr(pg_key, "last_used_at", None),
+            user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
+            project_id=(
+                str(pg_key.project_id) if getattr(pg_key, "project_id", None) else None
+            ),
+            role=getattr(pg_key, "role", None) or "dev",
+        )
+
+    @staticmethod
+    def _parse_key_id(raw_key: str) -> str | None:
+        body = raw_key[len(_KEY_PREFIX) :] if raw_key.startswith(_KEY_PREFIX) else ""
+        key_id, sep, _secret = body.partition("_")
+        if sep and _KEY_ID_RE.fullmatch(key_id):
+            return key_id
+        return None
 
     def generate_key(
         self,
@@ -125,11 +158,12 @@ class KeyManager:
         回滚内存并抛出异常，保证缓存与主存储一致。
         """
         token = secrets.token_urlsafe(32)
-        raw_key = f"{_KEY_PREFIX}{token}"
+        key_id = secrets.token_hex(8)
+        raw_key = f"{_KEY_PREFIX}{key_id}_{token}"
         user_uuid = _safe_uuid(user_id)
         project_uuid = _safe_uuid(project_id)
         ak = AccessKey(
-            key_id=secrets.token_hex(8),
+            key_id=key_id,
             name=name,
             key_hash=self._hash_key(raw_key),
             key_prefix=raw_key[:10],
@@ -179,118 +213,99 @@ class KeyManager:
     def verify_key(self, raw_key: str) -> AccessKey | None:
         """验证原始密钥，返回 AccessKey 或 None。
 
-        优先查内存缓存，miss 时回查 PG（用 key_hash 匹配）。
+        新 Key 自带 key_id，PG 可用时按 key_id 查询单行并检查 is_active；
+        历史无 key_id 的 Key 才回退遍历 active keys。内存模式仅用于无 PG 的测试。
         """
         if not raw_key.startswith(_KEY_PREFIX):
             return None
-        # 优先查内存缓存
+        key_id = self._parse_key_id(raw_key)
+        if self._db_session_factory:
+            session = None
+            try:
+                from reqradar.kernel.models import MCPAccessKey
+
+                session = self._db_session_factory()
+                if key_id is not None:
+                    pg_key = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
+                    candidates = [pg_key] if pg_key is not None and pg_key.is_active else []
+                else:
+                    candidates = session.query(MCPAccessKey).filter_by(is_active=True).all()
+                for pg_key in candidates:
+                    if self._match_hash(raw_key, pg_key.key_hash):
+                        ak = self._access_key_from_row(pg_key)
+                        ak.last_used_at = datetime.now(UTC)
+                        cached = self._keys.get(ak.key_id)
+                        if cached is not None:
+                            cached.last_used_at = ak.last_used_at
+                        return ak
+                return None
+            except Exception as e:
+                # PG 查询失败 fail-closed，避免绕过撤销状态
+                logger.warning("MCPKey verify PG 查询失败: %s", e)
+                return None
+            finally:
+                if session:
+                    session.close()
+        if key_id is not None:
+            ak = self._keys.get(key_id)
+            if ak is not None and not ak.revoked and self._match_hash(raw_key, ak.key_hash):
+                ak.last_used_at = datetime.now(UTC)
+                return ak
+            return None
         for ak in self._keys.values():
             if ak.revoked:
                 continue
             if self._match_hash(raw_key, ak.key_hash):
                 ak.last_used_at = datetime.now(UTC)
                 return ak
-        # 内存 miss 时回查 PG
-        if self._db_session_factory:
-            session = None
-            try:
-                from reqradar.kernel.models import MCPAccessKey
-
-                session = self._db_session_factory()
-                # bcrypt 不可反查，只能加载所有 active key 逐个比对哈希
-                pg_keys = session.query(MCPAccessKey).filter_by(is_active=True).all()
-                for pg_key in pg_keys:
-                    if self._match_hash(raw_key, pg_key.key_hash):
-                        ak = AccessKey(
-                            key_id=pg_key.key_id,
-                            name=pg_key.name,
-                            key_hash=pg_key.key_hash,
-                            key_prefix=pg_key.key_prefix or _KEY_PREFIX,
-                            scopes=pg_key.scopes or [],
-                            status="active",
-                            created_at=pg_key.created_at,
-                            revoked_at=pg_key.revoked_at,
-                            last_used_at=pg_key.last_used_at,
-                            user_id=str(pg_key.user_id)
-                            if getattr(pg_key, "user_id", None)
-                            else None,
-                            project_id=(
-                                str(pg_key.project_id)
-                                if getattr(pg_key, "project_id", None)
-                                else None
-                            ),
-                            role=getattr(pg_key, "role", None) or "dev",
-                        )
-                        ak.last_used_at = datetime.now(UTC)
-                        # 回填内存缓存，后续命中直接走内存
-                        self._keys[ak.key_id] = ak
-                        return ak
-            except Exception as e:
-                # 回查失败不阻断验证流程，仅记日志
-                logger.warning("MCPKey verify PG 回查失败: %s", e)
-            finally:
-                if session:
-                    session.close()
         return None
 
     def revoke_key(self, key_id: str) -> bool:
         """撤销密钥。返回是否成功。
 
-        PG 更新成功后才更新内存状态，保证缓存与主存储一致。
+        PG 可用时以数据库为准，兼容其他 worker 创建/撤销的 Key。
         """
         ak = self._keys.get(key_id)
-        if ak is None or ak.status == "revoked":
-            return False
-        # PG 持久化
-        if self._db_session_factory:
-            session = None
-            try:
-                from reqradar.kernel.models import MCPAccessKey
-
-                session = self._db_session_factory()
-                ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
-                if ak_db is None:
-                    # PG 中没有该 key，视为不存在
-                    return False
-                revoked_at = datetime.now(UTC)
-                ak_db.is_active = False
-                ak_db.revoked_at = revoked_at
-                session.commit()
-                # PG 更新成功后才更新内存状态
-                ak.status = "revoked"
-                ak.revoked_at = revoked_at
-            except Exception:
-                if session:
-                    session.rollback()
-                logger.error("MCPKey revoke PG 持久化失败: key_id=%s", key_id, exc_info=True)
-                raise
-            finally:
-                if session:
-                    session.close()
-        else:
-            # 无 PG 会话工厂时直接更新内存（兼容纯内存模式，如单元测试）
+        if not self._db_session_factory:
+            if ak is None or ak.status == "revoked":
+                return False
             ak.status = "revoked"
             ak.revoked_at = datetime.now(UTC)
+            logger.info("MCP 密钥已撤销: key_id=%s", key_id)
+            return True
+        if ak is not None and ak.status == "revoked":
+            return False
+        session = None
+        try:
+            from reqradar.kernel.models import MCPAccessKey
+
+            session = self._db_session_factory()
+            ak_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
+            if ak_db is None or not ak_db.is_active:
+                return False
+            revoked_at = datetime.now(UTC)
+            ak_db.is_active = False
+            ak_db.revoked_at = revoked_at
+            session.commit()
+            if ak is None:
+                ak = self._access_key_from_row(ak_db)
+                self._keys[key_id] = ak
+            ak.status = "revoked"
+            ak.revoked_at = revoked_at
+        except Exception:
+            if session:
+                session.rollback()
+            logger.error("MCPKey revoke PG 持久化失败: key_id=%s", key_id, exc_info=True)
+            raise
+        finally:
+            if session:
+                session.close()
         logger.info("MCP 密钥已撤销: key_id=%s", key_id)
         return True
 
     def rotate_key(self, key_id: str) -> tuple[str, AccessKey] | None:
         """轮换 Key：生成同权限新 Key 并原子撤销旧 Key（保留审计）。"""
         old = self._keys.get(key_id)
-        if old is None or old.revoked:
-            return None
-        token = secrets.token_urlsafe(32)
-        raw_key = f"{_KEY_PREFIX}{token}"
-        new_ak = AccessKey(
-            key_id=secrets.token_hex(8),
-            name=old.name,
-            key_hash=self._hash_key(raw_key),
-            key_prefix=raw_key[:10],
-            scopes=list(old.scopes),
-            user_id=old.user_id,
-            project_id=old.project_id,
-            role=old.role,
-        )
         if self._db_session_factory:
             session = None
             try:
@@ -300,14 +315,30 @@ class KeyManager:
                 old_db = session.query(MCPAccessKey).filter_by(key_id=key_id).first()
                 if old_db is None or not old_db.is_active:
                     return None
+                if old is None:
+                    old = self._access_key_from_row(old_db)
+                    self._keys[key_id] = old
+                token = secrets.token_urlsafe(32)
+                new_key_id = secrets.token_hex(8)
+                raw_key = f"{_KEY_PREFIX}{new_key_id}_{token}"
+                new_ak = AccessKey(
+                    key_id=new_key_id,
+                    name=old.name,
+                    key_hash=self._hash_key(raw_key),
+                    key_prefix=raw_key[:10],
+                    scopes=list(old.scopes),
+                    user_id=old.user_id,
+                    project_id=old.project_id,
+                    role=old.role,
+                )
                 revoked_at = datetime.now(UTC)
                 old_db.is_active = False
                 old_db.revoked_at = revoked_at
                 session.add(
                     MCPAccessKey(
                         key_id=new_ak.key_id,
-                        user_id=_safe_uuid(old.user_id),
-                        project_id=_safe_uuid(old.project_id),
+                        user_id=_safe_uuid(new_ak.user_id),
+                        project_id=_safe_uuid(new_ak.project_id),
                         role=new_ak.role,
                         key_prefix=new_ak.key_prefix or _KEY_PREFIX,
                         key_hash=new_ak.key_hash,
@@ -329,6 +360,21 @@ class KeyManager:
                 if session:
                     session.close()
         else:
+            if old is None or old.revoked:
+                return None
+            token = secrets.token_urlsafe(32)
+            new_key_id = secrets.token_hex(8)
+            raw_key = f"{_KEY_PREFIX}{new_key_id}_{token}"
+            new_ak = AccessKey(
+                key_id=new_key_id,
+                name=old.name,
+                key_hash=self._hash_key(raw_key),
+                key_prefix=raw_key[:10],
+                scopes=list(old.scopes),
+                user_id=old.user_id,
+                project_id=old.project_id,
+                role=old.role,
+            )
             old.status = "revoked"
             old.revoked_at = datetime.now(UTC)
         self._keys[new_ak.key_id] = new_ak
@@ -354,23 +400,7 @@ class KeyManager:
                 # 跳过已在缓存中的 key，避免覆盖运行时状态（如 last_used_at）
                 if pg_key.key_id in self._keys:
                     continue
-                ak = AccessKey(
-                    key_id=pg_key.key_id,
-                    name=pg_key.name,
-                    key_hash=pg_key.key_hash,
-                    key_prefix=pg_key.key_prefix or _KEY_PREFIX,
-                    scopes=pg_key.scopes or [],
-                    status="active" if pg_key.is_active else "revoked",
-                    created_at=pg_key.created_at,
-                    revoked_at=pg_key.revoked_at,
-                    last_used_at=pg_key.last_used_at,
-                    user_id=str(pg_key.user_id) if getattr(pg_key, "user_id", None) else None,
-                    project_id=(
-                        str(pg_key.project_id) if getattr(pg_key, "project_id", None) else None
-                    ),
-                    role=getattr(pg_key, "role", None) or "dev",
-                )
-                self._keys[ak.key_id] = ak
+                self._keys[pg_key.key_id] = self._access_key_from_row(pg_key)
             logger.info("MCPKey 从 PG 加载 %d 条密钥", len(pg_keys))
         except Exception as e:
             # PG 不可用时不阻断启动，仅记日志

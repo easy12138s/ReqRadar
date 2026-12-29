@@ -987,3 +987,20 @@ class TestKeyRotation:
         assert new.project_id == PROJECT_A
         assert km.verify_key(raw) is None
         assert km.verify_key(new_raw) is not None
+
+    def test_raw_key_contains_key_id_and_cross_worker_revocation(self, runtime_pg):
+        km1 = KeyManager()
+        km2 = KeyManager()
+        km1.set_session_factory(runtime_pg["sync_factory"])
+        km2.set_session_factory(runtime_pg["sync_factory"])
+        raw, ak = km1.generate_key(
+            "shared-key",
+            ["read"],
+            user_id=USER_A,
+            project_id=PROJECT_A,
+            role="dev",
+        )
+        assert raw.removeprefix("rr_mcp_").split("_", 1)[0] == ak.key_id
+        assert km2.verify_key(raw) is not None
+        assert km2.revoke_key(ak.key_id) is True
+        assert km1.verify_key(raw) is None
