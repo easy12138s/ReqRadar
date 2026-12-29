@@ -1,262 +1,225 @@
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Empty, Spin, Tag } from 'antd';
-import { Activity, ArrowRight, BookOpen, GitBranch, ShieldAlert } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, BookOpen, Database, Plus, ShieldAlert } from 'lucide-react';
 import { getCognition } from '@/api/cognition';
 import { getKnowledgeOverview } from '@/api/knowledge';
 import { listSessions } from '@/api/sessions';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types';
-
-const STATUS_COLOR: Record<string, string> = {
-  ready: 'green',
-  partial: 'gold',
-  empty: 'default',
-  stale: 'orange',
-  conflict: 'red',
-};
-
-const PROJECT_STATUS_LABEL: Record<string, string> = {
-  ready: '就绪',
-  creating: '创建中',
-  indexing: '索引中',
-  archived: '已归档',
-  error: '异常',
-};
-
-const INDEX_STATUS_LABEL: Record<string, string> = {
-  ready: '已就绪',
-  indexing: '索引中',
-  stale: '已过期',
-  missing: '未建立',
-  unknown: '未知',
-};
+import { usePermission } from '@/hooks/usePermission';
+import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
+import { getAuditActionLabel, getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
+import { dimensionLabels, dimensionToneMap, indexStatusConfig, projectStatusConfig, sourceTypeConfig } from '@/constants/statusMappings';
+import Card from '@/components/ui/Card';
+import MetricCard from '@/components/ui/MetricCard';
+import StatusBadge from '@/components/ui/StatusBadge';
+import Skeleton from '@/components/ui/Skeleton';
+import ErrorState from '@/components/ui/ErrorState';
+import Button from '@/components/ui/Button';
+import EmptyState from '@/components/ui/EmptyState';
 
 export default function ProjectOverviewPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
-  const { data: cognition, isLoading } = useQuery({
+  const perm = usePermission(projectId);
+  const cognitionQuery = useQuery({
     queryKey: ['project-cognition', projectId],
     queryFn: () => getCognition(projectId),
     enabled: !!projectId,
   });
-  const { data: overview } = useQuery({
+  const overviewQuery = useQuery({
     queryKey: ['knowledge-overview', projectId],
     queryFn: () => getKnowledgeOverview(projectId),
     enabled: !!projectId,
     staleTime: 15_000,
   });
-  const { data: sessionsData } = useQuery({
+  const sessionsQuery = useQuery({
     queryKey: ['sessions', 'project-overview', projectId],
     queryFn: () => listSessions({ project_id: projectId, limit: 8 }),
     enabled: !!projectId,
     staleTime: 15_000,
   });
 
-  if (isLoading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', padding: 40 }}><Spin /></div>;
+  if (cognitionQuery.isLoading) {
+    return (
+      <div className="rr-page">
+        <Skeleton variant="cards" rows={4} />
+        <div className="rr-two-col"><Skeleton rows={5} /><Skeleton rows={5} /></div>
+      </div>
+    );
   }
-  if (!cognition) {
-    return <Empty description="暂无项目数据" />;
+  if (cognitionQuery.isError || !cognitionQuery.data) {
+    return (
+      <div className="rr-page">
+        <div className="rr-panel">
+          <ErrorState
+            title="项目概览加载失败"
+            description="暂时无法获取项目认知或概览数据。"
+            onRetry={() => void cognitionQuery.refetch()}
+          />
+        </div>
+      </div>
+    );
   }
 
+  const cognition = cognitionQuery.data;
+  const overview = overviewQuery.data;
   const project = cognition.project;
   const dimensions = cognition.dimensions ?? [];
-  const readyDimensions = dimensions.filter((dim) => dim.status === 'ready').length;
+  const readyDimensions = dimensions.filter((d) => d.status === 'ready').length;
   const attention = cognition.attention ?? [];
-  const sessions = sessionsData?.sessions ?? [];
+  const sessions = sessionsQuery.data?.sessions ?? [];
   const recentSessions = [...sessions].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   const latestSource = cognition.sources?.[0];
+  const pStatus = projectStatusConfig[project.status] ?? { label: project.status || '未知', tone: 'neutral' as const };
+  const sourceLabel = sourceTypeConfig[project.source_type ?? '']?.label ?? (project.source_type || '—');
+  const pendingCount = overview?.pending.batches ?? 0;
+  const changes = overview?.recent_changes ?? [];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-        <SummaryCard label="项目状态" value={PROJECT_STATUS_LABEL[project.status] ?? project.status ?? '—'} hint={`来源：${project.source_type || '—'}`} />
-        <SummaryCard label="认知覆盖" value={`${readyDimensions}/${dimensions.length || 7}`} hint="认知维度已就绪" />
-        <SummaryCard label="知识资产" value={String(overview?.nodes.total ?? 0)} hint={`待审批 ${overview?.pending.batches ?? 0} 批次`} />
-        <SummaryCard label="需要关注" value={String(attention.length)} hint="认知缺口、冲突或数据源异常" tone={attention.length > 0 ? 'warning' : 'default'} />
-      </section>
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 1fr)', gap: 16 }}>
-        <section style={cardStyle}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <h2 style={sectionTitleStyle}>项目状态与待办</h2>
-            <Link to={`/projects/${projectId}/cognition`} style={linkStyle}>进入项目认知 <ArrowRight size={13} /></Link>
-          </div>
-          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 13, marginBottom: 10 }}>
-            <span>最新数据源版本：{latestSource?.revision ?? '—'}</span>
-            <span>索引状态：{latestSource?.index_status ? (INDEX_STATUS_LABEL[latestSource.index_status] ?? latestSource.index_status) : '—'}</span>
-            <span>最近更新：{latestSource?.indexed_at ? new Date(latestSource.indexed_at).toLocaleString('zh-CN') : '—'}</span>
-          </div>
-          {attention.length === 0 ? (
-            <div style={{ fontSize: 13, color: 'var(--color-text-tertiary)' }}>暂无需要关注的认知问题</div>
-          ) : (
-            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
-              {attention.map((item) => (
-                <li key={item.kind} style={{ marginBottom: 8 }}>
-                  <ShieldAlert size={13} style={{ marginRight: 4, color: 'var(--state-warning)' }} />
-                  {item.message}
-                  {item.action && (
-                    <Link to={item.action.route} style={{ marginLeft: 8, color: 'var(--rr-accent)' }}>
-                      {item.action.label}
-                    </Link>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-          <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-            <Link to={`/projects/${projectId}/knowledge/pending`} style={secondaryLinkStyle}>处理待审批知识</Link>
-            <Link to={`/projects/${projectId}/sources`} style={secondaryLinkStyle}>查看数据源与索引</Link>
-          </div>
-        </section>
-
-        <section style={cardStyle}>
-          <h2 style={sectionTitleStyle}>认知维度状态</h2>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {dimensions.map((dim) => (
-              <Link
-                key={dim.key}
-                to={`/projects/${projectId}/cognition/blueprint#${dim.key}`}
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', textDecoration: 'none', color: 'inherit', fontSize: 13 }}
-              >
-                <span>{dim.label}</span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Tag color={STATUS_COLOR[dim.status] ?? 'default'}>{dim.status}</Tag>
-                  <span style={{ color: 'var(--color-text-tertiary)', fontSize: 12 }}>{dim.item_count} 条</span>
-                </span>
-              </Link>
-            ))}
-            {dimensions.length === 0 && <span style={{ fontSize: 13, color: 'var(--color-text-tertiary)' }}>暂无维度数据</span>}
-          </div>
-        </section>
+    <div className="rr-page">
+      <div className="rr-metric-grid">
+        <MetricCard label="项目状态" value={pStatus.label} hint={`来源类型：${sourceLabel}`} tone={project.status === 'ready' ? 'success' : project.status === 'error' ? 'warning' : 'default'} />
+        <MetricCard label="认知覆盖" value={`${readyDimensions}/${dimensions.length || 7}`} hint="已就绪的认知维度" to={`/projects/${projectId}/cognition`} tone="accent" />
+        <MetricCard label="知识资产" value={overview?.nodes.total ?? '—'} hint={`待审批 ${pendingCount} 批次`} to={`/projects/${projectId}/knowledge/assets`} />
+        <MetricCard label="需要关注" value={attention.length} hint="认知缺口、冲突或数据源异常" tone={attention.length > 0 ? 'warning' : 'success'} to={`/projects/${projectId}/cognition`} />
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 1fr)', gap: 16 }}>
-        <section style={cardStyle}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <h2 style={sectionTitleStyle}>最近分析</h2>
-            <Link to={`/projects/${projectId}/analysis`} style={linkStyle}>全部分析 <ArrowRight size={13} /></Link>
-          </div>
-          {recentSessions.length === 0 ? (
-            <div style={{ fontSize: 13, color: 'var(--color-text-tertiary)' }}>暂无分析会话</div>
+      <div className="rr-two-col">
+        <Card
+          title="需要你关注与处理"
+          extra={<Link to={`/projects/${projectId}/cognition`} style={{ fontSize: 'var(--text-sm)' }}>进入项目认知 <ArrowRight size={12} /></Link>}
+        >
+          {attention.length === 0 && pendingCount === 0 ? (
+            <EmptyState compact icon={<ShieldAlert size={20} />} title="项目认知与知识状态良好" description="暂无需要处理的认知缺口或待审批知识。" />
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              {recentSessions.slice(0, 6).map((session) => {
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {pendingCount > 0 && (
+                <div className="rr-list-row">
+                  <div className="rr-list-row-main">
+                    <div style={{ fontWeight: 500 }}>待审批知识 · {pendingCount} 个批次</div>
+                    <div className="rr-muted">分析或提交产生的知识候选等待人工审批</div>
+                  </div>
+                  <Link to={`/projects/${projectId}/knowledge/pending`}><Button variant="primary" size="sm">去审批</Button></Link>
+                </div>
+              )}
+              {attention.map((item, idx) => (
+                <div key={`${item.kind}-${idx}`} className="rr-list-row">
+                  <div className="rr-list-row-main">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
+                      <AlertTriangle size={14} style={{ color: 'var(--state-warning)' }} /> {item.message}
+                    </div>
+                    {item.action && <div className="rr-muted">需要处理：{item.action.label}</div>}
+                  </div>
+                  <Link to={item.action?.route ?? `/projects/${projectId}/cognition`}>
+                    <Button variant="ghost" size="sm">{item.action?.label ?? '查看'} <ArrowRight size={12} /></Button>
+                  </Link>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--color-divider)', fontSize: 'var(--text-sm)' }}>
+            <Database size={14} style={{ color: 'var(--color-text-tertiary)' }} />
+            <span>{cognition.sources.length} 个数据源</span>
+            {latestSource?.index_status && <StatusBadge label={`索引${indexStatusConfig[latestSource.index_status]?.label ?? latestSource.index_status}`} tone={indexStatusConfig[latestSource.index_status]?.tone ?? 'neutral'} size="small" />}
+            {latestSource?.indexed_at && <span className="rr-muted" title={formatDateTime(latestSource.indexed_at)}>最近索引 {formatDateTime(latestSource.indexed_at)}</span>}
+            <Link to={`/projects/${projectId}/sources`} style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)' }}>查看数据源 <ArrowRight size={12} /></Link>
+          </div>
+        </Card>
+
+        <Card
+          title="最近分析"
+          extra={<Link to={`/projects/${projectId}/analysis`} style={{ fontSize: 'var(--text-sm)' }}>全部分析 <ArrowRight size={12} /></Link>}
+        >
+          {sessionsQuery.isLoading ? <Skeleton rows={4} /> : sessionsQuery.isError ? (
+            <ErrorState compact title="最近分析加载失败" onRetry={() => void sessionsQuery.refetch()} />
+          ) : recentSessions.length === 0 ? (
+            <EmptyState compact icon={<Activity size={20} />} title="暂无分析会话" description="新建一次需求影响分析，结果会出现在这里。" actions={perm.canWrite ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button> : undefined} />
+          ) : (
+            <div>
+              {recentSessions.slice(0, 5).map((session) => {
                 const cfg = sessionStatusConfig[session.status as SessionStatus];
                 return (
-                  <button
-                    key={session.session_id}
-                    type="button"
-                    onClick={() => navigate(`/sessions/${session.session_id}`)}
-                    style={rowButtonStyle}
-                  >
-                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {session.requirement_text?.slice(0, 56) || '未命名会话'}
-                    </span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                      <Tag color={cfg?.color}>{cfg?.label ?? session.status}</Tag>
-                      <span style={{ fontSize: 11, color: 'var(--color-text-tertiary)' }}>{new Date(session.created_at).toLocaleDateString('zh-CN')}</span>
-                    </span>
-                  </button>
+                  <Link key={session.session_id} to={`/sessions/${session.session_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
+                    <div className="rr-list-row-main">
+                      <div className="rr-truncate" style={{ fontWeight: 500, color: 'var(--color-text-primary)' }} title={sanitizeDisplayText(session.requirement_text)}>{sanitizeDisplayText(session.requirement_text, 56) || '未命名会话'}</div>
+                      <div style={{ marginTop: 4, display: 'flex', gap: 6, alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
+                        <StatusBadge label={cfg?.label ?? session.status} tone={cfg?.tone ?? 'neutral'} size="small" />
+                        <span title={formatDateTime(session.created_at)}>{formatTimeAgo(session.created_at)}</span>
+                      </div>
+                    </div>
+                    <ArrowRight size={14} style={{ color: 'var(--color-text-tertiary)' }} />
+                  </Link>
                 );
               })}
             </div>
           )}
-          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-            <button type="button" onClick={() => navigate(`/analysis/new?projectId=${projectId}`)} style={primaryButtonStyle}>
-              <Activity size={14} /> 新建分析
-            </button>
-          </div>
-        </section>
-
-        <section style={cardStyle}>
-          <h2 style={sectionTitleStyle}>最近知识变化</h2>
-          {(overview?.recent_changes ?? []).length === 0 ? (
-            <div style={{ fontSize: 13, color: 'var(--color-text-tertiary)' }}>暂无知识变化</div>
-          ) : (
-            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
-              {overview!.recent_changes.slice(0, 7).map((change, index) => (
-                <li key={`${change.target_id ?? change.operation_id ?? index}`} style={{ marginBottom: 6 }}>
-                  <BookOpen size={12} style={{ marginRight: 4, color: 'var(--rr-accent)' }} />
-                  {(change as { summary?: string; target_id?: string }).summary || change.target_id || change.action}
-                </li>
-              ))}
-            </ul>
-          )}
-          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-            <Link to={`/projects/${projectId}/knowledge`} style={secondaryLinkStyle}>进入知识总览</Link>
-            <Link to={`/projects/${projectId}/knowledge/audit`} style={secondaryLinkStyle}>查看变更记录</Link>
-          </div>
-        </section>
+        </Card>
       </div>
 
-      <section style={cardStyle}>
-        <h2 style={sectionTitleStyle}>快捷入口</h2>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <Link to={`/projects/${projectId}/cognition`} style={quickLinkStyle}><GitBranch size={15} /> 项目认知</Link>
-          <Link to={`/projects/${projectId}/analysis`} style={quickLinkStyle}><Activity size={15} /> 项目分析</Link>
-          <Link to={`/projects/${projectId}/knowledge/assets`} style={quickLinkStyle}><BookOpen size={15} /> 知识资产</Link>
-        </div>
-      </section>
+      <div className="rr-two-col">
+        <Card
+          title="最近知识变化"
+          extra={<Link to={`/projects/${projectId}/knowledge/audit`} style={{ fontSize: 'var(--text-sm)' }}>查看变更记录 <ArrowRight size={12} /></Link>}
+        >
+          {overviewQuery.isLoading ? <Skeleton rows={4} /> : overviewQuery.isError ? (
+            <ErrorState compact title="知识变化加载失败" onRetry={() => void overviewQuery.refetch()} />
+          ) : changes.length === 0 ? (
+            <EmptyState compact icon={<BookOpen size={20} />} title="暂无知识变化" description="审批或写入知识后，这里会显示最近的变更摘要。" actions={<Link to={`/projects/${projectId}/knowledge/assets`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>} />
+          ) : (
+            <div>
+              {changes.slice(0, 7).map((change, index) => {
+                const detail = change.detail ?? {};
+                const summary = typeof detail.summary === 'string' && detail.summary.trim()
+                  ? detail.summary
+                  : typeof detail.title === 'string' && detail.title.trim()
+                    ? detail.title
+                    : `${getAuditActionLabel(change.action)} · ${getKnowledgeTypeLabel(change.node_type ?? ((typeof detail.node_type === 'string' ? detail.node_type : '') || '知识'))}`;
+                const nodeId = change.knowledge_id ?? change.target_id ?? (typeof detail.node_id === 'string' ? detail.node_id : '');
+                const to = nodeId ? `/projects/${projectId}/knowledge/assets?node=${nodeId}` : `/projects/${projectId}/knowledge/audit`;
+                return (
+                  <Link key={`${change.id ?? change.operation_id ?? index}`} to={to} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
+                    <div className="rr-list-row-main">
+                      <div className="rr-clamp-2" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>{summary}</div>
+                      <div className="rr-muted" style={{ marginTop: 3 }}>
+                        {getAuditActionLabel(change.action)} · {getKnowledgeTypeLabel(change.node_type)} · {formatTimeAgo(change.created_at)}
+                      </div>
+                    </div>
+                  </Link>
+                );
+              })}
+              <div style={{ marginTop: 8 }}>
+                <Link to={`/projects/${projectId}/knowledge/assets`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>
+              </div>
+            </div>
+          )}
+        </Card>
+
+        <Card title="认知维度" extra={<span className="rr-muted">就绪 {readyDimensions}/{dimensions.length || 7}</span>}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {dimensions.map((dim) => {
+              const tone = dimensionToneMap[dim.status] ?? { label: dim.status, tone: 'neutral' as const };
+              return (
+                <Link
+                  key={dim.key}
+                  to={`/projects/${projectId}/cognition/blueprint#${dim.key}`}
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', textDecoration: 'none', color: 'inherit', padding: '6px 0', borderBottom: '1px solid var(--color-divider)', fontSize: 'var(--text-sm)' }}
+                >
+                  <span>{dimensionLabels[dim.key] ?? dim.label}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <StatusBadge label={tone.label} tone={tone.tone} size="small" />
+                    <span className="rr-muted">{dim.item_count} 条</span>
+                  </span>
+                </Link>
+              );
+            })}
+            {dimensions.length === 0 && <span className="rr-muted">暂无维度数据</span>}
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <Link to={`/projects/${projectId}/cognition/blueprint`} style={{ fontSize: 'var(--text-sm)' }}>打开画像蓝图 <ArrowRight size={12} /></Link>
+          </div>
+        </Card>
+      </div>
     </div>
   );
 }
-
-function SummaryCard({ label, value, hint, tone = 'default' }: { label: string; value: string; hint: string; tone?: 'default' | 'warning' }) {
-  return (
-    <div style={{ ...cardStyle, borderColor: tone === 'warning' ? 'var(--state-warning)' : 'var(--color-border)' }}>
-      <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{label}</div>
-      <div style={{ fontSize: 22, fontWeight: 650, margin: '4px 0', color: tone === 'warning' ? 'var(--state-warning)' : 'var(--color-text-primary)' }}>{value}</div>
-      <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)' }}>{hint}</div>
-    </div>
-  );
-}
-
-const cardStyle: React.CSSProperties = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 8,
-  padding: 16,
-};
-const sectionTitleStyle: React.CSSProperties = { margin: 0, fontSize: 15 };
-const linkStyle: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--rr-accent)', textDecoration: 'none' };
-const secondaryLinkStyle: React.CSSProperties = { fontSize: 12, color: 'var(--rr-accent)', textDecoration: 'none' };
-const rowButtonStyle: React.CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: 10,
-  width: '100%',
-  padding: '7px 0',
-  border: 'none',
-  borderBottom: '1px solid var(--color-divider)',
-  background: 'transparent',
-  color: 'var(--color-text-secondary)',
-  fontSize: 13,
-  textAlign: 'left',
-  cursor: 'pointer',
-};
-const primaryButtonStyle: React.CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 5,
-  padding: '6px 10px',
-  border: '1px solid #7C3AED',
-  borderRadius: 6,
-  background: '#7C3AED',
-  color: '#FFFFFF',
-  fontSize: 12,
-  cursor: 'pointer',
-};
-const quickLinkStyle: React.CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  gap: 6,
-  padding: '8px 12px',
-  border: '1px solid var(--color-border)',
-  borderRadius: 6,
-  color: 'var(--color-text-secondary)',
-  fontSize: 13,
-  textDecoration: 'none',
-};

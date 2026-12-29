@@ -8,6 +8,10 @@ vi.mock('@/api/cognition', () => ({
   getPortfolio: (...args: unknown[]) => getPortfolioMock(...args),
 }));
 
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: null, token: null, loading: false, login: vi.fn(), logout: vi.fn() }),
+}));
+
 import ProjectsPage from '@/pages/ProjectsPage';
 
 function renderPage() {
@@ -74,7 +78,7 @@ describe('ProjectsPage portfolio', () => {
     expect(await screen.findByText('支付平台')).toBeInTheDocument();
     expect(screen.getByText('统一支付')).toBeInTheDocument();
     expect(screen.getByText('FastAPI')).toBeInTheDocument();
-    expect(screen.getByText('进入工作空间')).toBeInTheDocument();
+    expect(screen.getByText(/进入工作空间/)).toBeInTheDocument();
     expect(screen.getAllByText('需要关注').length).toBeGreaterThan(0);
   });
 

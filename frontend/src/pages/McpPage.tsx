@@ -1,768 +1,300 @@
-import { useMemo, useState } from 'react';
-import type { CSSProperties, ReactNode } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Empty, Input, Modal, Spin, Table, message } from 'antd';
+import { Checkbox, Modal, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import {
-  Activity,
-  AlertTriangle,
-  Ban,
-  CheckCircle2,
-  Copy,
-  Download,
-  History,
-  Plug,
-  Plus,
-  RefreshCw,
-  RotateCw,
-  Search,
-} from 'lucide-react';
-import PageHeader from '@/components/ui/PageHeader';
-import Button from '@/components/ui/Button';
-import StatusTag from '@/components/ui/StatusTag';
-import PulseDot from '@/components/ui/PulseDot';
-import EChart from '@/components/knowledge/EChart';
+import { Activity, AlertTriangle, CheckCircle2, Clock3, Copy, FileJson, KeyRound, Plus, RefreshCw, RotateCw, Search, Trash2, Wrench } from 'lucide-react';
 import {
   createMcpKey,
   getMcpAudit,
   getMcpConfig,
   getMcpMonitorOverview,
   getMcpMonitorRecent,
-  getMcpMonitorSearchPerformance,
   getMcpTools,
   listMcpKeys,
   revokeMcpKey,
   rotateMcpKey,
-} from '@/api/mcp';
-import type {
-  CreateMcpKeyResponse,
-  McpAuditLog,
-  McpKey,
-  McpOverviewResponse,
-  McpSearchPerformanceResponse,
-  McpToolSpec,
+  type CreateMcpKeyResponse,
+  type McpAuditLog,
+  type McpKey,
+  type McpToolSpec,
 } from '@/api/mcp';
 import { listProjects } from '@/api/projects';
-import { formatDateTime, formatTimeAgo } from '@/utils/format';
+import { extractErrorMessage } from '@/utils/errors';
+import { formatDateTime, formatDurationMs, formatPercent, shortId } from '@/utils/format';
+import Button from '@/components/ui/Button';
+import StatusBadge from '@/components/ui/StatusBadge';
+import EmptyState from '@/components/ui/EmptyState';
+import ErrorState from '@/components/ui/ErrorState';
+import Skeleton from '@/components/ui/Skeleton';
+import FormField from '@/components/ui/FormField';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import JsonViewer from '@/components/ui/JsonViewer';
 
-type TabId = 'monitor' | 'tools' | 'keys' | 'audit';
-type WindowId = '1h' | '6h' | '24h';
-
-const WINDOWS: { value: WindowId; label: string }[] = [
-  { value: '1h', label: '最近 1 小时' },
-  { value: '6h', label: '最近 6 小时' },
-  { value: '24h', label: '最近 24 小时' },
+type TabKey = 'monitor' | 'tools' | 'keys' | 'audit';
+const TABS: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
+  { key: 'monitor', label: '概览监控', icon: <Activity size={14} /> },
+  { key: 'tools', label: '工具目录', icon: <Wrench size={14} /> },
+  { key: 'keys', label: '访问密钥', icon: <KeyRound size={14} /> },
+  { key: 'audit', label: '调用日志', icon: <FileJson size={14} /> },
 ];
 
-const OUTCOME_FILTERS = [
-  { value: 'all', label: '全部结果' },
-  { value: 'success', label: '成功' },
-  { value: 'degraded', label: '降级' },
-  { value: 'error', label: '失败' },
-];
-
-const filterInputStyle: CSSProperties = {
-  height: '32px',
-  padding: '0 10px',
-  fontSize: 'var(--text-sm)',
-  color: 'var(--color-text-primary)',
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-sm)',
-  outline: 'none',
-  minWidth: '150px',
-};
-
-const cardStyle: CSSProperties = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: 'var(--radius-md)',
-  padding: '16px 20px',
-};
-
-const monoStyle: CSSProperties = {
-  fontFamily: 'var(--font-mono)',
-  fontSize: 'var(--text-xs)',
-  wordBreak: 'break-all',
-};
-
-function formatMs(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '-';
-  if (value >= 1000) return `${(value / 1000).toFixed(2)} s`;
-  return `${Math.round(value * 10) / 10} ms`;
+function endpointFromConfig(config?: { mcp_host?: string; mcp_port?: number; mcp_path?: string; transport?: string }): string {
+  if (!config) return `${window.location.origin}/mcp`;
+  const host = config.mcp_host || window.location.hostname;
+  const port = config.mcp_port ? `:${config.mcp_port}` : '';
+  const path = config.mcp_path || '/mcp';
+  return `${host}${port}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
-function formatPercent(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '-';
-  return `${value.toFixed(1)}%`;
-}
-
-function outcomeStatus(outcome?: string, success?: boolean): 'success' | 'degraded' | 'error' {
-  if (outcome === 'degraded') return 'degraded';
-  if (outcome === 'error' || success === false) return 'error';
-  return 'success';
-}
-
-export default function McpPage() {
-  const [activeTab, setActiveTab] = useState<TabId>('monitor');
-  const { data: mcpConfig } = useQuery({
-    queryKey: ['mcp-config'],
-    queryFn: getMcpConfig,
-    refetchInterval: 10000,
-  });
-  const mcpRunning = Boolean(mcpConfig?.mcp_running);
-  const mcpKnown = mcpConfig !== undefined;
+export default function McpPage({ embedded = false }: { embedded?: boolean }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab') as TabKey | null;
+  const tab: TabKey = rawTab && TABS.some((t) => t.key === rawTab) ? rawTab : 'monitor';
+  const setTab = (next: TabKey) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'monitor') params.delete('tab');
+    else params.set('tab', next);
+    setSearchParams(params, { replace: true });
+  };
+  const configQuery = useQuery({ queryKey: ['mcp-config'], queryFn: getMcpConfig, retry: false });
+  const endpoint = endpointFromConfig(configQuery.data);
 
   return (
-    <div>
-      <PageHeader
-        title="MCP 管理"
-        subtitle="开发 Agent 接入、运行监控、工具目录、访问密钥与调用审计"
-        back
-        backTo="/settings"
-        actions={
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-            <PulseDot color={mcpRunning ? 'var(--state-success)' : 'var(--state-error)'} size={8} />
-            <StatusTag
-              color={mcpRunning ? 'var(--state-success)' : 'var(--state-error)'}
-              bg={mcpRunning ? 'var(--state-success-bg)' : 'var(--state-error-bg)'}
-              label={
-                !mcpKnown
-                  ? 'MCP 状态加载中'
-                  : mcpRunning
-                    ? 'MCP Server 运行中'
-                    : 'MCP Server 未运行'
-              }
-              size="small"
-            />
-          </span>
-        }
-      />
-      <TabBar active={activeTab} onChange={setActiveTab} />
-      <div style={{ marginTop: '20px' }}>
-        {activeTab === 'monitor' && <MonitorTab />}
-        {activeTab === 'tools' && <ToolsTab />}
-        {activeTab === 'keys' && <KeysTab />}
-        {activeTab === 'audit' && <AuditTab />}
-      </div>
-    </div>
-  );
-}
-
-function TabBar({ active, onChange }: { active: TabId; onChange: (id: TabId) => void }) {
-  const tabs: { id: TabId; label: string; icon: ReactNode }[] = [
-    { id: 'monitor', label: '概览监控', icon: <Activity size={14} /> },
-    { id: 'tools', label: '工具目录', icon: <Plug size={14} /> },
-    { id: 'keys', label: '访问密钥', icon: <CheckCircle2 size={14} /> },
-    { id: 'audit', label: '调用日志', icon: <History size={14} /> },
-  ];
-  return (
-    <div style={{ display: 'flex', gap: '4px', borderBottom: '1px solid var(--color-border)' }}>
-      {tabs.map((tab) => {
-        const isActive = tab.id === active;
-        return (
-          <button
-            key={tab.id}
-            onClick={() => onChange(tab.id)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '8px 16px',
-              fontSize: 'var(--text-sm)',
-              fontWeight: isActive ? 600 : 500,
-              color: isActive ? 'var(--color-text-primary)' : 'var(--color-text-tertiary)',
-              background: 'transparent',
-              border: 'none',
-              borderBottom: `2px solid ${isActive ? 'var(--color-primary)' : 'transparent'}`,
-              cursor: 'pointer',
-              transition: 'all var(--transition-fast)',
-              marginBottom: '-1px',
-            }}
-          >
-            {tab.icon}
-            {tab.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-/* ===================== 概览监控 ===================== */
-
-function MonitorTab() {
-  const [windowId, setWindowId] = useState<WindowId>('1h');
-  const overviewQuery = useQuery({
-    queryKey: ['mcp-monitor-overview', windowId],
-    queryFn: () => getMcpMonitorOverview(windowId),
-    refetchInterval: 15000,
-  });
-  const searchQuery = useQuery({
-    queryKey: ['mcp-monitor-search', windowId],
-    queryFn: () => getMcpMonitorSearchPerformance(windowId, 15),
-    refetchInterval: 15000,
-  });
-  const recentQuery = useQuery({
-    queryKey: ['mcp-monitor-recent'],
-    queryFn: () => getMcpMonitorRecent(15),
-    refetchInterval: 15000,
-  });
-
-  const overview = overviewQuery.data;
-  const searchPerf = searchQuery.data;
-  const current = overview?.current;
-  const previous = overview?.previous;
-
-  const callChartOption = useMemo(() => {
-    const series = overview?.series ?? [];
-    return {
-      tooltip: { trigger: 'axis' },
-      legend: { data: ['调用次数', '错误', '降级'], textStyle: { color: '#94a3b8' } },
-      grid: { left: 40, right: 20, top: 36, bottom: 28 },
-      xAxis: {
-        type: 'category',
-        data: series.map((p) => p.ts.slice(11, 16)),
-        axisLabel: { color: '#94a3b8', fontSize: 10 },
-      },
-      yAxis: { type: 'value', axisLabel: { color: '#94a3b8', fontSize: 10 } },
-      series: [
-        { name: '调用次数', type: 'line', smooth: true, data: series.map((p) => p.calls) },
-        { name: '错误', type: 'line', smooth: true, data: series.map((p) => p.error) },
-        { name: '降级', type: 'line', smooth: true, data: series.map((p) => p.degraded) },
-      ],
-    };
-  }, [overview?.series]);
-
-  const latencyChartOption = useMemo(() => {
-    const series = overview?.series ?? [];
-    return {
-      tooltip: { trigger: 'axis' },
-      legend: { data: ['p50', 'p95', 'p99'], textStyle: { color: '#94a3b8' } },
-      grid: { left: 50, right: 20, top: 36, bottom: 28 },
-      xAxis: {
-        type: 'category',
-        data: series.map((p) => p.ts.slice(11, 16)),
-        axisLabel: { color: '#94a3b8', fontSize: 10 },
-      },
-      yAxis: { type: 'value', axisLabel: { color: '#94a3b8', fontSize: 10 } },
-      series: [
-        { name: 'p50', type: 'line', smooth: true, data: series.map((p) => p.p50_ms) },
-        { name: 'p95', type: 'line', smooth: true, data: series.map((p) => p.p95_ms) },
-        { name: 'p99', type: 'line', smooth: true, data: series.map((p) => p.p99_ms) },
-      ],
-    };
-  }, [overview?.series]);
-
-  const toolColumns: ColumnsType<NonNullable<McpOverviewResponse['by_tool']>[number]> = [
-    { title: '工具', dataIndex: 'tool_name', key: 'tool_name', render: (v: string) => <code style={monoStyle}>{v}</code> },
-    { title: '调用', dataIndex: 'total', key: 'total', width: 80 },
-    { title: '成功率', dataIndex: 'success_rate', key: 'success_rate', width: 90, render: (v: number) => formatPercent(v) },
-    { title: '降级', dataIndex: 'degraded', key: 'degraded', width: 70 },
-    { title: '错误', dataIndex: 'error', key: 'error', width: 70 },
-    { title: 'p50', dataIndex: 'p50_ms', key: 'p50', width: 90, render: (v: number | null) => formatMs(v) },
-    { title: 'p95', dataIndex: 'p95_ms', key: 'p95', width: 90, render: (v: number | null) => formatMs(v) },
-    { title: 'p99', dataIndex: 'p99_ms', key: 'p99', width: 90, render: (v: number | null) => formatMs(v) },
-    { title: '平均返回字符', dataIndex: 'mean_response_chars', key: 'chars', width: 120, render: (v: number | null) => (v ? Math.round(v) : '-') },
-  ];
-
-  const slowColumns: ColumnsType<McpSearchPerformanceResponse['slow_calls'][number]> = [
-    { title: '时间', dataIndex: 'timestamp', key: 'timestamp', width: 150, render: (v: string) => formatDateTime(v) },
-    { title: '工具', dataIndex: 'tool_name', key: 'tool_name', render: (v: string) => <code style={monoStyle}>{v}</code> },
-    { title: '结果', dataIndex: 'outcome', key: 'outcome', width: 90, render: (v: string) => <OutcomeTag outcome={v} /> },
-    { title: '总耗时', dataIndex: 'duration_ms', key: 'duration_ms', width: 100, render: (v: number) => formatMs(v) },
-    { title: '候选/返回', key: 'counts', width: 100, render: (_: unknown, r) => `${r.candidates_total ?? '-'} / ${r.returned ?? '-'}` },
-    { title: '降级原因', dataIndex: 'degraded_reason', key: 'degraded_reason', ellipsis: true, render: (v: string | null) => v || '-' },
-  ];
-
-  const recentColumns: ColumnsType<McpAuditLog> = [
-    { title: '时间', dataIndex: 'timestamp', key: 'timestamp', width: 150, render: (v: string) => formatDateTime(v) },
-    { title: '调用者', key: 'caller', width: 120, render: (_: unknown, r) => r.key_name || r.key_id || '-' },
-    { title: '工具', dataIndex: 'tool_name', key: 'tool_name', render: (v: string) => <code style={monoStyle}>{v}</code> },
-    { title: '结果', dataIndex: 'outcome', key: 'outcome', width: 90, render: (v: string, r) => <OutcomeTag outcome={outcomeStatus(v, r.success)} /> },
-    { title: '耗时', dataIndex: 'duration_ms', key: 'duration_ms', width: 90, render: (v: number) => formatMs(v) },
-    { title: '返回规模', key: 'size', width: 120, render: (_: unknown, r) => `${r.returned_count ?? 0} 条 / ${r.response_chars ?? 0} 字符` },
-  ];
-
-  const phasesMap = searchPerf?.current?.phases;
-  const phaseRows = useMemo(() => {
-    const phases = phasesMap ?? {};
-    return Object.entries(phases).map(([phase, value]) => ({ phase, ...value }));
-  }, [phasesMap]);
-
-  const phaseColumns: ColumnsType<(typeof phaseRows)[number]> = [
-    { title: '阶段', dataIndex: 'phase', key: 'phase', render: (v: string) => <code style={monoStyle}>{v}</code> },
-    { title: '样本', dataIndex: 'sample_count', key: 'sample_count', width: 80 },
-    { title: 'p50', dataIndex: 'p50_ms', key: 'p50_ms', width: 100, render: (v: number | null) => formatMs(v) },
-    { title: 'p95', dataIndex: 'p95_ms', key: 'p95_ms', width: 100, render: (v: number | null) => formatMs(v) },
-  ];
-
-  const degradedServices = overview?.metrics?.degraded_services ?? [];
-
-  return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '12px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          {WINDOWS.map((w) => (
-            <Button
-              key={w.value}
-              size="small"
-              variant={windowId === w.value ? 'primary' : 'ghost'}
-              onClick={() => setWindowId(w.value)}
-            >
-              {w.label}
-            </Button>
-          ))}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {!embedded && (
+        <div>
+          <h1 style={{ margin: 0, fontSize: 'var(--page-title)', fontWeight: 600 }}>平台 MCP 管理</h1>
+          <p className="rr-muted" style={{ marginTop: 4 }}>仅全局管理员可见：监控服务、工具目录、访问密钥与调用日志。</p>
         </div>
-        <Button
-          size="small"
-          variant="ghost"
-          icon={<RefreshCw size={13} />}
-          onClick={() => {
-            void overviewQuery.refetch();
-            void searchQuery.refetch();
-            void recentQuery.refetch();
-          }}
-        >
-          刷新
-        </Button>
-      </div>
-
-      {degradedServices.length > 0 && (
-        <div style={{ ...cardStyle, marginBottom: '16px', borderColor: 'var(--state-warning)', display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <AlertTriangle size={16} color="var(--state-warning)" />
-          <span style={{ fontSize: 'var(--text-sm)' }}>
-            指标采集降级：无法获取 {degradedServices.join('、')} 的 /metrics
-          </span>
+      )}
+      {embedded && (
+        <div>
+          <h2 className="rr-section-title" style={{ marginBottom: 4 }}>平台 MCP 管理</h2>
+          <p className="rr-muted">仅全局管理员可见：监控服务、工具目录、访问密钥与调用日志。</p>
         </div>
       )}
 
-      {overviewQuery.isLoading ? (
-        <div style={{ display: 'flex', justifyContent: 'center', padding: '60px 0' }}><Spin /></div>
-      ) : overviewQuery.isError ? (
-        <Empty description="监控数据加载失败，请稍后重试" />
+      <div className="rr-panel" style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span className="rr-muted">服务端点</span>
+        <code className="mono" style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }}>{endpoint}</code>
+        <button type="button" className="rr-copy-btn" aria-label="复制 MCP 端点" onClick={() => { void navigator.clipboard?.writeText(endpoint); message.success('端点已复制'); }}><Copy size={12} /></button>
+        <StatusBadge label={configQuery.data?.mcp_running ? '服务运行中' : '服务未运行'} tone={configQuery.data?.mcp_running ? 'success' : 'neutral'} dot />
+        <span className="rr-muted" style={{ marginLeft: 'auto' }}>传输方式：{configQuery.data?.transport ?? '—'}</span>
+      </div>
+
+      <nav className="rr-tabs" role="tablist" aria-label="MCP 管理 Tab">
+        {TABS.map((item) => (
+          <button key={item.key} type="button" role="tab" aria-selected={tab === item.key} className={`rr-tab${tab === item.key ? ' active' : ''}`} onClick={() => setTab(item.key)}>
+            {item.icon} {item.label}
+          </button>
+        ))}
+      </nav>
+
+      {tab === 'monitor' && <MonitorTab embedded={embedded} config={configQuery.data} />}
+      {tab === 'tools' && <ToolsTab endpoint={endpoint} />}
+      {tab === 'keys' && <KeysTab endpoint={endpoint} />}
+      {tab === 'audit' && <AuditTab />}
+    </div>
+  );
+}
+
+function MonitorTab({ embedded, config }: { embedded: boolean; config?: { mcp_running?: boolean; mcp_port?: number; mcp_path?: string; transport?: string; key_count?: number; active_key_count?: number; tool_count?: number } }) {
+  const [windowKey, setWindowKey] = useState('1h');
+  const overviewQuery = useQuery({ queryKey: ['mcp-monitor-overview', windowKey], queryFn: () => getMcpMonitorOverview(windowKey), retry: false, refetchInterval: 30_000 });
+  const recentQuery = useQuery({ queryKey: ['mcp-monitor-recent'], queryFn: () => getMcpMonitorRecent(8), retry: false });
+  const overview = overviewQuery.data;
+  const stats = overview?.current;
+
+  const metricCards = [
+    { label: '调用总数', value: stats?.total ?? '—', hint: '当前时间窗内 MCP 工具调用次数', icon: <Activity size={14} /> },
+    { label: '成功率', value: stats?.success_rate != null ? formatPercent(stats.success_rate) : '—', hint: '成功调用占比', icon: <CheckCircle2 size={14} /> },
+    { label: '延迟中位数（P50）', value: formatDurationMs(stats?.p50_ms), hint: '一半调用快于该耗时', icon: <Clock3 size={14} /> },
+    { label: '95 分位延迟（P95）', value: formatDurationMs(stats?.p95_ms), hint: '95% 调用快于该耗时', icon: <Clock3 size={14} /> },
+    { label: '降级调用', value: stats?.degraded ?? '—', hint: '返回降级结果但仍可用', icon: <AlertTriangle size={14} /> },
+    { label: '失败调用', value: stats?.error ?? '—', hint: '返回错误的调用数', icon: <AlertTriangle size={14} /> },
+  ];
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <div className="rr-filter-bar">
+        <div className="rr-toolbar">
+          <span className="rr-field-label">时间窗</span>
+          <div className="rr-segmented" role="group" aria-label="监控时间窗">
+            {[['1h', '近 1 小时'], ['6h', '近 6 小时'], ['24h', '近 24 小时']].map(([key, label]) => (
+              <button key={key} type="button" className={windowKey === key ? 'active' : ''} onClick={() => setWindowKey(key)}>{label}</button>
+            ))}
+          </div>
+          {!embedded && config && (
+            <span className="rr-muted">服务 {config.mcp_running ? '运行中' : '未运行'} · 活跃密钥 {config.active_key_count ?? 0} · 工具 {config.tool_count ?? '—'}</span>
+          )}
+          <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} loading={overviewQuery.isFetching} onClick={() => { void overviewQuery.refetch(); void recentQuery.refetch(); }} style={{ marginLeft: 'auto' }}>刷新</Button>
+        </div>
+      </div>
+
+      {overviewQuery.isError ? (
+        <div className="rr-panel"><ErrorState title="监控数据加载失败" description="暂时无法获取 MCP 监控指标，请稍后重试。" onRetry={() => void overviewQuery.refetch()} /></div>
       ) : (
         <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-            <MetricCard label="当前窗口调用" value={String(current?.total ?? 0)} sub={`前一窗口 ${previous?.total ?? 0}`} />
-            <MetricCard label="成功率" value={formatPercent(current?.success_rate)} sub={`失败率 ${formatPercent(current?.error_rate)}`} tone="success" />
-            <MetricCard label="降级比例" value={formatPercent(current?.degraded_rate)} sub={`降级 ${current?.degraded ?? 0} 次`} tone={(current?.degraded ?? 0) > 0 ? 'warning' : 'default'} />
-            <MetricCard label="p50 耗时" value={formatMs(current?.p50_ms)} sub={`平均 ${formatMs(current?.mean_ms)}`} />
-            <MetricCard label="p95 耗时" value={formatMs(current?.p95_ms)} sub={`p99 ${formatMs(current?.p99_ms)}`} />
-            <MetricCard label="p99 耗时" value={formatMs(current?.p99_ms)} sub={`最大 ${formatMs(current?.max_ms)}`} />
-            <MetricCard label="服务状态" value={overview?.service?.mcp_running ? '运行中' : '未运行'} sub={overview?.service ? `鉴权 ${overview.service.auth_enabled ? '已启用' : '关闭'} · ${overview.service.key_count} Key · 运行 ${Math.round((overview.service.uptime_seconds || 0) / 60)} 分钟` : ''} tone={overview?.service?.mcp_running ? 'success' : 'error'} />
+          <div className="rr-metric-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
+            {metricCards.map((card) => (
+              <div key={card.label} className="rr-panel">
+                <div className="rr-metric-label" style={{ justifyContent: 'space-between' }}><span title={card.hint}>{card.label}</span><span style={{ color: 'var(--color-text-tertiary)' }}>{card.icon}</span></div>
+                {overviewQuery.isLoading ? <span className="rr-skeleton" style={{ width: 64, height: 26, marginTop: 4 }} /> : <div className="rr-metric-value">{card.value}</div>}
+                <div className="rr-metric-hint">{card.hint}</div>
+              </div>
+            ))}
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '16px', marginBottom: '16px' }}>
-            <SectionBox title="工具调用趋势">
-              {(overview?.series?.length ?? 0) > 0 ? (
-                <EChart option={callChartOption} height={230} ariaLabel="MCP 工具调用趋势" />
+          <div className="rr-two-col">
+            <div className="rr-panel rr-panel--flush">
+              <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--color-border)' }}><h3 className="rr-card-title">按工具统计</h3></div>
+              {overviewQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton rows={4} /></div> : (overview?.by_tool ?? []).length === 0 ? (
+                <EmptyState compact title="暂无工具调用统计" description="时间窗内暂无 MCP 调用记录。" />
               ) : (
-                <EmptyHint text="暂无趋势样本（采样器按分钟记录，重启后从零开始）" />
+                <Table
+                  dataSource={overview?.by_tool ?? []}
+                  rowKey="tool_name"
+                  size="small"
+                  pagination={false}
+                  scroll={{ x: 620 }}
+                  columns={[
+                    { title: '工具', dataIndex: 'tool_name', key: 'tool', render: (v: string) => <span className="mono">{v}</span> },
+                    { title: '调用数', dataIndex: 'total', key: 'total', width: 86 },
+                    { title: '成功率', key: 'rate', width: 86, render: (_: unknown, r: { success_rate?: number }) => formatPercent(r.success_rate) },
+                    { title: 'P95 延迟', dataIndex: 'p95_ms', key: 'p95', width: 110, render: (v: number | null) => formatDurationMs(v) },
+                  ]}
+                />
               )}
-            </SectionBox>
-            <SectionBox title="工具耗时分位（ms）">
-              {(overview?.series?.length ?? 0) > 0 ? (
-                <EChart option={latencyChartOption} height={230} ariaLabel="MCP 工具耗时趋势" />
+            </div>
+            <div className="rr-panel">
+              <h3 className="rr-card-title" style={{ marginBottom: 10 }}>最近调用</h3>
+              {recentQuery.isLoading ? <Skeleton rows={4} /> : recentQuery.isError ? (
+                <ErrorState compact title="最近调用加载失败" onRetry={() => void recentQuery.refetch()} />
+              ) : (recentQuery.data?.calls ?? []).length === 0 ? (
+                <div className="rr-muted">暂无最近调用</div>
               ) : (
-                <EmptyHint text="暂无趋势样本" />
-              )}
-            </SectionBox>
-          </div>
-
-          <SectionBox title="按工具统计" style={{ marginBottom: '16px' }}>
-            <Table
-              rowKey="tool_name"
-              size="small"
-              columns={toolColumns}
-              dataSource={overview?.by_tool ?? []}
-              pagination={false}
-              scroll={{ x: 900 }}
-            />
-          </SectionBox>
-
-          <SectionBox title="检索性能" style={{ marginBottom: '16px' }}>
-            {searchQuery.isLoading ? (
-              <Spin />
-            ) : (
-              <>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '12px', marginBottom: '16px' }}>
-                  <MetricCard label="检索调用" value={String(searchPerf?.current?.overall?.total ?? 0)} sub={`前一窗口 ${searchPerf?.previous?.overall?.total ?? 0}`} />
-                  <MetricCard label="p95 耗时" value={formatMs(searchPerf?.current?.overall?.p95_ms)} sub={`p50 ${formatMs(searchPerf?.current?.overall?.p50_ms)}`} />
-                  <MetricCard label="降级调用" value={String(searchPerf?.current?.overall?.degraded ?? 0)} tone={(searchPerf?.current?.overall?.degraded ?? 0) > 0 ? 'warning' : 'default'} />
-                  <MetricCard label="错误调用" value={String(searchPerf?.current?.overall?.error ?? 0)} tone={(searchPerf?.current?.overall?.error ?? 0) > 0 ? 'error' : 'default'} />
-                  <MetricCard label="平均返回" value={String(searchPerf?.current?.overall?.mean_returned_count ?? 0)} sub={`${Math.round(searchPerf?.current?.overall?.mean_response_chars ?? 0)} 字符`} />
+                <div>
+                  {(recentQuery.data?.calls ?? []).map((call) => (
+                    <div key={call.entry_id} className="rr-list-row">
+                      <div className="rr-list-row-main">
+                        <div className="mono rr-truncate" style={{ fontSize: 'var(--text-sm)' }}>{call.tool_name}</div>
+                        <div className="rr-muted">{call.key_name || '未知密钥'} · {formatDateTime(call.timestamp)}</div>
+                      </div>
+                      <StatusBadge label={call.outcome === 'success' ? '成功' : call.outcome === 'degraded' ? '降级' : '失败'} tone={call.outcome === 'success' ? 'success' : call.outcome === 'degraded' ? 'warning' : 'error'} size="small" />
+                    </div>
+                  ))}
                 </div>
-                <h4 style={{ fontSize: 'var(--text-sm)', margin: '0 0 8px' }}>阶段耗时拆解</h4>
-                <Table
-                  rowKey="phase"
-                  size="small"
-                  columns={phaseColumns}
-                  dataSource={phaseRows}
-                  pagination={false}
-                  style={{ marginBottom: '16px' }}
-                />
-                <h4 style={{ fontSize: 'var(--text-sm)', margin: '0 0 8px' }}>慢调用 Top</h4>
-                <Table
-                  rowKey={(r) => `${r.request_id}-${r.timestamp}`}
-                  size="small"
-                  columns={slowColumns}
-                  dataSource={searchPerf?.slow_calls ?? []}
-                  pagination={false}
-                  expandable={{
-                    expandedRowRender: (record) => (
-                      <pre style={{ ...monoStyle, margin: 0, whiteSpace: 'pre-wrap' }}>
-                        {JSON.stringify(
-                          {
-                            request_id: record.request_id,
-                            trace_id: record.trace_id,
-                            candidates_total: record.candidates_total,
-                            returned: record.returned,
-                            rerank_status: record.rerank_status,
-                            degraded_reason: record.degraded_reason,
-                            search_timing_ms: record.search_timing_ms,
-                            error_code: record.error_code,
-                            error_message: record.error_message,
-                          },
-                          null,
-                          2,
-                        )}
-                      </pre>
-                    ),
-                  }}
-                />
-              </>
-            )}
-          </SectionBox>
-
-          <SectionBox title="最近工具调用（15 秒自动刷新）">
-            <Table
-              rowKey="entry_id"
-              size="small"
-              columns={recentColumns}
-              dataSource={recentQuery.data?.calls ?? []}
-              pagination={false}
-              loading={recentQuery.isLoading}
-              scroll={{ x: 760 }}
-            />
-          </SectionBox>
+              )}
+            </div>
+          </div>
         </>
       )}
     </div>
   );
 }
 
-/* ===================== 工具目录 ===================== */
-
-function ToolsTab() {
-  const [query, setQuery] = useState('');
-  const { data, isLoading, isError } = useQuery({
-    queryKey: ['mcp-tools'],
-    queryFn: getMcpTools,
-  });
-  const { data: config } = useQuery({
-    queryKey: ['mcp-config'],
-    queryFn: getMcpConfig,
-  });
-  const tools = useMemo(() => data?.tools ?? [], [data]);
+function ToolsTab({ endpoint }: { endpoint: string }) {
+  const [keyword, setKeyword] = useState('');
+  const toolsQuery = useQuery({ queryKey: ['mcp-tools'], queryFn: getMcpTools, retry: false });
   const filtered = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    if (!keyword) return tools;
-    return tools.filter((tool) =>
-      `${tool.name} ${tool.category_label} ${tool.description}`.toLowerCase().includes(keyword),
-    );
-  }, [tools, query]);
-
-  const endpoint = useMemo(() => {
-    const host = config?.mcp_host && config.mcp_host !== '0.0.0.0' ? config.mcp_host : window.location.hostname;
-    const localPort = window.location.port === '28080' ? 29000 : (config?.mcp_port ?? 9000);
-    return `${window.location.protocol}//${host}:${localPort}${config?.mcp_path ?? '/mcp'}`;
-  }, [config]);
-
-  const configSnippet = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          mcpServers: {
-            reqradar: {
-              url: endpoint,
-              headers: { Authorization: 'Bearer <YOUR_MCP_KEY>' },
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    [endpoint],
-  );
-
-  const copyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      message.success(`${label}已复制`);
-    } catch {
-      message.error('复制失败，请手动选择文本复制');
-    }
-  };
+    const kw = keyword.trim().toLowerCase();
+    return (toolsQuery.data?.tools ?? []).filter((t) => !kw || `${t.name} ${t.category_label} ${t.description}`.toLowerCase().includes(kw));
+  }, [toolsQuery.data, keyword]);
 
   const columns: ColumnsType<McpToolSpec> = [
-    {
-      title: '工具',
-      dataIndex: 'name',
-      key: 'name',
-      width: 190,
-      render: (name: string, record) => (
-        <div>
-          <code style={{ ...monoStyle, fontSize: 'var(--text-sm)' }}>{name}</code>
-          {record.deprecated && (
-            <StatusTag color="var(--color-text-tertiary)" bg="var(--bg-tertiary)" label="deprecated" size="small" />
-          )}
-        </div>
-      ),
-    },
-    { title: '分类', dataIndex: 'category_label', key: 'category_label', width: 100 },
-    { title: '说明', dataIndex: 'description', key: 'description' },
-    {
-      title: '角色',
-      dataIndex: 'roles',
-      key: 'roles',
-      width: 110,
-      render: (roles: string[]) => roles.join(' / '),
-    },
-    {
-      title: 'Scope',
-      dataIndex: 'scopes',
-      key: 'scopes',
-      width: 100,
-      render: (scopes: string[]) => scopes.join(', '),
-    },
-    {
-      title: '默认可见',
-      key: 'visible',
-      width: 90,
-      render: (_: unknown, record) => (record.default_visible ? '是' : '否'),
-    },
+    { title: '工具', dataIndex: 'name', key: 'name', width: 190, render: (v: string) => <span className="mono" style={{ fontWeight: 500 }}>{v}</span> },
+    { title: '分类', dataIndex: 'category_label', key: 'category', width: 110, render: (v: string, r) => <StatusBadge label={v || r.category} tone="info" size="small" /> },
+    { title: '说明', dataIndex: 'description', key: 'description', width: 320, render: (v: string) => <span style={{ lineHeight: 1.5 }}>{v}</span> },
+    { title: '允许角色', dataIndex: 'roles', key: 'roles', width: 120, render: (roles: string[]) => (roles ?? []).map((r) => <StatusBadge key={r} label={r === 'admin' ? '管理员' : r === 'pm' ? 'PM' : r === 'dev' ? '开发' : r} tone="neutral" size="small" />) },
+    { title: '权限范围（Scope）', dataIndex: 'scopes', key: 'scopes', width: 130, render: (s: string[]) => <span className="mono">{s?.join(', ') || '—'}</span> },
+    { title: '默认可见', dataIndex: 'default_visible', key: 'visible', width: 90, render: (v: boolean) => <StatusBadge label={v ? '是' : '否'} tone={v ? 'success' : 'neutral'} size="small" /> },
   ];
 
   return (
-    <div>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '16px', marginBottom: '16px' }}>
-        <SectionBox title="接入指南">
-          <div style={{ fontSize: 'var(--text-sm)', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <div>
-              <strong>Endpoint：</strong>
-              <code style={monoStyle}>{endpoint}</code>
-            </div>
-            <div>
-              <strong>认证：</strong>
-              <code style={monoStyle}>Authorization: Bearer &lt;MCP Key&gt;</code>
-            </div>
-            <div style={{ color: 'var(--color-text-secondary)' }}>
-              Dev Key 默认仅开放读取工具；授予 write scope 后可使用 propose_knowledge / update_knowledge。
-              PM/Admin 的审批、画像重建、向量重建和 Key 管理请使用 Web 页面。
-            </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <Button size="small" variant="ghost" icon={<Copy size={12} />} onClick={() => void copyText(configSnippet, '客户端配置')}>
-                复制客户端配置
-              </Button>
-            </div>
-            <pre style={{ ...monoStyle, margin: '4px 0 0', padding: '10px', background: 'var(--color-bg)', borderRadius: 6, whiteSpace: 'pre-wrap' }}>
-              {configSnippet}
-            </pre>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="rr-filter-bar">
+        <div className="rr-toolbar">
+          <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
+            <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
+            <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} placeholder="搜索工具名称、分类或说明…" value={keyword} onChange={(e) => setKeyword(e.target.value)} aria-label="搜索 MCP 工具" />
           </div>
-        </SectionBox>
-        <SectionBox title="推荐 Dev 工作流">
-          <ol style={{ margin: 0, paddingLeft: '18px', fontSize: 'var(--text-sm)', lineHeight: 1.9, color: 'var(--color-text-secondary)' }}>
-            <li><code style={monoStyle}>get_project_info</code> 了解项目与索引状态</li>
-            <li><code style={monoStyle}>search_knowledge</code> 检索需求 / 开发资产 / 项目上下文</li>
-            <li><code style={monoStyle}>get_knowledge_context</code> 查看节点关联上下文</li>
-            <li><code style={monoStyle}>analyze_impact_scope</code> 分析知识/代码影响范围</li>
-            <li><code style={monoStyle}>propose_knowledge</code> / <code style={monoStyle}>update_knowledge</code> 提交候选</li>
-            <li><code style={monoStyle}>get_submission</code> / <code style={monoStyle}>get_knowledge_batch</code> 查询审批状态</li>
-            <li><code style={monoStyle}>list_sessions</code> / <code style={monoStyle}>get_evidence</code> / <code style={monoStyle}>read_report</code> 查看分析结果</li>
-          </ol>
-        </SectionBox>
-      </div>
-
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', alignItems: 'center' }}>
-        <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
-          <Search size={14} style={{ position: 'absolute', left: '10px', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
-          <input
-            type="text"
-            placeholder="搜索工具名、分类、说明…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            style={{ ...filterInputStyle, paddingLeft: '30px', minWidth: '260px' }}
-          />
+          <span className="rr-muted">共 {filtered.length} 个工具 · 端点 {endpoint}</span>
+          {keyword && <Button variant="secondary" size="sm" onClick={() => setKeyword('')}>清除搜索</Button>}
         </div>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
-          共 {filtered.length} / {tools.length} 个工具
-        </span>
       </div>
-
-      {isLoading ? (
-        <div style={{ display: 'flex', justifyContent: 'center', padding: '40px 0' }}><Spin /></div>
-      ) : isError ? (
-        <Empty description="工具目录加载失败" />
-      ) : (
-        <Table<McpToolSpec>
-          rowKey="name"
-          size="small"
-          columns={columns}
-          dataSource={filtered}
-          pagination={{ pageSize: 20, size: 'small' }}
-          expandable={{
-            expandedRowRender: (record) => (
-              <div style={{ display: 'grid', gap: '10px' }}>
-                <div>
-                  <strong style={{ fontSize: 'var(--text-xs)' }}>输入 Schema</strong>
-                  <pre style={{ ...monoStyle, margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>
-                    {JSON.stringify(record.input_schema, null, 2)}
-                  </pre>
-                </div>
-                <div>
-                  <strong style={{ fontSize: 'var(--text-xs)' }}>输出规范</strong>
-                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>{record.output_profile}</div>
-                </div>
-                {record.examples.length > 0 && (
-                  <div>
-                    <strong style={{ fontSize: 'var(--text-xs)' }}>示例</strong>
-                    <pre style={{ ...monoStyle, margin: '4px 0 0', whiteSpace: 'pre-wrap' }}>
-                      {JSON.stringify(record.examples, null, 2)}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            ),
-          }}
-        />
-      )}
+      <div className="rr-panel rr-panel--flush">
+        {toolsQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton variant="table" rows={8} /></div> : toolsQuery.isError ? (
+          <ErrorState title="工具目录加载失败" onRetry={() => void toolsQuery.refetch()} />
+        ) : filtered.length === 0 ? (
+          <EmptyState icon={<Wrench size={22} />} title={keyword ? '没有匹配的工具' : '暂无 MCP 工具'} description={keyword ? '可清除搜索查看全部工具。' : 'MCP 服务启动后会在此展示工具清单。'} actions={keyword ? <Button variant="secondary" size="sm" onClick={() => setKeyword('')}>清除搜索</Button> : undefined} />
+        ) : (
+          <Table<McpToolSpec> dataSource={filtered} columns={columns} rowKey="name" size="small" scroll={{ x: 1120 }} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 个工具` }} />
+        )}
+      </div>
     </div>
   );
 }
 
-/* ===================== 访问密钥 ===================== */
-
-function KeysTab() {
+function KeysTab({ endpoint }: { endpoint: string }) {
   const queryClient = useQueryClient();
-  const [createModalOpen, setCreateModalOpen] = useState(false);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [newKeyProjectId, setNewKeyProjectId] = useState('');
-  const [newKeyRole, setNewKeyRole] = useState<'admin' | 'pm' | 'dev'>('dev');
-  const [newKeyScopes, setNewKeyScopes] = useState<string[]>(['read']);
+  const [keyword, setKeyword] = useState('');
+  const [roleFilter, setRoleFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [createOpen, setCreateOpen] = useState(false);
   const [createdKey, setCreatedKey] = useState<CreateMcpKeyResponse | null>(null);
-  const [roleFilter, setRoleFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [form, setForm] = useState({ name: '', projectId: '', scopes: ['read'] as string[], role: 'dev' as 'dev' | 'pm' | 'admin' });
+  const [formError, setFormError] = useState('');
+  const [revokeTarget, setRevokeTarget] = useState<McpKey | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<McpKey | null>(null);
 
-  const { data, isLoading, isError } = useQuery({
-    queryKey: ['mcp-keys'],
-    queryFn: listMcpKeys,
+  const keysQuery = useQuery({ queryKey: ['mcp-keys'], queryFn: listMcpKeys, retry: false });
+  const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ limit: 100 }), retry: false });
+  const keys = keysQuery.data?.keys ?? [];
+  const filtered = keys.filter((k) => {
+    if (roleFilter && k.role !== roleFilter) return false;
+    if (statusFilter && k.status !== statusFilter) return false;
+    if (keyword.trim()) {
+      const kw = keyword.trim().toLowerCase();
+      if (!`${k.name} ${k.key_prefix} ${k.project_id ?? ''}`.toLowerCase().includes(kw)) return false;
+    }
+    return true;
   });
-  const { data: projectsData } = useQuery({
-    queryKey: ['projects', 'mcp-key-select'],
-    queryFn: () => listProjects({ limit: 100 }),
-  });
-  const projects = projectsData?.items ?? [];
-  const keys = useMemo(() => data?.keys ?? [], [data]);
-  const filteredKeys = useMemo(
-    () =>
-      keys.filter((key) => {
-        if (roleFilter !== 'all' && (key.role ?? '') !== roleFilter) return false;
-        if (statusFilter === 'active' && !key.is_active) return false;
-        if (statusFilter === 'revoked' && key.is_active) return false;
-        return true;
-      }),
-    [keys, roleFilter, statusFilter],
-  );
 
   const createMutation = useMutation({
-    mutationFn: (payload: { name: string; projectId: string; role: 'admin' | 'pm' | 'dev'; scopes: string[] }) =>
-      createMcpKey(payload.name, payload.projectId, payload.scopes, payload.role),
-    onSuccess: (created) => {
-      message.success('密钥创建成功');
+    mutationFn: () => createMcpKey(form.name.trim(), form.projectId, form.scopes, form.role),
+    onSuccess: (res) => {
+      setCreateOpen(false);
+      setCreatedKey(res);
+      setForm({ name: '', projectId: '', scopes: ['read'], role: 'dev' });
       void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
-      setCreatedKey(created);
-      setCreateModalOpen(false);
-      setNewKeyName('');
-      setNewKeyProjectId('');
-      setNewKeyScopes(['read']);
-      setNewKeyRole('dev');
     },
-    onError: (err: unknown) => {
-      const msg =
-        (err as { response?: { data?: { detail?: string | { error?: { message?: string } } } } })?.response?.data?.detail;
-      message.error(typeof msg === 'string' ? msg : msg?.error?.message || '密钥创建失败，请重试');
-    },
+    onError: (err) => setFormError(extractErrorMessage(err, '创建密钥失败')),
   });
-
   const revokeMutation = useMutation({
-    mutationFn: (keyId: string) => revokeMcpKey(keyId),
-    onSuccess: () => {
-      message.success('密钥已撤销');
-      void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
-    },
-    onError: () => message.error('撤销失败，请重试'),
+    mutationFn: (id: string) => revokeMcpKey(id),
+    onSuccess: () => { message.success('密钥已撤销'); setRevokeTarget(null); void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] }); },
+    onError: (err) => message.error(extractErrorMessage(err, '撤销密钥失败')),
   });
-
   const rotateMutation = useMutation({
-    mutationFn: (keyId: string) => rotateMcpKey(keyId),
-    onSuccess: (created) => {
-      message.success('密钥已轮换，旧 Key 已撤销');
-      void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] });
-      setCreatedKey(created);
-    },
-    onError: () => message.error('轮换失败，请重试'),
+    mutationFn: (id: string) => rotateMcpKey(id),
+    onSuccess: (res) => { setRotateTarget(null); setCreatedKey(res); void queryClient.invalidateQueries({ queryKey: ['mcp-keys'] }); message.success('密钥已轮换，请保存新密钥'); },
+    onError: (err) => message.error(extractErrorMessage(err, '轮换密钥失败')),
   });
 
-  const handleRevoke = (key: McpKey) => {
-    Modal.confirm({
-      title: '撤销密钥',
-      content: `确定要撤销密钥「${key.name}」吗？撤销后将无法恢复。`,
-      okText: '撤销',
-      okType: 'danger',
-      cancelText: '取消',
-      onOk: () => revokeMutation.mutate(key.key_id),
-    });
-  };
-
-  const handleRotate = (key: McpKey) => {
-    Modal.confirm({
-      title: '轮换密钥',
-      content: `将生成同权限新 Key 并立即撤销旧 Key「${key.name}」。新 Key 明文只展示一次。`,
-      okText: '轮换',
-      cancelText: '取消',
-      onOk: () => rotateMutation.mutate(key.key_id),
-    });
-  };
-
-  const endpoint = useMemo(() => {
-    const host = window.location.hostname;
-    const port = window.location.port === '28080' ? 29000 : 9000;
-    return `${window.location.protocol}//${host}:${port}/mcp`;
-  }, []);
-
-  const clientConfig = createdKey
-    ? JSON.stringify(
-        {
-          mcpServers: {
-            reqradar: {
-              url: endpoint,
-              headers: { Authorization: `Bearer ${createdKey.raw_key}` },
-            },
-          },
-        },
-        null,
-        2,
-      )
-    : '';
-
-  const copyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      message.success(`${label}已复制`);
-    } catch {
-      message.error('复制失败，请手动选择文本复制');
-    }
+  const handleExport = () => {
+    const payload = {
+      endpoint,
+      transport: 'streamable-http',
+      keys: keys.filter((k) => k.status === 'active').map((k) => ({ key_id: k.key_id, name: k.name, key_prefix: k.key_prefix, project_id: k.project_id, role: k.role, scopes: k.scopes })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'reqradar-mcp-config.json';
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const columns: ColumnsType<McpKey> = [
@@ -770,544 +302,191 @@ function KeysTab() {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
-      render: (name: string) => (
-        <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)', fontWeight: 500 }}>{name}</span>
+      width: 190,
+      render: (v: string, r) => (
+        <div>
+          <div style={{ fontWeight: 500 }}>{v}</div>
+          <div className="rr-muted mono">{r.key_prefix}…</div>
+        </div>
       ),
     },
-    {
-      title: '密钥前缀',
-      dataIndex: 'key_prefix',
-      key: 'key_prefix',
-      render: (prefix: string) => (
-        <span style={{ ...monoStyle, color: 'var(--color-text-tertiary)' }}>{prefix}…</span>
-      ),
-    },
-    {
-      title: '绑定项目',
-      dataIndex: 'project_id',
-      key: 'project_id',
-      ellipsis: true,
-      render: (pid: string | null | undefined) => (
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-          {projects.find((p) => p.id === pid)?.name ?? pid ?? '-'}
-        </span>
-      ),
-    },
-    { title: '角色', dataIndex: 'role', key: 'role', width: 70 },
-    { title: '权限范围', dataIndex: 'scopes', key: 'scopes', width: 130, render: (scopes?: string[]) => (scopes ?? []).join(', ') || '-' },
-    {
-      title: '调用统计',
-      key: 'usage',
-      width: 130,
-      render: (_: unknown, key) => (
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-          {key.call_count ?? 0} 次 / 失败 {key.error_count ?? 0}
-        </span>
-      ),
-    },
-    {
-      title: '最后使用',
-      dataIndex: 'last_used_at',
-      key: 'last_used_at',
-      width: 120,
-      render: (t: string | null) => (
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>{formatTimeAgo(t)}</span>
-      ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'is_active',
-      key: 'status',
-      width: 90,
-      render: (_: boolean, record) =>
-        record.status === 'revoked' || record.revoked_at ? (
-          <StatusTag color="var(--color-text-tertiary)" bg="var(--bg-tertiary)" label="已撤销" size="small" />
-        ) : (
-          <StatusTag color="var(--state-success)" bg="var(--state-success-bg)" label="活跃" size="small" />
-        ),
-    },
+    { title: '绑定项目', dataIndex: 'project_id', key: 'project', width: 170, render: (v: string | null) => <span title={v ?? ''}>{v ? shortId(v, 12) : '—'}</span> },
+    { title: '角色', dataIndex: 'role', key: 'role', width: 88, render: (v: string) => <StatusBadge label={v === 'admin' ? '管理员' : v === 'pm' ? 'PM' : v === 'dev' ? '开发' : v ?? '—'} tone={v === 'admin' ? 'warning' : 'neutral'} size="small" /> },
+    { title: '权限范围', dataIndex: 'scopes', key: 'scopes', width: 130, render: (v: string[]) => <span className="mono">{v?.join(', ') || '—'}</span> },
+    { title: '状态', key: 'status', width: 96, render: (_: unknown, r) => <StatusBadge label={r.status === 'active' ? '有效' : r.status === 'revoked' ? '已撤销' : r.status} tone={r.status === 'active' ? 'success' : 'neutral'} size="small" /> },
+    { title: '最近使用', dataIndex: 'last_used_at', key: 'last_used', width: 144, render: (v: string | null) => <span className="rr-muted">{v ? formatDateTime(v) : '从未使用'}</span> },
+    { title: '调用 / 失败', key: 'calls', width: 110, render: (_: unknown, r) => <span className="mono">{r.call_count ?? 0} / {r.error_count ?? 0}</span> },
     {
       title: '操作',
-      key: 'action',
-      width: 160,
-      render: (_: unknown, record) => (
-        <div style={{ display: 'flex', gap: '6px' }}>
-          <Button
-            variant="ghost"
-            size="small"
-            icon={<RotateCw size={12} />}
-            disabled={record.status === 'revoked' || rotateMutation.isPending}
-            onClick={() => handleRotate(record)}
-          >
-            轮换
-          </Button>
-          <Button
-            variant="danger"
-            size="small"
-            icon={<Ban size={12} />}
-            disabled={record.status === 'revoked' || revokeMutation.isPending}
-            onClick={() => handleRevoke(record)}
-          >
-            撤销
-          </Button>
+      key: 'actions',
+      width: 190,
+      render: (_: unknown, r) => r.status === 'revoked' ? <span className="rr-muted">已撤销</span> : (
+        <div className="rr-inline-actions">
+          <Button variant="ghost" size="sm" icon={<RotateCw size={12} />} onClick={() => setRotateTarget(r)}>轮换</Button>
+          <Button variant="danger" size="sm" icon={<Trash2 size={12} />} onClick={() => setRevokeTarget(r)}>撤销</Button>
         </div>
       ),
     },
   ];
 
-  const activeCount = keys.filter((k) => k.is_active).length;
-  const revokedCount = keys.length - activeCount;
-
-  const toggleScope = (scope: string) => {
-    setNewKeyScopes((prev) => {
-      if (scope === 'admin') return prev.includes('admin') ? prev.filter((s) => s !== 'admin') : [...prev, 'admin'];
-      if (prev.includes(scope)) {
-        const next = prev.filter((s) => s !== scope);
-        return next.length ? next : ['read'];
-      }
-      return [...prev, scope];
-    });
-  };
-
   return (
-    <div>
-      <StatsRow
-        stats={[
-          { label: '总密钥数', value: keys.length, color: 'var(--color-text-primary)' },
-          { label: '活跃数', value: activeCount, color: 'var(--state-success)' },
-          { label: '撤销数', value: revokedCount, color: 'var(--color-text-tertiary)' },
-        ]}
-      />
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '10px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <select value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)} style={filterInputStyle}>
-            <option value="all">全部角色</option>
-            <option value="dev">dev</option>
-            <option value="pm">pm</option>
-            <option value="admin">admin</option>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="rr-filter-bar">
+        <div className="rr-toolbar">
+          <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 360 }}>
+            <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
+            <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} placeholder="搜索密钥名称、前缀或项目…" value={keyword} onChange={(e) => setKeyword(e.target.value)} aria-label="搜索访问密钥" />
+          </div>
+          <select className="knowledge-select" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)} aria-label="按角色筛选">
+            <option value="">全部角色</option><option value="dev">开发</option><option value="pm">PM</option><option value="admin">管理员</option>
           </select>
-          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={filterInputStyle}>
-            <option value="all">全部状态</option>
-            <option value="active">活跃</option>
-            <option value="revoked">已撤销</option>
+          <select className="knowledge-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="按状态筛选">
+            <option value="">全部状态</option><option value="active">有效</option><option value="revoked">已撤销</option>
           </select>
-        </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <Button
-            variant="ghost"
-            icon={<Download size={14} />}
-            onClick={() => {
-              const blob = new Blob([JSON.stringify({ keys }, null, 2)], { type: 'application/json' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `mcp-keys-${Date.now()}.json`;
-              a.click();
-              URL.revokeObjectURL(url);
-              message.success('已导出密钥元数据（不含明文）');
-            }}
-          >
-            导出配置
-          </Button>
-          <Button variant="primary" icon={<Plus size={14} />} onClick={() => setCreateModalOpen(true)}>
-            创建密钥
-          </Button>
+          <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <Button variant="secondary" size="sm" icon={<FileJson size={13} />} onClick={handleExport}>导出配置</Button>
+            <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => { setFormError(''); setCreateOpen(true); }}>创建密钥</Button>
+          </div>
         </div>
       </div>
-      <TableWrapper isLoading={isLoading} isError={isError} isEmpty={filteredKeys.length === 0}>
-        <Table<McpKey>
-          dataSource={filteredKeys}
-          columns={columns}
-          rowKey="key_id"
-          size="small"
-          scroll={{ x: 1100 }}
-          pagination={{ pageSize: 10, size: 'small' }}
-        />
-      </TableWrapper>
 
-      <Modal
-        title="创建访问密钥"
-        open={createModalOpen}
-        onCancel={() => setCreateModalOpen(false)}
-        onOk={() => {
-          const name = newKeyName.trim();
-          if (!name) return message.warning('请输入密钥名称');
-          if (!newKeyProjectId) return message.warning('请选择绑定项目');
-          createMutation.mutate({ name, projectId: newKeyProjectId, role: newKeyRole, scopes: newKeyScopes });
-        }}
-        okText="创建"
-        cancelText="取消"
-        confirmLoading={createMutation.isPending}
-      >
-        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div>
-            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>密钥名称</label>
-            <Input placeholder="例如：开发 Agent" value={newKeyName} onChange={(e) => setNewKeyName(e.target.value)} maxLength={64} />
-          </div>
-          <div>
-            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
-              绑定项目（Key 仅能访问该项目知识/会话）
-            </label>
-            <select value={newKeyProjectId} onChange={(e) => setNewKeyProjectId(e.target.value)} style={{ ...filterInputStyle, width: '100%' }}>
+      <div className="rr-panel rr-panel--flush">
+        {keysQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton variant="table" rows={8} /></div> : keysQuery.isError ? (
+          <ErrorState title="访问密钥加载失败" onRetry={() => void keysQuery.refetch()} />
+        ) : filtered.length === 0 ? (
+          <EmptyState icon={<KeyRound size={22} />} title={keys.length === 0 ? '暂无访问密钥' : '没有符合筛选条件的密钥'} description={keys.length === 0 ? '创建密钥后，Agent 可通过 MCP 访问项目上下文。' : '可清除筛选或搜索条件查看全部密钥。'} actions={keys.length > 0 ? <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setRoleFilter(''); setStatusFilter(''); }}>清除筛选</Button> : undefined} />
+        ) : (
+          <Table<McpKey> dataSource={filtered} columns={columns} rowKey="key_id" size="small" scroll={{ x: 1140 }} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 把密钥` }} />
+        )}
+      </div>
+
+      <Modal open={createOpen} title="创建访问密钥" okText="创建" cancelText="取消" confirmLoading={createMutation.isPending} onCancel={() => setCreateOpen(false)} onOk={() => {
+        if (!form.name.trim()) { setFormError('请填写密钥名称'); return; }
+        if (!form.projectId) { setFormError('请选择绑定项目'); return; }
+        if (form.scopes.length === 0) { setFormError('至少选择一项权限范围'); return; }
+        setFormError('');
+        createMutation.mutate();
+      }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {formError && <div className="rr-banner error" role="alert">{formError}</div>}
+          <FormField label="密钥名称" required htmlFor="mcp-key-name">
+            <input id="mcp-key-name" className="knowledge-input" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="如：opencode-local" />
+          </FormField>
+          <FormField label="绑定项目" required htmlFor="mcp-key-project">
+            <select id="mcp-key-project" className="knowledge-select" style={{ width: '100%' }} value={form.projectId} onChange={(e) => setForm((f) => ({ ...f, projectId: e.target.value }))}>
               <option value="">请选择项目</option>
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>{project.name}</option>
+              {(projectsQuery.data?.items ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </FormField>
+          <FormField label="访问角色" htmlFor="mcp-key-role">
+            <select id="mcp-key-role" className="knowledge-select" style={{ width: '100%' }} value={form.role} onChange={(e) => setForm((f) => ({ ...f, role: e.target.value as 'dev' | 'pm' | 'admin' }))}>
+              <option value="dev">开发（dev）</option><option value="pm">PM（pm）</option><option value="admin">管理员（admin）</option>
+            </select>
+          </FormField>
+          <div className="rr-field">
+            <span className="rr-field-label">权限范围（Scope）</span>
+            <div style={{ display: 'flex', gap: 16 }}>
+              {[['read', '读取项目上下文'], ['write', '写入 / 提交候选']].map(([val, label]) => (
+                <Checkbox key={val} checked={form.scopes.includes(val)} onChange={(e) => setForm((f) => ({ ...f, scopes: e.target.checked ? [...f.scopes, val] : f.scopes.filter((s) => s !== val) }))}>{label}</Checkbox>
               ))}
-            </select>
-          </div>
-          <div>
-            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>角色</label>
-            <select
-              value={newKeyRole}
-              onChange={(e) => {
-                const role = e.target.value as 'admin' | 'pm' | 'dev';
-                setNewKeyRole(role);
-                if (role !== 'admin') setNewKeyScopes((prev) => prev.filter((s) => s !== 'admin'));
-              }}
-              style={{ ...filterInputStyle, width: '100%' }}
-            >
-              <option value="dev">dev（默认开发 Agent）</option>
-              <option value="pm">pm（项目管理/自动化）</option>
-              <option value="admin">admin（严格授权管理）</option>
-            </select>
-          </div>
-          <div>
-            <label style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: 6 }}>
-              权限范围（默认仅 read；提交开发资产需显式 write）
-            </label>
-            <div style={{ display: 'flex', gap: '12px' }}>
-              {['read', 'write', 'admin'].map((scope) => {
-                const disabled = scope === 'admin' && newKeyRole !== 'admin';
-                return (
-                  <label key={scope} style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', fontSize: 'var(--text-sm)', opacity: disabled ? 0.4 : 1 }}>
-                    <input
-                      type="checkbox"
-                      checked={newKeyScopes.includes(scope)}
-                      disabled={disabled || (scope === 'read')}
-                      onChange={() => toggleScope(scope)}
-                    />
-                    {scope}
-                  </label>
-                );
-              })}
             </div>
           </div>
         </div>
       </Modal>
 
-      <Modal
-        title="密钥明文（仅展示一次）"
-        open={createdKey !== null}
-        onCancel={() => setCreatedKey(null)}
-        footer={
-          <Button variant="primary" onClick={() => setCreatedKey(null)}>
-            我已保存
-          </Button>
-        }
-      >
+      <Modal open={!!createdKey} title="请立即保存访问密钥" footer={<Button variant="primary" onClick={() => setCreatedKey(null)}>我已保存密钥</Button>} onCancel={() => setCreatedKey(null)} maskClosable={false} closable={false}>
         {createdKey && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--state-warning)' }}>
-              请立即复制保存；关闭后无法再次查看明文。
+            <div className="rr-banner warning"><AlertTriangle size={15} /> 原始密钥只展示这一次，关闭后无法再次查看，请复制并妥善保存。</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: 10, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', background: 'var(--color-bg)' }}>
+              <code className="mono" style={{ flex: 1, wordBreak: 'break-all' }}>{createdKey.raw_key}</code>
+              <Button variant="secondary" size="sm" icon={<Copy size={13} />} onClick={() => { void navigator.clipboard?.writeText(createdKey.raw_key); message.success('密钥已复制'); }}>复制</Button>
             </div>
-            <code style={{ ...monoStyle, padding: 12, background: 'var(--color-bg)', border: '1px solid var(--color-border)', borderRadius: 6 }}>
-              {createdKey.raw_key}
-            </code>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <Button size="small" variant="ghost" icon={<Copy size={12} />} onClick={() => void copyText(createdKey.raw_key, '密钥')}>
-                复制密钥
-              </Button>
-              <Button size="small" variant="ghost" icon={<Copy size={12} />} onClick={() => void copyText(clientConfig, '客户端配置')}>
-                复制客户端配置
-              </Button>
+            <div className="rr-muted">密钥名称：{createdKey.name} · 角色：{createdKey.role ?? '—'} · 权限：{createdKey.scopes?.join(', ')}</div>
+          </div>
+        )}
+      </Modal>
+
+      <ConfirmDialog open={!!revokeTarget} title={`撤销密钥「${revokeTarget?.name ?? ''}」？`} description="撤销后使用该密钥的 Agent 将立即无法访问 MCP 服务。" impact="撤销不可恢复，如需恢复访问请创建新密钥。" confirmText="确认撤销" danger loading={revokeMutation.isPending} onCancel={() => setRevokeTarget(null)} onConfirm={() => { if (revokeTarget) revokeMutation.mutate(revokeTarget.key_id); }} />
+      <ConfirmDialog open={!!rotateTarget} title={`轮换密钥「${rotateTarget?.name ?? ''}」？`} description="轮换会生成新的原始密钥，旧密钥立即失效。" impact="请准备好保存新密钥。" confirmText="确认轮换" loading={rotateMutation.isPending} onCancel={() => setRotateTarget(null)} onConfirm={() => { if (rotateTarget) rotateMutation.mutate(rotateTarget.key_id); }} />
+    </div>
+  );
+}
+
+function AuditTab() {
+  const [keyword, setKeyword] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [outcome, setOutcome] = useState('');
+  const [page, setPage] = useState(1);
+  const [detail, setDetail] = useState<McpAuditLog | null>(null);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setDebounced(keyword.trim()); setPage(1); }, 300);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+  const limit = 20;
+  const auditQuery = useQuery({
+    queryKey: ['mcp-audit', debounced, outcome, page],
+    queryFn: () => getMcpAudit({ q: debounced || undefined, outcome: outcome || undefined, limit, offset: (page - 1) * limit }),
+    retry: false,
+    placeholderData: (prev) => prev,
+  });
+  const entries = auditQuery.data?.entries ?? [];
+  const total = auditQuery.data?.total ?? 0;
+  const hasFilter = Boolean(keyword || debounced || outcome);
+
+  const columns: ColumnsType<McpAuditLog> = [
+    { title: '时间', dataIndex: 'timestamp', key: 'time', width: 144, render: (v: string) => <span style={{ whiteSpace: 'nowrap', fontSize: 'var(--text-xs)' }}>{formatDateTime(v)}</span> },
+    { title: '工具', dataIndex: 'tool_name', key: 'tool', width: 160, render: (v: string) => <span className="mono">{v}</span> },
+    { title: '结果', key: 'outcome', width: 88, render: (_: unknown, r) => <StatusBadge label={r.outcome === 'success' ? '成功' : r.outcome === 'degraded' ? '降级' : '失败'} tone={r.outcome === 'success' ? 'success' : r.outcome === 'degraded' ? 'warning' : 'error'} size="small" /> },
+    { title: '耗时', dataIndex: 'duration_ms', key: 'duration', width: 88, render: (v: number) => formatDurationMs(v) },
+    { title: '密钥', dataIndex: 'key_name', key: 'key', width: 130, render: (v: string) => <span title={v}>{v || '—'}</span> },
+    { title: '请求 ID', dataIndex: 'request_id', key: 'request_id', width: 120, render: (v?: string) => <span className="mono" title={v}>{v ? shortId(v, 10) : '—'}</span> },
+    { title: '结果摘要', dataIndex: 'result_summary', key: 'summary', width: 220, render: (v: string, r) => <span title={v}>{r.error_message ? <span style={{ color: 'var(--state-error)' }}>{r.error_message}</span> : v}</span> },
+    { title: '', key: 'detail', width: 70, render: (_: unknown, r) => <Button variant="ghost" size="sm" onClick={() => setDetail(r)}>详情</Button> },
+  ];
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="rr-filter-bar">
+        <div className="rr-toolbar">
+          <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 380 }}>
+            <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
+            <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} placeholder="搜索工具名、请求 ID、错误信息…" value={keyword} onChange={(e) => setKeyword(e.target.value)} aria-label="搜索调用日志" />
+          </div>
+          <select className="knowledge-select" value={outcome} onChange={(e) => { setOutcome(e.target.value); setPage(1); }} aria-label="按调用结果筛选">
+            <option value="">全部结果</option><option value="success">成功</option><option value="degraded">降级</option><option value="error">失败</option>
+          </select>
+          {hasFilter && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDebounced(''); setOutcome(''); setPage(1); }}>清除筛选</Button>}
+          <span className="rr-muted" style={{ marginLeft: 'auto' }}>共 {total} 条调用记录</span>
+        </div>
+      </div>
+      <div className="rr-panel rr-panel--flush">
+        {auditQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton variant="table" rows={8} /></div> : auditQuery.isError ? (
+          <ErrorState title="调用日志加载失败" onRetry={() => void auditQuery.refetch()} />
+        ) : entries.length === 0 ? (
+          <EmptyState icon={<FileJson size={22} />} title={hasFilter ? '没有符合筛选条件的日志' : '暂无调用日志'} description={hasFilter ? '可清除筛选查看全部日志。' : 'Agent 调用 MCP 工具后，日志会显示在这里。'} actions={hasFilter ? <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setOutcome(''); }}>清除筛选</Button> : undefined} />
+        ) : (
+          <Table<McpAuditLog> dataSource={entries} columns={columns} rowKey="entry_id" size="small" scroll={{ x: 1100 }} pagination={{ pageSize: limit, current: page, total, showSizeChanger: false, onChange: setPage, showTotal: (t) => `共 ${t} 条` }} />
+        )}
+      </div>
+      <Modal open={!!detail} title="调用详情" footer={null} onCancel={() => setDetail(null)} width={680}>
+        {detail && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="rr-definition" style={{ gridTemplateColumns: '100px minmax(0,1fr)' }}>
+              <dt>工具</dt><dd className="mono">{detail.tool_name}</dd>
+              <dt>时间</dt><dd>{formatDateTime(detail.timestamp)}</dd>
+              <dt>耗时</dt><dd>{formatDurationMs(detail.duration_ms)}</dd>
+              <dt>结果</dt><dd>{detail.outcome === 'success' ? '成功' : detail.outcome === 'degraded' ? '降级' : '失败'}</dd>
+              <dt>请求 ID</dt><dd className="mono">{detail.request_id || '—'}</dd>
+              <dt>密钥</dt><dd>{detail.key_name || '—'}</dd>
+              <dt>摘要</dt><dd>{detail.result_summary || detail.error_message || '—'}</dd>
             </div>
-            <pre style={{ ...monoStyle, margin: 0, padding: 10, background: 'var(--color-bg)', borderRadius: 6, whiteSpace: 'pre-wrap' }}>
-              {clientConfig}
-            </pre>
+            {detail.error_message && <div className="rr-banner error">{detail.error_message}</div>}
+            {detail.degraded_reason && <div className="rr-banner warning">降级原因：{detail.degraded_reason}</div>}
+            <JsonViewer value={{ arguments: detail.sanitized_arguments, error_code: detail.error_code, response_chars: detail.response_chars, returned_count: detail.returned_count }} summary="查看请求参数与返回摘要" defaultOpen maxLines={12} />
           </div>
         )}
       </Modal>
     </div>
   );
-}
-
-/* ===================== 调用日志 ===================== */
-
-function AuditTab() {
-  const [filters, setFilters] = useState({
-    toolName: '',
-    keyId: '',
-    outcome: 'all',
-    requestId: '',
-    keyword: '',
-  });
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
-
-  const params = useMemo(
-    () => ({
-      tool_name: filters.toolName.trim() || undefined,
-      key_id: filters.keyId.trim() || undefined,
-      outcome: filters.outcome === 'all' ? undefined : filters.outcome,
-      request_id: filters.requestId.trim() || undefined,
-      q: filters.keyword.trim() || undefined,
-      limit: pageSize,
-      offset: (page - 1) * pageSize,
-    }),
-    [filters, page, pageSize],
-  );
-
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['mcp-audit', params],
-    queryFn: () => getMcpAudit(params),
-    refetchInterval: 30000,
-  });
-  const entries = data?.entries ?? [];
-
-  const columns: ColumnsType<McpAuditLog> = [
-    { title: '时间', dataIndex: 'timestamp', key: 'timestamp', width: 150, render: (t: string) => formatDateTime(t) },
-    {
-      title: '调用者',
-      key: 'caller',
-      width: 130,
-      render: (_: unknown, record) => (
-        <span style={{ ...monoStyle, color: 'var(--color-text-secondary)' }}>
-          {record.key_name || record.key_id || '-'}
-        </span>
-      ),
-    },
-    { title: '工具', dataIndex: 'tool_name', key: 'tool_name', render: (name: string) => <code style={monoStyle}>{name}</code> },
-    {
-      title: '结果',
-      key: 'outcome',
-      width: 90,
-      render: (_: unknown, record) => <OutcomeTag outcome={outcomeStatus(record.outcome, record.success)} />,
-    },
-    { title: '耗时', dataIndex: 'duration_ms', key: 'duration_ms', width: 90, render: (ms: number) => formatMs(ms) },
-    {
-      title: '返回规模',
-      key: 'size',
-      width: 120,
-      render: (_: unknown, record) => `${record.returned_count ?? 0} 条 / ${record.response_chars ?? 0} 字符`,
-    },
-    {
-      title: 'request_id',
-      dataIndex: 'request_id',
-      key: 'request_id',
-      width: 150,
-      ellipsis: true,
-      render: (v: string) => <code style={monoStyle}>{v || '-'}</code>,
-    },
-  ];
-
-  return (
-    <div>
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
-          <Search size={14} style={{ position: 'absolute', left: '10px', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
-          <input
-            type="text"
-            placeholder="关键词 / 结果摘要 / 错误"
-            value={filters.keyword}
-            onChange={(e) => { setFilters((f) => ({ ...f, keyword: e.target.value })); setPage(1); }}
-            style={{ ...filterInputStyle, paddingLeft: '30px', minWidth: '220px' }}
-          />
-        </div>
-        <input
-          type="text"
-          placeholder="工具名"
-          value={filters.toolName}
-          onChange={(e) => { setFilters((f) => ({ ...f, toolName: e.target.value })); setPage(1); }}
-          style={filterInputStyle}
-        />
-        <input
-          type="text"
-          placeholder="Key ID"
-          value={filters.keyId}
-          onChange={(e) => { setFilters((f) => ({ ...f, keyId: e.target.value })); setPage(1); }}
-          style={filterInputStyle}
-        />
-        <input
-          type="text"
-          placeholder="request_id"
-          value={filters.requestId}
-          onChange={(e) => { setFilters((f) => ({ ...f, requestId: e.target.value })); setPage(1); }}
-          style={filterInputStyle}
-        />
-        <select
-          value={filters.outcome}
-          onChange={(e) => { setFilters((f) => ({ ...f, outcome: e.target.value })); setPage(1); }}
-          style={filterInputStyle}
-        >
-          {OUTCOME_FILTERS.map((item) => (
-            <option key={item.value} value={item.value}>{item.label}</option>
-          ))}
-        </select>
-        <Button size="small" variant="ghost" icon={<RefreshCw size={13} />} onClick={() => void refetch()}>
-          刷新
-        </Button>
-      </div>
-
-      <TableWrapper isLoading={isLoading} isError={isError} isEmpty={entries.length === 0}>
-        <Table<McpAuditLog>
-          dataSource={entries}
-          columns={columns}
-          rowKey="entry_id"
-          size="small"
-          scroll={{ x: 1050 }}
-          expandable={{
-            expandedRowRender: (record) => (
-              <div style={{ display: 'grid', gap: '8px' }}>
-                <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-                  <span>trace_id: <code style={monoStyle}>{record.trace_id || '-'}</code></span>
-                  <span>project_id: <code style={monoStyle}>{record.project_id || '-'}</code></span>
-                  <span>error_code: <code style={monoStyle}>{record.error_code || '-'}</code></span>
-                  {record.degraded_reason && <span>degraded_reason: {record.degraded_reason}</span>}
-                </div>
-                <RowJson label="脱敏参数" value={record.sanitized_arguments} />
-                {record.result_summary && <RowText label="结果摘要" value={record.result_summary} />}
-                {record.error_message && <RowText label="错误信息" value={record.error_message} danger />}
-                {record.detail && Object.keys(record.detail).length > 0 && <RowJson label="遥测详情" value={record.detail} />}
-              </div>
-            ),
-          }}
-          pagination={{
-            current: page,
-            pageSize,
-            total: data?.total ?? 0,
-            showSizeChanger: true,
-            pageSizeOptions: [10, 20, 50],
-            showTotal: (total) => `共 ${total} 条`,
-            onChange: (nextPage, nextSize) => {
-              setPage(nextPage);
-              setPageSize(nextSize);
-            },
-          }}
-        />
-      </TableWrapper>
-    </div>
-  );
-}
-
-/* ===================== 通用子组件 ===================== */
-
-function SectionBox({ title, children, style }: { title: string; children: ReactNode; style?: CSSProperties }) {
-  return (
-    <section style={{ ...cardStyle, ...style }}>
-      <h3 style={{ fontSize: 'var(--text-base)', fontWeight: 600, margin: '0 0 12px', color: 'var(--color-text-primary)' }}>
-        {title}
-      </h3>
-      {children}
-    </section>
-  );
-}
-
-function MetricCard({
-  label,
-  value,
-  sub,
-  tone = 'default',
-}: {
-  label: string;
-  value: string;
-  sub?: string;
-  tone?: 'default' | 'success' | 'warning' | 'error';
-}) {
-  const color =
-    tone === 'success'
-      ? 'var(--state-success)'
-      : tone === 'warning'
-        ? 'var(--state-warning)'
-        : tone === 'error'
-          ? 'var(--state-error)'
-          : 'var(--color-text-primary)';
-  return (
-    <div style={cardStyle}>
-      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: '6px' }}>{label}</div>
-      <div style={{ fontSize: 'var(--text-xl)', fontWeight: 600, color }}>{value}</div>
-      {sub && <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginTop: '4px' }}>{sub}</div>}
-    </div>
-  );
-}
-
-function OutcomeTag({ outcome }: { outcome: 'success' | 'degraded' | 'error' | string }) {
-  if (outcome === 'degraded') {
-    return <StatusTag color="var(--state-warning)" bg="var(--state-warning-bg)" label="降级" size="small" />;
-  }
-  if (outcome === 'error') {
-    return <StatusTag color="var(--state-error)" bg="var(--state-error-bg)" label="失败" size="small" />;
-  }
-  return <StatusTag color="var(--state-success)" bg="var(--state-success-bg)" label="成功" size="small" />;
-}
-
-function EmptyHint({ text }: { text: string }) {
-  return (
-    <div style={{ padding: '28px 0', textAlign: 'center' }}>
-      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={text} />
-    </div>
-  );
-}
-
-function RowJson({ label, value }: { label: string; value: Record<string, unknown> }) {
-  return (
-    <div>
-      <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, marginBottom: '4px' }}>{label}</div>
-      <pre style={{ ...monoStyle, margin: 0, whiteSpace: 'pre-wrap' }}>{JSON.stringify(value, null, 2)}</pre>
-    </div>
-  );
-}
-
-function RowText({ label, value, danger }: { label: string; value: string; danger?: boolean }) {
-  return (
-    <div>
-      <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, marginBottom: '4px' }}>{label}</div>
-      <pre style={{ ...monoStyle, margin: 0, whiteSpace: 'pre-wrap', color: danger ? 'var(--state-error)' : undefined }}>
-        {value}
-      </pre>
-    </div>
-  );
-}
-
-function StatsRow({ stats }: { stats: { label: string; value: number; color: string }[] }) {
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${stats.length}, 1fr)`, gap: '16px', marginBottom: '20px' }}>
-      {stats.map((s) => (
-        <div key={s.label} style={cardStyle}>
-          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)', marginBottom: '6px' }}>{s.label}</div>
-          <div style={{ fontSize: 'var(--text-2xl)', fontWeight: 600, color: s.color }}>{s.value}</div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function TableWrapper({
-  isLoading,
-  isError,
-  isEmpty,
-  children,
-}: {
-  isLoading: boolean;
-  isError: boolean;
-  isEmpty: boolean;
-  children: ReactNode;
-}) {
-  if (isLoading) {
-    return <div style={{ display: 'flex', justifyContent: 'center', padding: '60px 0' }}><Spin /></div>;
-  }
-  if (isError) {
-    return (
-      <div style={{ ...cardStyle, padding: '40px 0' }}>
-        <Empty description="数据加载失败，请稍后重试" />
-      </div>
-    );
-  }
-  if (isEmpty) {
-    return (
-      <div style={{ ...cardStyle, padding: '40px 0' }}>
-        <Empty description="暂无数据" />
-      </div>
-    );
-  }
-  return <>{children}</>;
 }

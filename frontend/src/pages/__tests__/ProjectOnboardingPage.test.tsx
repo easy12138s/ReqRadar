@@ -14,9 +14,6 @@ vi.mock('@/api/projects', () => ({
   indexProject: vi.fn(),
   scanProjectProfile: vi.fn(),
 }));
-vi.mock('@/api/knowledge', () => ({
-  putKnowledgeProfile: vi.fn(),
-}));
 
 import ProjectOnboardingPage, { availableSourceTypes } from '@/pages/ProjectOnboardingPage';
 
@@ -40,6 +37,13 @@ function renderPage() {
   );
 }
 
+async function goToStep2() {
+  renderPage();
+  fireEvent.change(screen.getByLabelText(/项目名称/), { target: { value: '测试项目' } });
+  fireEvent.click(screen.getByRole('button', { name: /下一步：接入资料/ }));
+  expect(await screen.findByRole('heading', { name: '接入资料' })).toBeInTheDocument();
+}
+
 describe('ProjectOnboardingPage source options', () => {
   beforeEach(() => {
     authUser.current = user();
@@ -52,10 +56,8 @@ describe('ProjectOnboardingPage source options', () => {
 
   it('hides admin-only upload/local/git options for non-admin', async () => {
     authUser.current = user();
-    renderPage();
-    fireEvent.mouseDown(screen.getByRole('combobox'));
-    // 下拉渲染后仅存在 non-code 选项（selected 展示 + option 两项）
-    expect((await screen.findAllByText(/非代码/)).length).toBeGreaterThan(0);
+    await goToStep2();
+    expect(screen.getByText(/暂不接入/)).toBeInTheDocument();
     expect(screen.queryByText(/压缩包上传/)).not.toBeInTheDocument();
     expect(screen.queryByText(/本地目录/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Git 仓库/)).not.toBeInTheDocument();
@@ -63,8 +65,7 @@ describe('ProjectOnboardingPage source options', () => {
 
   it('shows upload/local/git options for admin', async () => {
     authUser.current = user({ role: 'admin', is_superuser: true });
-    renderPage();
-    fireEvent.mouseDown(screen.getByRole('combobox'));
+    await goToStep2();
     expect(await screen.findByText(/压缩包上传/)).toBeInTheDocument();
     expect(screen.getByText(/本地目录/)).toBeInTheDocument();
     expect(screen.getByText(/Git 仓库/)).toBeInTheDocument();

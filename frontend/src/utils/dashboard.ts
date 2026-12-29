@@ -1,5 +1,5 @@
 import type { SessionResponse, SessionStatus } from '@/types';
-import { formatDuration } from '@/utils/format';
+import { formatDuration, humanizeFailureMessage, sanitizeDisplayText } from '@/utils/format';
 
 export type SessionFilterKey = 'all' | 'active' | 'pending' | 'completed' | 'error';
 
@@ -75,8 +75,7 @@ export function getSessionTitle(session: SessionResponse): string {
       ? report.requirement_title.trim()
       : '';
   if (reportTitle) return reportTitle;
-  const text = (session.requirement_text ?? '').replace(/\s+/g, ' ').trim();
-  return text || '未命名分析任务';
+  return sanitizeDisplayText(session.requirement_text) || '未命名分析任务';
 }
 
 export function getSessionDurationSeconds(session: SessionResponse): number | null {
@@ -115,7 +114,7 @@ export function getSessionProgressLabel(session: SessionResponse): string {
     case 'FAILED':
     case 'TIMEOUT':
     case 'ABORTED':
-      return (session.error_message ?? '').replace(/\s+/g, ' ').trim() || '分析未完成';
+      return humanizeFailureMessage(session.error_message);
     case 'CANCELLED':
       return '分析已取消';
     default:

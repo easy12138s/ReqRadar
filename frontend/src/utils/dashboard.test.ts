@@ -66,7 +66,7 @@ describe('dashboard session helpers', () => {
           finished_at: '2026-12-20T10:02:30Z',
         }),
       ),
-    ).toBe('耗时 2分30秒');
+    ).toBe('耗时 2 分 30 秒');
     expect(
       getSessionProgressLabel(makeSession({ status: 'FAILED', error_message: 'LLM timeout' })),
     ).toBe('LLM timeout');

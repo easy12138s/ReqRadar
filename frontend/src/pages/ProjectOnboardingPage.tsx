@@ -1,11 +1,17 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Input, Select, message } from 'antd';
+import { useEffect, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Checkbox, message } from 'antd';
+import { ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Database, FileArchive, FolderGit2, FolderOpen, Rocket, Sparkles } from 'lucide-react';
 import { createProject, createProjectUpload, indexProject, scanProjectProfile } from '@/api/projects';
-import { putKnowledgeProfile } from '@/api/knowledge';
-import Button from '@/components/ui/Button';
 import PageHeader from '@/components/ui/PageHeader';
+import Button from '@/components/ui/Button';
+import FormField from '@/components/ui/FormField';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import TaskFeedback from '@/components/ui/TaskFeedback';
+import ErrorState from '@/components/ui/ErrorState';
 import { useAuth } from '@/context/AuthContext';
+import { extractErrorMessage } from '@/utils/errors';
+import { formatDateTime } from '@/utils/format';
 
 export type SourceType = 'empty' | 'local' | 'git' | 'upload';
 
@@ -13,15 +19,19 @@ export function availableSourceTypes(isAdmin: boolean): SourceType[] {
   return isAdmin ? ['empty', 'upload', 'local', 'git'] : ['empty'];
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  if (typeof detail === 'string') return detail;
-  if (detail && typeof detail === 'object' && 'error' in detail) {
-    const inner = (detail as { error?: { message?: string } }).error;
-    if (inner?.message) return inner.message;
-  }
-  return fallback;
-}
+const STEPS = [
+  { n: 1, label: '基本信息' },
+  { n: 2, label: '接入资料' },
+  { n: 3, label: '初始化认知' },
+  { n: 4, label: '完成' },
+];
+
+const SOURCE_CARDS: Record<SourceType, { title: string; desc: string; icon: React.ReactNode }> = {
+  git: { title: 'Git 仓库', desc: '固定 commit / 分支索引，适合有代码仓库的项目', icon: <FolderGit2 size={18} /> },
+  upload: { title: '压缩包上传', desc: 'zip / tar.gz 等归档，适合一次性导入代码', icon: <FileArchive size={18} /> },
+  local: { title: '本地目录', desc: '服务器允许根目录下的本地路径', icon: <FolderOpen size={18} /> },
+  empty: { title: '暂不接入', desc: '人工/文档项目，可稍后在数据源中补充', icon: <Database size={18} /> },
+};
 
 export default function ProjectOnboardingPage() {
   const navigate = useNavigate();
@@ -32,266 +42,271 @@ export default function ProjectOnboardingPage() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [sourceType, setSourceType] = useState<SourceType>('empty');
-  const [localPath, setLocalPath] = useState('');
   const [gitUrl, setGitUrl] = useState('');
   const [gitBranch, setGitBranch] = useState('');
+  const [excludeGlobs, setExcludeGlobs] = useState('');
+  const [localPath, setLocalPath] = useState('');
   const [file, setFile] = useState<File | null>(null);
-  const [projectId, setProjectId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [scanMessage, setScanMessage] = useState('');
-  const [indexMessage, setIndexMessage] = useState('');
-  const [profileName, setProfileName] = useState('');
-  const [profileDescription, setProfileDescription] = useState('');
-  const [profileArchitecture, setProfileArchitecture] = useState('');
-  const [profileTechStack, setProfileTechStack] = useState('');
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [triggerIndex, setTriggerIndex] = useState(true);
+  const [triggerScan, setTriggerScan] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const [createdAt, setCreatedAt] = useState<string | null>(null);
+  const [createError, setCreateError] = useState('');
+  const [runTasks, setRunTasks] = useState<Array<{ key: string; title: string; status: string; message?: string }>>([]);
+  const dirty = Boolean(name.trim() || description.trim() || sourceType !== 'empty' || gitUrl || localPath || file);
 
-  const createAndContinue = async () => {
-    if (!name.trim()) {
-      message.warning('请填写项目名称');
-      return;
-    }
-    if (!sourceTypes.includes(sourceType)) {
-      message.warning('当前账号仅支持创建非代码项目');
-      return;
-    }
-    if (sourceType === 'upload' && !file) {
-      message.warning('请选择压缩包文件');
-      return;
-    }
-    if (sourceType === 'local' && !localPath.trim()) {
-      message.warning('请填写本地目录路径');
-      return;
-    }
-    if (sourceType === 'git' && !gitUrl.trim()) {
-      message.warning('请填写 Git 仓库地址');
-      return;
-    }
-    setLoading(true);
+  useEffect(() => {
+    if (!isAdmin && !sourceTypes.includes(sourceType)) setSourceType('empty');
+  }, [isAdmin, sourceTypes, sourceType]);
+
+  const validateStep1 = () => {
+    const next: Record<string, string> = {};
+    if (!name.trim()) next.name = '请填写项目名称';
+    else if (name.trim().length < 2) next.name = '项目名称至少 2 个字符';
+    setErrors(next);
+    return Object.keys(next).length === 0;
+  };
+  const validateStep2 = () => {
+    const next: Record<string, string> = {};
+    if (!sourceTypes.includes(sourceType)) next.source = '当前账号无权选择该资料类型';
+    if (sourceType === 'git' && !/^(https?:\/\/|git@|ssh:\/\/)/.test(gitUrl.trim())) next.gitUrl = '请填写合法的 Git 仓库地址（http(s)://、git@ 或 ssh://）';
+    if (sourceType === 'local' && !localPath.trim()) next.localPath = '请填写本地目录路径';
+    if (sourceType === 'upload' && !file) next.file = '请选择压缩包文件';
+    setErrors(next);
+    return Object.keys(next).length === 0;
+  };
+
+  const nextFrom1 = () => { if (validateStep1()) { setErrors({}); setStep(2); } };
+  const nextFrom2 = () => { if (validateStep2()) { setErrors({}); setStep(3); } };
+  const nextFrom3 = () => setStep(4);
+
+  const create = async () => {
+    setCreateError('');
+    if (!validateStep1() || !validateStep2()) { setStep(errors.name ? 1 : 2); return; }
+    setCreating(true);
+    setRunTasks([]);
+    let projectId: string | null = null;
     try {
-      let project;
       if (sourceType === 'upload' && file) {
-        project = await createProjectUpload(name.trim(), description.trim(), file);
+        const project = await createProjectUpload(name.trim(), description.trim(), file);
+        projectId = project.id;
       } else {
-        const source_config =
-          sourceType === 'local'
-            ? { local_path: localPath.trim() }
-            : sourceType === 'git'
-              ? { git_url: gitUrl.trim(), branch: gitBranch.trim() || undefined }
-              : {};
-        project = await createProject({
-          name: name.trim(),
-          description: description.trim(),
-          source_type: sourceType,
-          source_config,
-        });
+        const source_config = sourceType === 'local'
+          ? { local_path: localPath.trim() }
+          : sourceType === 'git'
+            ? { git_url: gitUrl.trim(), branch: gitBranch.trim() || undefined, exclude_globs: excludeGlobs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean) }
+            : {};
+        const project = await createProject({ name: name.trim(), description: description.trim(), source_type: sourceType, source_config });
+        projectId = project.id;
       }
-      setProjectId(project.id);
-      setProfileName(project.name);
-      setProfileDescription(description.trim() || project.description || '');
-      setStep(3);
+      setCreatedId(projectId);
+      setCreatedAt(new Date().toISOString());
+
+      const tasks: Array<{ key: string; title: string; status: string; message?: string }> = [];
+      if (sourceType !== 'empty' && triggerIndex) {
+        setRunTasks([{ key: 'index', title: '代码索引', status: 'running' }]);
+        try {
+          const res = await indexProject(projectId);
+          tasks.push({ key: 'index', title: '代码索引', status: res.errors?.length ? 'warning' : 'success', message: res.errors?.length ? res.errors.slice(0, 2).join('；') : '代码索引完成' });
+        } catch (err) {
+          tasks.push({ key: 'index', title: '代码索引', status: 'error', message: extractErrorMessage(err, '代码索引失败，可稍后在数据源页重试') });
+        }
+        setRunTasks([...tasks]);
+      }
+      if (triggerScan) {
+        setRunTasks([...tasks, { key: 'scan', title: '扫描画像与认知构建', status: 'running' }]);
+        try {
+          const res = await scanProjectProfile(projectId);
+          tasks.push({ key: 'scan', title: '扫描画像与认知构建', status: res.warnings?.length ? 'warning' : 'success', message: res.warnings?.length ? res.warnings.slice(0, 2).join('；') : '画像扫描完成，可继续在数据源页启动认知构建' });
+        } catch (err) {
+          tasks.push({ key: 'scan', title: '扫描画像与认知构建', status: 'error', message: extractErrorMessage(err, '画像扫描失败，可稍后在数据源页重试') });
+        }
+        setRunTasks([...tasks]);
+      }
+      message.success('项目创建完成');
     } catch (err) {
-      message.error(extractErrorMessage(err, '创建项目失败'));
+      setCreateError(extractErrorMessage(err, '创建项目失败，请重试'));
     } finally {
-      setLoading(false);
+      setCreating(false);
     }
   };
 
-  const runScan = async () => {
-    if (!projectId) return;
-    setLoading(true);
-    try {
-      const res = await scanProjectProfile(projectId);
-      setScanMessage(
-        res.warnings && res.warnings.length > 0
-          ? `扫描完成，提示：${res.warnings.join('；')}`
-          : '扫描完成',
-      );
-    } catch (err) {
-      setScanMessage(extractErrorMessage(err, '扫描失败，可稍后在项目内重试'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const runIndex = async () => {
-    if (!projectId) return;
-    setLoading(true);
-    try {
-      const res = await indexProject(projectId);
-      setIndexMessage(`索引${res.status === 'ready' ? '完成' : res.status}${res.errors?.length ? `：${res.errors[0]}` : ''}`);
-    } catch (err) {
-      setIndexMessage(extractErrorMessage(err, '索引失败，可稍后在数据源页重试'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const submitInitialProfile = async () => {
-    if (!projectId) return;
-    if (!profileName.trim() || !profileDescription.trim()) {
-      message.warning('请填写画像名称与描述，或直接跳过');
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await putKnowledgeProfile(projectId, {
-        operation_id: `onboarding-profile:${projectId}:${Date.now()}`,
-        profile: {
-          name: profileName.trim(),
-          description: profileDescription.trim(),
-          architecture: profileArchitecture.trim() || '未识别架构风格',
-          tech_stack: profileTechStack
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-      });
-      message.success(`初始认知候选已提交（${res.status ?? 'pending_review'}）`);
-      navigate(`/projects/${projectId}`);
-    } catch (err) {
-      message.error(extractErrorMessage(err, '提交初始认知失败'));
-    } finally {
-      setLoading(false);
-    }
+  const copyId = () => {
+    if (!createdId) return;
+    void navigator.clipboard?.writeText(createdId);
+    message.success('项目 ID 已复制');
   };
 
   return (
-    <div>
-      <PageHeader title="新建项目" subtitle={`步骤 ${step} / 4`} />
-      <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: '12px' }}>
+    <div className="rr-page rr-page--reading" style={{ maxWidth: 960 }}>
+      <PageHeader
+        title="新建项目"
+        subtitle="4 步完成项目创建；最后一步点击“创建项目”才会落库，中途取消不会产生孤儿项目。"
+        actions={<Button variant="ghost" size="sm" onClick={() => (dirty && !createdId ? setCancelOpen(true) : navigate('/projects'))}>取消</Button>}
+      />
+
+      <div className="rr-panel" style={{ padding: '12px 16px' }}>
+        <ol style={{ listStyle: 'none', display: 'flex', alignItems: 'center', gap: 8, margin: 0, padding: 0, flexWrap: 'wrap' }} aria-label="创建项目步骤">
+          {STEPS.map((s, idx) => {
+            const active = step === s.n;
+            const done = step > s.n || (!!createdId && s.n === 4);
+            return (
+              <li key={s.n} style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 150px', minWidth: 130 }}>
+                <span aria-current={active ? 'step' : undefined} style={{ width: 26, height: 26, borderRadius: '50%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 'var(--text-xs)', fontWeight: 600, background: done ? 'var(--state-success)' : active ? 'var(--rr-accent)' : 'var(--color-bg-secondary)', color: done || active ? 'var(--color-text-inverse)' : 'var(--color-text-tertiary)', flexShrink: 0 }}>
+                  {done ? <Check size={14} /> : s.n}
+                </span>
+                <span style={{ fontSize: 'var(--text-sm)', fontWeight: active ? 600 : 400, color: active ? 'var(--color-text-primary)' : done ? 'var(--color-text-secondary)' : 'var(--color-text-tertiary)' }}>{s.label}</span>
+                {idx < STEPS.length - 1 && <span style={{ flex: 1, height: 1, background: 'var(--color-border)', minWidth: 12 }} aria-hidden />}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+
+      <div className="rr-panel rr-panel--lg" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {step === 1 && (
           <>
-            <label>
-              项目名称 *
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="输入项目名称" />
-            </label>
-            <label>
-              项目描述 / 业务领域
-              <Input.TextArea
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                rows={3}
-                placeholder="项目定位、业务领域"
-              />
-            </label>
-            <label>
-              项目类型
-              <Select
-                value={sourceType}
-                onChange={(value) => setSourceType(value as SourceType)}
-                style={{ width: '100%' }}
-                options={sourceTypes.map((value) => {
-                  if (value === 'empty') {
-                    return { value, label: '非代码 / 文档 / 人工项目（可跳过接入资料）' };
-                  }
-                  if (value === 'upload') return { value, label: '压缩包上传（管理员）' };
-                  if (value === 'local') return { value, label: '本地目录（管理员）' };
-                  return { value, label: 'Git 仓库（管理员）' };
-                })}
-              />
-            </label>
             <div>
-              <Button variant="accent" onClick={() => setStep(2)} disabled={!name.trim()}>
-                下一步：接入资料
-              </Button>
+              <h2 className="rr-section-title" style={{ marginBottom: 4 }}>基本信息</h2>
+              <p className="rr-muted">填写项目名称与业务描述，后续可在项目设置中修改。</p>
+            </div>
+            <FormField label="项目名称" required error={errors.name} htmlFor="onboarding-name">
+              <input id="onboarding-name" className="knowledge-input" value={name} onChange={(e) => { setName(e.target.value); setErrors((er) => ({ ...er, name: '' })); }} placeholder="如：中方诊药云系统-标杆基准" aria-invalid={!!errors.name} />
+            </FormField>
+            <FormField label="项目描述 / 业务领域" help="描述项目定位、业务范围与主要使用场景" htmlFor="onboarding-desc">
+              <textarea id="onboarding-desc" className="knowledge-input" style={{ height: 100, padding: '8px 10px', resize: 'vertical' }} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="如：多仓库云 HIS，覆盖药库、门诊收费与医保结算…" />
+            </FormField>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <Button variant="primary" icon={<ArrowRight size={14} />} onClick={nextFrom1}>下一步：接入资料</Button>
             </div>
           </>
         )}
 
         {step === 2 && (
           <>
-            {sourceType === 'empty' && (
-              <p style={{ fontSize: '13px', color: 'var(--color-text-tertiary)' }}>
-                仅文档/人工项目可跳过接入资料，创建后在项目内手动沉淀知识画像与约束。
-              </p>
-            )}
-            {sourceType === 'local' && (
-              <label>
-                本地目录路径
-                <Input value={localPath} onChange={(e) => setLocalPath(e.target.value)} placeholder="/app/data/imports/..." />
-              </label>
-            )}
+            <div>
+              <h2 className="rr-section-title" style={{ marginBottom: 4 }}>接入资料</h2>
+              <p className="rr-muted">选择项目资料类型；创建后仍可在“数据源”中新增更多来源。</p>
+            </div>
+            {errors.source && <div className="rr-banner error">{errors.source}</div>}
+            <div role="radiogroup" aria-label="资料类型" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 }}>
+              {sourceTypes.map((type) => {
+                const card = SOURCE_CARDS[type];
+                const active = sourceType === type;
+                return (
+                  <button key={type} type="button" role="radio" aria-checked={active} onClick={() => { setSourceType(type); setErrors({}); }} style={{ textAlign: 'left', padding: '12px 14px', borderRadius: 'var(--radius-md)', border: `1px solid ${active ? 'var(--rr-accent)' : 'var(--color-border)'}`, background: active ? 'var(--rr-accent-bg)' : 'var(--color-surface)', cursor: 'pointer', color: 'inherit' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 'var(--text-sm)' }}>
+                      <span style={{ color: active ? 'var(--rr-accent)' : 'var(--color-text-secondary)' }}>{card.icon}</span>
+                      {card.title}
+                      {active && <CheckCircle2 size={14} style={{ marginLeft: 'auto', color: 'var(--rr-accent)' }} />}
+                    </div>
+                    <div className="rr-muted" style={{ marginTop: 5, lineHeight: 1.5 }}>{card.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {sourceType === 'empty' && <div className="rr-banner info">该类型无需接入资料，可直接进入下一步初始化认知配置。</div>}
             {sourceType === 'git' && (
-              <>
-                <label>
-                  Git 仓库地址
-                  <Input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://..." />
-                </label>
-                <label>
-                  分支（可选）
-                  <Input value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="main" />
-                </label>
-              </>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <FormField label="Git 仓库地址" required error={errors.gitUrl} htmlFor="onboarding-git"><input id="onboarding-git" className="knowledge-input mono" value={gitUrl} onChange={(e) => { setGitUrl(e.target.value); setErrors((er) => ({ ...er, gitUrl: '' })); }} placeholder="https://github.com/org/repo.git" /></FormField>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  <FormField label="分支" htmlFor="onboarding-branch"><input id="onboarding-branch" className="knowledge-input" value={gitBranch} onChange={(e) => setGitBranch(e.target.value)} placeholder="main" /></FormField>
+                  <FormField label="排除 glob" help="逗号分隔" htmlFor="onboarding-glob"><input id="onboarding-glob" className="knowledge-input" value={excludeGlobs} onChange={(e) => setExcludeGlobs(e.target.value)} placeholder="**/node_modules/**, **/dist/**" /></FormField>
+                </div>
+              </div>
             )}
+            {sourceType === 'local' && <FormField label="本地目录路径" required error={errors.localPath} help="需位于服务端允许的根目录内" htmlFor="onboarding-local"><input id="onboarding-local" className="knowledge-input mono" value={localPath} onChange={(e) => { setLocalPath(e.target.value); setErrors((er) => ({ ...er, localPath: '' })); }} placeholder="/repos/your-project" /></FormField>}
             {sourceType === 'upload' && (
-              <label>
-                压缩包（zip / tar.gz / tgz / tar）
-                <input type="file" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-              </label>
+              <FormField label="压缩包文件" required error={errors.file} help="支持 zip / tar.gz / tgz / tar" htmlFor="onboarding-upload">
+                <input id="onboarding-upload" type="file" accept=".zip,.tar.gz,.tgz,.tar" onChange={(e) => { setFile(e.target.files?.[0] ?? null); setErrors((er) => ({ ...er, file: '' })); }} />
+              </FormField>
             )}
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <Button variant="ghost" onClick={() => setStep(1)} disabled={loading}>上一步</Button>
-              <Button variant="accent" onClick={createAndContinue} disabled={loading}>
-                {loading ? '创建中...' : '创建项目并继续'}
-              </Button>
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={() => setStep(1)}>上一步</Button>
+              <Button variant="primary" onClick={nextFrom2}>下一步：初始化认知 <ArrowRight size={14} /></Button>
             </div>
           </>
         )}
 
         {step === 3 && (
           <>
-            <p style={{ fontSize: '13px' }}>项目已创建。可立即执行初次发现（可选）：</p>
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-              {sourceType !== 'empty' && (
-                <Button variant="ghost" onClick={runIndex} disabled={loading}>触发代码索引</Button>
-              )}
-              <Button variant="ghost" onClick={runScan} disabled={loading}>扫描项目画像</Button>
+            <div>
+              <h2 className="rr-section-title" style={{ marginBottom: 4 }}>初始化认知</h2>
+              <p className="rr-muted">选择项目创建后立即执行的初始化动作（可选，稍后也可在数据源页执行）。</p>
             </div>
-            {indexMessage && <div style={{ fontSize: '12px' }}>{indexMessage}</div>}
-            {scanMessage && <div style={{ fontSize: '12px' }}>{scanMessage}</div>}
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <Button variant="ghost" onClick={() => setStep(4)}>跳过 / 下一步</Button>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
+                <Checkbox checked={triggerIndex} disabled={sourceType === 'empty'} onChange={(e) => setTriggerIndex(e.target.checked)} />
+                <span><strong style={{ fontSize: 'var(--text-sm)' }}>触发代码索引</strong><span className="rr-muted" style={{ display: 'block' }}>{sourceType === 'empty' ? '暂不接入资料时不执行代码索引' : '解析仓库代码模块、依赖与符号位置'}</span></span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 12px', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
+                <Checkbox checked={triggerScan} onChange={(e) => setTriggerScan(e.target.checked)} />
+                <span><strong style={{ fontSize: 'var(--text-sm)' }}>扫描画像与认知构建</strong><span className="rr-muted" style={{ display: 'block' }}>扫描项目画像基础数据；完整认知构建可在数据源页启动</span></span>
+              </label>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={() => setStep(2)}>上一步</Button>
+              <Button variant="primary" onClick={nextFrom3}>下一步：确认并完成 <ArrowRight size={14} /></Button>
             </div>
           </>
         )}
 
         {step === 4 && (
           <>
-            <p style={{ fontSize: '13px' }}>初始认知（可选）：提交 ProjectProfile 候选，人工来源进入知识治理流程。</p>
-            <label>
-              项目画像名称
-              <Input value={profileName} onChange={(e) => setProfileName(e.target.value)} />
-            </label>
-            <label>
-              项目定位 / 描述
-              <Input.TextArea
-                rows={3}
-                value={profileDescription}
-                onChange={(e) => setProfileDescription(e.target.value)}
-              />
-            </label>
-            <label>
-              架构摘要
-              <Input value={profileArchitecture} onChange={(e) => setProfileArchitecture(e.target.value)} />
-            </label>
-            <label>
-              技术栈（逗号分隔）
-              <Input value={profileTechStack} onChange={(e) => setProfileTechStack(e.target.value)} />
-            </label>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <Button
-                variant="ghost"
-                onClick={() => projectId && navigate(`/projects/${projectId}`)}
-              >
-                跳过并完成
-              </Button>
-              <Button variant="accent" onClick={submitInitialProfile} disabled={loading}>
-                {loading ? '提交中...' : '提交初始认知并完成'}
-              </Button>
-            </div>
+            {!createdId ? (
+              <>
+                <div>
+                  <h2 className="rr-section-title" style={{ marginBottom: 4 }}>确认并创建项目</h2>
+                  <p className="rr-muted">确认以下信息后点击“创建项目”；在此之前不会写入任何项目数据。</p>
+                </div>
+                {createError && <ErrorState compact title="创建项目失败" description={createError} onRetry={() => void create()} />}
+                <div className="rr-panel" style={{ background: 'var(--color-bg)' }}>
+                  <dl className="rr-definition" style={{ gridTemplateColumns: '110px minmax(0, 1fr)' }}>
+                    <dt>项目名称</dt><dd>{name}</dd>
+                    <dt>项目描述</dt><dd>{description || '—'}</dd>
+                    <dt>资料类型</dt><dd>{SOURCE_CARDS[sourceType].title}{sourceType === 'git' ? ` · ${gitUrl}` : sourceType === 'local' ? ` · ${localPath}` : sourceType === 'upload' && file ? ` · ${file.name}` : ''}</dd>
+                    <dt>初始化动作</dt><dd>{[sourceType !== 'empty' && triggerIndex ? '代码索引' : null, triggerScan ? '扫描画像' : null].filter(Boolean).join('、') || '暂不执行，稍后在数据源页初始化'}</dd>
+                  </dl>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <Button variant="ghost" icon={<ArrowLeft size={14} />} disabled={creating} onClick={() => setStep(3)}>上一步</Button>
+                  <Button variant="primary" icon={<Rocket size={14} />} loading={creating} onClick={() => void create()}>创建项目</Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="rr-empty" style={{ padding: '12px 0' }}>
+                  <span className="rr-empty-icon" style={{ background: 'var(--state-success-bg)', color: 'var(--state-success)' }}><CheckCircle2 size={22} /></span>
+                  <div className="rr-empty-title">项目创建成功</div>
+                  <div className="rr-empty-desc">「{name}」已创建于 {formatDateTime(createdAt)}。你可以进入项目查看总览，或继续在数据源页添加更多资料。</div>
+                </div>
+                {runTasks.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {runTasks.map((task) => (
+                      <TaskFeedback key={task.key} family={task.key === 'index' ? 'index' : 'profile_scan'} status={task.status} title={task.title} message={task.message} />
+                    ))}
+                  </div>
+                )}
+                <div className="rr-panel" style={{ background: 'var(--color-bg)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="rr-muted">项目 ID</span><code className="mono">{createdId}</code>
+                  <button type="button" className="rr-copy-btn" aria-label="复制项目 ID" onClick={copyId}><Copy size={13} /></button>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  <Link to={`/projects/${createdId}/sources`}><Button variant="secondary" icon={<Database size={14} />}>查看数据源 / 添加更多</Button></Link>
+                  <Link to={`/projects/${createdId}`}><Button variant="primary" icon={<Sparkles size={14} />}>进入项目</Button></Link>
+                </div>
+              </>
+            )}
           </>
         )}
       </div>
+
+      <ConfirmDialog open={cancelOpen} title="取消创建项目？" description="已填写的内容尚未创建项目，取消后将丢失且不会留下孤儿项目。" confirmText="放弃并返回项目列表" danger onCancel={() => setCancelOpen(false)} onConfirm={() => { setCancelOpen(false); navigate('/projects'); }} />
     </div>
   );
 }

@@ -24,6 +24,10 @@ vi.mock('@/api/knowledge', () => ({
   getHotTopics: (...args: unknown[]) => getHotTopicsMock(...args),
 }));
 
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: { user_id: 'u1', username: 'admin', email: '', role: 'admin', is_active: true, is_superuser: true }, token: 't', loading: false, login: vi.fn(), logout: vi.fn() }),
+}));
+
 import DashboardPage from '@/pages/DashboardPage';
 
 function renderPage() {
