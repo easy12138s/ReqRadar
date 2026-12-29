@@ -4402,7 +4402,7 @@ async def get_release_changelog(
     items = [
         {
             "version": str(r.version),
-            "description": r.title or r.content[:100] if r.content else "",
+            "description": r.title or (r.content or "")[:100],
             "created_at": r.created_at.isoformat() if r.created_at else "",
         }
         for r in rows
