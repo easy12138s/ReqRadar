@@ -66,13 +66,13 @@ interface BreadcrumbContext {
 }
 
 const PROJECT_SUBPAGE_LABELS: Record<string, string> = {
-  cognition: '认知',
+  cognition: '项目认知',
   analysis: '分析',
-  knowledge: '知识',
+  knowledge: '知识库',
   sources: '数据源',
   evaluation: '评测与验证',
   settings: '项目设置',
-  activity: '认知',
+  activity: '项目认知',
 };
 
 const COGNITION_SUBPAGE_LABELS: Record<string, string> = {
@@ -130,17 +130,17 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
     const subPath = `/projects/${projectId}/${sub}`;
     if (sub === 'cognition') {
       const cSub = segments[3] ?? '';
-      if (!cSub) return [...items, { label: '认知' }];
-      const cLabel = COGNITION_SUBPAGE_LABELS[cSub] ?? '认知';
+      if (!cSub) return [...items, { label: '项目认知' }];
+      const cLabel = COGNITION_SUBPAGE_LABELS[cSub] ?? '项目认知';
       if (cSub === 'modules' && segments[4]) {
-        return [...items, { label: '认知', to: subPath }, { label: cLabel, to: `${subPath}/modules` }, { label: '模块详情' }];
+        return [...items, { label: '项目认知', to: subPath }, { label: cLabel, to: `${subPath}/modules` }, { label: '模块详情' }];
       }
-      return [...items, { label: '认知', to: subPath }, { label: cLabel }];
+      return [...items, { label: '项目认知', to: subPath }, { label: cLabel }];
     }
     if (sub === 'knowledge') {
       const kSub = segments[3] ?? '';
-      if (!kSub) return [...items, { label: '知识', to: subPath }, { label: '知识资产' }];
-      return [...items, { label: '知识', to: subPath }, { label: KNOWLEDGE_SUBPAGE_LABELS[kSub] ?? '知识' }];
+      if (!kSub) return [...items, { label: '知识库', to: subPath }, { label: '知识资产' }];
+      return [...items, { label: '知识库', to: subPath }, { label: KNOWLEDGE_SUBPAGE_LABELS[kSub] ?? '知识库' }];
     }
     if (sub === 'settings') {
       const sSub = segments[3] ?? 'general';

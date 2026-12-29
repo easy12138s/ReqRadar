@@ -234,7 +234,7 @@ export default function KnowledgeAssetsPage() {
       <PageHeader
         level={2}
         title="知识资产"
-        subtitle="项目内检索、查看与治理知识资产的唯一列表；需求通过类型筛选查看。"
+        subtitle="知识库：经审批沉淀的知识资产与治理入口；项目结构、模块关系与演进请见「项目认知」。"
         actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { invalidateProjectKnowledge(queryClient, projectId); void listQuery.refetch(); void overviewQuery.refetch(); }}>刷新</Button>}
       />
 

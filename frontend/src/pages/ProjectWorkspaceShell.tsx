@@ -15,11 +15,21 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import IconButton from '@/components/ui/IconButton';
 
 const NAV_ITEMS = [
-  { to: '', label: '总览', end: true, match: (p: string, base: string) => p === base || p === `${base}/` },
-  { to: 'cognition', label: '认知', match: (p: string, base: string) => p.startsWith(`${base}/cognition`) },
-  { to: 'analysis', label: '分析', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
-  { to: 'knowledge', label: '知识', match: (p: string, base: string) => p.startsWith(`${base}/knowledge`) },
-  { to: 'sources', label: '数据源', match: (p: string, base: string) => p.startsWith(`${base}/sources`) },
+  { to: '', label: '总览', title: '项目总体概览与最近分析', end: true, match: (p: string, base: string) => p === base || p === `${base}/` },
+  {
+    to: 'cognition',
+    label: '项目认知',
+    title: '系统对项目结构、模块关系与演进的理解视图',
+    match: (p: string, base: string) => p.startsWith(`${base}/cognition`),
+  },
+  { to: 'analysis', label: '分析', title: '需求影响分析会话与报告', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
+  {
+    to: 'knowledge',
+    label: '知识库',
+    title: '经审批沉淀的知识资产、待审队列、变更记录与质量治理',
+    match: (p: string, base: string) => p.startsWith(`${base}/knowledge`),
+  },
+  { to: 'sources', label: '数据源', title: '代码仓库、上传目录与索引构建', match: (p: string, base: string) => p.startsWith(`${base}/sources`) },
 ];
 
 export default function ProjectWorkspaceShell() {
@@ -71,6 +81,11 @@ export default function ProjectWorkspaceShell() {
   const latestSource = cognition?.sources?.[0];
   const pendingCount = knowledge?.pending?.batches ?? 0;
   const attentionCount = cognition?.attention?.length ?? 0;
+  const sectionHint = location.pathname.startsWith(`${base}/cognition`)
+    ? '项目认知：从代码与需求中提炼的项目结构、模块关系与演进视图。'
+    : location.pathname.startsWith(`${base}/knowledge`)
+      ? '知识库：经审批沉淀、可检索复用的知识资产，以及待审、变更与质量治理。'
+      : '';
 
   const switchProject = (nextId: string) => {
     if (!nextId || nextId === projectId) return;
@@ -173,6 +188,7 @@ export default function ProjectWorkspaceShell() {
                 key={item.label}
                 to={target}
                 end={item.end}
+                title={item.title}
                 className={() => `project-tab${active ? ' active' : ''}`}
                 aria-current={active ? 'page' : undefined}
               >
@@ -182,6 +198,7 @@ export default function ProjectWorkspaceShell() {
             );
           })}
         </nav>
+        {sectionHint && <p className="project-tab-hint">{sectionHint}</p>}
       </div>
 
       <div className="project-shell-body">
