@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import uuid
@@ -21,7 +22,7 @@ from reqradar.kernel.models import (
 from services.api import requirement_archive as archive
 
 
-def _zip_bytes(files: dict[str, str]) -> bytes:
+def _zip_bytes(files: dict[str, str | bytes]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
@@ -45,6 +46,33 @@ def test_parse_requirement_archive_skips_readme_and_non_markdown():
     assert doc["collection"] == "v2.20"
     assert doc["title"] == "收费医保优化"
     assert doc["content_hash"]
+
+
+def test_parse_requirement_archive_supports_multiformat_documents():
+    data = _zip_bytes(
+        {
+            "v2.20/README.md": "# index\n",
+            "v2.20/01-收费.md": "# 收费\n\n正文内容\n",
+            "v2.20/02-流程.pdf": b"%PDF-1.4 fake",
+            "v2.20/03-接口.docx": b"PK\x03\x04fake-docx",
+            "v2.20/04-页面.html": "<html><body><h1>页面需求</h1></body></html>",
+        }
+    )
+    docs = archive.parse_requirement_archive(data)
+    by_code = {doc["release_code"]: doc for doc in docs}
+    assert set(by_code) == {
+        "v2.20/01-收费",
+        "v2.20/02-流程",
+        "v2.20/03-接口",
+        "v2.20/04-页面",
+    }
+    assert by_code["v2.20/01-收费"]["source_format"] == "md"
+    assert by_code["v2.20/01-收费"]["content"].startswith("# 收费")
+    assert by_code["v2.20/02-流程"]["source_format"] == "pdf"
+    assert by_code["v2.20/02-流程"]["raw_bytes"] == b"%PDF-1.4 fake"
+    assert by_code["v2.20/02-流程"]["content"] == ""
+    assert by_code["v2.20/04-页面"]["source_format"] == "html"
+    assert archive.archive_document_filename("v2.20/01-收费", ".pdf").endswith(".pdf")
 
 
 def test_parse_requirement_archive_rejects_path_traversal():
@@ -134,6 +162,160 @@ async def test_import_archive_creates_documents_releases_and_publishes(
             session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
         )
     assert again["summary"] == {"total": 2, "created": 0, "unchanged": 2, "published": 0}
+
+
+async def test_import_archive_converts_multiformat_documents(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="archive-multi")
+    md_calls: list[tuple[str, str]] = []
+    binary_calls: list[tuple[str, bytes, str]] = []
+
+    async def fake_ingest_markdown(project_id: str, *, release_code: str, content: str):
+        md_calls.append((release_code, content))
+        return {
+            "raw_context_id": str(uuid.uuid4()),
+            "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "document_id": f"{project_id}:md:{release_code}",
+            "source_id": f"doc:{project_id}:md:{release_code}",
+            "items_count": 1,
+        }
+
+    async def fake_ingest_document(
+        project_id: str, *, filename: str, content: bytes, mime: str
+    ):
+        binary_calls.append((filename, content, mime))
+        suffix = filename.rsplit(".", 1)[-1]
+        if suffix == "pdf":
+            title = "流程需求标题"
+            markdown = "# 流程需求标题\n\n转换后的流程需求正文"
+        else:
+            title = "接口需求"
+            markdown = "# 接口需求\n\n转换后的接口说明正文"
+        return {
+            "raw_context_id": str(uuid.uuid4()),
+            "content_hash": hashlib.sha256(content).hexdigest(),
+            "document_id": f"{project_id}:{filename}",
+            "source_id": f"doc:{project_id}:{filename}",
+            "title": title,
+            "markdown_text": markdown,
+            "items_count": 2,
+            "converted_uri": f"{project_id}/converted-{suffix}.md",
+            "converter": "markitdown",
+            "converter_version": "1.0",
+            "assets": [{"asset_id": "a" * 24, "filename": "image1.png"}],
+            "warnings": ["image_ocr_not_configured"],
+        }
+
+    monkeypatch.setattr(archive, "_ingest_markdown_document", fake_ingest_markdown)
+    monkeypatch.setattr(archive, "_ingest_archive_document", fake_ingest_document)
+    data = _zip_bytes(
+        {
+            "v2.20/README.md": "# index\n",
+            "v2.20/01-收费.md": "# 收费\n\n收费正文\n",
+            "v2.20/02-流程.pdf": b"%PDF-1.4 flow",
+            "v2.20/03-接口.docx": b"PK\x03\x04docx",
+        }
+    )
+    from reqradar.kernel.models import User
+
+    user_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                username=f"tester-{user_id.hex[:8]}",
+                email=f"{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+    user = {"user_id": str(user_id), "username": "tester"}
+    async with factory() as session:
+        preview = await archive.preview_archive(session, uuid.UUID(pid), data)
+    assert preview["summary"] == {"total": 3, "new": 3, "updated": 0, "unchanged": 0}
+    pdf_preview = next(d for d in preview["documents"] if d["release_code"] == "v2.20/02-流程")
+    assert pdf_preview["source_format"] == "pdf"
+    assert pdf_preview["requires_conversion"] is True
+
+    async with factory() as session:
+        result = await archive.import_archive(
+            session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
+        )
+    assert result["summary"] == {"total": 3, "created": 3, "unchanged": 0, "published": 3}
+    assert len(md_calls) == 1
+    assert len(binary_calls) == 2
+    assert {call[1] for call in binary_calls} == {b"%PDF-1.4 flow", b"PK\x03\x04docx"}
+    assert all(call[0].endswith((".pdf", ".docx")) for call in binary_calls)
+
+    async with factory() as session:
+        releases = list((await session.execute(select(RequirementRelease))).scalars().all())
+        by_code = {release.release_code: release for release in releases}
+        pdf_release = by_code["v2.20/02-流程"]
+        assert pdf_release.title == "流程需求标题"
+        assert "转换后的流程需求正文" in pdf_release.content
+        assert pdf_release.context_json["source_format"] == "pdf"
+        assert pdf_release.context_json["archive_content_hash"] == hashlib.sha256(
+            b"%PDF-1.4 flow"
+        ).hexdigest()
+        assert pdf_release.context_json["assets"][0]["asset_id"] == "a" * 24
+        assert pdf_release.context_json["converter"] == "markitdown"
+        docs = list((await session.execute(select(RequirementDocument))).scalars().all())
+        pdf_doc = next(doc for doc in docs if doc.release_code == "v2.20/02-流程")
+        assert pdf_doc.consolidated_text == pdf_release.content
+        assert pdf_doc.source_files[0]["source_format"] == "pdf"
+        assert pdf_doc.source_files[0]["archive_filename"].endswith(".pdf")
+        assert pdf_doc.source_files[0]["role"] == "requirement"
+
+    # 再次导入相同内容：二进制按归档哈希判定未变化，不再调用转换/摄取
+    md_calls.clear()
+    binary_calls.clear()
+    async with factory() as session:
+        again = await archive.import_archive(
+            session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
+        )
+    assert again["summary"] == {"total": 3, "created": 0, "unchanged": 3, "published": 0}
+    assert md_calls == []
+    assert binary_calls == []
+
+
+async def test_import_archive_rejects_empty_converted_markdown(
+    runtime_pg, seed_project, monkeypatch
+):
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="archive-empty-convert")
+
+    async def fake_ingest_document(project_id: str, *, filename: str, content: bytes, mime: str):
+        return {
+            "raw_context_id": str(uuid.uuid4()),
+            "content_hash": hashlib.sha256(content).hexdigest(),
+            "markdown_text": "",
+        }
+
+    monkeypatch.setattr(archive, "_ingest_archive_document", fake_ingest_document)
+    from reqradar.kernel.models import User
+
+    user_id = uuid.uuid4()
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                username=f"tester-{user_id.hex[:8]}",
+                email=f"{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+    user = {"user_id": str(user_id), "username": "tester"}
+    data = _zip_bytes({"v2.20/扫描件.pdf": b"%PDF-empty"})
+    async with factory() as session:
+        with pytest.raises(HTTPException) as exc:
+            await archive.import_archive(
+                session, project_id=uuid.UUID(pid), user=user, data=data, publish=True
+            )
+    assert exc.value.status_code == 502
+    assert "未返回 Markdown 正文" in str(exc.value.detail)
 
 
 async def test_import_archive_compensates_l0_on_midway_failure(

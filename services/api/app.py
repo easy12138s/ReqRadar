@@ -5165,7 +5165,7 @@ async def preview_project_requirement_archive(
     user: CurrentUser,
     file: UploadFile | None = None,
 ):
-    """预览 Markdown 需求归档 zip（不写库，返回文档与版本计划）。"""
+    """预览需求归档 zip（Markdown/PDF/Office/HTML/TXT，不写库，返回文档与版本计划）。"""
     from uuid import UUID
 
     from services.api.requirement_archive import MAX_ARCHIVE_BYTES, preview_archive
@@ -5194,7 +5194,7 @@ async def import_project_requirement_archive(
     file: UploadFile | None = None,
     publish: bool = Form(default=False),
 ):
-    """导入 Markdown 需求归档（经 L0 摄取生成 RequirementDocument/Release，可立即发布投影）。"""
+    """导入需求归档 zip（经 L0 摄取/文档转换生成 RequirementDocument/Release，可立即发布投影）。"""
     from uuid import UUID
 
     from reqradar.kernel.models import RawContext
@@ -5236,7 +5236,9 @@ async def import_project_requirement_archive(
             source_revisions[f"doc:{raw_context_id}"] = content_hash
         release_code = str(item.get("release_code") or "")
         if release_code:
-            safe_filename = archive_document_filename(release_code)
+            safe_filename = str(
+                item.get("archive_filename") or archive_document_filename(release_code)
+            )
             rows = (
                 await session.execute(
                     select(RawContext.id).where(

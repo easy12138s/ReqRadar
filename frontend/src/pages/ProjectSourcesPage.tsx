@@ -323,7 +323,7 @@ export default function ProjectSourcesPage() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
             <FileArchive size={16} /><h2 className="rr-section-title">需求归档导入</h2>
           </div>
-          <p className="rr-muted" style={{ marginBottom: 12 }}>上传包含 Markdown 需求文档的 zip 归档，预览后导入为需求版本并同步知识投影（唯一入口，已从知识资产迁移至此）。</p>
+          <p className="rr-muted" style={{ marginBottom: 12 }}>上传包含需求文档（Markdown/PDF/DOCX/PPTX/XLSX/HTML/TXT）的 zip 归档，预览后导入为需求版本并同步知识投影（唯一入口，已从知识资产迁移至此）。</p>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <input ref={archiveInputRef} type="file" accept=".zip,application/zip" hidden onChange={(e) => { void handleArchiveFile(e.target.files?.[0] ?? null); e.target.value = ''; }} />
             <Button variant="secondary" icon={<Upload size={13} />} loading={archiveBusy} onClick={() => archiveInputRef.current?.click()}>选择 zip 归档</Button>
