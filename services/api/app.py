@@ -2677,7 +2677,9 @@ async def global_search(
             "counts": {"projects": 0, "sessions": 0, "knowledge": 0},
         }
 
+    search_started = time.perf_counter()
     project_ids = await _accessible_active_project_ids(session, user)
+    phase_ms: dict[str, float] = {"scope": (time.perf_counter() - search_started) * 1000}
     project_uuid_ids: list[_UUID] = []
     for pid in project_ids:
         try:
@@ -2686,6 +2688,7 @@ async def global_search(
             continue
 
     project_rows = []
+    project_started = time.perf_counter()
     if project_uuid_ids:
         project_rows = (
             await session.execute(
@@ -2694,6 +2697,7 @@ async def global_search(
                 .order_by(Project.updated_at.desc())
             )
         ).scalars().all()
+    phase_ms["projects"] = (time.perf_counter() - project_started) * 1000
 
     project_map = {str(project.id): project.name for project in project_rows}
     needle = keyword.lower()
@@ -2713,6 +2717,7 @@ async def global_search(
     # 会话关键词搜索直接查当前数据库，避免 cognitive-rt list_sessions 的
     # “最近 N 条”截断导致较早的匹配会话永远搜不到。
     session_rows = []
+    session_started = time.perf_counter()
     if project_uuid_ids:
         session_rows = (
             await session.execute(
@@ -2733,6 +2738,7 @@ async def global_search(
             {
                 "session_id": session_id,
                 "project_id": str(row.project_id) if row.project_id else "",
+                "project_name": project_map.get(str(row.project_id)) if row.project_id else None,
                 "requirement_text": requirement_text,
                 "status": row.status,
                 "total_reasoning_steps": row.total_reasoning_steps,
@@ -2743,6 +2749,8 @@ async def global_search(
         if len(matched_sessions) >= limit:
             break
 
+    phase_ms["sessions"] = (time.perf_counter() - session_started) * 1000
+    knowledge_started = time.perf_counter()
     knowledge = await knowledge_proxy.search_global_knowledge(
         user,
         keyword,
@@ -2751,6 +2759,20 @@ async def global_search(
         top_k_per_project=max(3, min(10, limit)),
         limit=limit,
         project_names=project_map,
+    )
+    phase_ms["knowledge"] = (time.perf_counter() - knowledge_started) * 1000
+    phase_ms["total"] = (time.perf_counter() - search_started) * 1000
+
+    logger.info(
+        "global_search_timing query_chars=%d accessible_projects=%d projects=%d sessions=%d "
+        "knowledge=%d degraded=%s phase_ms=%s",
+        len(keyword),
+        len(project_ids),
+        len(matched_projects),
+        len(matched_sessions),
+        len(knowledge.get("items", [])),
+        bool(knowledge.get("degraded")),
+        {key: round(value, 2) for key, value in phase_ms.items()},
     )
 
     return {

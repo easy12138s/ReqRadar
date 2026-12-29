@@ -13,6 +13,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import time
 import uuid
 from datetime import datetime
 from typing import Any
@@ -331,6 +333,13 @@ async def search_project_knowledge(
     }
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 async def search_global_knowledge(
     user: dict[str, Any],
     query: str,
@@ -347,7 +356,14 @@ async def search_global_knowledge(
     knowledge-service 的 /search 仍是项目级接口；BFF 仅按用户真实可访问项目逐个
     调用并聚合，不扩大 project_scope。项目数较多时限制扫描上限，避免一次搜索
     放大成无界请求。
+
+    性能说明（2026-12-28 取证）：9 个项目并发时每个项目都会重复执行一次查询向量
+    化与 CPU cross-encoder 精排，embedding 服务串行处理导致 5/9 项目超过 8s 超时，
+    搜索耗时 12.2s 且 degraded。跨项目聚合默认关闭逐项目精排（GLOBAL_SEARCH_SKIP_RERANK，
+    可设 0 回滚），保留全部项目扫描与 RRF 融合，并由 knowledge-service 查询向量缓存
+    复用同一 query 的向量；降级语义与 8s 单项目超时保持不变。
     """
+    started_at = time.perf_counter()
     text = str(query or "").strip()
     if not text:
         return {"items": [], "total": 0, "projects_searched": 0, "degraded": False}
@@ -359,6 +375,9 @@ async def search_global_knowledge(
     degraded_projects = 0
     targets = project_ids[:100]
     semaphore = asyncio.Semaphore(6)
+    skip_rerank = _env_bool("GLOBAL_SEARCH_SKIP_RERANK", True)
+    phase_totals: dict[str, float] = {}
+    phase_counts: dict[str, int] = {}
 
     async def search_one(project_id: str) -> tuple[str, dict[str, Any] | None, bool]:
         principal = user_principal(user, project_id=project_id)
@@ -372,6 +391,7 @@ async def search_global_knowledge(
                         node_types=types,
                         freshness=freshness or None,
                         top_k=max(1, min(int(top_k_per_project), 20)),
+                        skip_rerank=skip_rerank,
                     ),
                     timeout=8.0,
                 )
@@ -388,6 +408,12 @@ async def search_global_knowledge(
         searched += 1
         if degraded:
             degraded_projects += 1
+        timing = data.get("timing_ms")
+        if isinstance(timing, dict):
+            for phase, value in timing.items():
+                if isinstance(value, (int, float)):
+                    phase_totals[phase] = phase_totals.get(phase, 0.0) + float(value)
+                    phase_counts[phase] = phase_counts.get(phase, 0) + 1
         for item in data.get("fused") or []:
             if not isinstance(item, dict):
                 continue
@@ -406,6 +432,21 @@ async def search_global_knowledge(
 
     items.sort(key=_score, reverse=True)
     capped = items[: max(1, min(int(limit), 100))]
+    avg_phases = {
+        phase: round(phase_totals[phase] / max(1, phase_counts[phase]), 2)
+        for phase in sorted(phase_totals)
+    }
+    logger.info(
+        "global_search_knowledge_timing targets=%d searched=%d degraded=%d skip_rerank=%s "
+        "elapsed_ms=%.1f candidates=%d avg_phase_ms=%s",
+        len(targets),
+        searched,
+        degraded_projects,
+        skip_rerank,
+        (time.perf_counter() - started_at) * 1000,
+        len(items),
+        avg_phases,
+    )
     return {
         "items": capped,
         "total": len(capped),

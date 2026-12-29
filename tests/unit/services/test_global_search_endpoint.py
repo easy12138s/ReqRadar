@@ -78,4 +78,5 @@ async def test_global_search_returns_grouped_projects_sessions_knowledge(monkeyp
     assert response["counts"] == {"projects": 1, "sessions": 1, "knowledge": 1}
     assert response["projects"][0]["name"] == "支付平台"
     assert response["sessions"][0]["session_id"] == "s-1"
+    assert response["sessions"][0]["project_name"] == "支付平台"
     assert response["knowledge"][0]["project_name"] == "支付平台"

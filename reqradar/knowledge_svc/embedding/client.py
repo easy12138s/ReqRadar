@@ -15,8 +15,10 @@
 """
 
 import asyncio
+import logging
 import os
 import time
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, cast
 
@@ -24,6 +26,8 @@ import httpx
 
 from reqradar.knowledge_svc.config import get_settings
 from reqradar.knowledge_svc.observability.metrics import EMBEDDING_CALLS, EMBEDDING_DURATION
+
+logger = logging.getLogger(__name__)
 
 # 与 embedding_server.MAX_EMBED_TEXTS 对齐的客户端侧分块上限（两端需同步维护）
 MAX_TEXTS_PER_REQUEST = 128
@@ -88,6 +92,16 @@ class EmbeddingClient:
         self._concurrency = asyncio.Semaphore(
             max(1, int(os.environ.get("EMBEDDING_MAX_CONCURRENCY", "4")))
         )
+        # 查询向量短 TTL 缓存 + 同 query 并发合并（single-flight）：
+        # 跨项目全局搜索会对同一 query 并发调用多个项目级 /search，避免重复 embedding 串行耗时。
+        self._query_cache_ttl = max(
+            0.0, float(os.environ.get("EMBEDDING_QUERY_CACHE_TTL_SECONDS", "60"))
+        )
+        self._query_cache_max = max(
+            1, int(os.environ.get("EMBEDDING_QUERY_CACHE_MAX_ENTRIES", "128"))
+        )
+        self._query_cache: OrderedDict[tuple[str, str | None, str | None], tuple[float, list[float]]] = OrderedDict()
+        self._query_inflight: dict[tuple[str, str | None, str | None], asyncio.Task[list[float]]] = {}
 
     async def embed(
         self,
@@ -218,10 +232,51 @@ class EmbeddingClient:
         prompt: str | None = None,
         prompt_name: str | None = None,
     ) -> list[float]:
-        """单文本向量化，便捷方法，调用 embed([text]) 取首元素。
+        """单文本向量化（查询侧带短 TTL 缓存与同 key single-flight 合并）。
 
         prompt / prompt_name 透传指令感知参数（见 embed）。
         """
+        key = (text, prompt, prompt_name)
+        ttl = self._query_cache_ttl
+        if ttl > 0:
+            now = time.monotonic()
+            cached = self._query_cache.get(key)
+            if cached is not None and now - cached[0] < ttl:
+                self._query_cache.move_to_end(key)
+                return list(cached[1])
+            inflight = self._query_inflight.get(key)
+            if inflight is not None:
+                # 共享同一查询的进行中任务；shield 避免单个调用方超时取消影响其他项目。
+                return list(await asyncio.shield(inflight))
+
+            async def _compute() -> list[float]:
+                try:
+                    result = await self.embed([text], prompt=prompt, prompt_name=prompt_name)
+                    vector = result[0]
+                    if self._query_cache_ttl > 0:
+                        self._query_cache[key] = (time.monotonic(), list(vector))
+                        self._query_cache.move_to_end(key)
+                        while len(self._query_cache) > self._query_cache_max:
+                            self._query_cache.popitem(last=False)
+                    return vector
+                finally:
+                    self._query_inflight.pop(key, None)
+
+            task = asyncio.create_task(_compute())
+            self._query_inflight[key] = task
+
+            def _consume_task_result(done_task: asyncio.Task[list[float]]) -> None:
+                # 调用方可能因项目级超时被取消；shield 后的后台任务仍需取走异常，避免
+                # "Task exception was never retrieved" 与未释放资源。
+                if done_task.cancelled():
+                    return
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("查询向量 single-flight 计算失败: %s", exc)
+
+            task.add_done_callback(_consume_task_result)
+            return list(await asyncio.shield(task))
+
         result = await self.embed([text], prompt=prompt, prompt_name=prompt_name)
         return result[0]
 
@@ -324,7 +379,15 @@ class EmbeddingClient:
         return restored
 
     async def close(self) -> None:
-        """关闭底层 httpx 连接池。"""
+        """关闭底层 httpx 连接池，并清理查询缓存与在途 single-flight 任务。"""
+        tasks = list(self._query_inflight.values())
+        self._query_inflight.clear()
+        self._query_cache.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
         self._rerank_cached = None
 

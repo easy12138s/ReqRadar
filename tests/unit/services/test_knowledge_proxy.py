@@ -224,6 +224,31 @@ async def test_search_global_knowledge_aggregates_accessible_projects(mock_k):
     assert out["items"][0]["project_id"] == p2
     assert out["items"][0]["project_name"] == "项目二"
     assert mock_k.search.await_count == 2
+    assert all(call.kwargs.get("skip_rerank") is True for call in mock_k.search.await_args_list)
+    assert out["degraded"] is False
+    assert out["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_search_global_knowledge_keeps_failures_degraded_and_env_rollback(mock_k, monkeypatch):
+    p1 = str(uuid.uuid4())
+    p2 = str(uuid.uuid4())
+    user = {**USER, "project_scope": [p1, p2], "project_roles": {p1: "pm", p2: "pm"}}
+    calls = []
+
+    async def fake_search(principal, project_id, query, **kwargs):
+        calls.append(kwargs)
+        if project_id == p1:
+            return {"fused": [], "degraded": False}
+        raise RuntimeError("timeout")
+
+    mock_k.search.side_effect = fake_search
+    monkeypatch.setenv("GLOBAL_SEARCH_SKIP_RERANK", "0")
+    out = await knowledge_proxy.search_global_knowledge(user, "登录", [p1, p2], top_k_per_project=3)
+    assert out["projects_searched"] == 1
+    assert out["degraded"] is True
+    assert out["degraded_reason"] == "1 个项目检索失败或降级"
+    assert all(call.get("skip_rerank") is False for call in calls)
 
 
 @pytest.mark.asyncio
