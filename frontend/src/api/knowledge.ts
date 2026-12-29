@@ -60,6 +60,15 @@ export async function getKnowledgeDetail(projectId: string, knowledgeId: string)
   return data;
 }
 
+/** 资产页代码绑定汇总：代码位置、关联需求、近期提交与待复核状态 */
+export async function getAssetCodeSummary(
+  projectId: string,
+  nodeIds: string[],
+): Promise<{ project_id: string; items: Record<string, import('@/types/knowledge').AssetCodeSummaryItem> }> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/asset-code-summary`, { node_ids: nodeIds });
+  return data;
+}
+
 /** 最近知识更新条目（Dashboard 卡片用） */
 export interface RecentKnowledgeItem {
   id: string;

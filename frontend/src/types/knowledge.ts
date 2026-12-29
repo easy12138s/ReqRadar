@@ -58,6 +58,50 @@ export interface KnowledgeEntry {
   vector_score?: number | null;
   vector_ready?: boolean;
   is_deleted?: boolean;
+  code_binding?: AssetCodeBinding | null;
+  code_stale?: boolean;
+}
+
+export interface AssetCodeModuleRef {
+  code_module_id?: string | null;
+  module_type?: string;
+  qualified_name?: string;
+  short_name?: string;
+  file_path?: string;
+  line_start?: number;
+  line_end?: number | null;
+}
+
+export interface AssetCodeBinding {
+  status: string;
+  stale: boolean;
+  reason?: string;
+  code_ref?: Record<string, unknown>;
+  code_module?: AssetCodeModuleRef | null;
+  git_commit?: string | null;
+}
+
+export interface AssetCodeSummaryItem {
+  node_id: string;
+  title?: string | null;
+  code_ref?: Record<string, unknown> | null;
+  code_binding?: AssetCodeBinding | null;
+  stale: boolean;
+  code_module?: AssetCodeModuleRef | null;
+  requirements: Array<{
+    node_id?: string | null;
+    requirement_key?: string | null;
+    title?: string | null;
+    status: string;
+    source_kind?: string;
+    link_type?: string;
+  }>;
+  recent_commits: Array<{
+    commit_hash: string;
+    committed_at?: string | null;
+    author?: string;
+    summary?: string;
+  }>;
 }
 
 export interface KnowledgeQueryParams {

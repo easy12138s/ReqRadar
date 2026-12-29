@@ -4,7 +4,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { Dropdown, Input, Modal, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { AlertTriangle, BookOpen, ChevronLeft, ChevronRight, Copy, LayoutGrid, List, MoreHorizontal, Plus, RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react';
-import { deprecateKnowledge, getKnowledgeOverview, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
+import { deprecateKnowledge, getAssetCodeSummary, getKnowledgeOverview, getProjectKnowledge, queryKnowledge } from '@/api/knowledge';
 import { submitNodeCreate } from '@/api/cognition';
 import type { FreshnessStatus, KnowledgeEntry, KnowledgeType } from '@/types/knowledge';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
@@ -113,6 +113,21 @@ export default function KnowledgeAssetsPage() {
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const displayItems = searchActive ? rawItems.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE) : rawItems;
+  const codeAssetIds = useMemo(
+    () => displayItems
+      .filter((entry) => entry.knowledge_type === 'CodeSnippet')
+      .map((entry) => entry.knowledge_id ?? entry.id ?? '')
+      .filter(Boolean),
+    [displayItems],
+  );
+  const assetSummaryQuery = useQuery({
+    queryKey: ['asset-code-summary', projectId, codeAssetIds.join(',')],
+    queryFn: () => getAssetCodeSummary(projectId, codeAssetIds),
+    enabled: !!projectId && codeAssetIds.length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: 15_000,
+    retry: false,
+  });
 
   const stats = useMemo(() => {
     const summary = listQuery.data?.freshness_summary ?? {};
@@ -305,6 +320,8 @@ export default function KnowledgeAssetsPage() {
           {displayItems.map((entry) => {
             const typeCfg = knowledgeTypeConfig[entry.knowledge_type];
             const fresh = freshnessConfig[entry.freshness];
+            const codeSummary = assetSummaryQuery.data?.items?.[entry.knowledge_id ?? entry.id ?? ''];
+            const codeModule = codeSummary?.code_module ?? null;
             return (
               <article key={entry.knowledge_id} className="rr-card rr-card--interactive" style={{ display: 'flex', flexDirection: 'column', gap: 8, cursor: 'pointer' }} onClick={() => openNode(entry)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openNode(entry); } }} role="button" tabIndex={0}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -317,6 +334,27 @@ export default function KnowledgeAssetsPage() {
                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                   {(entry.tags ?? []).slice(0, 2).map((tag) => <span key={tag} className="rr-status-badge tone-neutral">#{tag}</span>)}
                 </div>
+                {codeSummary && (codeSummary.code_ref || codeSummary.requirements.length > 0 || codeSummary.recent_commits.length > 0) && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                    {codeModule?.file_path && (
+                      <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>
+                        {codeModule.file_path}{codeModule.line_start ? `:${codeModule.line_start}${codeModule.line_end ? `-${codeModule.line_end}` : ''}` : ''}
+                      </span>
+                    )}
+                    {codeSummary.stale && <StatusBadge label="代码待复核" tone="warning" size="small" />}
+                    {codeSummary.requirements.slice(0, 2).map((req) => (
+                      <span key={`${req.node_id || req.requirement_key || ''}-${req.status}`}>
+                        需求：{req.requirement_key || req.title || req.node_id || '未命名'}
+                        {req.status !== 'confirmed' ? '（候选）' : ''}
+                      </span>
+                    ))}
+                    {codeSummary.recent_commits[0] && (
+                      <span className="rr-clamp-1">
+                        提交 {codeSummary.recent_commits[0].commit_hash.slice(0, 7)} {codeSummary.recent_commits[0].summary || ''}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 'auto', paddingTop: 8, borderTop: '1px solid var(--color-divider)', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
                   <span>置信度 {formatConfidence(entry.confidence_score ?? entry.confidence)}</span>
                   <span title={formatDateTime(entry.updated_at ?? entry.created_at)}>{formatTimeAgo(entry.updated_at ?? entry.created_at)}</span>

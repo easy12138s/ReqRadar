@@ -8,12 +8,14 @@ const getProjectKnowledgeMock = vi.fn();
 const queryKnowledgeMock = vi.fn();
 const deprecateKnowledgeMock = vi.fn();
 const getKnowledgeOverviewMock = vi.fn();
+const getAssetCodeSummaryMock = vi.fn();
 
 vi.mock('@/api/knowledge', () => ({
   getProjectKnowledge: (...args: unknown[]) => getProjectKnowledgeMock(...args),
   queryKnowledge: (...args: unknown[]) => queryKnowledgeMock(...args),
   deprecateKnowledge: (...args: unknown[]) => deprecateKnowledgeMock(...args),
   getKnowledgeOverview: (...args: unknown[]) => getKnowledgeOverviewMock(...args),
+  getAssetCodeSummary: (...args: unknown[]) => getAssetCodeSummaryMock(...args),
 }));
 vi.mock('@/components/knowledge/NodeDetailDrawer', () => ({
   default: () => <div data-testid="node-detail-drawer">drawer</div>,
@@ -67,6 +69,8 @@ describe('KnowledgeAssetsPage', () => {
     deprecateKnowledgeMock.mockReset();
     getKnowledgeOverviewMock.mockReset();
     getKnowledgeOverviewMock.mockResolvedValue(null);
+    getAssetCodeSummaryMock.mockReset();
+    getAssetCodeSummaryMock.mockResolvedValue({ project_id: 'p-1', items: {} });
     getProjectKnowledgeMock.mockResolvedValue({
       items: [entry],
       total: 1,
@@ -84,5 +88,57 @@ describe('KnowledgeAssetsPage', () => {
 
     await waitFor(() => expect(screen.getByRole('columnheader', { name: '主题' })).toBeInTheDocument());
     expect(screen.getByRole('tab', { name: /卡片/ })).toBeInTheDocument();
+  });
+
+  it('shows code binding, stale marker, related requirement and recent commit for CodeSnippet', async () => {
+    const snippet = {
+      ...entry,
+      knowledge_id: 'asset-1',
+      knowledge_type: 'CodeSnippet',
+      node_type: 'CodeSnippet',
+      topic: 'verify_token',
+      title: 'verify_token',
+      content: '校验令牌',
+      content_preview: '校验令牌',
+      source: {
+        origin: 'mcp',
+        code_ref: { file_path: 'pkg/auth.py', content_hash: 'old' },
+      },
+    };
+    getProjectKnowledgeMock.mockResolvedValue({
+      items: [snippet],
+      total: 1,
+      freshness_summary: { active: 1 },
+    });
+    getAssetCodeSummaryMock.mockResolvedValue({
+      project_id: 'p-1',
+      items: {
+        'asset-1': {
+          node_id: 'asset-1',
+          title: 'verify_token',
+          stale: true,
+          code_binding: { status: 'stale', stale: true, reason: 'content_hash_mismatch' },
+          code_module: {
+            code_module_id: 'm-1',
+            file_path: 'pkg/auth.py',
+            line_start: 1,
+            line_end: 30,
+          },
+          requirements: [
+            { node_id: 'req-1', requirement_key: 'REL-1:v2', status: 'confirmed' },
+          ],
+          recent_commits: [
+            { commit_hash: 'abcdef1234567890', committed_at: '2026-01-02T00:00:00Z', author: 'Alice', summary: 'fix login' },
+          ],
+        },
+      },
+    });
+
+    renderPage();
+    expect(await screen.findByText('verify_token')).toBeInTheDocument();
+    expect(await screen.findByText('代码待复核')).toBeInTheDocument();
+    expect(screen.getByText('pkg/auth.py:1-30')).toBeInTheDocument();
+    expect(screen.getByText(/需求：REL-1:v2/)).toBeInTheDocument();
+    expect(screen.getByText(/提交 abcdef1 fix login/)).toBeInTheDocument();
   });
 });
