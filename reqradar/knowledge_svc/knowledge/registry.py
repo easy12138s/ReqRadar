@@ -60,7 +60,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         identity_fields=("name",),
         identity_normalizer="casefold_trim",
         context_barrier=True,
-        legacy_aliases=(),
+        legacy_aliases=("project_profile", "pattern"),
     ),
     "Requirement": NodeTypeDef(
         name="Requirement",
@@ -81,6 +81,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         embed_fields=("priority", "module", "acceptance_criteria"),
         fts_fields=("module", "acceptance_criteria", "external_id"),
         identity_fields=(),
+        legacy_aliases=("requirement",),
     ),
     "CodeSnippet": NodeTypeDef(
         name="CodeSnippet",
@@ -91,7 +92,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         rerank_extra_fields=("signature", "snippet"),
         fts_fields=("name", "signature", "file_path", "responsibility", "language", "snippet"),
         identity_fields=("name", "file_path"),
-        legacy_aliases=(),
+        legacy_aliases=("code_snippet",),
     ),
     "Solution": NodeTypeDef(
         name="Solution",
@@ -100,6 +101,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         embed_fields=("approach", "version", "alternatives"),
         fts_fields=("approach", "version", "alternatives"),
         identity_fields=("approach",),
+        legacy_aliases=("solution",),
     ),
     "DesignIntent": NodeTypeDef(
         name="DesignIntent",
@@ -108,6 +110,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         embed_fields=("rationale", "trade_offs", "references"),
         fts_fields=("rationale", "trade_offs", "references"),
         identity_fields=("rationale",),
+        legacy_aliases=("design_intent",),
     ),
     "Decision": NodeTypeDef(
         name="Decision",
@@ -126,6 +129,7 @@ NODE_TYPE_DEFS: dict[str, NodeTypeDef] = {
         embed_fields=("symptom", "root_cause", "solution", "severity"),
         fts_fields=("symptom", "root_cause", "solution", "severity"),
         identity_fields=("symptom",),
+        legacy_aliases=("pitfall",),
     ),
     # ── ReqRadar 显式新增类型 ────────────────────────────────────────
     "ModuleProfile": NodeTypeDef(
@@ -431,6 +435,17 @@ def canonical_node_type(node_type: str) -> str:
     if node_type in NODE_TYPE_DEFS:
         return node_type
     return LEGACY_TYPE_ALIASES.get(node_type, node_type)
+
+
+def legacy_node_type(node_type: str | None) -> str:
+    """返回前端/旧接口使用的 legacy 类型名；无别名时回退规范名小写。"""
+    if not node_type:
+        return ""
+    canonical = canonical_node_type(str(node_type))
+    defn = NODE_TYPE_DEFS.get(canonical)
+    if defn and defn.legacy_aliases:
+        return defn.legacy_aliases[0]
+    return canonical.lower()
 
 
 def get_node_def(node_type: str) -> NodeTypeDef:

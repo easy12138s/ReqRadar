@@ -15,6 +15,7 @@ from reqradar.knowledge_svc.knowledge.registry import (
     NODE_TYPE_DEFS,
     NODE_TYPES,
     canonical_node_type,
+    legacy_node_type,
 )
 
 
@@ -48,6 +49,50 @@ def test_new_reqradar_node_types_registered():
     assert canonical_node_type("module_profile") == "ModuleProfile"
     assert canonical_node_type("architecture_constraint") == "Constraint"
     assert canonical_node_type("historical_decision") == "Decision"
+
+
+def test_legacy_aliases_have_single_source_in_registry():
+    expected = {
+        "glossary": "Glossary",
+        "module_profile": "ModuleProfile",
+        "constraint": "Constraint",
+        "architecture_constraint": "Constraint",
+        "decision": "Decision",
+        "historical_decision": "Decision",
+        "risk": "Risk",
+        "requirement": "Requirement",
+        "incident": "Incident",
+        "project_profile": "ProjectProfile",
+        "pattern": "ProjectProfile",
+        "code_snippet": "CodeSnippet",
+        "solution": "Solution",
+        "design_intent": "DesignIntent",
+        "pitfall": "Pitfall",
+    }
+    for legacy, canonical in expected.items():
+        assert canonical_node_type(legacy) == canonical
+    for canonical, legacy in (
+        ("Glossary", "glossary"),
+        ("ModuleProfile", "module_profile"),
+        ("Constraint", "constraint"),
+        ("Decision", "decision"),
+        ("Risk", "risk"),
+        ("Requirement", "requirement"),
+        ("Incident", "incident"),
+        ("ProjectProfile", "project_profile"),
+        ("CodeSnippet", "code_snippet"),
+        ("Solution", "solution"),
+        ("DesignIntent", "design_intent"),
+        ("Pitfall", "pitfall"),
+    ):
+        assert legacy_node_type(canonical) == legacy
+
+    from services.integration.client import canonical_knowledge_types
+
+    assert canonical_knowledge_types(["architecture_constraint", "historical_decision"]) == [
+        "Constraint",
+        "Decision",
+    ]
 
 
 def test_fts_trigger_sql_covers_registry_types():

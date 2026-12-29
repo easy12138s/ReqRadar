@@ -15,6 +15,7 @@ from reqradar.infrastructure.knowledge import (
 )
 from reqradar.kernel.observability import get_request_id, get_trace_id
 from reqradar.knowledge_svc.application.principal import PrincipalContext
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type
 
 logger = logging.getLogger(__name__)
 
@@ -30,23 +31,6 @@ class ServiceClientError(Exception):
         self.message = message
         self.status_code = status_code
 
-_LEGACY_TYPES = {
-    "glossary": "Glossary",
-    "module_profile": "ModuleProfile",
-    "constraint": "Constraint",
-    "decision": "Decision",
-    "risk": "Risk",
-    "requirement": "Requirement",
-    "incident": "Incident",
-    "project_profile": "ProjectProfile",
-    "pattern": "ProjectProfile",
-    "code_snippet": "CodeSnippet",
-    "solution": "Solution",
-    "design_intent": "DesignIntent",
-    "pitfall": "Pitfall",
-}
-
-
 def canonical_knowledge_types(values: str | list[str] | None) -> list[str] | None:
     if values is None:
         return None
@@ -57,7 +41,7 @@ def canonical_knowledge_types(values: str | list[str] | None) -> list[str] | Non
     )
     if not raw:
         return None
-    return list(dict.fromkeys(_LEGACY_TYPES.get(v, v) for v in raw))
+    return list(dict.fromkeys(canonical_node_type(v) for v in raw))
 
 
 class ServiceClient:

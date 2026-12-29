@@ -27,55 +27,22 @@ from reqradar.infrastructure.knowledge import (
     build_user_principal,
 )
 from reqradar.knowledge_svc.application.principal import PrincipalContext
+from reqradar.knowledge_svc.knowledge.registry import canonical_node_type, legacy_node_type
 from services.api import authz
 
 logger = logging.getLogger("reqradar.api.knowledge_proxy")
 
 knowledge_client = KnowledgeServiceClient(service_id="api-service")
 
-_CANONICAL_BY_LEGACY = {
-    "glossary": "Glossary",
-    "module_profile": "ModuleProfile",
-    "constraint": "Constraint",
-    "architecture_constraint": "Constraint",
-    "decision": "Decision",
-    "historical_decision": "Decision",
-    "risk": "Risk",
-    "requirement": "Requirement",
-    "incident": "Incident",
-    "project_profile": "ProjectProfile",
-    "pattern": "ProjectProfile",
-    "code_snippet": "CodeSnippet",
-    "solution": "Solution",
-    "design_intent": "DesignIntent",
-    "pitfall": "Pitfall",
-}
-_LEGACY_BY_CANONICAL = {
-    "Glossary": "glossary",
-    "ModuleProfile": "module_profile",
-    "Constraint": "constraint",
-    "Decision": "decision",
-    "Risk": "risk",
-    "Requirement": "requirement",
-    "Incident": "incident",
-    "ProjectProfile": "project_profile",
-    "CodeSnippet": "code_snippet",
-    "Solution": "solution",
-    "DesignIntent": "design_intent",
-    "Pitfall": "pitfall",
-}
-
 
 def legacy_type(canonical: str | None) -> str:
-    if not canonical:
-        return ""
-    return _LEGACY_BY_CANONICAL.get(canonical, canonical.lower())
+    return legacy_node_type(canonical)
 
 
 def canonical_type(value: str) -> str:
     if not value:
         return value
-    return _CANONICAL_BY_LEGACY.get(value.strip(), value.strip())
+    return canonical_node_type(value.strip())
 
 
 def canonical_types(values: str | list[str] | None) -> list[str] | None:

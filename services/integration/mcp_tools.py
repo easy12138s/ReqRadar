@@ -52,21 +52,6 @@ from services.integration.mcp_registry import get_tool_spec
 
 logger = logging.getLogger(__name__)
 
-_LEGACY_BY_CANONICAL = {
-    "Glossary": "glossary",
-    "ModuleProfile": "module_profile",
-    "Constraint": "constraint",
-    "Decision": "decision",
-    "Risk": "risk",
-    "Requirement": "requirement",
-    "Incident": "incident",
-    "ProjectProfile": "project_profile",
-    "CodeSnippet": "code_snippet",
-    "Solution": "solution",
-    "DesignIntent": "design_intent",
-    "Pitfall": "pitfall",
-}
-
 _PRESET_TYPES: dict[str, list[str]] = {
     "requirements": ["Requirement"],
     "dev_assets": [
