@@ -174,6 +174,52 @@ class TestReportContent:
         assert resp.status_code == 400
 
 
+class TestTaskStoreBoundsAndPersistence:
+    def test_cache_eviction_keeps_running_tasks(self):
+        from services.output.app import ReportTask, TaskStore
+
+        store = TaskStore(max_cached_tasks=2)
+        running = ReportTask(task_id="running", session_id="s1", status=TaskStatus.RUNNING.value)
+        completed_old = ReportTask(
+            task_id="done-1", session_id="s1", status=TaskStatus.COMPLETED.value
+        )
+        completed_new = ReportTask(
+            task_id="done-2", session_id="s1", status=TaskStatus.COMPLETED.value
+        )
+        store._cache_task(running)
+        store._cache_task(completed_old)
+        store._cache_task(completed_new)
+        assert "running" in store._tasks
+        assert len(store._tasks) <= 2
+        assert "done-1" not in store._tasks
+
+    @pytest.mark.asyncio
+    async def test_pg_fallback_for_evicted_task_status_and_content(self, runtime_pg):
+        from services.output.app import ReportTask, TaskStore
+
+        store = TaskStore(runtime_pg["sync_factory"], max_cached_tasks=1)
+        task = ReportTask(
+            task_id="persisted-task",
+            session_id="session-persisted",
+            status=TaskStatus.COMPLETED.value,
+            content="完整报告正文",
+            size_bytes=18,
+            output_uri="memory://reports/session-persisted/persisted-task.md",
+        )
+        await store.update(task)
+        store.clear()
+
+        status_task = await store.get_for_status("persisted-task")
+        assert status_task is not None
+        assert status_task.status == TaskStatus.COMPLETED.value
+        content_task = await store.get_for_content("persisted-task")
+        assert content_task is not None
+        assert content_task.content == "完整报告正文"
+        latest = await store.get_latest_for_session_or_load("session-persisted")
+        assert latest is not None
+        assert latest.task_id == "persisted-task"
+
+
 class TestSavedReportRendering:
     def test_generate_renders_saved_report_without_second_llm_call(
         self, client: TestClient, monkeypatch

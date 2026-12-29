@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -158,10 +158,20 @@ class TaskStore:
     启动时从 PG 回填缓存；运行时写操作同时更新缓存与 PG。
     """
 
-    def __init__(self, db_session_factory: object | None = None) -> None:
+    def __init__(
+        self, db_session_factory: object | None = None, max_cached_tasks: int | None = None
+    ) -> None:
         self._db_session_factory = db_session_factory
         self._tasks: dict[str, ReportTask] = {}
         self._session_tasks: dict[str, list[str]] = {}
+        self._max_cached_tasks = max(
+            1,
+            int(
+                max_cached_tasks
+                if max_cached_tasks is not None
+                else os.environ.get("OUTPUT_TASK_CACHE_MAX", "200")
+            ),
+        )
         # 串行化 PG 写入，避免同一 task_id 的并发 merge 同时判定「行不存在」而抢插主键
         self._write_lock = threading.Lock()
 
@@ -173,6 +183,38 @@ class TaskStore:
         self._tasks.clear()
         self._session_tasks.clear()
 
+    def _cache_task(self, task: ReportTask) -> None:
+        self._tasks.pop(task.task_id, None)
+        self._tasks[task.task_id] = task
+        task_ids = self._session_tasks.setdefault(task.session_id, [])
+        if task.task_id in task_ids:
+            task_ids.remove(task.task_id)
+        task_ids.append(task.task_id)
+        self._evict_if_needed()
+
+    def _evict_if_needed(self) -> None:
+        """缓存超过上限时优先淘汰最旧的已终结任务，保留运行中的任务。"""
+        if len(self._tasks) <= self._max_cached_tasks:
+            return
+        for task_id in list(self._tasks):
+            if len(self._tasks) <= self._max_cached_tasks:
+                break
+            task = self._tasks.get(task_id)
+            if task is None:
+                continue
+            if task.status in {TaskStatus.COMPLETED.value, TaskStatus.FAILED.value}:
+                self._tasks.pop(task_id, None)
+                self._remove_session_task(task.session_id, task_id)
+
+    def _remove_session_task(self, session_id: str, task_id: str) -> None:
+        task_ids = self._session_tasks.get(session_id)
+        if not task_ids:
+            return
+        if task_id in task_ids:
+            task_ids.remove(task_id)
+        if not task_ids:
+            self._session_tasks.pop(session_id, None)
+
     def create(
         self, session_id: str, output_format: str = "markdown", template_id: str | None = None
     ) -> ReportTask:
@@ -182,10 +224,7 @@ class TaskStore:
             output_format=output_format,
             template_id=template_id,
         )
-        self._tasks[task.task_id] = task
-        if session_id not in self._session_tasks:
-            self._session_tasks[session_id] = []
-        self._session_tasks[session_id].append(task.task_id)
+        self._cache_task(task)
 
         # 首次落库由 _run_generation 以 RUNNING 状态执行，避免 create 与 runner 并发抢插同一主键；
         # 入队到后台任务之间若进程异常退出，最多丢失一条尚未运行的 pending 任务记录。
@@ -233,13 +272,27 @@ class TaskStore:
         使用 asyncio.to_thread 包装同步 session 操作，避免阻塞事件循环。
         """
         await asyncio.to_thread(self._save_to_pg_sync, task)
+        self._cache_task(task)
+        self._evict_if_needed()
+
+    @staticmethod
+    def _task_from_row(row: Any, *, include_content: bool = True) -> ReportTask:
+        return ReportTask(
+            task_id=row.task_id,
+            session_id=row.session_id,
+            status=row.status,
+            output_format=row.output_format,
+            template_id=row.template_id,
+            output_uri=row.output_uri,
+            content=(row.content or "") if include_content else "",
+            size_bytes=row.size_bytes,
+            error=row.error or "",
+            created_at=row.created_at,
+            completed_at=row.completed_at,
+        )
 
     def _load_from_pg_sync(self) -> list[ReportTask]:
-        """同步查询 PG 中最近 7 天的 OutputTask 记录。
-
-        Returns:
-            ReportTask 列表（按 created_at 升序），查询失败时返回空列表。
-        """
+        """启动时只加载最近 N 条任务元数据，正文按需从 PG 读取。"""
         if not self._db_session_factory:
             return []
         from reqradar.kernel.models import OutputTask
@@ -247,29 +300,13 @@ class TaskStore:
         session = None
         try:
             session = self._db_session_factory()
-            cutoff = datetime.now(UTC) - timedelta(days=7)
             rows = (
                 session.query(OutputTask)
-                .filter(OutputTask.created_at >= cutoff)
-                .order_by(OutputTask.created_at.asc())
+                .order_by(OutputTask.created_at.desc())
+                .limit(self._max_cached_tasks)
                 .all()
             )
-            return [
-                ReportTask(
-                    task_id=r.task_id,
-                    session_id=r.session_id,
-                    status=r.status,
-                    output_format=r.output_format,
-                    template_id=r.template_id,
-                    output_uri=r.output_uri,
-                    content=r.content or "",
-                    size_bytes=r.size_bytes,
-                    error=r.error or "",
-                    created_at=r.created_at,
-                    completed_at=r.completed_at,
-                )
-                for r in rows
-            ]
+            return [self._task_from_row(r, include_content=False) for r in reversed(rows)]
         except Exception as e:
             logger.warning("OutputTask PG 加载失败: %s", e, exc_info=True)
             return []
@@ -277,23 +314,82 @@ class TaskStore:
             if session:
                 session.close()
 
-    async def load_from_pg(self) -> None:
-        """启动时从 PG 加载最近 7 天的任务到内存缓存。
+    def _load_task_from_pg_sync(
+        self, task_id: str, *, include_content: bool = False
+    ) -> ReportTask | None:
+        if not self._db_session_factory:
+            return None
+        from reqradar.kernel.models import OutputTask
 
-        回填 ``_tasks`` 和 ``_session_tasks``，保证重启后状态可恢复。
-        """
+        session = None
+        try:
+            session = self._db_session_factory()
+            row = session.query(OutputTask).filter_by(task_id=task_id).first()
+            if row is None:
+                return None
+            return self._task_from_row(row, include_content=include_content)
+        except Exception as e:
+            logger.warning("OutputTask PG 查询失败: %s", e, exc_info=True)
+            return None
+        finally:
+            if session:
+                session.close()
+
+    def _latest_completed_from_pg_sync(self, session_id: str) -> ReportTask | None:
+        if not self._db_session_factory:
+            return None
+        from reqradar.kernel.models import OutputTask
+
+        session = None
+        try:
+            session = self._db_session_factory()
+            row = (
+                session.query(OutputTask)
+                .filter(
+                    OutputTask.session_id == session_id,
+                    OutputTask.status == TaskStatus.COMPLETED.value,
+                )
+                .order_by(OutputTask.created_at.desc())
+                .first()
+            )
+            if row is None:
+                return None
+            return self._task_from_row(row, include_content=False)
+        except Exception as e:
+            logger.warning("OutputTask PG 最新报告查询失败: %s", e, exc_info=True)
+            return None
+        finally:
+            if session:
+                session.close()
+
+    async def load_from_pg(self) -> None:
+        """启动时从 PG 加载最近的元数据到内存缓存，正文按需查询。"""
         tasks = await asyncio.to_thread(self._load_from_pg_sync)
         for task in tasks:
-            self._tasks[task.task_id] = task
-            if task.session_id not in self._session_tasks:
-                self._session_tasks[task.session_id] = []
-            if task.task_id not in self._session_tasks[task.session_id]:
-                self._session_tasks[task.session_id].append(task.task_id)
+            self._cache_task(task)
         if tasks:
-            logger.info("从 PG 加载 %d 个 OutputTask 到内存缓存", len(tasks))
+            logger.info("从 PG 加载 %d 个 OutputTask 元数据到内存缓存", len(tasks))
 
     def get(self, task_id: str) -> ReportTask | None:
         return self._tasks.get(task_id)
+
+    async def get_for_status(self, task_id: str) -> ReportTask | None:
+        task = self._tasks.get(task_id)
+        if task is not None:
+            return task
+        task = await asyncio.to_thread(self._load_task_from_pg_sync, task_id, include_content=False)
+        if task is not None:
+            self._cache_task(task)
+        return task
+
+    async def get_for_content(self, task_id: str) -> ReportTask | None:
+        task = self._tasks.get(task_id)
+        if task is not None and (task.status != TaskStatus.COMPLETED.value or task.content):
+            return task
+        loaded = await asyncio.to_thread(self._load_task_from_pg_sync, task_id, include_content=True)
+        if loaded is not None:
+            return loaded
+        return task
 
     def get_latest_for_session(self, session_id: str) -> ReportTask | None:
         task_ids = self._session_tasks.get(session_id, [])
@@ -304,6 +400,15 @@ class TaskStore:
             if task and task.status == TaskStatus.COMPLETED.value:
                 return task
         return None
+
+    async def get_latest_for_session_or_load(self, session_id: str) -> ReportTask | None:
+        task = self.get_latest_for_session(session_id)
+        if task is not None:
+            return task
+        task = await asyncio.to_thread(self._latest_completed_from_pg_sync, session_id)
+        if task is not None:
+            self._cache_task(task)
+        return task
 
 
 # ---------------------------------------------------------------------------
@@ -652,7 +757,7 @@ async def generate_report(req: GenerateRequest, background_tasks: BackgroundTask
 @app.get("/internal/v2/reports/{task_id}/status")
 async def get_report_status(task_id: str):
     """查询报告生成状态（I-01 §4.2）。"""
-    task = _task_store.get(task_id)
+    task = await _task_store.get_for_status(task_id)
     if task is None:
         raise HTTPException(
             status_code=404,
@@ -676,7 +781,7 @@ async def get_report_status(task_id: str):
 @app.get("/internal/v2/reports/{session_id}/latest")
 async def get_latest_report(session_id: str):
     """获取最新报告（I-01 §9.1，供 MCP 使用）。"""
-    task = _task_store.get_latest_for_session(session_id)
+    task = await _task_store.get_latest_for_session_or_load(session_id)
     if task is None:
         return {"session_id": session_id, "reports": []}
     return {
@@ -701,7 +806,7 @@ async def reload_templates():
 @app.get("/internal/v2/reports/{task_id}/content")
 async def get_report_content(task_id: str):
     """获取报告内容。"""
-    task = _task_store.get(task_id)
+    task = await _task_store.get_for_content(task_id)
     if task is None:
         raise HTTPException(
             status_code=404,
