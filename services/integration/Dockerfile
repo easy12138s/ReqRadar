@@ -5,6 +5,7 @@ WORKDIR /app
 COPY reqradar/kernel/ reqradar/kernel/
 COPY reqradar/infrastructure/ reqradar/infrastructure/
 COPY reqradar/knowledge_svc/ reqradar/knowledge_svc/
+COPY reqradar/ingestion/ reqradar/ingestion/
 COPY services/integration/ services/integration/
 
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \

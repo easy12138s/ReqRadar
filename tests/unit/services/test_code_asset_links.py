@@ -196,6 +196,45 @@ async def test_propose_knowledge_validates_code_ref_and_records_commit_evidence(
         )
         assert incomplete["submission_id"] == "sub-1"
         assert "content_hash" not in client.calls[-1][3][0]["payload"]["source"]["code_ref"]
+
+        multi = await tools["propose_knowledge"](
+            operation_id="op-code-ref-4",
+            entity_type="CodeSnippet",
+            title="多代码引用",
+            content="def verify_token(...)",
+            properties={
+                "name": "verify_token",
+                "type": "function",
+                "responsibility": "校验令牌",
+                "file_path": "pkg/auth.py",
+            },
+            source={
+                "code_refs": [
+                    {"code_module_id": module_id},
+                    {"file_path": "pkg/auth.py"},
+                ]
+            },
+        )
+        assert multi["submission_id"] == "sub-1"
+        refs_out = client.calls[-1][3][0]["payload"]["source"]["code_refs"]
+        assert refs_out[0]["content_hash"] == "h1"
+        assert "content_hash" not in refs_out[1]
+
+        cross_refs = await tools["propose_knowledge"](
+            operation_id="op-code-ref-5",
+            entity_type="CodeSnippet",
+            title="跨项目多引用",
+            content="x",
+            properties={
+                "name": "x",
+                "type": "function",
+                "responsibility": "x",
+                "file_path": "other/x.py",
+            },
+            source={"code_refs": [{"code_module_id": other_module_id}]},
+        )
+        assert "error" in cross_refs
+        assert "code_refs[0]" in cross_refs["error"]["message"]
     finally:
         from services.integration.mcp_identity import reset_mcp_context
 

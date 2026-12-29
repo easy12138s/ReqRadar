@@ -4657,6 +4657,21 @@ def register_tools(
                 )
             knowledge_items = []
             relation_refs: list[tuple[str, str]] = []
+
+            async def _validated_code_ref(raw_ref: Any) -> dict[str, Any]:
+                if isinstance(raw_ref, dict):
+                    raw_ref = dict(raw_ref)
+                    if not raw_ref.get("file_path") and file_path:
+                        raw_ref["file_path"] = file_path
+                    if not raw_ref.get("git_commit") and git_commit:
+                        raw_ref["git_commit"] = git_commit
+                return await asyncio.to_thread(
+                    mcp_project_data.validate_code_ref,
+                    db_session_factory,
+                    effective,
+                    raw_ref,
+                )
+
             for idx, raw in enumerate(raw_items):
                 item_source = raw.get("source")
                 merged_source: dict[str, Any] = {}
@@ -4669,19 +4684,22 @@ def register_tools(
                 if request_id:
                     merged_source["request_id"] = request_id
                 if "code_ref" in merged_source and merged_source.get("code_ref") is not None:
-                    raw_code_ref = merged_source.get("code_ref")
-                    if isinstance(raw_code_ref, dict):
-                        raw_code_ref = dict(raw_code_ref)
-                        if not raw_code_ref.get("file_path") and file_path:
-                            raw_code_ref["file_path"] = file_path
-                        if not raw_code_ref.get("git_commit") and git_commit:
-                            raw_code_ref["git_commit"] = git_commit
-                    merged_source["code_ref"] = await asyncio.to_thread(
-                        mcp_project_data.validate_code_ref,
-                        db_session_factory,
-                        effective,
-                        raw_code_ref,
+                    merged_source["code_ref"] = await _validated_code_ref(
+                        merged_source.get("code_ref")
                     )
+                if "code_refs" in merged_source and merged_source.get("code_refs") is not None:
+                    raw_code_refs = merged_source.get("code_refs")
+                    if not isinstance(raw_code_refs, list):
+                        raise ValueError("source.code_refs 必须为数组")
+                    validated_refs: list[dict[str, Any]] = []
+                    for ref_index, raw_ref in enumerate(raw_code_refs):
+                        try:
+                            validated_refs.append(await _validated_code_ref(raw_ref))
+                        except Exception as exc:  # noqa: BLE001 - 补充列表下标
+                            raise ValueError(
+                                f"source.code_refs[{ref_index}] 无效: {exc}"
+                            ) from exc
+                    merged_source["code_refs"] = validated_refs
                 entity_type = raw.get("entity_type")
                 item_ref = f"item-{idx}"
                 node_payload: dict[str, Any] = {
