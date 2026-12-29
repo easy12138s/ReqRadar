@@ -57,6 +57,13 @@ async def test_get_project_cognition_summary_and_dimension_filter():
         assert "attention_count" in summary
         assert summary["dimensions_ready"] == 2
 
+        summary_dim = await tools["get_project_cognition"](
+            level="summary", dimension="governance"
+        )
+        assert len(summary_dim["dimensions"]) == 1
+        assert summary_dim["dimensions"][0]["key"] == "governance"
+        assert "key_items" not in summary_dim
+
         overview = await tools["get_project_cognition"](
             level="overview", dimension="governance"
         )

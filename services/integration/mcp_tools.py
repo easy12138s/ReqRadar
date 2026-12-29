@@ -1753,7 +1753,7 @@ def register_tools(
         level: str = "summary",
         dimension: str | None = None,
     ) -> dict:
-        """读取项目认知摘要/维度视图（summary 紧凑；overview 含维度与关键条目）。"""
+        """读取项目认知摘要/维度视图（summary 紧凑，指定 dimension 时含该维度；overview 含全部维度与关键条目）。"""
         tool_name = "get_project_cognition"
         started = time.monotonic()
         args = {"project_id": project_id, "level": level, "dimension": dimension}
@@ -1826,6 +1826,9 @@ def register_tools(
                     "attention": attention[:3],
                     "attention_truncated": len(attention) > 3,
                 }
+                if dim_filter:
+                    # 显式指定维度时 summary 也返回该维度详情，避免参数被静默忽略。
+                    payload["dimensions"] = dimensions
             else:
                 key_items = [
                     item

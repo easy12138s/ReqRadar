@@ -101,7 +101,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="project",
         description=(
             "读取项目认知状态：画像/索引状态、七维度覆盖、attention、source revisions 与关键条目。"
-            "level=summary 返回精简状态与 attention；level=overview 返回维度计数与关键条目标题。"
+            "level=summary 返回精简状态与 attention（指定 dimension 时附带该维度）；"
+            "level=overview 返回维度计数与关键条目标题。"
         ),
         scopes=("read",),
         examples=(
