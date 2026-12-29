@@ -691,6 +691,8 @@ async def submit_node_update(
                         "project_id": project_id,
                         "node_type": "ModuleProfile",
                         "status": "approved",
+                        "module_name": module_name,
+                        "module_kind": "code_directory",
                         "limit": 200,
                     },
                 )

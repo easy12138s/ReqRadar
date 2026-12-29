@@ -2617,6 +2617,9 @@ class TestKnowledgeNodeUpdateRoute:
         args = mock_knowledge.submit.call_args
         assert args.kwargs["batch_type"] == "update_node"
         assert args.kwargs["items"][0]["action"] == "update"
+        params = mock_knowledge.list_nodes.call_args.kwargs["params"]
+        assert params["module_name"] == "auth"
+        assert params["module_kind"] == "code_directory"
 
     def test_dev_can_submit_candidate_and_viewer_forbidden(
         self, mock_knowledge: AsyncMock, client: TestClient
