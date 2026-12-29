@@ -61,10 +61,17 @@ async def _apply_pg_vectors(
         return
     from sqlalchemy import text
 
-    for row_id, vec in vectors_by_id.items():
+    items = [(UUID(row_id), _vector_literal(vec)) for row_id, vec in vectors_by_id.items()]
+    for offset in range(0, len(items), 500):
+        batch = items[offset : offset + 500]
         await session.execute(
-            text(f"UPDATE {table} SET embedding_vector = CAST(:vec AS vector) WHERE id = :id"),
-            {"vec": _vector_literal(vec), "id": UUID(row_id)},
+            text(
+                f"UPDATE {table} AS target "
+                "SET embedding_vector = CAST(batch.vec AS vector) "
+                "FROM unnest(CAST(:ids AS uuid[]), CAST(:vecs AS text[])) "
+                "AS batch(id, vec) WHERE target.id = batch.id"
+            ),
+            {"ids": [row_id for row_id, _ in batch], "vecs": [vec for _, vec in batch]},
         )
 
 
@@ -79,10 +86,12 @@ async def _clear_pg_vectors(
         return
     from sqlalchemy import text
 
-    for row_id in row_ids:
+    ids = list(row_ids)
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset : offset + 500]
         await session.execute(
-            text(f"UPDATE {table} SET embedding_vector = NULL WHERE id = :id"),
-            {"id": row_id},
+            text(f"UPDATE {table} SET embedding_vector = NULL WHERE id = ANY(:ids)"),
+            {"ids": batch},
         )
 
 
