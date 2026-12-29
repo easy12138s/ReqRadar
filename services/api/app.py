@@ -5675,7 +5675,12 @@ class LlmSettings(BaseModel):
     base_url: str = Field(default="", max_length=500)
     api_key: str | None = Field(default=None, max_length=500)
     temperature: float = Field(default=0.7, ge=0, le=2)
-    max_tokens: int = Field(default=4096, ge=1, le=131072)
+    max_tokens: int = Field(
+        default=4096,
+        ge=1,
+        le=131072,
+        description="单次模型输出的最大 token 数（不是上下文窗口大小）",
+    )
 
 
 class AuditSettings(BaseModel):
@@ -5702,7 +5707,7 @@ _SETTINGS_META: dict[str, tuple[str, str]] = {
     "llm.model": ("", "LLM 模型"),
     "llm.base_url": ("", "LLM API Base URL"),
     "llm.temperature": ("0.7", "LLM Temperature"),
-    "llm.max_tokens": ("4096", "LLM Max Tokens"),
+    "llm.max_tokens": ("4096", "LLM 最大输出 Tokens"),
     "audit.retention_days": ("30", "审计日志保留天数"),
 }
 

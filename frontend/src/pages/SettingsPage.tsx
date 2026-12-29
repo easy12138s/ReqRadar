@@ -226,7 +226,7 @@ function LlmForm({ settings, saving, onSave, onDirty }: { settings: SettingsResp
     if (!modelName.trim()) next.model = '请填写模型名';
     if (!apiBaseUrl.trim()) next.baseUrl = '请填写 API Base URL';
     if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) next.temperature = '温度需在 0–2 之间';
-    if (!Number.isFinite(maxTokens) || maxTokens < 1) next.maxTokens = 'Max Tokens 必须大于 0';
+    if (!Number.isFinite(maxTokens) || maxTokens < 1) next.maxTokens = '最大输出 Tokens 必须大于 0';
     setErrors(next);
     if (Object.keys(next).length) return;
     onSave({ llm: { provider, model: modelName.trim(), base_url: apiBaseUrl.trim(), temperature, max_tokens: maxTokens } });
@@ -262,8 +262,8 @@ function LlmForm({ settings, saving, onSave, onDirty }: { settings: SettingsResp
           <FormField label="温度（Temperature）" error={errors.temperature} htmlFor="settings-temperature">
             <input id="settings-temperature" type="number" min={0} max={2} step={0.1} className="knowledge-input" value={temperature} onChange={(e) => { setTemperature(Number(e.target.value)); mark(); }} />
           </FormField>
-          <FormField label="最大 Tokens" error={errors.maxTokens} htmlFor="settings-max-tokens">
-            <input id="settings-max-tokens" type="number" min={1} className="knowledge-input" value={maxTokens} onChange={(e) => { setMaxTokens(Number(e.target.value)); mark(); }} />
+          <FormField label="最大输出 Tokens" error={errors.maxTokens} help="限制单次模型回复的输出 token 数，不是上下文窗口大小。" htmlFor="settings-max-tokens">
+            <input id="settings-max-tokens" type="number" min={1} max={131072} className="knowledge-input" value={maxTokens} onChange={(e) => { setMaxTokens(Number(e.target.value)); mark(); }} />
           </FormField>
         </div>
         {testResult && (
