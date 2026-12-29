@@ -19,16 +19,19 @@ async def test_global_search_route_registered():
 @pytest.mark.asyncio
 async def test_global_search_returns_grouped_projects_sessions_knowledge(monkeypatch):
     pid = str(uuid.uuid4())
-    project = SimpleNamespace(
-        id=uuid.UUID(pid),
-        name="支付平台",
-        description="统一支付",
-        source_type="git",
-        status="ready",
-        updated_at=None,
-    )
+    name_result = MagicMock()
+    name_result.all.return_value = [SimpleNamespace(id=uuid.UUID(pid), name="支付平台")]
     project_result = MagicMock()
-    project_result.scalars.return_value.all.return_value = [project]
+    project_result.all.return_value = [
+        SimpleNamespace(
+            id=uuid.UUID(pid),
+            name="支付平台",
+            description="统一支付",
+            source_type="git",
+            status="ready",
+            updated_at=None,
+        )
+    ]
     session_row = SimpleNamespace(
         session_id="s-1",
         project_id=pid,
@@ -40,8 +43,10 @@ async def test_global_search_returns_grouped_projects_sessions_knowledge(monkeyp
         created_at=None,
     )
     session_result = MagicMock()
-    session_result.scalars.return_value.all.return_value = [session_row]
-    session = SimpleNamespace(execute=AsyncMock(side_effect=[project_result, session_result]))
+    session_result.all.return_value = [session_row]
+    session = SimpleNamespace(
+        execute=AsyncMock(side_effect=[name_result, project_result, session_result])
+    )
 
     monkeypatch.setattr(
         api_app, "_accessible_active_project_ids", AsyncMock(return_value=[pid])

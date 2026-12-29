@@ -2663,6 +2663,9 @@ async def global_search(
     keyword = (q or "").strip()
     from uuid import UUID as _UUID
 
+    from sqlalchemy import Text, cast, or_
+    from sqlalchemy import func as sa_func
+
     from reqradar.kernel.models import CognitiveSession, Project
 
     if not keyword:
@@ -2684,67 +2687,100 @@ async def global_search(
         except (ValueError, TypeError):
             continue
 
-    project_rows = []
+    escaped = (
+        keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    pattern = f"%{escaped}%"
+    project_map: dict[str, str] = {}
+    matched_projects = []
     project_started = time.perf_counter()
     if project_uuid_ids:
+        name_rows = (
+            await session.execute(
+                select(Project.id, Project.name).where(Project.id.in_(project_uuid_ids))
+            )
+        ).all()
+        project_map = {str(row.id): row.name for row in name_rows}
         project_rows = (
             await session.execute(
-                select(Project)
-                .where(Project.id.in_(project_uuid_ids), Project.is_active == True)  # noqa: E712
+                select(
+                    Project.id,
+                    Project.name,
+                    Project.description,
+                    Project.source_type,
+                    Project.status,
+                    Project.updated_at,
+                )
+                .where(
+                    Project.id.in_(project_uuid_ids),
+                    Project.is_active == True,  # noqa: E712
+                    or_(
+                        cast(Project.id, Text).ilike(pattern, escape="\\"),
+                        Project.name.ilike(pattern, escape="\\"),
+                        sa_func.coalesce(Project.description, "").ilike(pattern, escape="\\"),
+                    ),
+                )
                 .order_by(Project.updated_at.desc())
+                .limit(limit)
             )
-        ).scalars().all()
+        ).all()
+        matched_projects = [
+            {
+                "id": str(row.id),
+                "name": row.name,
+                "description": row.description,
+                "source_type": row.source_type,
+                "status": row.status,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+            for row in project_rows
+        ]
     phase_ms["projects"] = (time.perf_counter() - project_started) * 1000
 
-    project_map = {str(project.id): project.name for project in project_rows}
-    needle = keyword.lower()
-    matched_projects = [
-        {
-            "id": str(project.id),
-            "name": project.name,
-            "description": project.description,
-            "source_type": project.source_type,
-            "status": project.status,
-            "updated_at": project.updated_at.isoformat() if project.updated_at else None,
-        }
-        for project in project_rows
-        if needle in f"{project.id} {project.name} {project.description or ''}".lower()
-    ][:limit]
-
-    # 会话关键词搜索直接查当前数据库，避免 cognitive-rt list_sessions 的
-    # “最近 N 条”截断导致较早的匹配会话永远搜不到。
-    session_rows = []
+    # 会话关键词搜索直接查当前数据库并在 SQL 层过滤/截断，避免加载全部历史 Session。
+    matched_sessions = []
     session_started = time.perf_counter()
     if project_uuid_ids:
+        requirement_text_expr = sa_func.coalesce(
+            cast(CognitiveSession.config["requirement_text"], Text), ""
+        )
         session_rows = (
             await session.execute(
-                select(CognitiveSession)
-                .where(CognitiveSession.project_id.in_(project_uuid_ids))
+                select(
+                    CognitiveSession.session_id,
+                    CognitiveSession.project_id,
+                    CognitiveSession.config,
+                    CognitiveSession.status,
+                    CognitiveSession.total_reasoning_steps,
+                    CognitiveSession.last_checkpoint_version,
+                    CognitiveSession.created_at,
+                )
+                .where(
+                    CognitiveSession.project_id.in_(project_uuid_ids),
+                    or_(
+                        cast(CognitiveSession.session_id, Text).ilike(pattern, escape="\\"),
+                        requirement_text_expr.ilike(pattern, escape="\\"),
+                    ),
+                )
                 .order_by(CognitiveSession.created_at.desc())
+                .limit(limit)
             )
-        ).scalars().all()
-
-    matched_sessions = []
-    for row in session_rows:
-        config = row.config if isinstance(row.config, dict) else {}
-        requirement_text = str(config.get("requirement_text") or "")
-        session_id = str(row.session_id)
-        if needle not in f"{session_id} {requirement_text}".lower():
-            continue
-        matched_sessions.append(
-            {
-                "session_id": session_id,
-                "project_id": str(row.project_id) if row.project_id else "",
-                "project_name": project_map.get(str(row.project_id)) if row.project_id else None,
-                "requirement_text": requirement_text,
-                "status": row.status,
-                "total_reasoning_steps": row.total_reasoning_steps,
-                "last_checkpoint_version": row.last_checkpoint_version,
-                "created_at": row.created_at.isoformat() if row.created_at else "",
-            }
-        )
-        if len(matched_sessions) >= limit:
-            break
+        ).all()
+        for row in session_rows:
+            config = row.config if isinstance(row.config, dict) else {}
+            requirement_text = str(config.get("requirement_text") or "")
+            matched_sessions.append(
+                {
+                    "session_id": str(row.session_id),
+                    "project_id": str(row.project_id) if row.project_id else "",
+                    "project_name": project_map.get(str(row.project_id)) if row.project_id else None,
+                    "requirement_text": requirement_text,
+                    "status": row.status,
+                    "total_reasoning_steps": row.total_reasoning_steps,
+                    "last_checkpoint_version": row.last_checkpoint_version,
+                    "created_at": row.created_at.isoformat() if row.created_at else "",
+                }
+            )
 
     phase_ms["sessions"] = (time.perf_counter() - session_started) * 1000
     knowledge_started = time.perf_counter()
