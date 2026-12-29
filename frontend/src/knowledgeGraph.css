@@ -64,7 +64,7 @@
   display: flex;
   align-items: stretch;
   gap: 14px;
-  min-height: 680px;
+  min-height: 520px;
 }
 .kg-main-panel {
   flex: 1;
@@ -77,8 +77,8 @@
   flex-shrink: 0;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  max-height: 680px;
+  border-radius: var(--radius-md);
+  max-height: min(760px, calc(100vh - 260px));
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -218,7 +218,7 @@
 }
 .kg-tooltip-hint {
   margin-top: 6px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--rr-accent);
 }
 .kg-status-bar {
@@ -260,11 +260,11 @@
   color: var(--color-text-primary);
 }
 .kg-side-subtle {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
 }
 .kg-warn-pill {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--state-warning);
   background: var(--state-warning-bg);
   border-radius: 999px;
@@ -315,7 +315,7 @@
   line-height: 1.2;
 }
 .kg-stat-grid span {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
 }
 .kg-community-list {
@@ -414,7 +414,7 @@
 }
 .kg-legend-item em {
   font-style: normal;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
 }
@@ -449,7 +449,7 @@
   display: flex;
   gap: 6px;
   padding: 12px 16px 16px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.55;
   color: var(--color-text-tertiary);
 }
@@ -478,7 +478,7 @@
   border: 1px solid var(--color-border-light);
   background: var(--color-bg);
   color: var(--color-text-secondary);
-  font-size: 10px;
+  font-size: 11px;
   font-family: inherit;
   cursor: pointer;
 }
@@ -515,7 +515,7 @@
   border-radius: 4px;
   background: var(--color-bg-secondary);
   color: var(--color-text-secondary);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.55;
 }
 .kg-freshness-pill {
@@ -523,11 +523,11 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
 }
 .kg-key-code {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   font-family: var(--font-mono);
   background: var(--color-bg-secondary);
@@ -596,7 +596,7 @@
   background: transparent;
   border-radius: 4px;
   padding: 3px 8px;
-  font-size: 10px;
+  font-size: 11px;
   font-family: inherit;
   color: var(--color-text-secondary);
   cursor: pointer;
@@ -617,7 +617,7 @@
   background: #FAF5FF;
   border: 1px solid var(--rr-accent-border);
   color: var(--rr-accent);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
 }
 .kg-path-card {
@@ -632,7 +632,7 @@
   align-items: center;
   justify-content: space-between;
   margin-bottom: 6px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--rr-accent);
 }
@@ -645,7 +645,7 @@
   border: none;
   background: transparent;
   color: var(--color-text-tertiary);
-  font-size: 10px;
+  font-size: 11px;
   cursor: pointer;
   text-decoration: underline;
 }
@@ -659,14 +659,14 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .kg-path-node > button {
   border: none;
   background: transparent;
   padding: 0;
   font-family: inherit;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-primary);
   cursor: pointer;
   text-align: left;
@@ -697,7 +697,7 @@
 }
 .kg-detail-block summary::before {
   content: '▸';
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
 }
 .kg-detail-block[open] summary::before {
@@ -714,7 +714,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
 }
 .kg-kv-row span {
@@ -825,7 +825,7 @@
   margin-bottom: 6px;
 }
 .kg-edge-type-line code {
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   color: var(--color-text-tertiary);
   background: var(--color-bg-secondary);
@@ -877,7 +877,7 @@
   color: var(--color-text-primary);
 }
 .kg-hierarchy-root-sub {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   margin-top: 1px;
 }
@@ -927,7 +927,7 @@
   flex-shrink: 0;
 }
 .kg-hier-community-desc {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   flex: 1;
   min-width: 0;
@@ -936,7 +936,7 @@
   white-space: nowrap;
 }
 .kg-hier-count-pill {
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   font-weight: 600;
   color: var(--color-text-secondary);
@@ -978,7 +978,7 @@
   color: var(--color-text-primary);
 }
 .kg-hier-module-meta {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   margin-left: auto;
   flex-shrink: 0;
@@ -1038,7 +1038,7 @@
   flex-shrink: 0;
 }
 .kg-hier-req-key {
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   color: var(--color-text-tertiary);
   flex-shrink: 0;
@@ -1135,7 +1135,7 @@
 .kg-hier-relation-title {
   flex: 1;
   min-width: 0;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -1153,7 +1153,7 @@
   border: none;
   background: transparent;
   color: var(--rr-accent);
-  font-size: 10px;
+  font-size: 11px;
   font-family: inherit;
   cursor: pointer;
   padding: 2px 4px;

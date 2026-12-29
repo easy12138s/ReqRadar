@@ -1,97 +1,133 @@
 import { useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Empty, Input, Modal, Spin, Tag, message } from 'antd';
+import { Modal, Table, message } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import { Boxes, FileCode2, GitBranch, Plus, Search } from 'lucide-react';
 import { getProjectKnowledge } from '@/api/knowledge';
-import { getModuleCode, listCodeModules, submitNodeCreate, updateKnowledgeNode } from '@/api/cognition';
+import { getModuleCode, listCodeModules, submitNodeCreate, updateKnowledgeNode, type CodeModuleItem } from '@/api/cognition';
 import type { KnowledgeEntry } from '@/types/knowledge';
+import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
-import { useAuth } from '@/context/AuthContext';
-import { getProjectCapabilities } from '@/utils/projectCapabilities';
-import { buildModuleSource, moduleCodeRefsOf } from '@/utils/moduleCodeRefs';
-import type { ModuleCodeRefDraft } from '@/utils/moduleCodeRefs';
+import Segmented from '@/components/ui/Segmented';
+import StatusBadge from '@/components/ui/StatusBadge';
+import Skeleton from '@/components/ui/Skeleton';
+import ErrorState from '@/components/ui/ErrorState';
+import EmptyState from '@/components/ui/EmptyState';
+import FormField from '@/components/ui/FormField';
+import { usePermission } from '@/hooks/usePermission';
+import { buildModuleSource, moduleCodeRefsOf, type ModuleCodeRefDraft } from '@/utils/moduleCodeRefs';
+import { extractErrorMessage } from '@/utils/errors';
+import { stripMarkdown } from '@/utils/format';
+import { freshnessConfig } from '@/constants/statusMappings';
 
-type ViewMode = 'business' | 'code_directory' | 'dependencies';
+type ViewMode = 'modules' | 'code' | 'deps';
 
 interface ModuleFormState {
   name: string;
   responsibility: string;
   boundary: string;
-  business_domain: string;
+  businessDomain: string;
   inputs: string;
   outputs: string;
-  related_requirements: string;
-  code_refs: ModuleCodeRefDraft[];
+  relatedRequirements: string;
+  codeRefs: ModuleCodeRefDraft[];
 }
 
 const EMPTY_FORM: ModuleFormState = {
-  name: '',
-  responsibility: '',
-  boundary: '',
-  business_domain: '',
-  inputs: '',
-  outputs: '',
-  related_requirements: '',
-  code_refs: [],
+  name: '', responsibility: '', boundary: '', businessDomain: '', inputs: '', outputs: '', relatedRequirements: '', codeRefs: [],
 };
 
 function nodeIdOf(entry: KnowledgeEntry): string {
   return entry.knowledge_id ?? entry.id ?? '';
 }
 
-function refsOf(entry: KnowledgeEntry): ModuleCodeRefDraft[] {
-  return moduleCodeRefsOf(entry);
-}
-
-function ModuleDependencyRow({ projectId, entry }: { projectId: string; entry: KnowledgeEntry }) {
+function DependencyRow({ projectId, entry }: { projectId: string; entry: KnowledgeEntry }) {
+  const [open, setOpen] = useState(false);
   const id = nodeIdOf(entry);
   const props = entry.properties ?? {};
-  const { data: code } = useQuery({
+  const { data: code, isLoading, isError, refetch } = useQuery({
     queryKey: ['module-code', projectId, id],
     queryFn: () => getModuleCode(projectId, id),
-    enabled: !!projectId && !!id,
+    enabled: open,
     retry: false,
   });
   return (
-    <div style={rowStyle}>
-      <strong>{String(props.module_name ?? entry.title ?? '模块')}</strong>
-      <span style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-        代码模块 {code?.items.length ?? 0} · 依赖边 {code?.edges.length ?? 0}
-      </span>
+    <div className="rr-panel" style={{ padding: '10px 12px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <strong style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{String(props.module_name ?? entry.title ?? '模块')}</strong>
+        <span className="rr-muted">代码模块 {code?.items.length ?? '—'} · 依赖边 {code?.edges.length ?? '—'}</span>
+        <Button variant="secondary" size="sm" onClick={() => setOpen((v) => !v)}>{open ? '收起' : '查看依赖'}</Button>
+      </div>
+      {open && (
+        <div style={{ marginTop: 10 }}>
+          {isLoading ? <Skeleton rows={2} /> : isError ? <ErrorState compact title="依赖数据加载失败" onRetry={() => void refetch()} /> : (code?.edges.length ?? 0) === 0 ? (
+            <div className="rr-muted">该模块暂无已识别依赖边。</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {(code?.edges ?? []).slice(0, 20).map((edge, idx) => (
+                <div key={`${edge.from_id}-${edge.to_id}-${idx}`} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', flexWrap: 'wrap' }}>
+                  <code>{edge.from_id.slice(0, 8)}</code>
+                  <span style={{ color: 'var(--rr-accent)' }}>→ {edge.dep_type} →</span>
+                  <code>{edge.to_id.slice(0, 8)}</code>
+                </div>
+              ))}
+              {(code?.edges.length ?? 0) > 20 && <span className="rr-muted">仅展示前 20 条依赖边，共 {code?.edges.length} 条。</span>}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
 export default function ProjectModulesPage() {
-  const { projectId } = useParams<{ projectId: string }>();
+  const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const capabilities = getProjectCapabilities(user, projectId);
-  const [view, setView] = useState<ViewMode>('business');
+  const perm = usePermission(projectId);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawView = searchParams.get('view');
+  const view: ViewMode = rawView === 'code' || rawView === 'deps' ? rawView : 'modules';
+  const setView = (next: ViewMode) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === 'modules') params.delete('view'); else params.set('view', next);
+    setSearchParams(params, { replace: true });
+  };
+  const [keyword, setKeyword] = useState('');
+  const [domainFilter, setDomainFilter] = useState('');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
   const [form, setForm] = useState<ModuleFormState>(EMPTY_FORM);
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
-  const { data, isLoading } = useQuery({
+  const modulesQuery = useQuery({
     queryKey: ['project-modules', projectId],
-    queryFn: () => getProjectKnowledge(projectId!, { types: 'module_profile', limit: 200 }),
+    queryFn: () => getProjectKnowledge(projectId, { types: 'module_profile', limit: 200 }),
     enabled: !!projectId,
   });
-  const { data: codeModuleData } = useQuery({
+  const codeQuery = useQuery({
     queryKey: ['code-modules', projectId],
-    queryFn: () => listCodeModules(projectId!, { limit: 500 }),
-    enabled: !!projectId && view === 'code_directory',
+    queryFn: () => listCodeModules(projectId, { limit: 500 }),
+    enabled: !!projectId,
   });
 
-  const allModules = useMemo(() => data?.items ?? [], [data]);
-  const businessModules = useMemo(
-    () => allModules.filter((item) => item.properties?.module_kind !== 'code_directory'),
-    [allModules],
-  );
-  const codeDirectoryModules = useMemo(
-    () => allModules.filter((item) => item.properties?.module_kind === 'code_directory'),
-    [allModules],
-  );
+  const allModules = useMemo(() => modulesQuery.data?.items ?? [], [modulesQuery.data]);
+  const businessModules = useMemo(() => allModules.filter((item) => item.properties?.module_kind !== 'code_directory'), [allModules]);
+  const domains = useMemo(() => Array.from(new Set(businessModules.map((m) => String(m.properties?.business_domain ?? '').trim()).filter(Boolean))), [businessModules]);
+  const filteredModules = useMemo(() => {
+    const kw = keyword.trim().toLowerCase();
+    return businessModules.filter((entry) => {
+      const props = entry.properties ?? {};
+      if (domainFilter && String(props.business_domain ?? '') !== domainFilter) return false;
+      if (kw && !`${String(props.module_name ?? entry.title ?? '')} ${entry.content ?? ''} ${moduleCodeRefsOf(entry).map((r) => r.file_path).join(' ')}`.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+  }, [businessModules, keyword, domainFilter]);
+
+  const codeItems = useMemo(() => {
+    const kw = keyword.trim().toLowerCase();
+    return (codeQuery.data?.items ?? []).filter((m) => !kw || `${m.qualified_name} ${m.short_name} ${m.file_path} ${m.module_type}`.toLowerCase().includes(kw));
+  }, [codeQuery.data, keyword]);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -101,17 +137,14 @@ export default function ProjectModulesPage() {
         responsibility: form.responsibility.trim(),
         module_kind: 'business',
         boundary: form.boundary.trim(),
-        business_domain: form.business_domain.trim(),
+        business_domain: form.businessDomain.trim(),
         inputs: form.inputs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
         outputs: form.outputs.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
-        related_requirements: form.related_requirements
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
+        related_requirements: form.relatedRequirements.split(',').map((s) => s.trim()).filter(Boolean),
       };
-      const source = buildModuleSource(projectId!, editing, form.code_refs);
+      const source = buildModuleSource(projectId, editing, form.codeRefs);
       if (editing) {
-        return updateKnowledgeNode(projectId!, nodeIdOf(editing), {
+        return updateKnowledgeNode(projectId, nodeIdOf(editing), {
           base_version: Number(editing.version ?? 1),
           operation_id: `ui-module-update:${nodeIdOf(editing)}:${Date.now()}`,
           title: form.name.trim(),
@@ -121,7 +154,7 @@ export default function ProjectModulesPage() {
           source,
         });
       }
-      return submitNodeCreate(projectId!, {
+      return submitNodeCreate(projectId, {
         entity_type: 'ModuleProfile',
         operation_id: `ui-module-create:${projectId}:${Date.now()}`,
         title: form.name.trim(),
@@ -132,21 +165,21 @@ export default function ProjectModulesPage() {
       });
     },
     onSuccess: (res) => {
-      message.success(`模块候选已提交（${res.status ?? 'pending_review'}）`);
+      message.success(`模块候选已提交（${res.status === 'pending_review' ? '待审批' : '已保存'}）`);
       setFormOpen(false);
       setEditing(null);
       void queryClient.invalidateQueries({ queryKey: ['project-modules', projectId] });
       void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
     },
-    onError: () => message.error('保存模块失败，请检查输入'),
+    onError: (err) => message.error(extractErrorMessage(err, '保存模块失败，请检查输入')),
   });
 
   const openCreate = () => {
     setEditing(null);
     setForm(EMPTY_FORM);
+    setFormErrors({});
     setFormOpen(true);
   };
-
   const openEdit = (entry: KnowledgeEntry) => {
     const props = entry.properties ?? {};
     setEditing(entry);
@@ -154,226 +187,172 @@ export default function ProjectModulesPage() {
       name: String(props.module_name ?? entry.title ?? ''),
       responsibility: String(props.responsibility ?? entry.content ?? ''),
       boundary: String(props.boundary ?? ''),
-      business_domain: String(props.business_domain ?? ''),
+      businessDomain: String(props.business_domain ?? ''),
       inputs: Array.isArray(props.inputs) ? props.inputs.join(', ') : String(props.inputs ?? ''),
       outputs: Array.isArray(props.outputs) ? props.outputs.join(', ') : String(props.outputs ?? ''),
-      related_requirements: Array.isArray(props.related_requirements)
-        ? props.related_requirements.join(', ')
-        : String(props.related_requirements ?? ''),
-      code_refs: refsOf(entry),
+      relatedRequirements: Array.isArray(props.related_requirements) ? props.related_requirements.join(', ') : String(props.related_requirements ?? ''),
+      codeRefs: moduleCodeRefsOf(entry),
     });
+    setFormErrors({});
     setFormOpen(true);
   };
+  const submitForm = () => {
+    const errs: Record<string, string> = {};
+    if (!form.name.trim()) errs.name = '请填写模块名称';
+    if (!form.responsibility.trim()) errs.responsibility = '请填写模块职责';
+    if (form.codeRefs.some((ref) => !ref.file_path.trim())) errs.codeRefs = '代码引用路径不能为空，请填写或删除空行';
+    setFormErrors(errs);
+    if (Object.keys(errs).length > 0) return;
+    saveMutation.mutate();
+  };
 
-  if (isLoading) return <Spin />;
+  const codeColumns: ColumnsType<CodeModuleItem> = [
+    { title: '符号 / 类型', key: 'symbol', width: 210, render: (_: unknown, r) => <div><div style={{ fontWeight: 500 }}>{r.short_name || r.qualified_name}</div><div className="rr-muted">{r.module_type}</div></div> },
+    { title: '路径', dataIndex: 'file_path', key: 'path', width: 280, render: (v: string) => <span className="mono" title={v}>{v.length > 46 ? `…${v.slice(-45)}` : v}</span> },
+    { title: '限定名', dataIndex: 'qualified_name', key: 'qualified', width: 220, render: (v: string) => <span className="mono rr-truncate" title={v}>{v}</span> },
+    { title: '行号', key: 'lines', width: 96, render: (_: unknown, r) => <span className="mono">{r.line_start}{r.line_end ? `-${r.line_end}` : ''}</span> },
+  ];
+
+  const loading = view === 'code' ? codeQuery.isLoading : modulesQuery.isLoading;
+  const isError = view === 'code' ? codeQuery.isError : modulesQuery.isError;
+  const retry = () => { if (view === 'code') void codeQuery.refetch(); else void modulesQuery.refetch(); };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', gap: '4px' }}>
-          {(
-            [
-              ['business', '业务模块'],
-              ['code_directory', '代码目录'],
-              ['dependencies', '代码依赖'],
-            ] as [ViewMode, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setView(key)}
-              style={{
-                ...tabButtonStyle,
-                background: view === key ? 'rgba(124,58,237,0.1)' : 'transparent',
-                color: view === key ? '#7C3AED' : 'var(--color-text-secondary)',
-                fontWeight: view === key ? 600 : 400,
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        {view === 'business' && capabilities.canWrite && (
-          <Button variant="accent" size="small" onClick={openCreate}>新建业务模块</Button>
-        )}
-      </div>
+    <div className="rr-page">
+      <PageHeader
+        level={2}
+        title="模块与代码"
+        subtitle="按业务模块理解职责边界，并查看代码结构与依赖关系。"
+        actions={
+          <>
+            <Segmented<ViewMode>
+              ariaLabel="模块与代码视图"
+              value={view}
+              onChange={setView}
+              options={[
+                { value: 'modules', label: '模块', icon: <Boxes size={13} /> },
+                { value: 'code', label: '代码结构', icon: <FileCode2 size={13} /> },
+                { value: 'deps', label: '依赖关系', icon: <GitBranch size={13} /> },
+              ]}
+            />
+            {perm.canWrite && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button>}
+          </>
+        }
+      />
 
-      {view === 'business' && (
-        businessModules.length === 0 ? (
-          <Empty description="暂无业务模块" />
+      {view !== 'deps' && (
+        <div className="rr-filter-bar">
+          <div className="rr-toolbar">
+            <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 380 }}>
+              <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
+              <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder={view === 'modules' ? '搜索模块名称、职责或代码路径…' : '搜索符号名、路径或类型…'} aria-label="搜索模块或代码" />
+            </div>
+            {view === 'modules' && (
+              <select className="knowledge-select" value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)} aria-label="按业务领域筛选">
+                <option value="">全部领域</option>
+                {domains.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+            )}
+            <span className="rr-muted" style={{ marginLeft: 'auto' }}>{view === 'modules' ? `共 ${filteredModules.length} 个业务模块` : `共 ${codeItems.length} 个代码模块`}</span>
+            {(keyword || domainFilter) && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDomainFilter(''); }}>清除筛选</Button>}
+          </div>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="rr-panel"><Skeleton variant={view === 'modules' ? 'cards' : 'table'} rows={view === 'modules' ? 3 : 8} /></div>
+      ) : isError ? (
+        <div className="rr-panel"><ErrorState title={view === 'code' ? '代码结构加载失败' : '模块列表加载失败'} description="暂时无法获取数据，请稍后重试。" onRetry={retry} /></div>
+      ) : view === 'modules' ? (
+        filteredModules.length === 0 ? (
+          <div className="rr-panel">
+            <EmptyState icon={<Boxes size={22} />} title={businessModules.length === 0 ? '暂无业务模块' : '没有匹配的业务模块'} description={businessModules.length === 0 ? '可新建模块，或前往数据源触发认知构建。' : '可清除筛选查看全部模块。'} actions={perm.canWrite && businessModules.length === 0 ? <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button> : undefined} />
+          </div>
         ) : (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
-            {businessModules.map((entry) => {
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 }}>
+            {filteredModules.map((entry) => {
               const props = entry.properties ?? {};
               const id = nodeIdOf(entry);
-              const refs = refsOf(entry);
+              const refs = moduleCodeRefsOf(entry);
               const related = Array.isArray(props.related_requirements) ? props.related_requirements : [];
+              const fresh = freshnessConfig[entry.freshness];
               return (
-                <div key={id} style={cardStyle}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
-                    <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontWeight: 600, color: 'inherit' }}>
-                      {String(props.module_name ?? entry.title ?? '模块')}
-                    </Link>
-                    {capabilities.canWrite && (
-                      <button type="button" onClick={() => openEdit(entry)} style={linkButtonStyle}>编辑</button>
-                    )}
+                <article key={id} className="rr-panel rr-card--interactive" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                    <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)', lineHeight: 1.4 }}>{String(props.module_name ?? entry.title ?? '模块')}</Link>
+                    <StatusBadge label={fresh?.label ?? entry.freshness} tone={fresh?.tone ?? 'neutral'} size="small" />
                   </div>
-                  <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)', marginTop: '4px' }}>
-                    领域：{String(props.business_domain || '—')}
+                  <div className="rr-muted">领域：{String(props.business_domain || '—')}</div>
+                  <p className="rr-clamp-2" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{stripMarkdown(entry.content) || '暂无职责说明'}</p>
+                  <div className="rr-muted">代码路径 {refs.length} · 关联需求 {related.length}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 2, paddingTop: 8, borderTop: '1px solid var(--color-divider)' }}>
+                    <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontSize: 'var(--text-sm)' }}>进入模块 →</Link>
+                    {perm.canWrite && <Button variant="ghost" size="sm" onClick={() => openEdit(entry)}>编辑</Button>}
                   </div>
-                  <p style={{ fontSize: '13px', margin: '6px 0' }}>{entry.content}</p>
-                  <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                    <Tag>{entry.freshness}</Tag>
-                    <Tag>代码路径 {refs.length}</Tag>
-                    <Tag>关联需求 {related.length}</Tag>
-                  </div>
-                </div>
+                </article>
               );
             })}
           </div>
         )
-      )}
-
-      {view === 'code_directory' && (
-        codeDirectoryModules.length === 0 ? (
-          (codeModuleData?.items ?? []).length === 0 ? (
-            <Empty description="暂无代码目录型模块" />
+      ) : view === 'code' ? (
+        <div className="rr-panel rr-panel--flush">
+          {codeItems.length === 0 ? (
+            <EmptyState icon={<FileCode2 size={22} />} title={(codeQuery.data?.items ?? []).length === 0 ? '暂无代码模块' : '没有匹配的代码模块'} description="代码索引完成后会展示类、函数、文件与行号信息。" />
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {(codeModuleData?.items ?? []).map((module) => (
-                <div key={module.id} style={rowStyle}>
-                  <strong>{module.qualified_name}</strong>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-                    {module.file_path} · {module.module_type}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {codeDirectoryModules.map((entry) => {
-              const props = entry.properties ?? {};
-              const refs = refsOf(entry);
-              return (
-                <div key={nodeIdOf(entry)} style={rowStyle}>
-                  <strong>{String(props.module_name ?? entry.title ?? '')}</strong>
-                  <span style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-                    {refs.map((r) => r.file_path).join(', ') || '—'}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )
-      )}
-
-      {view === 'dependencies' && (
+            <Table<CodeModuleItem> dataSource={codeItems} columns={codeColumns} rowKey="id" size="small" scroll={{ x: 820 }} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 个代码模块` }} />
+          )}
+        </div>
+      ) : (
         businessModules.length === 0 ? (
-          <Empty description="暂无业务模块依赖" />
+          <div className="rr-panel"><EmptyState icon={<GitBranch size={22} />} title="暂无业务模块依赖" description="创建业务模块并关联代码路径后，可在此按模块展开依赖关系。" /></div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            {businessModules.map((entry) => (
-              <ModuleDependencyRow key={nodeIdOf(entry)} projectId={projectId!} entry={entry} />
-            ))}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="rr-muted">依赖关系默认折叠，展开时按模块加载代码模块与依赖边，避免首屏逐模块请求。</div>
+            {businessModules.map((entry) => <DependencyRow key={nodeIdOf(entry)} projectId={projectId} entry={entry} />)}
           </div>
         )
       )}
 
-      <Modal
-        open={formOpen}
-        title={editing ? '编辑业务模块' : '新建业务模块'}
-        onCancel={() => setFormOpen(false)}
-        onOk={() => {
-          if (!form.name.trim() || !form.responsibility.trim()) {
-            message.warning('请填写模块名称与职责');
-            return;
-          }
-          saveMutation.mutate();
-        }}
-        okText="提交候选"
-        confirmLoading={saveMutation.isPending}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <Input placeholder="模块名称 *" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} />
-          <Input.TextArea placeholder="职责 *" rows={2} value={form.responsibility} onChange={(e) => setForm((f) => ({ ...f, responsibility: e.target.value }))} />
-          <Input.TextArea placeholder="边界" rows={2} value={form.boundary} onChange={(e) => setForm((f) => ({ ...f, boundary: e.target.value }))} />
-          <Input placeholder="业务领域" value={form.business_domain} onChange={(e) => setForm((f) => ({ ...f, business_domain: e.target.value }))} />
-          <Input placeholder="输入（逗号分隔）" value={form.inputs} onChange={(e) => setForm((f) => ({ ...f, inputs: e.target.value }))} />
-          <Input placeholder="输出（逗号分隔）" value={form.outputs} onChange={(e) => setForm((f) => ({ ...f, outputs: e.target.value }))} />
-          <Input placeholder="关联需求 release_code（逗号分隔）" value={form.related_requirements} onChange={(e) => setForm((f) => ({ ...f, related_requirements: e.target.value }))} />
-          <div>
-            <div style={{ fontSize: '12px', marginBottom: '4px' }}>代码引用（code_refs）</div>
-            {form.code_refs.map((ref, idx) => (
-              <div key={idx} style={{ display: 'flex', gap: '4px', marginBottom: '4px' }}>
-                <Input
-                  placeholder="路径，如 src/auth"
-                  value={ref.file_path}
-                  onChange={(e) => setForm((f) => ({
-                    ...f,
-                    code_refs: f.code_refs.map((r, i) => (i === idx ? { ...r, file_path: e.target.value } : r)),
-                  }))}
-                />
-                <select
-                  value={ref.symbol_kind}
-                  onChange={(e) => setForm((f) => ({
-                    ...f,
-                    code_refs: f.code_refs.map((r, i) => (i === idx ? { ...r, symbol_kind: e.target.value } : r)),
-                  }))}
-                >
-                  {['directory', 'file', 'module', 'class', 'function', 'method'].map((kind) => (
-                    <option key={kind} value={kind}>{kind}</option>
-                  ))}
+      <Modal open={formOpen} title={editing ? '编辑业务模块' : '新建业务模块'} okText="提交候选" cancelText="取消" confirmLoading={saveMutation.isPending} onCancel={() => setFormOpen(false)} onOk={submitForm} width={680}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '65vh', overflowY: 'auto', paddingRight: 4 }}>
+          <FormField label="模块名称" required error={formErrors.name} htmlFor="module-name">
+            <input id="module-name" className="knowledge-input" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} />
+          </FormField>
+          <FormField label="职责" required error={formErrors.responsibility} htmlFor="module-responsibility">
+            <textarea id="module-responsibility" className="knowledge-input" style={{ height: 76, padding: '8px 10px' }} value={form.responsibility} onChange={(e) => setForm((f) => ({ ...f, responsibility: e.target.value }))} />
+          </FormField>
+          <FormField label="边界" htmlFor="module-boundary">
+            <textarea id="module-boundary" className="knowledge-input" style={{ height: 60, padding: '8px 10px' }} value={form.boundary} onChange={(e) => setForm((f) => ({ ...f, boundary: e.target.value }))} />
+          </FormField>
+          <FormField label="业务领域" htmlFor="module-domain">
+            <input id="module-domain" className="knowledge-input" value={form.businessDomain} onChange={(e) => setForm((f) => ({ ...f, businessDomain: e.target.value }))} placeholder="如：医保、药库、收费" />
+          </FormField>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <FormField label="输入" help="逗号分隔" htmlFor="module-inputs"><input id="module-inputs" className="knowledge-input" value={form.inputs} onChange={(e) => setForm((f) => ({ ...f, inputs: e.target.value }))} /></FormField>
+            <FormField label="输出" help="逗号分隔" htmlFor="module-outputs"><input id="module-outputs" className="knowledge-input" value={form.outputs} onChange={(e) => setForm((f) => ({ ...f, outputs: e.target.value }))} /></FormField>
+          </div>
+          <FormField label="关联需求" help="填写需求 release_code 或 requirement_key，逗号分隔；用于显式关联需求节点。" htmlFor="module-requirements">
+            <input id="module-requirements" className="knowledge-input" value={form.relatedRequirements} onChange={(e) => setForm((f) => ({ ...f, relatedRequirements: e.target.value }))} />
+          </FormField>
+          <div className="rr-field">
+            <span className="rr-field-label">代码引用（code_refs）</span>
+            <div className="rr-muted">用于将模块与代码目录/文件/符号显式关联，路径前缀会参与影响面匹配。</div>
+            {form.codeRefs.map((ref, idx) => (
+              <div key={idx} style={{ display: 'flex', gap: 6, marginTop: 6, alignItems: 'center' }}>
+                <input aria-label={`代码引用路径 ${idx + 1}`} className="knowledge-input" style={{ flex: 1 }} placeholder="如 src/modules/insurance" value={ref.file_path} onChange={(e) => setForm((f) => ({ ...f, codeRefs: f.codeRefs.map((r, i) => (i === idx ? { ...r, file_path: e.target.value } : r)) }))} />
+                <select aria-label={`符号类型 ${idx + 1}`} className="knowledge-select" value={ref.symbol_kind} onChange={(e) => setForm((f) => ({ ...f, codeRefs: f.codeRefs.map((r, i) => (i === idx ? { ...r, symbol_kind: e.target.value } : r)) }))}>
+                  <option value="directory">目录</option><option value="file">文件</option><option value="module">模块</option><option value="class">类</option><option value="function">函数</option><option value="method">方法</option>
                 </select>
-                <button
-                  type="button"
-                  onClick={() => setForm((f) => ({ ...f, code_refs: f.code_refs.filter((_, i) => i !== idx) }))}
-                >
-                  删除
-                </button>
+                <Button variant="danger" size="sm" onClick={() => setForm((f) => ({ ...f, codeRefs: f.codeRefs.filter((_, i) => i !== idx) }))}>删除</Button>
               </div>
             ))}
-            <Button
-              variant="ghost"
-              size="small"
-              onClick={() => setForm((f) => ({ ...f, code_refs: [...f.code_refs, { file_path: '', symbol_kind: 'directory' }] }))}
-            >
-              添加代码引用
-            </Button>
+            {formErrors.codeRefs && <div className="rr-field-error">{formErrors.codeRefs}</div>}
+            <div style={{ marginTop: 6 }}>
+              <Button variant="secondary" size="sm" icon={<Plus size={12} />} onClick={() => setForm((f) => ({ ...f, codeRefs: [...f.codeRefs, { file_path: '', symbol_kind: 'directory' }] }))}>添加代码引用</Button>
+            </div>
           </div>
         </div>
       </Modal>
     </div>
   );
 }
-
-const cardStyle: React.CSSProperties = {
-  border: '1px solid var(--color-border)',
-  borderRadius: '8px',
-  padding: '12px',
-  background: 'var(--color-surface)',
-};
-const rowStyle: React.CSSProperties = {
-  border: '1px solid var(--color-border-light)',
-  borderRadius: '8px',
-  padding: '10px 12px',
-  display: 'flex',
-  justifyContent: 'space-between',
-  gap: '8px',
-  background: 'var(--color-surface)',
-};
-const tabButtonStyle: React.CSSProperties = {
-  border: 'none',
-  borderRadius: '6px',
-  padding: '5px 10px',
-  cursor: 'pointer',
-  fontSize: '13px',
-};
-const linkButtonStyle: React.CSSProperties = {
-  border: 'none',
-  background: 'transparent',
-  color: '#7C3AED',
-  cursor: 'pointer',
-  padding: 0,
-  fontSize: '12px',
-};

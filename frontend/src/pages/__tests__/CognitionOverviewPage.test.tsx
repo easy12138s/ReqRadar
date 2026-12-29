@@ -75,7 +75,7 @@ describe('CognitionOverviewPage', () => {
 
   it('renders cognition summary, dimensions and core entities', async () => {
     renderPage();
-    expect(await screen.findByText('认知概览')).toBeInTheDocument();
+    expect(await screen.findByText('维度覆盖与缺失')).toBeInTheDocument();
     expect(screen.getByText('250')).toBeInTheDocument();
     expect(screen.getByText(/支付结算/)).toBeInTheDocument();
     expect(screen.getByText('重要需求')).toBeInTheDocument();

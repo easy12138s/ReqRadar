@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowRight,
@@ -51,7 +51,7 @@ interface KnowledgeGraphExplorerSidebarProps {
 }
 
 function EdgeTypePill({ edgeType }: { edgeType: string }) {
-  const color = edgeTypeConfig[edgeType]?.color ?? '#6B7280';
+  const color = edgeTypeConfig[edgeType]?.color ?? 'var(--color-text-tertiary)';
   const label = edgeTypeConfig[edgeType]?.label ?? edgeType;
   return (
     <span
@@ -59,10 +59,11 @@ function EdgeTypePill({ edgeType }: { edgeType: string }) {
         display: 'inline-flex',
         alignItems: 'center',
         gap: 4,
-        fontSize: 10,
+        fontSize: 'var(--text-xs)',
         fontWeight: 500,
         color,
-        background: `${color}14`,
+        background: 'var(--color-bg-secondary)',
+        border: '1px solid var(--color-border-light)',
         borderRadius: 4,
         padding: '1px 6px',
         lineHeight: 1.6,
@@ -75,7 +76,7 @@ function EdgeTypePill({ edgeType }: { edgeType: string }) {
 }
 
 function NodeTypePill({ node }: { node: KnowledgeEntry }) {
-  const color = knowledgeTypeConfig[node.knowledge_type]?.color ?? '#6B7280';
+  const color = knowledgeTypeConfig[node.knowledge_type]?.color ?? 'var(--color-text-tertiary)';
   const label = knowledgeTypeConfig[node.knowledge_type]?.label ?? node.knowledge_type;
   return (
     <span
@@ -83,10 +84,11 @@ function NodeTypePill({ node }: { node: KnowledgeEntry }) {
         display: 'inline-flex',
         alignItems: 'center',
         gap: 4,
-        fontSize: 10,
+        fontSize: 'var(--text-xs)',
         fontWeight: 500,
         color,
-        background: `${color}14`,
+        background: 'var(--color-bg-secondary)',
+        border: '1px solid var(--color-border-light)',
         borderRadius: 4,
         padding: '1px 6px',
         lineHeight: 1.6,
@@ -137,6 +139,14 @@ export default function KnowledgeGraphExplorerSidebar({
 }: KnowledgeGraphExplorerSidebarProps) {
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.knowledge_id, n])), [nodes]);
   const selectedNode = selectedNodeId ? nodeById.get(selectedNodeId) ?? null : null;
+  const [nodeQuery, setNodeQuery] = useState('');
+  const [nodeLimit, setNodeLimit] = useState(40);
+  const accessibleNodes = useMemo(() => {
+    const kw = nodeQuery.trim().toLowerCase();
+    return nodes
+      .filter((n) => !kw || `${n.topic} ${n.title ?? ''} ${n.requirement_key ?? ''} ${(n.tags ?? []).join(' ')}`.toLowerCase().includes(kw))
+      .sort((a, b) => a.topic.localeCompare(b.topic, 'zh-CN'));
+  }, [nodes, nodeQuery]);
 
   const visibleCommunityStats = useMemo(() => {
     const counts = new Map<string, { total: number; byType: Record<string, number> }>();
@@ -245,7 +255,7 @@ export default function KnowledgeGraphExplorerSidebar({
                             key={type}
                             style={{
                               width: `${(count / Math.max(1, stat.total)) * 100}%`,
-                              background: knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.color ?? '#94A3B8',
+                              background: knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.color ?? 'var(--color-text-tertiary)',
                             }}
                           />
                         ))}
@@ -270,7 +280,7 @@ export default function KnowledgeGraphExplorerSidebar({
               <div key={type} className="kg-legend-item">
                 <span
                   className="kg-legend-dot"
-                  style={{ background: cfg?.color ?? '#94A3B8' }}
+                  style={{ background: cfg?.color ?? 'var(--color-text-tertiary)' }}
                 />
                 <span>{cfg?.label ?? type}</span>
                 <em>{count}</em>
@@ -302,7 +312,7 @@ export default function KnowledgeGraphExplorerSidebar({
                 >
                   <span
                     className="kg-legend-line"
-                    style={{ background: disabled ? '#CBD5E1' : cfg?.color ?? '#6B7280' }}
+                    style={{ background: disabled ? 'var(--color-border)' : cfg?.color ?? 'var(--color-text-tertiary)' }}
                   />
                   <span>{cfg?.label ?? type}</span>
                   <em>{count}</em>
@@ -310,6 +320,48 @@ export default function KnowledgeGraphExplorerSidebar({
               );
             })}
         </div>
+      </div>
+
+      <div className="kg-side-section">
+        <div className="kg-side-title-row">
+          <span className="kg-side-title">节点列表</span>
+          <span className="kg-side-subtle">键盘可用 · Enter 选中</span>
+        </div>
+        <label className="sr-only" htmlFor="graph-node-search">搜索节点列表</label>
+        <input
+          id="graph-node-search"
+          value={nodeQuery}
+          onChange={(e) => { setNodeQuery(e.target.value); setNodeLimit(40); }}
+          placeholder="搜索节点标题 / 需求编号 / 标签…"
+          className="knowledge-input"
+          style={{ width: '100%', marginBottom: 8 }}
+        />
+        <div role="listbox" aria-label="图谱节点列表" style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
+          {accessibleNodes.slice(0, nodeLimit).map((node) => {
+            const cfg = knowledgeTypeConfig[node.knowledge_type];
+            return (
+              <button
+                key={node.knowledge_id}
+                type="button"
+                role="option"
+                aria-selected={selectedNodeId === node.knowledge_id}
+                className="knowledge-node-row"
+                onClick={() => onSelectNode(node.knowledge_id)}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectNode(node.knowledge_id); } }}
+              >
+                <span style={{ width: 6, height: 6, borderRadius: '50%', background: cfg?.color ?? 'var(--color-text-tertiary)', flexShrink: 0 }} />
+                <span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-xs)' }}>{node.topic}</span>
+                <span style={{ fontSize: 12, color: 'var(--color-text-tertiary)', flexShrink: 0 }}>{cfg?.label ?? node.knowledge_type}</span>
+              </button>
+            );
+          })}
+          {accessibleNodes.length === 0 && <span className="rr-muted">没有匹配的节点</span>}
+        </div>
+        {accessibleNodes.length > nodeLimit && (
+          <button type="button" className="knowledge-link-btn" style={{ marginTop: 6 }} onClick={() => setNodeLimit((v) => v + 40)}>
+            显示更多节点（剩余 {accessibleNodes.length - nodeLimit}）
+          </button>
+        )}
       </div>
 
       <div className="kg-side-note">
@@ -554,7 +606,7 @@ export default function KnowledgeGraphExplorerSidebar({
             <button type="button" onClick={() => onSelectNode(edge.source)} disabled={!source}>
               {source ? shortTopic(source.topic, 40) : shortTopic(edge.source, 12)}
             </button>
-            <span className="kg-edge-arrow" style={{ color: cfg?.color ?? '#6B7280' }}>
+            <span className="kg-edge-arrow" style={{ color: cfg?.color ?? 'var(--color-text-tertiary)' }}>
               <ArrowRight size={16} />
             </span>
             <button type="button" onClick={() => onSelectNode(edge.target)} disabled={!target}>
@@ -562,7 +614,7 @@ export default function KnowledgeGraphExplorerSidebar({
             </button>
           </div>
           <div className="kg-edge-type-line">
-            <span style={{ color: cfg?.color ?? '#6B7280', fontWeight: 600 }}>
+            <span style={{ color: cfg?.color ?? 'var(--color-text-tertiary)', fontWeight: 600 }}>
               {cfg?.label ?? edge.edge_type}
             </span>
             <code>{edge.edge_type}</code>

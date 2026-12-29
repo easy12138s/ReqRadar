@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minus, Plus, RotateCcw } from 'lucide-react';
+import { Maximize2, Minus, Plus } from 'lucide-react';
 import type { KnowledgeEntry } from '@/types/knowledge';
 import { edgeTypeConfig, knowledgeTypeConfig } from '@/constants/statusMappings';
 import {
@@ -101,15 +101,33 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+const cssColorCache = new Map<string, string>();
+
+/** Canvas 无法直接解析 CSS 变量，读取根元素实际颜色并缓存。 */
+function resolveColor(color: string): string {
+  if (!color || !color.startsWith('var(')) return color;
+  const cached = cssColorCache.get(color);
+  if (cached) return cached;
+  let resolved = '#6B7280';
+  if (typeof document !== 'undefined') {
+    const match = color.match(/var\((--[^,)]+)/);
+    const raw = match ? getComputedStyle(document.documentElement).getPropertyValue(match[1]).trim() : '';
+    if (raw) resolved = raw;
+  }
+  cssColorCache.set(color, resolved);
+  return resolved;
+}
+
 function edgeColor(edgeType: string): string {
-  return EDGE_COLORS[edgeType] ?? '#6B7280';
+  return resolveColor(EDGE_COLORS[edgeType] ?? '#6B7280');
 }
 
 function nodeColor(node: KnowledgeEntry): string {
-  return knowledgeTypeConfig[node.knowledge_type]?.color ?? '#6B7280';
+  return resolveColor(knowledgeTypeConfig[node.knowledge_type]?.color ?? '#6B7280');
 }
 
-function rgba(hex: string, alpha: number): string {
+function rgba(colorInput: string, alpha: number): string {
+  const hex = resolveColor(colorInput);
   const raw = hex.replace('#', '');
   if (raw.length === 3) {
     const r = parseInt(raw[0] + raw[0], 16);
@@ -1912,7 +1930,7 @@ export default function KnowledgeGraphExplorerCanvas({
         ref={canvasRef}
         className="kg-canvas"
         role="img"
-        aria-label="知识图谱探索画布"
+        aria-label={`知识图谱探索画布：当前展示 ${nodes.length} 个节点与 ${edges.length} 条真实关系；可使用右侧节点列表键盘选择节点`}
       />
 
       {mode === 'map' && activeCommunityId && (
@@ -1933,17 +1951,8 @@ export default function KnowledgeGraphExplorerCanvas({
         <button type="button" title="缩小" onClick={() => zoomBy(0.78)}>
           <Minus size={15} />
         </button>
-        <button type="button" title="适应画布" onClick={resetView}>
+        <button type="button" title="适应画布" aria-label="适应画布" onClick={resetView}>
           <Maximize2 size={14} />
-        </button>
-        <button
-          type="button"
-          title="重置视图"
-          onClick={() => {
-            resetView();
-          }}
-        >
-          <RotateCcw size={14} />
         </button>
       </div>
 
@@ -1959,7 +1968,7 @@ export default function KnowledgeGraphExplorerCanvas({
         <div
           ref={tooltipRef}
           className="kg-tooltip"
-          style={{ transform: `translate(${Math.min(hover.x + 16, 640)}px, ${hover.y + 16}px)` }}
+          style={{ transform: `translate(${Math.min(hover.x + 16, Math.max(12, (containerRef.current?.clientWidth ?? 640) - 300))}px, ${Math.min(hover.y + 16, Math.max(12, (containerRef.current?.clientHeight ?? 680) - 140))}px)` }}
         >
           {tooltipNode && tooltipNodeSource && (
             <>

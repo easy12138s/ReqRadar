@@ -5,10 +5,12 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import {
   Crosshair,
   Download,
+  Filter,
   ListTree,
   Network,
   RotateCcw,
   Search,
+  X,
 } from 'lucide-react';
 import { getKnowledgeGraphExplorer } from '@/api/knowledge';
 import { getProject } from '@/api/projects';
@@ -61,36 +63,81 @@ function matchesQuery(node: KnowledgeEntry, query: string): boolean {
   return haystack.includes(query.toLowerCase());
 }
 
+function initialModeFromParam(raw: string | null): ExplorerMode {
+  if (raw === 'explore' || raw === 'focus') return 'focus';
+  if (raw === 'hierarchy') return 'hierarchy';
+  return 'map';
+}
+
 export default function KnowledgeGraphPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const requestedNodeId = searchParams.get('node');
-  const [mode, setMode] = useState<ExplorerMode>('map');
-  const [queryInput, setQueryInput] = useState('');
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('approved');
-  const [freshness, setFreshness] = useState('');
-  const [selectedTypes, setSelectedTypes] = useState<Set<KnowledgeType>>(new Set(ALL_TYPES));
+  const initialQ = searchParams.get('q') ?? '';
+  const initialStatus = searchParams.get('status') || 'approved';
+  const initialFreshness = searchParams.get('freshness') || '';
+  const initialTypes = (() => {
+    const raw = searchParams.get('types');
+    if (!raw) return new Set<KnowledgeType>(ALL_TYPES);
+    const picked = raw.split(',').filter((t): t is KnowledgeType => (ALL_TYPES as string[]).includes(t));
+    return picked.length > 0 ? new Set<KnowledgeType>(picked) : new Set<KnowledgeType>(ALL_TYPES);
+  })();
+  const [mode, setMode] = useState<ExplorerMode>(() => initialModeFromParam(searchParams.get('mode')));
+  const [queryInput, setQueryInput] = useState(initialQ);
+  const [query, setQuery] = useState(initialQ);
+  const [status, setStatus] = useState(initialStatus);
+  const [freshness, setFreshness] = useState(initialFreshness);
+  const [selectedTypes, setSelectedTypes] = useState<Set<KnowledgeType>>(initialTypes);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [disabledEdgeTypes, setDisabledEdgeTypes] = useState<Set<string>>(new Set());
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() => requestedNodeId);
+  const [canvasHeight, setCanvasHeight] = useState(() => Math.max(520, Math.min(760, (typeof window !== 'undefined' ? window.innerHeight : 900) - 300)));
+  const prevNodeForUrlRef = useRef<string | null>(selectedNodeId);
   const [selectedEdgeKey, setSelectedEdgeKey] = useState<string | null>(null);
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusDepth, setFocusDepth] = useState<1 | 2 | 3>(1);
-  const [drawerNodeId, setDrawerNodeId] = useState<string | null>(null);
+  const [drawerNodeId, setDrawerNodeId] = useState<string | null>(() => requestedNodeId);
   const [path, setPath] = useState<GraphPathResult | null>(null);
   const [pathPicking, setPathPicking] = useState(false);
   const [resetSignal, setResetSignal] = useState(0);
   const [newNodeIds, setNewNodeIds] = useState<Set<string>>(new Set());
   const [newNodePulseToken, setNewNodePulseToken] = useState(0);
 
-  // 支持从知识资产 / Dashboard / 通知等入口通过 ?node= 定位认知图谱节点。
+  const lastWrittenNodeRef = useRef<string | null>(null);
+  // 仅响应外部深链 ?node=；本页写回 URL 导致的参数变化不重置筛选状态。
   useEffect(() => {
-    if (!requestedNodeId) return;
+    if (!requestedNodeId || requestedNodeId === selectedNodeId || requestedNodeId === lastWrittenNodeRef.current) return;
     setStatus('all');
     setSelectedTypes(new Set(ALL_TYPES));
     setSelectedNodeId(requestedNodeId);
-  }, [requestedNodeId]);
+    setDrawerNodeId(requestedNodeId);
+  }, [requestedNodeId, selectedNodeId]);
+
+  // URL 契约：mode=community|explore|hierarchy、q/types/status/freshness/node 可分享；默认值不写入。
+  useEffect(() => {
+    const nodeChanged = prevNodeForUrlRef.current !== selectedNodeId;
+    prevNodeForUrlRef.current = selectedNodeId;
+    lastWrittenNodeRef.current = selectedNodeId;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (mode === 'map') next.delete('mode');
+      else next.set('mode', mode === 'focus' ? 'explore' : 'hierarchy');
+      if (query) next.set('q', query); else next.delete('q');
+      if (status === 'approved') next.delete('status'); else next.set('status', status);
+      if (freshness) next.set('freshness', freshness); else next.delete('freshness');
+      if (selectedTypes.size === ALL_TYPES.length) next.delete('types');
+      else next.set('types', Array.from(selectedTypes).join(','));
+      if (selectedNodeId) next.set('node', selectedNodeId); else next.delete('node');
+      return next;
+    }, { replace: !nodeChanged });
+  }, [mode, query, status, freshness, selectedTypes, selectedNodeId, setSearchParams]);
+
+  useEffect(() => {
+    const onResize = () => setCanvasHeight(Math.max(520, Math.min(760, window.innerHeight - 300)));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const explorerQuery = useQuery({
     queryKey: ['knowledge-graph-explorer', projectId],
@@ -195,8 +242,9 @@ export default function KnowledgeGraphPage() {
     [query, filteredNodes],
   );
 
-  // 过滤后修正选中/社区/路径状态
+  // 过滤后修正选中/社区/路径状态（图谱数据加载前不清理深链选中的节点）
   useEffect(() => {
+    if (!explorerQuery.data) return;
     if (selectedNodeId && !filteredNodeSet.has(selectedNodeId)) {
       setSelectedNodeId(null);
       if (drawerNodeId === selectedNodeId) setDrawerNodeId(null);
@@ -220,6 +268,7 @@ export default function KnowledgeGraphPage() {
     activeCommunityId,
     path,
     drawerNodeId,
+    explorerQuery.data,
   ]);
 
   const effectiveFocusId = useMemo(() => {
@@ -280,6 +329,10 @@ export default function KnowledgeGraphPage() {
     (freshness ? 1 : 0) +
     (selectedTypes.size !== ALL_TYPES.length ? 1 : 0) +
     (disabledEdgeTypes.size > 0 ? 1 : 0);
+  const filterPanelCount =
+    (status !== 'approved' ? 1 : 0) +
+    (freshness ? 1 : 0) +
+    (selectedTypes.size !== ALL_TYPES.length ? 1 : 0);
 
   const clearFilters = useCallback(() => {
     setQueryInput('');
@@ -504,11 +557,13 @@ export default function KnowledgeGraphPage() {
 
   return (
     <div className="kg-page">
-      <div className="knowledge-toolbar kg-toolbar">
-        <div className="kg-toolbar-row">
+      <div className="knowledge-toolbar kg-toolbar" style={{ position: 'relative', padding: '10px 12px' }}>
+        <div className="kg-toolbar-row" style={{ flexWrap: 'nowrap' }}>
           <div className="kg-mode-switch" role="tablist" aria-label="图谱视图模式">
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === 'map'}
               className={`knowledge-segment${mode === 'map' ? ' active' : ''}`}
               onClick={() => handleModeChange('map')}
               title="全局知识星系 / 社区地图"
@@ -517,6 +572,8 @@ export default function KnowledgeGraphPage() {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === 'focus'}
               className={`knowledge-segment${mode === 'focus' ? ' active' : ''}`}
               onClick={() => handleModeChange('focus')}
               title="以节点为中心探索真实关系"
@@ -525,6 +582,8 @@ export default function KnowledgeGraphPage() {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={mode === 'hierarchy'}
               className={`knowledge-segment${mode === 'hierarchy' ? ' active' : ''}`}
               onClick={() => handleModeChange('hierarchy')}
               title="项目 → 主题社区 → 功能模块 → 需求 → 资产"
@@ -533,7 +592,7 @@ export default function KnowledgeGraphPage() {
             </button>
           </div>
 
-          <div className="kg-search-wrap">
+          <div className="kg-search-wrap" style={{ minWidth: 160 }}>
             <Search size={14} className="kg-search-icon" />
             <input
               type="text"
@@ -545,16 +604,18 @@ export default function KnowledgeGraphPage() {
               placeholder="搜索标题 / 需求主键 / 标签 / 模块"
               className="knowledge-input"
               style={{ width: '100%', paddingLeft: 32 }}
+              aria-label="搜索图谱节点"
             />
           </div>
-          <Button variant="ghost" size="small" icon={<Search size={13} />} onClick={() => setQuery(queryInput.trim())}>
-            搜索
+          <Button
+            variant={filterOpen ? 'secondary' : 'ghost'}
+            size="small"
+            icon={<Filter size={13} />}
+            onClick={() => setFilterOpen((v) => !v)}
+            aria-expanded={filterOpen}
+          >
+            筛选{filterPanelCount > 0 ? ` (${filterPanelCount})` : ''}
           </Button>
-          {activeFilterCount > 0 && (
-            <Button variant="ghost" size="small" icon={<RotateCcw size={13} />} onClick={clearFilters}>
-              清除筛选 ({activeFilterCount})
-            </Button>
-          )}
           <Button
             variant="ghost"
             size="small"
@@ -562,7 +623,7 @@ export default function KnowledgeGraphPage() {
             onClick={() => setResetSignal((v) => v + 1)}
             disabled={mode === 'hierarchy'}
           >
-            重置视图
+            重置画布
           </Button>
           <Button
             variant="ghost"
@@ -575,76 +636,93 @@ export default function KnowledgeGraphPage() {
           </Button>
         </div>
 
-        <div className="kg-toolbar-row kg-toolbar-filters">
-          <select
-            value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            className="knowledge-select"
-            aria-label="节点状态"
+        {filterOpen && (
+          <div
+            role="dialog"
+            aria-label="图谱筛选"
+            style={{ position: 'absolute', right: 12, top: 'calc(100% + 6px)', zIndex: 40, width: 'min(680px, calc(100vw - 120px))', background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-lg)', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
           >
-            <option value="approved">已生效</option>
-            <option value="archived">已归档</option>
-            <option value="all">全部状态</option>
-          </select>
-          <select
-            value={freshness}
-            onChange={(e) => setFreshness(e.target.value)}
-            className="knowledge-select"
-            aria-label="新鲜度"
-          >
-            <option value="">全部新鲜度</option>
-            {(Object.entries(freshnessConfig) as [string, { label: string }][]).map(([key, cfg]) => (
-              <option key={key} value={key}>
-                {cfg.label}
-              </option>
-            ))}
-          </select>
-          <div className="kg-type-chips">
-            {TYPE_ORDER.map((type) => {
-              const on = selectedTypes.has(type);
-              const cfg = knowledgeTypeConfig[type];
-              const count = allNodes.filter(
-                (n) => n.knowledge_type === type && matchesStatus(n, status),
-              ).length;
-              return (
-                <button
-                  key={type}
-                  type="button"
-                  onClick={() => toggleType(type)}
-                  className={`knowledge-type-chip${on ? ' active' : ''}`}
-                  aria-pressed={on}
-                  title={`${on ? '点击隐藏' : '点击显示'}${cfg.label}`}
-                >
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: '50%',
-                      background: cfg.color,
-                      opacity: on ? 1 : 0.35,
-                    }}
-                  />
-                  {cfg.label}
-                  <span style={{ opacity: 0.6 }}>{count}</span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              className="knowledge-link-btn"
-              onClick={() => setSelectedTypes(new Set(ALL_TYPES))}
-            >
-              全选
-            </button>
-            <button
-              type="button"
-              className="knowledge-link-btn"
-              onClick={() => setSelectedTypes(new Set())}
-            >
-              清空
-            </button>
+            <div className="rr-toolbar rr-toolbar--between">
+              <strong style={{ fontSize: 'var(--text-sm)' }}>筛选图谱节点</strong>
+              <div className="rr-inline-actions">
+                {activeFilterCount > 0 && (
+                  <Button variant="ghost" size="sm" icon={<RotateCcw size={12} />} onClick={clearFilters}>清除筛选 ({activeFilterCount})</Button>
+                )}
+                <button type="button" className="rr-copy-btn" aria-label="关闭筛选" onClick={() => setFilterOpen(false)}><X size={15} /></button>
+              </div>
+            </div>
+            <div className="rr-toolbar">
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value)}
+                className="knowledge-select"
+                aria-label="节点状态"
+              >
+                <option value="approved">已生效</option>
+                <option value="archived">已归档</option>
+                <option value="all">全部状态</option>
+              </select>
+              <select
+                value={freshness}
+                onChange={(e) => setFreshness(e.target.value)}
+                className="knowledge-select"
+                aria-label="新鲜度"
+              >
+                <option value="">全部新鲜度</option>
+                {(Object.entries(freshnessConfig) as [string, { label: string }][]).map(([key, cfg]) => (
+                  <option key={key} value={key}>
+                    {cfg.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="knowledge-link-btn"
+                onClick={() => setSelectedTypes(new Set(ALL_TYPES))}
+              >
+                全选类型
+              </button>
+              <button
+                type="button"
+                className="knowledge-link-btn"
+                onClick={() => setSelectedTypes(new Set())}
+              >
+                清空类型
+              </button>
+            </div>
+            <div className="kg-type-chips">
+              {TYPE_ORDER.map((type) => {
+                const on = selectedTypes.has(type);
+                const cfg = knowledgeTypeConfig[type];
+                const count = allNodes.filter(
+                  (n) => n.knowledge_type === type && matchesStatus(n, status),
+                ).length;
+                return (
+                  <button
+                    key={type}
+                    type="button"
+                    onClick={() => toggleType(type)}
+                    className={`knowledge-type-chip${on ? ' active' : ''}`}
+                    aria-pressed={on}
+                    title={`${on ? '点击隐藏' : '点击显示'}${cfg.label}`}
+                  >
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        background: cfg.color,
+                        opacity: on ? 1 : 0.35,
+                      }}
+                    />
+                    {cfg.label}
+                    <span style={{ opacity: 0.6 }}>{count}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {explorerQuery.isLoading && !explorerQuery.data ? (
@@ -707,7 +785,7 @@ export default function KnowledgeGraphPage() {
                   newNodeIds={newNodeIds}
                   newNodePulseToken={newNodePulseToken}
                   resetSignal={resetSignal}
-                  height={680}
+                  height={canvasHeight}
                   onSelectNode={handleSelectNode}
                   onSelectEdge={handleSelectEdge}
                   onEnterCommunity={handleEnterCommunity}
@@ -732,7 +810,7 @@ export default function KnowledgeGraphPage() {
                   newNodeIds={newNodeIds}
                   newNodePulseToken={newNodePulseToken}
                   resetSignal={resetSignal}
-                  height={680}
+                  height={canvasHeight}
                   onSelectNode={handleSelectNode}
                   onSelectEdge={handleSelectEdge}
                   onEnterCommunity={(communityId) => {
@@ -748,7 +826,7 @@ export default function KnowledgeGraphPage() {
                   hierarchy={hierarchy}
                   selectedNodeId={selectedNodeId}
                   onSelectNode={handleSelectNode}
-                  onOpenFullDetail={(id) => setDrawerNodeId(id)}
+                  onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); }}
                 />
               )}
             </div>
@@ -774,7 +852,7 @@ export default function KnowledgeGraphPage() {
               onClearSelection={clearSelection}
               onEnterCommunity={handleEnterCommunity}
               onExitCommunity={handleExitCommunity}
-              onOpenFullDetail={(id) => setDrawerNodeId(id)}
+              onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); }}
               onFocusNode={handleFocusNode}
               onStartPathPick={handleStartPathPick}
               onCancelPathPick={() => setPathPicking(false)}
@@ -800,10 +878,13 @@ export default function KnowledgeGraphPage() {
         projectId={projectId}
         nodeId={drawerNodeId}
         open={drawerNodeId !== null}
-        onClose={() => setDrawerNodeId(null)}
+        onClose={() => {
+          setDrawerNodeId(null);
+          setSelectedNodeId(null);
+        }}
         onSelectNode={(id) => {
           setDrawerNodeId(id);
-          handleSelectNode(id);
+          setSelectedNodeId(id);
         }}
         onExpandNeighbors={
           mode === 'focus' || mode === 'map'

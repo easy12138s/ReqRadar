@@ -44,12 +44,12 @@ function RelationRow({
         onSelectNode(relation.otherId);
       }}
     >
-      <span style={{ color: edgeCfg?.color ?? '#6B7280', display: 'inline-flex' }}>
+      <span style={{ color: edgeCfg?.color ?? 'var(--color-text-tertiary)', display: 'inline-flex' }}>
         {relation.direction === 'out' ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
       </span>
       <span
         className="kg-hier-edge-pill"
-        style={{ color: edgeCfg?.color ?? '#6B7280', background: `${edgeCfg?.color ?? '#6B7280'}14` }}
+        style={{ color: edgeCfg?.color ?? 'var(--color-text-tertiary)', background: 'var(--color-bg-secondary)' }}
       >
         {edgeCfg?.label ?? relation.edge.edge_type}
       </span>
@@ -60,7 +60,7 @@ function RelationRow({
         <span
           className="kg-hier-type-dot"
           title={knowledgeTypeConfig[other.knowledge_type]?.label ?? other.knowledge_type}
-          style={{ background: knowledgeTypeConfig[other.knowledge_type]?.color ?? '#6B7280' }}
+          style={{ background: knowledgeTypeConfig[other.knowledge_type]?.color ?? 'var(--color-text-tertiary)' }}
         />
       )}
     </button>
@@ -81,7 +81,7 @@ function RequirementRow({
   const [expanded, setExpanded] = useState(false);
   const { node } = item;
   const freshCfg = freshnessConfig[node.freshness] ?? freshnessConfig.active;
-  const typeColor = knowledgeTypeConfig[node.knowledge_type]?.color ?? '#6B7280';
+  const typeColor = knowledgeTypeConfig[node.knowledge_type]?.color ?? 'var(--color-text-tertiary)';
   const hasRelations = item.relationCount > 0;
   return (
     <div className={`kg-hier-req${selected ? ' selected' : ''}`}>
@@ -162,7 +162,7 @@ function AssetRow({
   selected: boolean;
   onSelectNode: (id: string) => void;
 }) {
-  const color = knowledgeTypeConfig[node.knowledge_type]?.color ?? '#6B7280';
+  const color = knowledgeTypeConfig[node.knowledge_type]?.color ?? 'var(--color-text-tertiary)';
   const label = knowledgeTypeConfig[node.knowledge_type]?.label ?? node.knowledge_type;
   return (
     <button
@@ -192,6 +192,7 @@ export default function KnowledgeGraphHierarchyView({
   const [expandedModules, setExpandedModules] = useState<Set<string>>(new Set());
   const [moduleLimits, setModuleLimits] = useState<Map<string, number>>(new Map());
   const [expandedAssetGroups, setExpandedAssetGroups] = useState<Set<string>>(new Set());
+  // 初始仅展开首个社区；其余可手动展开，避免首屏节点过多。
 
   const allCommunityIds = useMemo(
     () => hierarchy.communities.map((c) => c.community.id),
@@ -204,8 +205,13 @@ export default function KnowledgeGraphHierarchyView({
     }
     return keys;
   }, [hierarchy]);
+  const allAssetGroupIds = useMemo(
+    () => hierarchy.communities.filter((c) => c.assetsWithoutRequirement.length > 0).map((c) => c.community.id),
+    [hierarchy],
+  );
   const allExpanded = allCommunityIds.every((id) => expandedCommunities.has(id)) &&
-    allModuleKeys.every((key) => expandedModules.has(key));
+    allModuleKeys.every((key) => expandedModules.has(key)) &&
+    allAssetGroupIds.every((id) => expandedAssetGroups.has(id));
 
   const toggleSet = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, key: string) => {
     setter((prev) => {
@@ -238,9 +244,11 @@ export default function KnowledgeGraphHierarchyView({
               if (allExpanded) {
                 setExpandedCommunities(new Set());
                 setExpandedModules(new Set());
+                setExpandedAssetGroups(new Set());
               } else {
                 setExpandedCommunities(new Set(allCommunityIds));
                 setExpandedModules(new Set(allModuleKeys));
+                setExpandedAssetGroups(new Set(allAssetGroupIds));
               }
             }}
           >
@@ -287,7 +295,7 @@ export default function KnowledgeGraphHierarchyView({
                           aria-expanded={moduleExpanded}
                         >
                           {moduleExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                          <FolderKanban size={14} style={{ color: '#64748B' }} />
+                          <FolderKanban size={14} style={{ color: 'var(--color-text-tertiary)' }} />
                           <span className="kg-hier-module-name">{moduleItem.name}</span>
                           <span className="kg-hier-module-meta">
                             {moduleItem.totalNodes} 个需求

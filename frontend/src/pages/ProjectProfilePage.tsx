@@ -1,596 +1,344 @@
 import { useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Spin, Empty, Tag, Modal, Input, message } from 'antd';
-import { getProject, getProjectProfile, scanProjectProfile } from '@/api/projects';
-import {
-  deprecateKnowledge,
-  getProjectKnowledge,
-  putKnowledgeProfile,
-  rebuildProjectKnowledge,
-  verifyKnowledge,
-} from '@/api/knowledge';
-import type { KnowledgeEntry } from '@/types/knowledge';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Modal, message } from 'antd';
+import { ArrowRight, BookOpen, Database, Pencil, ShieldCheck } from 'lucide-react';
+import { getProject, getProjectProfile } from '@/api/projects';
 import { getCognition } from '@/api/cognition';
-import { updateKnowledgeNode } from '@/api/cognition';
+import { getProjectKnowledge, putKnowledgeProfile } from '@/api/knowledge';
+import type { KnowledgeEntry } from '@/types/knowledge';
 import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
-import { useAuth } from '@/context/AuthContext';
-import { getProjectCapabilities } from '@/utils/projectCapabilities';
+import StatusBadge from '@/components/ui/StatusBadge';
+import Skeleton from '@/components/ui/Skeleton';
+import ErrorState from '@/components/ui/ErrorState';
+import EmptyState from '@/components/ui/EmptyState';
+import FormField from '@/components/ui/FormField';
+import { usePermission } from '@/hooks/usePermission';
+import { extractErrorMessage } from '@/utils/errors';
+import { formatConfidence, formatDateTime, maskTechnicalIds, stripMarkdown } from '@/utils/format';
+import { dimensionLabels, freshnessConfig, knowledgeTypeConfig } from '@/constants/statusMappings';
+import type { FreshnessStatus } from '@/types/knowledge';
 
-interface DimensionSection {
+interface SectionDef {
   key: string;
   label: string;
-  types: string[];
-  tagFilter?: string[];
 }
 
-const SECTIONS: DimensionSection[] = [
-  {
-    key: 'identity',
-    label: 'Overview / Identity',
-    types: ['ProjectProfile', 'Glossary', 'Requirement'],
-  },
-  {
-    key: 'domain',
-    label: 'Business Domain',
-    types: ['Glossary', 'ModuleProfile', 'Constraint', 'Requirement'],
-  },
-  { key: 'architecture', label: 'Architecture', types: ['ModuleProfile', 'Decision'] },
-  { key: 'technology', label: 'Technology & Code', types: [] },
-  {
-    key: 'data_integration',
-    label: 'Data & Integration',
-    types: ['Glossary', 'Decision'],
-    tagFilter: ['data', 'api', 'integration'],
-  },
-  { key: 'governance', label: 'Engineering Governance', types: ['Constraint', 'Decision', 'Risk'] },
-  { key: 'runtime_evolution', label: 'Runtime & Evolution', types: [] },
+const SECTIONS: SectionDef[] = [
+  { key: 'overview', label: '画像概览' },
+  { key: 'identity', label: '身份与背景' },
+  { key: 'domain', label: '业务领域' },
+  { key: 'architecture', label: '架构' },
+  { key: 'technology', label: '技术与代码' },
+  { key: 'data_integration', label: '数据与集成' },
+  { key: 'governance', label: '工程治理' },
+  { key: 'runtime_evolution', label: '运行与演进' },
 ];
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
-  if (typeof detail === 'string') return detail;
-  if (detail && typeof detail === 'object' && 'error' in detail) {
-    const inner = (detail as { error?: { message?: string } }).error;
-    if (inner?.message) return inner.message;
-  }
-  return fallback;
-}
 
 function entryType(entry: KnowledgeEntry): string {
   return String(entry.node_type ?? entry.knowledge_type ?? '');
 }
 
-function evidenceEntries(entry: KnowledgeEntry): Record<string, unknown>[] {
-  const source = (entry.source ?? {}) as Record<string, unknown>;
-  const evidence = source.evidence;
-  if (Array.isArray(evidence)) {
-    return evidence.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object');
-  }
+/** 每个知识节点只归属一个主展示维度，避免跨区重复渲染。 */
+function sectionForEntry(entry: KnowledgeEntry): string {
+  const type = entryType(entry);
+  const kind = entry.properties?.module_kind ?? 'business';
+  if (type === 'ModuleProfile') return kind === 'code_directory' ? 'technology' : 'domain';
+  if (type === 'Requirement') return 'identity';
+  if (type === 'Glossary') return 'domain';
+  if (['Decision', 'Constraint', 'Risk', 'Pitfall', 'Solution', 'DesignIntent'].includes(type)) return 'governance';
+  if (type === 'ProjectProfile') return 'overview';
+  if (type === 'CodeSnippet') return 'technology';
+  return 'domain';
+}
+
+function flattenTechStack(raw: unknown): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'object') return Object.values(raw as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []));
   return [];
 }
 
-function EntryCard({
-  entry,
-  onOpen,
-  onVerify,
-  onCorrect,
-  onArchive,
-  verifying,
-  canReview,
-  canWrite,
-  canManage,
-}: {
-  entry: KnowledgeEntry;
-  onOpen: () => void;
-  onVerify: () => void;
-  onCorrect: () => void;
-  onArchive: () => void;
-  verifying: boolean;
-  canReview: boolean;
-  canWrite: boolean;
-  canManage: boolean;
-}) {
-  const evidence = evidenceEntries(entry);
-  const quality = (entry as KnowledgeEntry & { quality?: Record<string, unknown> }).quality ?? {};
-  const nodeId = entry.knowledge_id ?? entry.id ?? '';
-  return (
-    <article style={entryCardStyle} data-testid="knowledge-entry">
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-        <strong>{entry.title || entry.topic || nodeId}</strong>
-        <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-          <Tag>{entryType(entry)}</Tag>
-          <Tag color={entry.freshness === 'active' ? 'green' : entry.freshness === 'stale' ? 'orange' : 'default'}>
-            {entry.freshness}
-          </Tag>
-          {quality.human_verified === true && <Tag color="blue">已人工确认</Tag>}
-        </div>
-      </div>
-      <p style={{ margin: '6px 0', fontSize: '13px', whiteSpace: 'pre-wrap' }}>{entry.content}</p>
-      <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-        置信度：{Math.round(Number(entry.confidence_score ?? entry.confidence ?? 0) * 100)}%
-        {entry.updated_at || entry.created_at ? ` · ${entry.updated_at ?? entry.created_at}` : ''}
-      </div>
-      {evidence.length > 0 && (
-        <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-          证据：
-          {evidence.slice(0, 2).map((ev, idx) => (
-            <div key={`${String(ev.evidence_id ?? idx)}-${idx}`}>
-              [{String(ev.kind ?? 'evidence')}] {String(ev.source_uri ?? '')} — {String(ev.excerpt ?? '').slice(0, 120)}
-            </div>
-          ))}
-        </div>
-      )}
-      <div style={{ marginTop: '8px', display: 'flex', gap: '10px', fontSize: '12px' }}>
-        <button type="button" onClick={onOpen} style={linkButtonStyle}>查看详情</button>
-        {canReview && (
-          <button
-            type="button"
-            onClick={onVerify}
-            disabled={verifying}
-            style={{ ...linkButtonStyle, opacity: verifying ? 0.5 : 1 }}
-          >
-            人工验证
-          </button>
-        )}
-        {canWrite && (
-          <button type="button" onClick={onCorrect} style={linkButtonStyle}>提交修正</button>
-        )}
-        {canManage && entry.freshness === 'stale' && (
-          <button type="button" onClick={onArchive} style={linkButtonStyle}>归档</button>
-        )}
-      </div>
-    </article>
-  );
-}
-
 export default function ProjectProfilePage() {
-  const { projectId } = useParams<{ projectId: string }>();
+  const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const capabilities = getProjectCapabilities(user, projectId);
-  const [drawerNodeId, setDrawerNodeId] = useState<string | null>(null);
-  const [editingEntry, setEditingEntry] = useState<KnowledgeEntry | null>(null);
-  const [editContent, setEditContent] = useState('');
-  const [editProfileOpen, setEditProfileOpen] = useState(false);
-  const [profileForm, setProfileForm] = useState({
-    name: '',
-    description: '',
-    architecture: '',
-    tech_stack: '',
-  });
+  const perm = usePermission(projectId);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const drawerNodeId = searchParams.get('node');
+  const [editOpen, setEditOpen] = useState(false);
+  const [profileForm, setProfileForm] = useState({ name: '', description: '', architecture: '', techStack: '' });
+  const [nameError, setNameError] = useState('');
 
-  const { data: project, isLoading: projectLoading } = useQuery({
-    queryKey: ['project', projectId],
-    queryFn: () => getProject(projectId!),
-    enabled: !!projectId,
-  });
-  const { data: profileData, isLoading: profileLoading, isError: profileError } = useQuery({
-    queryKey: ['project-profile', projectId],
-    queryFn: () => getProjectProfile(projectId!),
-    enabled: !!projectId,
-  });
-  const { data: cognition } = useQuery({
-    queryKey: ['project-cognition', projectId],
-    queryFn: () => getCognition(projectId!),
-    enabled: !!projectId,
-    retry: false,
-  });
-  const { data: knowledgeData } = useQuery({
-    queryKey: ['project-knowledge-overview', projectId],
-    queryFn: () => getProjectKnowledge(projectId!, { limit: 200 }),
-    enabled: !!projectId,
-    retry: false,
-  });
+  const projectQuery = useQuery({ queryKey: ['project', projectId], queryFn: () => getProject(projectId), enabled: !!projectId, staleTime: 60_000 });
+  const profileQuery = useQuery({ queryKey: ['project-profile', projectId], queryFn: () => getProjectProfile(projectId), enabled: !!projectId, retry: false });
+  const cognitionQuery = useQuery({ queryKey: ['project-cognition', projectId], queryFn: () => getCognition(projectId), enabled: !!projectId, retry: false });
+  const knowledgeQuery = useQuery({ queryKey: ['project-knowledge-overview', projectId], queryFn: () => getProjectKnowledge(projectId, { limit: 200 }), enabled: !!projectId, retry: false });
 
-  const entries = useMemo(() => knowledgeData?.items ?? [], [knowledgeData]);
-  const profile = profileData?.scan ?? profileData?.profile_data ?? null;
-  const knowledgeProfile = profileData?.knowledge_profile ?? null;
-  const health = profileData?.derived?.health ?? null;
-  const warnings = profileData?.warnings ?? [];
-
-  const scanMutation = useMutation({
-    mutationFn: () => scanProjectProfile(projectId!),
-    onSuccess: (res) => {
-      if (res.warnings && res.warnings.length > 0) {
-        message.warning(`项目画像扫描完成（${res.warnings[0]}）`);
-      } else {
-        message.success('项目画像扫描完成');
-      }
-      void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
-      void queryClient.invalidateQueries({ queryKey: ['project', projectId] });
-      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
-    },
-    onError: (err: unknown) => {
-      message.error(extractErrorMessage(err, '项目画像扫描失败，请稍后重试'));
-    },
-  });
-
-  const rebuildMutation = useMutation({
-    mutationFn: () => rebuildProjectKnowledge(projectId!),
-    onSuccess: (res) => {
-      const bits = [
-        res.status ? `状态 ${res.status}` : null,
-        res.decision ? `决策 ${res.decision}` : null,
-        res.batch_id ? `批次 ${res.batch_id}` : null,
-      ].filter(Boolean);
-      message.success(`知识画像重建已提交${bits.length ? `：${bits.join('，')}` : ''}`);
-      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-pending', projectId] });
-      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '重建知识画像失败')),
-  });
-
-  const verifyMutation = useMutation({
-    mutationFn: (nodeId: string) => verifyKnowledge(projectId!, nodeId),
-    onSuccess: () => {
-      message.success('已完成人工验证');
-      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
-      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '人工验证失败')),
-  });
-
-  const correctMutation = useMutation({
-    mutationFn: async (entry: KnowledgeEntry) => {
-      const nodeId = entry.knowledge_id ?? entry.id ?? '';
-      return updateKnowledgeNode(projectId!, nodeId, {
-        base_version: Number((entry as KnowledgeEntry & { version?: number }).version ?? 1),
-        content: editContent,
-        title: entry.title ?? entry.topic,
-        properties: entry.properties ?? {},
-        tags: entry.tags ?? [],
-      });
-    },
-    onSuccess: (res) => {
-      message.success(`修正候选已提交（${res.status ?? 'pending_review'}）`);
-      setEditingEntry(null);
-      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交修正失败')),
-  });
-
-  const archiveMutation = useMutation({
-    mutationFn: (entry: KnowledgeEntry) =>
-      deprecateKnowledge(
-        projectId!,
-        entry.knowledge_id ?? entry.id ?? '',
-        entryType(entry) || 'Glossary',
-        'stale_archived',
-      ),
-    onSuccess: () => {
-      message.success('知识节点已归档');
-      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
-      void queryClient.invalidateQueries({ queryKey: ['project-cognition', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '归档失败')),
-  });
-
-  const profileMutation = useMutation({
-    mutationFn: () =>
-      putKnowledgeProfile(projectId!, {
-        operation_id: `ui-profile:${projectId}:${Date.now()}`,
-        profile: {
-          name: profileForm.name.trim(),
-          description: profileForm.description.trim(),
-          architecture: profileForm.architecture.trim() || '未识别架构风格',
-          tech_stack: profileForm.tech_stack
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean),
-        },
-      }),
-    onSuccess: (res) => {
-      message.success(`画像编辑已提交（${res.status ?? 'pending_review'}）`);
-      setEditProfileOpen(false);
-      void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
-    },
-    onError: (err: unknown) => message.error(extractErrorMessage(err, '提交画像编辑失败')),
-  });
-
+  const entries = useMemo(() => knowledgeQuery.data?.items ?? [], [knowledgeQuery.data]);
   const grouped = useMemo(() => {
     const result: Record<string, KnowledgeEntry[]> = {};
-    for (const section of SECTIONS) {
-      result[section.key] = entries.filter((entry) => {
-        const type = entryType(entry);
-        if (!section.types.includes(type)) return false;
-        if (type === 'ModuleProfile' && (entry.properties?.module_kind ?? 'business') === 'code_directory') {
-          if (section.key !== 'architecture') return false;
-        }
-        if (section.tagFilter) {
-          const tags = (entry.tags ?? []).map((tag) => String(tag).toLowerCase());
-          return section.tagFilter.some((token) => tags.some((tag) => tag.includes(token)));
-        }
-        return true;
-      });
+    for (const entry of entries) {
+      const key = sectionForEntry(entry);
+      (result[key] ??= []).push(entry);
     }
     return result;
   }, [entries]);
 
-  if (projectLoading || profileLoading) {
+  const knowledgeProfile = profileQuery.data?.knowledge_profile ?? null;
+  const profileProps = (knowledgeProfile?.properties as Record<string, unknown> | undefined) ?? {};
+  const scan = profileQuery.data?.scan ?? profileQuery.data?.profile_data ?? {};
+  const scanObj = (scan ?? {}) as Record<string, unknown>;
+  const health = profileQuery.data?.derived?.health ?? null;
+  const warnings = profileQuery.data?.warnings ?? [];
+  const techList = (() => {
+    const profileStack = flattenTechStack(profileProps.tech_stack);
+    return profileStack.length ? profileStack : flattenTechStack(scanObj.tech_stack);
+  })();
+  const architecture = String(profileProps.architecture ?? scanObj.architecture_style ?? '—');
+  const dimensions = cognitionQuery.data?.dimensions ?? [];
+  const readyCount = dimensions.filter((d) => d.status === 'ready').length;
+
+  const updateProfileMutation = useMutation({
+    mutationFn: () => putKnowledgeProfile(projectId, {
+      operation_id: `ui-profile:${projectId}:${Date.now()}`,
+      profile: {
+        name: profileForm.name.trim(),
+        description: profileForm.description.trim(),
+        architecture: profileForm.architecture.trim() || '未识别架构风格',
+        tech_stack: profileForm.techStack.split(',').map((s) => s.trim()).filter(Boolean),
+      },
+    }),
+    onSuccess: (res) => {
+      message.success(`画像编辑已提交（${res.status === 'pending_review' ? '待审批' : '已保存'}）`);
+      setEditOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['project-profile', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-knowledge-overview', projectId] });
+    },
+    onError: (err) => message.error(extractErrorMessage(err, '提交画像编辑失败')),
+  });
+
+  const openNode = (id: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('node', id);
+    setSearchParams(next, { replace: true });
+  };
+  const closeNode = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('node');
+    setSearchParams(next, { replace: true });
+  };
+
+  const openEdit = () => {
+    setProfileForm({
+      name: String(profileProps.name ?? projectQuery.data?.name ?? ''),
+      description: String(profileProps.description ?? scanObj.description ?? projectQuery.data?.description ?? ''),
+      architecture: String(profileProps.architecture ?? scanObj.architecture_style ?? ''),
+      techStack: techList.join(', '),
+    });
+    setNameError('');
+    setEditOpen(true);
+  };
+
+  if (profileQuery.isLoading || knowledgeQuery.isLoading) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '300px' }}>
-        <Spin size="large" />
+      <div className="rr-page">
+        <Skeleton rows={2} />
+        <div className="rr-layout-toc"><Skeleton rows={7} /><Skeleton rows={8} /></div>
+      </div>
+    );
+  }
+  if (profileQuery.isError && knowledgeQuery.isError) {
+    return (
+      <div className="rr-page">
+        <div className="rr-panel"><ErrorState title="画像蓝图加载失败" description="暂时无法获取项目画像与知识条目。" onRetry={() => { void profileQuery.refetch(); void knowledgeQuery.refetch(); }} /></div>
+      </div>
+    );
+  }
+  const hasAny = Boolean(knowledgeProfile || profileQuery.data?.scan || entries.length > 0);
+  if (!hasAny) {
+    return (
+      <div className="rr-page">
+        <div className="rr-panel">
+          <EmptyState
+            icon={<BookOpen size={22} />}
+            title="暂无画像数据"
+            description="接入数据源并启动认知构建后，这里会按 7 个维度展示项目画像。"
+            actions={<Link to={`/projects/${projectId}/sources`}><Button variant="primary">前往数据源构建</Button></Link>}
+          />
+        </div>
       </div>
     );
   }
 
-  const dimensions = cognition?.dimensions ?? [];
-  const readyDimensions = dimensions.filter((d) => d.status === 'ready').length;
-  const attentionCount = cognition?.attention?.length ?? 0;
-  const canReview = capabilities.canReview;
-  const canManage = capabilities.canManage;
-  const canWrite = capabilities.canWrite;
-  const profileProps = (knowledgeProfile?.properties as Record<string, unknown> | undefined) ?? {};
-  const scan = profile ?? {};
-  const scanMeta = (profileData?.scan_meta as Record<string, unknown> | undefined) ?? {};
-  const flattenStack = (raw: unknown): string[] =>
-    Array.isArray(raw)
-      ? raw.map(String)
-      : raw && typeof raw === 'object'
-        ? Object.values(raw as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []))
-        : [];
-  const profileTechStack = flattenStack(profileProps.tech_stack);
-  const techList = profileTechStack.length > 0 ? profileTechStack : flattenStack(scan.tech_stack);
-  const architecture = String(profileProps.architecture ?? scan.architecture_style ?? '—');
-
-  const openEditProfile = () => {
-    setProfileForm({
-      name: String(profileProps.name ?? project?.name ?? ''),
-      description: String(profileProps.description ?? scan.description ?? project?.description ?? ''),
-      architecture: String(profileProps.architecture ?? scan.architecture_style ?? ''),
-      tech_stack: Array.isArray(profileProps.tech_stack)
-        ? profileProps.tech_stack.join(', ')
-        : techList.join(', '),
-    });
-    setEditProfileOpen(true);
+  const renderCard = (entry: KnowledgeEntry) => {
+    const nodeId = entry.knowledge_id ?? entry.id ?? '';
+    const type = entryType(entry);
+    const typeCfg = knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig];
+    const fresh = freshnessConfig[entry.freshness];
+    const isModule = type === 'ModuleProfile' && (entry.properties?.module_kind ?? 'business') !== 'code_directory';
+    return (
+      <article
+        key={nodeId}
+        className="rr-card rr-card--interactive"
+        style={{ display: 'flex', flexDirection: 'column', gap: 8, background: 'var(--color-bg)', cursor: 'pointer' }}
+        onClick={() => openNode(nodeId)}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openNode(nodeId); } }}
+        role="button"
+        tabIndex={0}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <StatusBadge label={typeCfg?.label ?? type} tone={typeCfg?.tone ?? 'neutral'} size="small" />
+          <StatusBadge label={fresh?.label ?? entry.freshness} tone={fresh?.tone ?? 'neutral'} size="small" />
+          {isModule && <StatusBadge label="业务模块" tone="info" size="small" />}
+        </div>
+        <div className="rr-clamp-2" style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-primary)', lineHeight: 1.45 }}>{stripMarkdown(entry.title || entry.topic) || '未命名条目'}</div>
+        <div className="rr-clamp-2" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{maskTechnicalIds(stripMarkdown(entry.content))}</div>
+        <div className="rr-muted">置信度 {formatConfidence(entry.confidence_score ?? entry.confidence)} · {formatDateTime(entry.updated_at ?? entry.created_at)}</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
+          <button type="button" className="knowledge-link-btn" onClick={(e) => { e.stopPropagation(); openNode(nodeId); }}>查看详情 →</button>
+          {isModule && (
+            <Link to={`/projects/${projectId}/cognition/modules/${nodeId}`} onClick={(e) => e.stopPropagation()} style={{ fontSize: 'var(--text-xs)' }}>
+              进入模块 →
+            </Link>
+          )}
+        </div>
+      </article>
+    );
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="rr-page">
       <PageHeader
-        back
-        backTo={`/projects/${projectId}/cognition`}
-        title="认知蓝图"
-        subtitle={project ? `${project.name}${project.description ? ` · ${project.description}` : ''}` : undefined}
+        level={2}
+        title="画像蓝图"
+        subtitle={`7 维度覆盖 ${readyCount}/${dimensions.length || 7} · ${knowledgeProfile ? '画像已建立' : '画像未建立'} · 结构化阅读视图`}
         actions={
           <>
-            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
-              7 维度覆盖 {readyDimensions}/{dimensions.length || 7} · 待处理问题 {attentionCount} · 画像
-              {knowledgeProfile ? '已建立' : '未建立'}
-            </span>
-            {canManage && (
-              <>
-                <Button variant="ghost" size="small" onClick={openEditProfile}>编辑画像</Button>
-                <Button
-                  variant="ghost"
-                  size="small"
-                  disabled={rebuildMutation.isPending}
-                  onClick={() => rebuildMutation.mutate()}
-                >
-                  {rebuildMutation.isPending ? '提交中...' : '重建知识画像'}
-                </Button>
-                <Button
-                  variant="accent"
-                  size="small"
-                  disabled={scanMutation.isPending}
-                  onClick={() => scanMutation.mutate()}
-                >
-                  {scanMutation.isPending ? '扫描中...' : '重新扫描'}
-                </Button>
-              </>
-            )}
+            {perm.canReview && <Link to={`/projects/${projectId}/knowledge/pending`}><Button variant="secondary" size="sm">去待审批</Button></Link>}
+            {perm.canManage && <Button variant="primary" size="sm" icon={<Pencil size={13} />} onClick={openEdit}>编辑画像</Button>}
+            <Link to={`/projects/${projectId}/sources`}><Button variant="ghost" size="sm" icon={<Database size={13} />}>去数据源构建</Button></Link>
           </>
         }
       />
 
-      <nav aria-label="蓝图章节" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
-        {SECTIONS.map((section) => (
-          <a key={section.key} href={`#${section.key}`} style={{ color: '#7C3AED' }}>
-            {section.label}
-          </a>
-        ))}
-      </nav>
+      {warnings.length > 0 && <div className="rr-banner warning"><ShieldCheck size={14} /> 提示：{warnings.join('；')}</div>}
 
-      {profileError ? (
-        <Empty description="加载画像数据失败，请稍后重试" />
-      ) : !profile && !knowledgeProfile && entries.length === 0 ? (
-        <Empty description="暂无画像数据，点击右上角“重新扫描”生成" />
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          {warnings.length > 0 && (
-            <div style={{ fontSize: '12px', color: 'var(--state-warning)' }}>提示：{warnings.join('；')}</div>
-          )}
-          <section id="overview" style={sectionStyle}>
-            <h2 style={sectionTitleStyle}>Overview</h2>
+      <div className="rr-layout-toc">
+        <nav className="rr-toc rr-panel" aria-label="蓝图章节" style={{ padding: 8 }}>
+          {SECTIONS.map((section) => <a key={section.key} href={`#${section.key}`}>{section.label}</a>)}
+        </nav>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+          <section id="overview" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+              <h3 className="rr-card-title">画像概览</h3>
+              <span className="rr-muted">{knowledgeProfile?.version != null ? `版本 v${String(profileProps.version ?? knowledgeProfile.version)}` : ''} {knowledgeProfile?.freshness ? `· ${freshnessConfig[knowledgeProfile.freshness as FreshnessStatus]?.label ?? String(knowledgeProfile.freshness)}` : ''}</span>
+            </div>
             {knowledgeProfile ? (
-              <div style={{ fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <div>
-                  画像：{String(profileProps.name ?? project?.name ?? '')} · 版本 v
-                  {String(knowledgeProfile.version ?? 1)} · freshness {String(knowledgeProfile.freshness ?? '—')}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 'var(--text-sm)' }}>
+                <div><strong>{String(profileProps.name ?? projectQuery.data?.name ?? '')}</strong></div>
+                <p style={{ color: 'var(--color-text-secondary)', lineHeight: 1.65 }}>{String(profileProps.description ?? knowledgeProfile.content ?? '暂无描述')}</p>
+                <div className="rr-definition" style={{ gridTemplateColumns: '100px minmax(0,1fr)' }}>
+                  <dt>架构风格</dt><dd>{architecture}</dd>
+                  <dt>技术栈</dt><dd>{techList.length ? techList.join('、') : '—'}</dd>
+                  <dt>扫描信息</dt><dd>{profileQuery.data?.scan ? `schema v${String((profileQuery.data.scan_meta as Record<string, unknown> | undefined)?.schema_version ?? scanObj.schema_version ?? '—')} · ${formatDateTime(String((profileQuery.data.scan_meta as Record<string, unknown> | undefined)?.scanned_at ?? scanObj.scanned_at ?? ''))}` : '尚未扫描'}</dd>
+                  {health && <><dt>画像健康度</dt><dd>{health.total} 条 · 过期 {health.stale} · 评分 {health.score}</dd></>}
                 </div>
-                <div>{String(profileProps.description ?? knowledgeProfile.content ?? '')}</div>
-                <div>架构：{String(profileProps.architecture ?? '—')}</div>
               </div>
             ) : (
-              <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>暂无已审批的 ProjectProfile</p>
+              <div className="rr-muted">暂无已审批的项目画像；可从数据源触发扫描与认知构建。</div>
             )}
-            <div style={{ marginTop: '8px', fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-              scan：{profile ? `schema v${String(scanMeta.schema_version ?? scan.schema_version ?? '—')} · 扫描时间 ${String(scanMeta.scanned_at ?? '—')}` : '尚未扫描'}
+          </section>
+
+          <section id="identity" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">身份与背景</h3><span className="rr-muted">{grouped.identity?.length ?? 0} 条</span></div>
+            {grouped.identity?.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>{grouped.identity.slice(0, 24).map(renderCard)}</div> : <div className="rr-muted">暂无归属身份与背景的知识条目。</div>}
+          </section>
+
+          <section id="domain" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">业务领域</h3><span className="rr-muted">{grouped.domain?.length ?? 0} 条</span></div>
+            {grouped.domain?.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>{grouped.domain.slice(0, 24).map(renderCard)}</div> : <div className="rr-muted">暂无业务领域条目。</div>}
+          </section>
+
+          <section id="architecture" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <h3 className="rr-card-title" style={{ marginBottom: 10 }}>架构</h3>
+            <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.7 }}>
+              <div>架构风格：{architecture}</div>
+              <div>项目描述：{String(profileProps.description ?? projectQuery.data?.description ?? '—')}</div>
+              <div style={{ marginTop: 8 }}><Link to={`/projects/${projectId}/cognition/modules`} style={{ fontSize: 'var(--text-sm)' }}>查看模块与代码结构 <ArrowRight size={12} /></Link></div>
             </div>
           </section>
 
-          {SECTIONS.filter((section) => section.key !== 'identity').map((section) => (
-            <section key={section.key} id={section.key} style={sectionStyle}>
-              <h2 style={sectionTitleStyle}>{section.label}</h2>
-              {section.key === 'technology' && (
-                <div style={{ fontSize: '13px', marginBottom: '8px' }}>
-                  <div>技术栈：{techList.join(', ') || '—'}</div>
-                  <div>架构风格：{architecture}</div>
-                  <div>健康度：{health ? `${health.total} 条 · stale ${health.stale} · 评分 ${health.score}` : '—'}</div>
-                </div>
-              )}
-              {section.key === 'runtime_evolution' && (
-                <div style={{ fontSize: '13px', marginBottom: '8px' }}>
-                  {cognition?.sources?.map((src) => (
-                    <div key={src.source_id}>
-                      {src.source_id} · revision {src.revision ?? '—'} · index {src.index_status}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {(grouped[section.key] ?? []).length === 0 ? (
-                <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>
-                  {section.key === 'data_integration' ? '暂无专属数据/集成实体（unknown）' : '暂无条目'}
-                </p>
-              ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '10px' }}>
-                  {(grouped[section.key] ?? []).map((entry) => {
-                    const nodeId = entry.knowledge_id ?? entry.id ?? '';
-                    return (
-                      <EntryCard
-                        key={nodeId}
-                        entry={entry}
-                        canReview={canReview}
-                        canWrite={canWrite}
-                        canManage={canManage}
-                        verifying={verifyMutation.isPending}
-                        onOpen={() => setDrawerNodeId(nodeId)}
-                        onVerify={() => verifyMutation.mutate(nodeId)}
-                        onArchive={() => archiveMutation.mutate(entry)}
-                        onCorrect={() => {
-                          setEditingEntry(entry);
-                          setEditContent(entry.content ?? '');
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          ))}
+          <section id="technology" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">技术与代码</h3><Link to={`/projects/${projectId}/cognition/modules?view=code`} style={{ fontSize: 'var(--text-sm)' }}>打开代码结构 <ArrowRight size={12} /></Link></div>
+            {techList.length > 0 && <div className="rr-chip-row" style={{ marginBottom: 10 }}>{techList.map((t) => <StatusBadge key={t} label={t} tone="info" size="small" />)}</div>}
+            {grouped.technology?.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>{grouped.technology.slice(0, 12).map(renderCard)}</div> : <div className="rr-muted">暂无代码目录型知识条目；可前往“模块与代码”查看完整代码结构。</div>}
+          </section>
 
-          <section id="identity" style={sectionStyle}>
-            <h2 style={sectionTitleStyle}>Identity & Business Context</h2>
-            {(grouped.identity ?? []).length === 0 ? (
-              <p style={{ margin: 0, fontSize: '13px', color: 'var(--color-text-tertiary)' }}>暂无条目</p>
-            ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '10px' }}>
-                {(grouped.identity ?? []).map((entry) => {
-                  const nodeId = entry.knowledge_id ?? entry.id ?? '';
-                  return (
-                    <EntryCard
-                      key={nodeId}
-                      entry={entry}
-                      canReview={canReview}
-                      canWrite={canWrite}
-                      canManage={canManage}
-                      verifying={verifyMutation.isPending}
-                      onOpen={() => setDrawerNodeId(nodeId)}
-                      onVerify={() => verifyMutation.mutate(nodeId)}
-                      onArchive={() => archiveMutation.mutate(entry)}
-                      onCorrect={() => {
-                        setEditingEntry(entry);
-                        setEditContent(entry.content ?? '');
-                      }}
-                    />
-                  );
-                })}
+          <section id="data_integration" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">数据与集成</h3><Link to={`/projects/${projectId}/sources`} style={{ fontSize: 'var(--text-sm)' }}>数据源与构建 <ArrowRight size={12} /></Link></div>
+            {(cognitionQuery.data?.sources ?? []).length === 0 ? <div className="rr-muted">暂无数据源配置；接入代码仓库或文档后会自动补齐数据与集成维度。</div> : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 }}>
+                {(cognitionQuery.data?.sources ?? []).slice(0, 6).map((src) => (
+                  <div key={src.source_id} className="rr-panel" style={{ padding: 10, background: 'var(--color-bg)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}><strong style={{ fontSize: 'var(--text-sm)' }}>{dimensionLabels.data_integration} · {src.kind || '资料源'}</strong><StatusBadge label={src.index_status === 'ready' ? '已就绪' : src.index_status || '未知'} tone={src.index_status === 'ready' ? 'success' : 'neutral'} size="small" /></div>
+                    <div className="rr-muted" style={{ marginTop: 4 }}>{src.indexed_at ? `最近索引 ${formatDateTime(src.indexed_at)}` : '尚未索引'}</div>
+                  </div>
+                ))}
               </div>
             )}
           </section>
 
-          {canReview && (
-            <div style={{ fontSize: '12px', color: 'var(--color-text-tertiary)' }}>
-              待审队列：
-              <Link to={`/projects/${projectId}/knowledge/pending`} style={{ color: '#7C3AED' }}>
-                前往审批
-              </Link>
-            </div>
-          )}
+          <section id="governance" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">工程治理</h3><span className="rr-muted">{grouped.governance?.length ?? 0} 条</span></div>
+            {grouped.governance?.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>{grouped.governance.slice(0, 24).map(renderCard)}</div> : <div className="rr-muted">暂无决策、约束、风险等治理条目。</div>}
+          </section>
+
+          <section id="runtime_evolution" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">运行与演进</h3><Link to={`/projects/${projectId}/cognition/evolution`} style={{ fontSize: 'var(--text-sm)' }}>查看认知演进 <ArrowRight size={12} /></Link></div>
+            {(cognitionQuery.data?.recent_activity ?? []).length === 0 ? <div className="rr-muted">暂无认知演进记录。</div> : (
+              <div>
+                {(cognitionQuery.data?.recent_activity ?? []).slice(0, 5).map((item, idx) => (
+                  <div key={`${item.kind}-${idx}`} className="rr-list-row" style={{ padding: '7px 0' }}>
+                    <span style={{ fontSize: 'var(--text-sm)' }}>{item.title}</span>
+                    <span className="rr-muted">{item.at ? formatDateTime(item.at) : '—'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
-      )}
+      </div>
 
       <Modal
-        open={!!editingEntry}
-        title="提交知识修正"
-        onCancel={() => setEditingEntry(null)}
-        onOk={() => editingEntry && correctMutation.mutate(editingEntry)}
-        okText="提交修正"
-        confirmLoading={correctMutation.isPending}
-      >
-        <Input.TextArea
-          rows={5}
-          value={editContent}
-          onChange={(e) => setEditContent(e.target.value)}
-          aria-label="修正内容"
-        />
-      </Modal>
-
-      <Modal
-        open={editProfileOpen}
-        title="编辑知识画像"
-        onCancel={() => setEditProfileOpen(false)}
-        onOk={() => profileMutation.mutate()}
+        open={editOpen}
+        title="编辑项目画像"
         okText="提交候选"
-        confirmLoading={profileMutation.isPending}
+        cancelText="取消"
+        confirmLoading={updateProfileMutation.isPending}
+        onCancel={() => setEditOpen(false)}
+        onOk={() => {
+          if (!profileForm.name.trim()) { setNameError('画像名称不能为空'); return; }
+          updateProfileMutation.mutate();
+        }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <Input
-            value={profileForm.name}
-            onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))}
-            placeholder="画像名称"
-          />
-          <Input.TextArea
-            rows={3}
-            value={profileForm.description}
-            onChange={(e) => setProfileForm((f) => ({ ...f, description: e.target.value }))}
-            placeholder="项目描述"
-          />
-          <Input
-            value={profileForm.architecture}
-            onChange={(e) => setProfileForm((f) => ({ ...f, architecture: e.target.value }))}
-            placeholder="架构风格"
-          />
-          <Input
-            value={profileForm.tech_stack}
-            onChange={(e) => setProfileForm((f) => ({ ...f, tech_stack: e.target.value }))}
-            placeholder="技术栈（逗号分隔）"
-          />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <FormField label="画像名称" required error={nameError} htmlFor="profile-name"><input id="profile-name" className="knowledge-input" value={profileForm.name} onChange={(e) => { setProfileForm((f) => ({ ...f, name: e.target.value })); setNameError(''); }} /></FormField>
+          <FormField label="项目描述" htmlFor="profile-desc"><textarea id="profile-desc" className="knowledge-input" style={{ height: 80, padding: '8px 10px' }} value={profileForm.description} onChange={(e) => setProfileForm((f) => ({ ...f, description: e.target.value }))} /></FormField>
+          <FormField label="架构风格" htmlFor="profile-arch"><input id="profile-arch" className="knowledge-input" value={profileForm.architecture} onChange={(e) => setProfileForm((f) => ({ ...f, architecture: e.target.value }))} /></FormField>
+          <FormField label="技术栈（逗号分隔）" htmlFor="profile-tech"><input id="profile-tech" className="knowledge-input" value={profileForm.techStack} onChange={(e) => setProfileForm((f) => ({ ...f, techStack: e.target.value }))} /></FormField>
         </div>
       </Modal>
 
       <NodeDetailDrawer
-        projectId={projectId!}
+        projectId={projectId}
         nodeId={drawerNodeId}
         open={!!drawerNodeId}
-        onClose={() => setDrawerNodeId(null)}
-        onSelectNode={(id) => setDrawerNodeId(id)}
+        onClose={closeNode}
+        onSelectNode={(id) => openNode(id)}
       />
     </div>
   );
 }
-
-const sectionStyle: React.CSSProperties = {
-  background: 'var(--color-surface)',
-  border: '1px solid var(--color-border)',
-  borderRadius: '8px',
-  padding: '16px',
-};
-const sectionTitleStyle: React.CSSProperties = { margin: '0 0 10px', fontSize: '15px' };
-const entryCardStyle: React.CSSProperties = {
-  border: '1px solid var(--color-border-light)',
-  borderRadius: '8px',
-  padding: '12px',
-  background: 'var(--color-bg)',
-};
-const linkButtonStyle: React.CSSProperties = {
-  border: 'none',
-  background: 'transparent',
-  color: '#7C3AED',
-  cursor: 'pointer',
-  padding: 0,
-  fontSize: '12px',
-};

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Drawer, Input, Modal, Spin, message } from 'antd';
+import { Drawer, Dropdown, Input, Modal, Select, Spin, message } from 'antd';
 import ReactMarkdown from 'react-markdown';
 import {
   ArrowDownLeft,
@@ -24,6 +25,7 @@ import {
   getKnowledgeDetail,
   getKnowledgeNodeRevision,
   getKnowledgeSubgraph,
+  getProjectKnowledge,
   listKnowledgeNodeRevisions,
   restoreKnowledgeNodeRevision,
   verifyKnowledge,
@@ -36,7 +38,7 @@ import {
   freshnessConfig,
   knowledgeTypeConfig,
 } from '@/constants/statusMappings';
-import { formatConfidence, formatDateTime, formatTimeAgo, truncateId } from '@/utils/format';
+import { formatConfidence, formatDateTime, formatTimeAgo, isLikelyUuid, shortId, truncateId } from '@/utils/format';
 import { invalidateProjectKnowledge } from '@/utils/knowledgeQuery';
 import Button from '@/components/ui/Button';
 import StatusTag from '@/components/ui/StatusTag';
@@ -55,17 +57,35 @@ interface NodeDetailDrawerProps {
   expanding?: boolean;
 }
 
-const trustLabels: Record<string, { label: string; color: string }> = {
-  verified: { label: '已验证', color: '#16A34A' },
-  sourced: { label: '有来源', color: '#2563EB' },
-  candidate: { label: '候选', color: '#CA8A04' },
-  needs_review: { label: '待复核', color: '#DC2626' },
+const trustLabels: Record<string, { label: string; color: string; bg: string }> = {
+  verified: { label: '已验证', color: 'var(--state-success)', bg: 'var(--state-success-bg)' },
+  sourced: { label: '有来源', color: 'var(--state-info)', bg: 'var(--state-info-bg)' },
+  candidate: { label: '候选', color: 'var(--state-warning)', bg: 'var(--state-warning-bg)' },
+  needs_review: { label: '待复核', color: 'var(--state-error)', bg: 'var(--state-error-bg)' },
 };
 const provenanceLabels: Record<string, string> = {
   code_fact: '代码事实',
   document_fact: '文档事实',
   human_confirmed: '人工确认',
   ai_inferred: 'AI 推断',
+  manual_curation: '人工整理',
+  benchmark_prep: '基准数据准备',
+};
+
+const propertyLabels: Record<string, string> = {
+  module_name: '模块名称', responsibility: '职责', boundary: '边界', business_domain: '业务领域',
+  module_kind: '模块类型', inputs: '输入', outputs: '输出', related_requirements: '关联需求',
+  paths: '代码路径', code_refs: '代码引用', tech_stack: '技术栈', architecture: '架构风格',
+  description: '描述', affected_modules: '影响模块', related_modules: '关联模块', priority: '优先级',
+  module: '所属模块', source_doc: '来源文档', external_id: '外部标识', term: '术语', definition: '定义',
+  origin: '来源', user: '创建者', created_by: '创建者', updated_by: '更新者', project_id: '项目',
+  source_id: '数据源', evidence_ids: '证据引用', session_id: '会话', revision: '版本', version: '版本',
+  entry_points: '入口点', code_ref: '代码引用', source: '来源', source_ref: '来源引用', evidence: '证据', tags: '标签',
+};
+const moduleKindLabels: Record<string, string> = {
+  business: '业务模块',
+  code_directory: '代码目录',
+  code_module: '代码模块',
 };
 const impactLabels: Record<string, string> = {
   normal: '普通',
@@ -99,9 +119,15 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function renderPropertyValue(value: unknown) {
+function renderPropertyValue(value: unknown, key?: string) {
   if (value === null || value === undefined || value === '') {
     return <span style={{ color: 'var(--color-text-quaternary)' }}>—</span>;
+  }
+  if (key === 'module_kind' && typeof value === 'string') {
+    return <span>{moduleKindLabels[value] ?? value}</span>;
+  }
+  if (typeof value === 'string' && isLikelyUuid(value)) {
+    return <span className="mono" style={{ wordBreak: 'break-word' }} title="标识已省略">{shortId(value, 8)}</span>;
   }
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return <span style={{ wordBreak: 'break-word' }}>{String(value)}</span>;
@@ -165,6 +191,12 @@ export default function NodeDetailDrawer({
     queryKey: ['knowledge-detail', projectId, nodeId],
     queryFn: () => getKnowledgeDetail(projectId, nodeId!),
     enabled: open && !!nodeId,
+  });
+  const relationOptionsQuery = useQuery({
+    queryKey: ['project-knowledge-overview', projectId],
+    queryFn: () => getProjectKnowledge(projectId, { limit: 200 }),
+    enabled: open && relationOpen,
+    retry: false,
   });
 
   const subgraphQuery = useQuery({
@@ -326,7 +358,7 @@ export default function NodeDetailDrawer({
   }, [nodeId, subgraph, subgraphNodes]);
 
   const typeCfg = detail
-    ? knowledgeTypeConfig[detail.knowledge_type] ?? { color: '#6B7280', label: detail.node_type ?? detail.knowledge_type }
+    ? knowledgeTypeConfig[detail.knowledge_type] ?? { color: 'var(--color-text-tertiary)', label: detail.node_type ?? detail.knowledge_type }
     : null;
   const freshCfg = detail ? freshnessConfig[detail.freshness] ?? freshnessConfig.active : null;
   const quality = detail?.quality ?? {};
@@ -391,7 +423,7 @@ export default function NodeDetailDrawer({
               知识详情
             </span>
             {detail?.requirement_key && (
-              <code style={{ fontSize: 11, color: 'var(--color-text-quaternary)', fontWeight: 400 }}>
+              <code style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-quaternary)', fontWeight: 400 }}>
                 {detail.requirement_key}
               </code>
             )}
@@ -430,21 +462,21 @@ export default function NodeDetailDrawer({
               </h2>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' }}>
                 <StatusTag
-                  color={typeCfg?.color ?? '#6B7280'}
-                  bg={`${typeCfg?.color ?? '#6B7280'}1A`}
+                  color={typeCfg?.color ?? 'var(--color-text-tertiary)'}
+                  bg="var(--color-bg-secondary)"
                   label={typeCfg?.label ?? detail.knowledge_type}
                   size="small"
                 />
                 <StatusTag
-                  color={freshCfg?.color ?? '#16A34A'}
-                  bg={freshCfg?.bg ?? 'rgba(22,163,74,0.1)'}
+                  color={freshCfg?.color ?? 'var(--state-success)'}
+                  bg={freshCfg?.bg ?? 'var(--state-success-bg)'}
                   label={freshCfg?.label ?? detail.freshness}
                   size="small"
                 />
                 {detail.trust_level && trustLabels[detail.trust_level] && (
                   <StatusTag
                     color={trustLabels[detail.trust_level].color}
-                    bg={`${trustLabels[detail.trust_level].color}1A`}
+                    bg={trustLabels[detail.trust_level].bg}
                     label={trustLabels[detail.trust_level].label}
                     size="small"
                   />
@@ -573,43 +605,21 @@ export default function NodeDetailDrawer({
               )}
             </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '20px', alignItems: 'center' }}>
                 {canVerify && (
                   <Button
-                    variant="accent"
+                    variant="primary"
                     size="small"
                     icon={<CheckCircle2 size={13} />}
-                    disabled={verifyMutation.isPending}
+                    loading={verifyMutation.isPending}
                     onClick={() => verifyMutation.mutate()}
                   >
-                    {verifyMutation.isPending ? '验证中...' : '人工验证'}
-                  </Button>
-                )}
-                {onExpandNeighbors && (
-                  <Button
-                    variant="ghost"
-                    size="small"
-                    icon={<GitBranch size={13} />}
-                    disabled={expanding}
-                    onClick={() => void onExpandNeighbors(detail.knowledge_id)}
-                  >
-                    {expanding ? '展开中...' : '在图中展开邻居'}
-                  </Button>
-                )}
-                {capabilities.canManage && (
-                  <Button
-                    variant="ghost"
-                    size="small"
-                    icon={<RefreshCw size={13} />}
-                    disabled={reindexMutation.isPending}
-                    onClick={() => reindexMutation.mutate()}
-                  >
-                    {reindexMutation.isPending ? '提交中...' : '重新嵌入'}
+                    人工验证
                   </Button>
                 )}
                 {capabilities.canWrite && (
                   <Button
-                    variant="ghost"
+                    variant="secondary"
                     size="small"
                     onClick={() => {
                       setEditTitle(detail.topic || '');
@@ -622,39 +632,27 @@ export default function NodeDetailDrawer({
                     编辑
                   </Button>
                 )}
-                {capabilities.canWrite && (
-                  <Button variant="ghost" size="small" onClick={() => setRelationOpen(true)}>
-                    添加关系
-                  </Button>
-                )}
-                <Button
-                  variant="ghost"
-                  size="small"
-                  icon={<Link2 size={13} />}
-                  onClick={() => {
-                    const url = `${window.location.origin}/app/v2/projects/${projectId}/knowledge/assets?node=${detail.knowledge_id}`;
-                    if (navigator.clipboard?.writeText) {
-                      navigator.clipboard
-                        .writeText(url)
-                        .then(() => message.success('节点链接已复制'))
-                        .catch(() => message.warning('复制失败，请手动复制浏览器地址'));
-                    } else {
-                      message.warning('当前环境不支持剪贴板，请手动复制浏览器地址');
-                    }
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: [
+                      ...(onExpandNeighbors ? [{ key: 'expand', icon: <GitBranch size={13} />, label: expanding ? '展开中…' : '在图中展开邻居', disabled: expanding, onClick: () => void onExpandNeighbors(detail.knowledge_id) }] : []),
+                      ...(capabilities.canWrite ? [{ key: 'relation', label: '添加关系', onClick: () => setRelationOpen(true) }] : []),
+                      { key: 'copy', icon: <Link2 size={13} />, label: '复制链接', onClick: () => {
+                        const url = `${window.location.origin}${import.meta.env.BASE_URL}projects/${projectId}/knowledge/assets?node=${detail.knowledge_id}`;
+                        if (navigator.clipboard?.writeText) {
+                          navigator.clipboard.writeText(url).then(() => message.success('节点链接已复制')).catch(() => message.warning('复制失败，请手动复制浏览器地址'));
+                        } else {
+                          message.warning('当前环境不支持剪贴板，请手动复制浏览器地址');
+                        }
+                      } },
+                      ...(capabilities.canManage ? [{ key: 'reindex', icon: <RefreshCw size={13} />, label: reindexMutation.isPending ? '提交中…' : '重新嵌入', disabled: reindexMutation.isPending, onClick: () => reindexMutation.mutate() }] : []),
+                      ...(canDeprecate ? [{ type: 'divider' as const }, { key: 'deprecate', danger: true, icon: <Trash2 size={13} />, label: '废弃', onClick: () => setDeprecateOpen(true) }] : []),
+                    ],
                   }}
                 >
-                  复制链接
-                </Button>
-                {canDeprecate && (
-                  <Button
-                    variant="danger"
-                    size="small"
-                    icon={<Trash2 size={13} />}
-                    onClick={() => setDeprecateOpen(true)}
-                  >
-                    废弃
-                  </Button>
-                )}
+                  <Button variant="ghost" size="small">更多操作 ▾</Button>
+                </Dropdown>
               </div>
 
             <div style={sectionStyle}>
@@ -714,9 +712,9 @@ export default function NodeDetailDrawer({
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {relations.map((rel) => {
-                    const edgeCfg = edgeTypeConfig[rel.edgeType] ?? { color: '#6B7280', label: rel.edgeType };
+                    const edgeCfg = edgeTypeConfig[rel.edgeType] ?? { color: 'var(--color-text-tertiary)', label: rel.edgeType };
                     const otherTypeCfg = rel.otherType
-                      ? knowledgeTypeConfig[rel.otherType] ?? { color: '#6B7280', label: rel.otherType }
+                      ? knowledgeTypeConfig[rel.otherType] ?? { color: 'var(--color-text-tertiary)', label: rel.otherType }
                       : null;
                     return (
                       <button
@@ -760,9 +758,9 @@ export default function NodeDetailDrawer({
                           <span
                             style={{
                               flexShrink: 0,
-                              fontSize: 10,
+                              fontSize: 'var(--text-xs)',
                               color: otherTypeCfg.color,
-                              background: `${otherTypeCfg.color}14`,
+                              background: 'var(--color-bg-secondary)',
                               borderRadius: 4,
                               padding: '1px 6px',
                             }}
@@ -803,10 +801,18 @@ export default function NodeDetailDrawer({
                         borderTop: index === 0 ? 'none' : '1px solid var(--color-divider)',
                       }}
                     >
-                      <span className="mono" style={{ color: 'var(--color-text-tertiary)', wordBreak: 'break-all' }}>
-                        {key}
+                      <span title={key} style={{ color: 'var(--color-text-tertiary)', wordBreak: 'break-word' }}>
+                        {propertyLabels[key] ?? key}
                       </span>
-                      <span style={{ color: 'var(--color-text-secondary)' }}>{renderPropertyValue(value)}</span>
+                      {Array.isArray(value) ? (
+                        <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                          {value.map((item, i) => (
+                            <span key={i} style={{ fontSize: 'var(--text-xs)', padding: '1px 7px', borderRadius: 999, background: 'var(--color-bg)', border: '1px solid var(--color-border-light)', color: 'var(--color-text-secondary)' }}>
+                              {typeof item === 'object' ? '复杂属性已省略' : typeof item === 'string' && isLikelyUuid(item) ? shortId(item, 12) : String(item)}
+                            </span>
+                          ))}
+                        </span>
+                      ) : <span style={{ color: 'var(--color-text-secondary)' }}>{renderPropertyValue(value, key)}</span>}
                     </div>
                   ))}
                 </div>
@@ -829,7 +835,7 @@ export default function NodeDetailDrawer({
                       </div>
                       <div style={{ whiteSpace: 'pre-wrap' }}>{String(ev.excerpt ?? '')}</div>
                       <div style={{ color: 'var(--color-text-quaternary)' }}>
-                        {String(ev.observed_at ?? '')} {ev.session_id ? `· session ${String(ev.session_id)}` : ''}
+                        {ev.observed_at ? formatDateTime(String(ev.observed_at)) : ''} {ev.session_id ? `· 会话 ${truncateId(String(ev.session_id), 8)}` : ''}
                       </div>
                     </div>
                   ))}
@@ -864,7 +870,7 @@ export default function NodeDetailDrawer({
                         {path && (
                           <button
                             type="button"
-                            style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                            style={{ border: 'none', background: 'transparent', color: 'var(--rr-accent)', cursor: 'pointer', fontSize: 'var(--text-xs)', padding: 0 }}
                             onClick={() => {
                               navigator.clipboard?.writeText(path).then(
                                 () => message.success('代码路径已复制'),
@@ -885,12 +891,13 @@ export default function NodeDetailDrawer({
             <div style={sectionStyle}>
               <div style={sectionTitleStyle}>
                 历史版本
-                <a
-                  href={`/app/v2/projects/${projectId}/cognition/evolution`}
-                  style={{ marginLeft: '8px', fontWeight: 400, textTransform: 'none', letterSpacing: 0, color: '#7C3AED' }}
+                <Link
+                  to={`/projects/${projectId}/cognition/evolution`}
+                  style={{ marginLeft: '8px', fontWeight: 400, textTransform: 'none', letterSpacing: 0, color: 'var(--rr-accent)' }}
+                  onClick={onClose}
                 >
                   查看历史
-                </a>
+                </Link>
               </div>
               {revisionsQuery.isLoading ? (
                 <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>加载版本...</div>
@@ -906,7 +913,7 @@ export default function NodeDetailDrawer({
                       <span style={{ color: 'var(--color-text-quaternary)' }}>{rev.created_at ? formatTimeAgo(rev.created_at) : '—'}</span>
                       <button
                         type="button"
-                        style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                        style={{ border: 'none', background: 'transparent', color: 'var(--rr-accent)', cursor: 'pointer', fontSize: 'var(--text-xs)', padding: 0 }}
                         onClick={() => setSelectedRevision(rev.version)}
                       >
                         查看快照
@@ -914,7 +921,7 @@ export default function NodeDetailDrawer({
                       {capabilities.canManage && (
                         <button
                           type="button"
-                          style={{ border: 'none', background: 'transparent', color: '#7C3AED', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                          style={{ border: 'none', background: 'transparent', color: 'var(--rr-accent)', cursor: 'pointer', fontSize: 'var(--text-xs)', padding: 0 }}
                           onClick={() => setRestoreTarget(rev.version)}
                         >
                           恢复到此版本
@@ -952,10 +959,10 @@ export default function NodeDetailDrawer({
                 >
                   {sourceEntries.map(([key, value]) => (
                     <div key={key} style={{ display: 'contents' }}>
-                      <span className="mono" style={{ color: 'var(--color-text-tertiary)' }}>
-                        {key}
+                      <span style={{ color: 'var(--color-text-tertiary)' }}>
+                        {propertyLabels[key] ?? key}
                       </span>
-                      <span style={{ wordBreak: 'break-all' }}>{renderPropertyValue(value)}</span>
+                      <span style={{ wordBreak: 'break-all' }}>{renderPropertyValue(value, key)}</span>
                     </div>
                   ))}
                 </div>
@@ -973,7 +980,7 @@ export default function NodeDetailDrawer({
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {(auditQuery.data?.items ?? []).slice(0, 8).map((item) => {
-                    const cfg = auditActionConfig[item.action] ?? { color: '#6B7280', label: item.action };
+                    const cfg = auditActionConfig[item.action] ?? { color: 'var(--color-text-tertiary)', label: item.action };
                     return (
                       <div
                         key={item.id}
@@ -1066,36 +1073,41 @@ export default function NodeDetailDrawer({
         onCancel={() => setRelationOpen(false)}
         onOk={() => {
           if (!relationTarget.trim()) {
-            message.warning('请填写目标节点 ID');
+            message.warning('请选择目标知识节点');
             return;
           }
           relationMutation.mutate();
         }}
       >
-        <div style={{ display: 'grid', gap: 8 }}>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            关系类型
-            <select
-              className="knowledge-select"
-              value={relationType}
-              onChange={(e) => setRelationType(e.target.value)}
-            >
-              {Object.entries(edgeTypeConfig).map(([key, cfg]) => (
-                <option key={key} value={key}>
-                  {cfg.label || key}
-                </option>
-              ))}
+        <div style={{ display: 'grid', gap: 12 }}>
+          <div className="rr-field">
+            <label className="rr-field-label" htmlFor="relation-type">关系类型</label>
+            <select id="relation-type" className="knowledge-select" value={relationType} onChange={(e) => setRelationType(e.target.value)}>
+              {Object.entries(edgeTypeConfig).map(([key, cfg]) => <option key={key} value={key}>{cfg.label || key}</option>)}
             </select>
-          </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            目标节点 ID
-            <Input
-              size="small"
-              value={relationTarget}
-              onChange={(e) => setRelationTarget(e.target.value)}
-              placeholder="填写目标知识节点 UUID"
+          </div>
+          <div className="rr-field">
+            <label className="rr-field-label" htmlFor="relation-target">目标节点</label>
+            <Select
+              id="relation-target"
+              showSearch
+              optionFilterProp="label"
+              loading={relationOptionsQuery.isLoading}
+              placeholder="按标题或类型搜索并选择目标节点"
+              value={relationTarget || undefined}
+              onChange={setRelationTarget}
+              style={{ width: '100%' }}
+              options={(relationOptionsQuery.data?.items ?? [])
+                .filter((item) => (item.knowledge_id ?? item.id) !== nodeId)
+                .map((item) => ({
+                  value: item.knowledge_id ?? item.id ?? '',
+                  label: `${knowledgeTypeConfig[item.knowledge_type]?.label ?? item.knowledge_type} · ${item.title || item.topic}`,
+                }))}
+              notFoundContent={relationOptionsQuery.isError ? '节点列表加载失败' : '没有匹配节点'}
             />
-          </label>
+            {relationOptionsQuery.isError && <div className="rr-field-error">节点列表加载失败，请稍后重试。</div>}
+            <div className="rr-field-help">无需手动输入节点 ID；列表来自当前项目知识资产。</div>
+          </div>
         </div>
       </Modal>
 
