@@ -34,7 +34,12 @@ class SourceAccessError(ValueError):
 def allowed_source_roots() -> list[Path]:
     raw = os.environ.get("PROJECT_SOURCE_ROOTS", "")
     parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
-    return [Path(p).expanduser().resolve() for p in parts]
+    roots = [Path(p).expanduser().resolve() for p in parts]
+    # 项目卷内的默认上传/本地数据源必须始终可物化，即使部署额外配置了 /repos 等根目录
+    data_root = Path(os.environ.get("PROJECT_DATA_DIR", "/app/data")).expanduser().resolve()
+    if data_root not in roots:
+        roots.append(data_root)
+    return roots
 
 
 def _is_url(value: str) -> bool:
