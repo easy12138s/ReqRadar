@@ -168,10 +168,14 @@ export default function GlobalSearchDialog({
   const rows = useMemo<ResultRow[]>(() => {
     const pages = buildPageEntries(admin, projectId);
     if (!rawQuery) {
-      return [
-        ...recentRows(readRecentVisits().slice(0, 5)),
-        ...pageRows(pages.filter((p) => p.to === '/dashboard' || p.to === '/projects' || p.to === '/requirements' || p.to === '/analysis' || p.to === '/settings/general' || p.to.startsWith(`/projects/${projectId}/`)).slice(0, 6), '常用入口'),
-      ];
+      if (scope === 'all' || scope === 'page') {
+        const commonPages = pageRows(pages.filter((p) => p.to === '/dashboard' || p.to === '/projects' || p.to === '/requirements' || p.to === '/analysis' || p.to === '/settings/general' || p.to.startsWith(`/projects/${projectId}/`)).slice(0, 6), '常用入口');
+        return scope === 'all' ? [...recentRows(readRecentVisits().slice(0, 5)), ...commonPages] : commonPages;
+      }
+      if (scope === 'project') {
+        return recentRows(readRecentVisits().filter((v) => v.path.startsWith('/projects')).slice(0, 5));
+      }
+      return [];
     }
     if (kw !== rawQuery) return [];
 
@@ -246,6 +250,7 @@ export default function GlobalSearchDialog({
 
   let lastGroup = '';
   const defaultMode = !hasQuery;
+  const scopeLabel = SCOPE_OPTIONS.find((opt) => opt.value === scope)?.label ?? '内容';
 
   return (
     <div
@@ -303,7 +308,9 @@ export default function GlobalSearchDialog({
             <div className="search-dialog-state" style={{ color: 'var(--state-error)' }}>搜索失败，可稍后重试或按 Enter 查看搜索结果页</div>
           ) : rows.length === 0 ? (
             <div className="search-dialog-state">
-              {hasQuery ? `未找到与「${rawQuery}」匹配的结果，按 Enter 打开全局搜索结果页` : '暂无最近访问与常用入口'}
+              {hasQuery
+                ? `未找到与「${rawQuery}」匹配的结果，按 Enter 打开全局搜索结果页`
+                : `输入关键词搜索${scopeLabel}，或切换到「全部」查看最近访问与常用入口`}
             </div>
           ) : (
             <>
