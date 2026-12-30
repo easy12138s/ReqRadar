@@ -186,35 +186,37 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
       <div className="app-main">
         <header className="app-topbar">
-          <button
-            type="button"
-            className="rr-icon-btn-mobile"
-            aria-label="打开导航"
-            onClick={() => setMobileOpen((v) => !v)}
-            style={{ display: 'none', border: 'none', background: 'transparent', color: 'var(--color-text-secondary)', cursor: 'pointer' }}
-          >
-            <Menu size={18} />
-          </button>
+          <div className="app-topbar-left">
+            <button
+              type="button"
+              className="rr-icon-btn-mobile"
+              aria-label="打开导航"
+              onClick={() => setMobileOpen((v) => !v)}
+              style={{ display: 'none', border: 'none', background: 'transparent', color: 'var(--color-text-secondary)', cursor: 'pointer' }}
+            >
+              <Menu size={18} />
+            </button>
 
-          <nav className="app-breadcrumb" aria-label="面包屑">
-            {breadcrumbItems.map((item, idx) => {
-              const last = idx === breadcrumbItems.length - 1;
-              return (
-                <span key={`${item.label}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-                  {idx > 0 && <span className="crumb-sep" aria-hidden>/</span>}
-                  {item.to && !last ? (
-                    <Link to={item.to}>{item.label}</Link>
-                  ) : (
-                    <span className={last ? 'crumb-current' : undefined} aria-current={last ? 'page' : undefined} title={item.label}>
-                      {item.label}
-                    </span>
-                  )}
-                </span>
-              );
-            })}
-          </nav>
+            <nav className="app-breadcrumb" aria-label="面包屑">
+              {breadcrumbItems.map((item, idx) => {
+                const last = idx === breadcrumbItems.length - 1;
+                return (
+                  <span key={`${item.label}-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                    {idx > 0 && <span className="crumb-sep" aria-hidden>/</span>}
+                    {item.to && !last ? (
+                      <Link to={item.to}>{item.label}</Link>
+                    ) : (
+                      <span className={last ? 'crumb-current' : undefined} aria-current={last ? 'page' : undefined} title={item.label}>
+                        {item.label}
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
+            </nav>
 
-          {projectId && canViewProject && <TopbarProjectSwitcher projectId={projectId} />}
+            {projectId && canViewProject && <TopbarProjectSwitcher projectId={projectId} />}
+          </div>
           <SearchBox />
           <TopbarActions admin={admin} onLogout={logout} username={user?.username ?? '未知用户'} role={user?.role ?? '用户'} />
         </header>
@@ -462,7 +464,7 @@ function TopbarActions({ admin, username, role, onLogout }: { admin: boolean; us
   };
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+    <div className="app-topbar-actions" style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
       <div ref={bellRef} style={{ position: 'relative' }}>
         <button
           type="button"
