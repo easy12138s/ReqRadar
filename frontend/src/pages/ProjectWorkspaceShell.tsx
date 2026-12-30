@@ -23,7 +23,6 @@ const NAV_ITEMS = [
     title: '系统对项目结构、模块关系与演进的理解视图',
     match: (p: string, base: string) => p.startsWith(`${base}/cognition`),
   },
-  { to: 'analysis', label: '分析', title: '需求影响分析会话与报告', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
   {
     to: 'knowledge',
     label: '知识库',
@@ -91,7 +90,7 @@ export default function ProjectWorkspaceShell() {
   const switchProject = (nextId: string) => {
     if (!nextId || nextId === projectId) return;
     const suffix = location.pathname.startsWith(`${base}/`) ? location.pathname.slice(base.length) : '';
-    const allowed = ['/cognition', '/analysis', '/knowledge', '/sources', '/evaluation', '/settings/general'];
+    const allowed = ['/cognition', '/knowledge', '/sources', '/evaluation', '/settings/general'];
     const keep = allowed.some((prefix) => suffix.startsWith(prefix)) ? suffix : '';
     navigate(`/projects/${nextId}${keep}${location.search}${location.hash}`);
   };

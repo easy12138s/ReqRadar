@@ -143,10 +143,10 @@ class TestSessionConfiguration:
             return [
                 {
                     "raw_context_id": "raw-1",
-                    "filename": "主需求.md",
+                    "filename": "附件.md",
                     "content_hash": "hash-1",
-                    "role": "requirement",
-                    "chunks": [{"content": "医保限流规则", "section_path": "规则"}],
+                    "role": "attachment",
+                    "chunks": [{"content": "附件资料", "section_path": "附件"}],
                 }
             ]
 
@@ -170,9 +170,24 @@ class TestSessionConfiguration:
                 "requirement_text": "必须支持医保限流",
                 "config": {
                     "depth": "quick",
-                    "raw_context_ids": ["raw-main", "raw-attach"],
-                    "requirement_raw_context_ids": ["raw-main"],
+                    "raw_context_ids": ["raw-attach"],
                     "analysis_focus": "重点评估退费影响",
+                    "requirement_inputs": [
+                        {
+                            "kind": "published",
+                            "release_id": 7,
+                            "release_code": "REQ-1",
+                            "version": 2,
+                            "title": "医保限流",
+                            "selected_chunks": [
+                                {
+                                    "position": 0,
+                                    "section_path": "规则",
+                                    "content": "医保限流规则",
+                                }
+                            ],
+                        }
+                    ],
                 },
             },
         )
@@ -181,13 +196,14 @@ class TestSessionConfiguration:
         assert start_resp.status_code == 200
         call = retrieval_calls[0]
         assert call["project_id"] == "test-project"
-        assert call["raw_context_ids"] == ["raw-main", "raw-attach"]
-        assert call["requirement_raw_context_ids"] == ["raw-main"]
-        assert "必须支持医保限流" in call["query"]
+        assert call["raw_context_ids"] == ["raw-attach"]
+        assert "requirement_raw_context_ids" not in call
+        assert "医保限流规则" in call["query"]
         assert "重点评估退费影响" in call["query"]
         assert captured["project_documents"][0]["raw_context_id"] == "raw-1"
+        assert "## 需求来源：医保限流（REQ-1 v2）" in captured["requirement_text"]
+        assert "医保限流规则" in captured["requirement_text"]
         assert "重点评估退费影响" in captured["requirement_text"]
-        assert captured["requirement_text"].split("\n\n[分析重点/变更说明]")[0] == "必须支持医保限流"
         session_resp = await client.get(f"/internal/v2/sessions/{session_id}")
         assert session_resp.json()["requirement_text"] == "必须支持医保限流"
 
@@ -201,15 +217,15 @@ class TestSessionConfiguration:
             return [
                 {
                     "raw_context_id": "raw-1",
-                    "filename": "主需求.md",
+                    "filename": "附件.md",
                     "content_hash": "hash-1",
-                    "role": "requirement",
-                    "chunks": [{"content": "登录需求原文", "section_path": "正文"}],
+                    "role": "attachment",
+                    "chunks": [{"content": "附件资料", "section_path": "附件"}],
                 }
             ]
 
-        async def fake_evidence(project_id, requirement_document_id, **kwargs):
-            assert requirement_document_id == 7
+        async def fake_evidence(project_id, release_ids, **kwargs):
+            assert release_ids == [7]
             return [
                 {
                     "requirement_node_id": "req-1",
@@ -264,20 +280,39 @@ class TestSessionConfiguration:
                 "project_id": "test-project",
                 "user_id": "test-user",
                 "requirement_text": "登录需求原文",
-                "config": {"depth": "quick", "requirement_document_id": 7},
+                "config": {
+                    "depth": "quick",
+                    "requirement_inputs": [
+                        {
+                            "kind": "published",
+                            "release_id": 7,
+                            "release_code": "REL-1",
+                            "version": 2,
+                            "title": "登录",
+                            "selected_chunks": [
+                                {
+                                    "position": 0,
+                                    "section_path": "正文",
+                                    "content": "登录需求原文",
+                                }
+                            ],
+                        }
+                    ],
+                },
             },
         )
         session_id = create_resp.json()["session_id"]
         start_resp = await client.post(f"/internal/v2/sessions/{session_id}/start", json={})
         assert start_resp.status_code == 200
-        # create_runner_components 收到的是原始文档；代码证据在返回 agent 上追加，不覆盖需求原文
-        assert captured["project_documents"][0]["chunks"][0]["content"] == "登录需求原文"
+        # 主需求来自输入快照；附件与代码证据在返回 agent 上追加，不覆盖需求正文
+        assert "登录需求原文" in captured["requirement_text"]
+        assert captured["project_documents"][0]["chunks"][0]["content"] == "附件资料"
         from reqradar.cognitive_rt.runtime import server as server_module_again
 
         started = server_module_again._service._sessions[session_id]
         agent = getattr(started, "agent", None)
         if agent is not None:
-            assert "登录需求原文" in getattr(agent, "project_documents_text", "")
+            assert "附件资料" in getattr(agent, "project_documents_text", "")
             assert "待复核" in getattr(agent, "project_documents_text", "")
             assert len(getattr(agent, "requirement_code_evidence", [])) == 1
 
@@ -639,6 +674,35 @@ class TestCompletedSessionReads:
             dimensions = dimensions_resp.json()["dimensions"]
             assert len(dimensions) == 7
             assert set(dimensions.values()) == {"sufficient"}
+
+            # 分析完成只产出报告/知识候选，不发布需求版本或 Requirement 节点
+            import uuid
+
+            from sqlalchemy import select
+
+            from reqradar.kernel.models import KnowledgeOutbox, RequirementRelease
+
+            async with factory() as db_session:
+                releases = (
+                    await db_session.execute(
+                        select(RequirementRelease).where(
+                            RequirementRelease.project_id == uuid.UUID(project_id)
+                        )
+                    )
+                ).scalars().all()
+                assert releases == []
+                outbox = (
+                    await db_session.execute(
+                        select(KnowledgeOutbox).where(
+                            KnowledgeOutbox.project_id == uuid.UUID(project_id)
+                        )
+                    )
+                ).scalars().all()
+                assert not any(
+                    isinstance(row.payload, dict)
+                    and row.payload.get("batch_type") == "sync_requirement"
+                    for row in outbox
+                )
         finally:
             service._sessions.clear()
             service.set_db_session_factory(None)

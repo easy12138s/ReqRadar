@@ -10,41 +10,35 @@ from sqlalchemy import select
 
 from reqradar.infrastructure.knowledge import build_service_principal
 from reqradar.ingestion.code_asset_binding import compute_asset_binding_state, normalize_code_ref
-from reqradar.kernel.models import GitCommit, RequirementDocument, RequirementRelease
+from reqradar.kernel.models import GitCommit, RequirementRelease
 
 logger = logging.getLogger("reqradar.cognitive_rt.cognition.requirement_code_evidence")
 
 
-def _release_key_sync(
-    sync_db_session_factory: Any, project_id: Any, requirement_document_id: Any
+def _release_key_by_id_sync(
+    sync_db_session_factory: Any, project_id: Any, release_id: Any
 ) -> tuple[str | None, str | None]:
     from uuid import UUID
 
     try:
         pid = UUID(str(project_id))
-        doc_id = int(requirement_document_id)
+        rid = int(release_id)
     except (ValueError, TypeError):
         return None, None
     with sync_db_session_factory() as session:
-        document = session.get(RequirementDocument, doc_id)
-        if document is None or document.project_id != pid or not document.release_code:
-            return None, None
         release = (
             session.execute(
-                select(RequirementRelease)
-                .where(
+                select(RequirementRelease).where(
                     RequirementRelease.project_id == pid,
-                    RequirementRelease.release_code == document.release_code,
+                    RequirementRelease.id == rid,
                 )
-                .order_by(RequirementRelease.version.desc())
-                .limit(1)
             )
             .scalars()
             .first()
         )
-        if release is None:
+        if release is None or not release.release_code:
             return None, None
-        return str(document.release_code), f"{document.release_code}:v{int(release.version)}"
+        return str(release.release_code), f"{release.release_code}:v{int(release.version)}"
 
 
 def _asset_states_and_commits_sync(
@@ -127,93 +121,99 @@ async def collect_requirement_code_evidence(
     sync_db_session_factory: Any,
     knowledge_client: Any,
     project_id: str,
-    requirement_document_id: Any,
+    release_ids: list[int] | None = None,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
-    """读取需求文档对应最新已发布 Requirement 的已确认关联资产与代码证据。"""
-    if sync_db_session_factory is None or knowledge_client is None or requirement_document_id in (None, ""):
+    """按选中的需求发布版本读取已确认关联资产与代码证据，多版本合并去重。"""
+    if sync_db_session_factory is None or knowledge_client is None or not release_ids:
         return []
     effective_limit = max(1, min(int(limit), 20))
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
     try:
-        release_code, requirement_key = await asyncio.to_thread(
-            _release_key_sync, sync_db_session_factory, project_id, requirement_document_id
-        )
-        if not release_code or not requirement_key:
-            return []
         principal = build_service_principal(
             actor_id="system:context:requirement-code-evidence",
             project_id=project_id,
             role="service",
             caller_service=getattr(knowledge_client, "service_id", "cognitive-rt"),
         )
-        listed = await knowledge_client.list_nodes(
-            principal,
-            params={
-                "project_id": str(project_id),
-                "node_type": "Requirement",
-                "requirement_key": requirement_key,
-                "status": "approved",
-                "limit": 1,
-            },
-        )
-        requirements = [n for n in (listed.get("items") or []) if isinstance(n, dict)]
-        if not requirements:
-            return []
-        requirement = requirements[0]
-        requirement_node_id = str(requirement.get("node_id") or requirement.get("id") or "")
-        if not requirement_node_id:
-            return []
-        neighbors = await knowledge_client.graph_neighbors(
-            principal,
-            project_id=str(project_id),
-            node_id=requirement_node_id,
-            depth=1,
-            limit=effective_limit,
-        )
-        assets: list[dict[str, Any]] = []
-        for neighbor in neighbors.get("items") or []:
-            if not isinstance(neighbor, dict):
-                continue
-            node_type = str(neighbor.get("node_type") or neighbor.get("type") or "")
-            if node_type != "CodeSnippet":
-                continue
-            source = neighbor.get("source") if isinstance(neighbor.get("source"), dict) else {}
-            raw_ref = source.get("code_ref")
-            try:
-                ref = normalize_code_ref(raw_ref) if isinstance(raw_ref, dict) else {}
-            except ValueError:
-                ref = {}
-            assets.append(
-                {
-                    "node_id": str(neighbor.get("node_id") or neighbor.get("id") or ""),
-                    "title": neighbor.get("title"),
-                    "code_ref": ref or None,
-                    "relation_types": neighbor.get("edge_types") or [],
-                }
+        for raw_release_id in release_ids:
+            release_code, requirement_key = await asyncio.to_thread(
+                _release_key_by_id_sync, sync_db_session_factory, project_id, raw_release_id
             )
-            if len(assets) >= effective_limit:
-                break
-        if not assets:
-            return []
-        details = await asyncio.to_thread(
-            _asset_states_and_commits_sync, sync_db_session_factory, project_id, assets
-        )
-        result: list[dict[str, Any]] = []
-        for asset in assets:
-            extra = details.get(asset["node_id"]) or {}
-            state = extra.get("code_binding") or {}
-            result.append(
-                {
-                    "requirement_node_id": requirement_node_id,
+            if not release_code or not requirement_key:
+                continue
+            listed = await knowledge_client.list_nodes(
+                principal,
+                params={
+                    "project_id": str(project_id),
+                    "node_type": "Requirement",
                     "requirement_key": requirement_key,
-                    "asset": asset,
-                    "code_binding": state,
-                    "code_module": extra.get("code_module"),
-                    "commits": extra.get("commits") or [],
-                    "provenance": "confirmed_requirement_asset",
-                    "stale": bool(state.get("stale")),
-                }
+                    "status": "approved",
+                    "limit": 1,
+                },
             )
+            requirements = [n for n in (listed.get("items") or []) if isinstance(n, dict)]
+            if not requirements:
+                continue
+            requirement = requirements[0]
+            requirement_node_id = str(requirement.get("node_id") or requirement.get("id") or "")
+            if not requirement_node_id:
+                continue
+            neighbors = await knowledge_client.graph_neighbors(
+                principal,
+                project_id=str(project_id),
+                node_id=requirement_node_id,
+                depth=1,
+                limit=effective_limit,
+            )
+            assets: list[dict[str, Any]] = []
+            for neighbor in neighbors.get("items") or []:
+                if not isinstance(neighbor, dict):
+                    continue
+                node_type = str(neighbor.get("node_type") or neighbor.get("type") or "")
+                if node_type != "CodeSnippet":
+                    continue
+                source = neighbor.get("source") if isinstance(neighbor.get("source"), dict) else {}
+                raw_ref = source.get("code_ref")
+                try:
+                    ref = normalize_code_ref(raw_ref) if isinstance(raw_ref, dict) else {}
+                except ValueError:
+                    ref = {}
+                assets.append(
+                    {
+                        "node_id": str(neighbor.get("node_id") or neighbor.get("id") or ""),
+                        "title": neighbor.get("title"),
+                        "code_ref": ref or None,
+                        "relation_types": neighbor.get("edge_types") or [],
+                    }
+                )
+                if len(assets) >= effective_limit:
+                    break
+            if not assets:
+                continue
+            details = await asyncio.to_thread(
+                _asset_states_and_commits_sync, sync_db_session_factory, project_id, assets
+            )
+            for asset in assets:
+                dedupe_key = (requirement_key, asset["node_id"])
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                extra = details.get(asset["node_id"]) or {}
+                state = extra.get("code_binding") or {}
+                result.append(
+                    {
+                        "requirement_node_id": requirement_node_id,
+                        "requirement_key": requirement_key,
+                        "asset": asset,
+                        "code_binding": state,
+                        "code_module": extra.get("code_module"),
+                        "commits": extra.get("commits") or [],
+                        "provenance": "confirmed_requirement_asset",
+                        "stale": bool(state.get("stale")),
+                    }
+                )
         return result
     except Exception as exc:  # noqa: BLE001 - 代码证据失败降级不影响分析
         logger.warning("收集需求代码证据失败，降级为空: %s", exc)

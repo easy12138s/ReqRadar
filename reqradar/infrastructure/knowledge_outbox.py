@@ -452,6 +452,7 @@ async def _deliver_requirement_sync(
         external_id=external_id,
         requirement=requirement,
         archived=archived,
+        auto_approve=True,
     )
 
 

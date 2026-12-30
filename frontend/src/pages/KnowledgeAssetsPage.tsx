@@ -306,11 +306,11 @@ export default function KnowledgeAssetsPage() {
           <EmptyState
             icon={<BookOpen size={22} />}
             title={hasFilter ? '没有符合筛选条件的知识资产' : '暂无知识资产'}
-            description={hasFilter ? '可清除筛选查看全部知识。' : `可通过新增知识提交候选，或前往${perm.canManage ? '数据源' : '数据源页面'}导入需求归档。`}
+            description={hasFilter ? '可清除筛选查看全部知识。' : '可通过新增知识提交候选，或前往需求模块导入需求归档。'}
             actions={hasFilter ? <Button variant="secondary" onClick={() => { setSearchInput(''); const next = new URLSearchParams(); if (view === 'table') next.set('view', 'table'); setSearchParams(next, { replace: true }); }}>清除筛选</Button> : (
               <>
                 {perm.canWrite && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => setCreateOpen(true)}>新增知识</Button>}
-                <Link to={`/projects/${projectId}/sources`}><Button variant="secondary" size="sm">前往数据源导入需求归档</Button></Link>
+                <Link to={`/requirements?projectId=${projectId}`}><Button variant="secondary" size="sm">前往需求模块导入需求归档</Button></Link>
               </>
             )}
           />

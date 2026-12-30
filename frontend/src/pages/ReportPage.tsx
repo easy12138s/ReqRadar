@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { message } from 'antd';
-import { Download, FileText, RefreshCw, Rocket } from 'lucide-react';
+import { Download, FileText, RefreshCw } from 'lucide-react';
 import { generateReport, getReportContent, getReportStatus } from '@/api/reports';
 import { getDimensions, getSession } from '@/api/sessions';
 import { getAllSessionEvidence } from '@/api/evidence';
@@ -174,7 +174,6 @@ export default function ReportPage() {
           <>
             <StatusBadge label={statusCfg?.label ?? '未生成'} tone={statusCfg?.tone ?? 'neutral'} />
             <Button variant="secondary" size="sm" icon={<Download size={14} />} disabled={!rawContent} onClick={handleDownload}>下载 Markdown</Button>
-            <Button variant="primary" size="sm" icon={<Rocket size={14} />} onClick={() => navigate(`/sessions/${sessionId}/report/release`)}>需求发布</Button>
           </>
         }
       />

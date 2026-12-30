@@ -151,24 +151,27 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
     return [...items, { label: subLabel }];
   }
   if (root === 'sessions') {
-    if (segments.length === 1) return [{ label: '工作台', to: '/dashboard' }, { label: '全部分析' }];
     const sessionId = segments[1];
     const title = ctx.sessionTitle?.trim() || '会话';
     const items: BreadcrumbItem[] = [
-      { label: '会话', to: '/sessions' },
+      { label: '分析', to: '/analysis' },
       { label: title, to: `/sessions/${sessionId}` },
     ];
     const sub = segments[2];
     if (!sub) return items;
     if (sub === 'events') return [...items, { label: '事件流' }];
     if (sub === 'checkpoints') return [...items, { label: '检查点' }];
-    if (sub === 'report') {
-      if (segments[3] === 'release') return [...items, { label: '报告', to: `/sessions/${sessionId}/report` }, { label: '版本发布' }];
-      return [...items, { label: '报告' }];
-    }
+    if (sub === 'report') return [...items, { label: '报告' }];
     return items;
   }
-  if (root === 'analysis') return [{ label: '工作台', to: '/dashboard' }, { label: '新建分析' }];
+  if (root === 'requirements') {
+    if (segments.length === 1) return [{ label: '需求' }];
+    return [{ label: '需求', to: `/requirements?projectId=${segments[1]}` }, { label: '需求详情' }];
+  }
+  if (root === 'analysis') {
+    if (segments[1] === 'new') return [{ label: '分析', to: '/analysis' }, { label: '新建分析' }];
+    return [{ label: '分析' }];
+  }
   if (root === 'search') return [{ label: '全局搜索' }];
   if (root === 'settings') {
     if (segments.length === 1) return [{ label: '系统设置', to: '/settings/general' }, { label: '基础配置' }];

@@ -129,7 +129,7 @@ export default function ProjectOverviewPage() {
 
         <Card
           title="最近分析"
-          extra={<Link to={`/projects/${projectId}/analysis`} style={{ fontSize: 'var(--text-sm)' }}>全部分析 <ArrowRight size={12} /></Link>}
+          extra={<Link to={`/analysis?projectId=${projectId}`} style={{ fontSize: 'var(--text-sm)' }}>全部分析 <ArrowRight size={12} /></Link>}
         >
           {sessionsQuery.isLoading ? <Skeleton rows={4} /> : sessionsQuery.isError ? (
             <ErrorState compact title="最近分析加载失败" onRetry={() => void sessionsQuery.refetch()} />

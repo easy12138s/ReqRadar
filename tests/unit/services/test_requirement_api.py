@@ -391,9 +391,7 @@ async def test_chunk_reindex_fills_missing_vectors(runtime_pg, seed_project):
         assert chunk.embedding["v"] == [0.5, 0.5]
 
 
-async def test_analysis_documents_retrieves_attachments_on_demand(
-    runtime_pg, seed_project, monkeypatch
-):
+async def test_analysis_documents_retrieves_attachments_on_demand(runtime_pg, seed_project):
     from reqradar.cognitive_rt.runtime.session_api import SessionService
 
     factory = runtime_pg["async_factory"]
@@ -475,61 +473,44 @@ async def test_analysis_documents_retrieves_attachments_on_demand(
     docs = await service.get_analysis_documents(
         pid,
         raw_context_ids=[str(raw_main), str(raw_attach)],
-        requirement_raw_context_ids=[str(raw_main)],
         query="医保结算",
         attachment_limit=4,
     )
-    assert len(docs) == 2
-    main_doc, attach_doc = docs
-    assert main_doc["role"] == "requirement"
-    assert main_doc["raw_context_id"] == str(raw_main)
-    assert len(main_doc["chunks"]) == 2
-    assert all(
-        chunk.get("chunk_id") and chunk.get("content_hash") == "hash-main"
-        for chunk in main_doc["chunks"]
-    )
+    assert len(docs) == 1
+    attach_doc = docs[0]
     assert attach_doc["role"] == "attachment"
+    assert attach_doc["raw_context_id"] == str(raw_attach)
     assert [chunk["content"] for chunk in attach_doc["chunks"]] == ["接口文档：医保结算返回字段"]
     assert attach_doc["chunks"][0]["section_path"] == "接口 / 医保"
+    assert attach_doc["chunks"][0]["content_hash"] == "hash-attach"
 
     # 查询未命中附件内容时不注入附件
     no_hit = await service.get_analysis_documents(
         pid,
         raw_context_ids=[str(raw_main), str(raw_attach)],
-        requirement_raw_context_ids=[str(raw_main)],
         query="毫不相关的关键词 xyz",
     )
-    assert [doc["raw_context_id"] for doc in no_hit] == [str(raw_main)]
+    assert no_hit == []
 
     # 查询向量与关键词混合：空关键词时按向量命中附件
     vector_docs = await service.get_analysis_documents(
         pid,
         raw_context_ids=[str(raw_main), str(raw_attach)],
-        requirement_raw_context_ids=[str(raw_main)],
         query="",
         query_vector=[1.0, 0.0],
         attachment_limit=2,
     )
-    vector_attach = next(doc for doc in vector_docs if doc["raw_context_id"] == str(raw_attach))
-    assert vector_attach["chunks"][0]["content"] == "接口文档：医保结算返回字段"
+    assert [doc["raw_context_id"] for doc in vector_docs] == [str(raw_attach)]
+    assert vector_docs[0]["chunks"][0]["content"] == "接口文档：医保结算返回字段"
 
-    # 长主需求超过上限时按混合检索选段
-    long_docs = await service.get_analysis_documents(
+    # 只传主需求 raw_context_id 时不再作为主需求加载
+    main_only = await service.get_analysis_documents(
         pid,
-        raw_context_ids=[str(raw_main), str(raw_attach)],
-        requirement_raw_context_ids=[str(raw_main)],
+        raw_context_ids=[str(raw_main)],
         query="退费",
-        max_main_chunks=1,
     )
-    assert len(long_docs) == 1
-    assert len(long_docs[0]["chunks"]) == 1
-    assert "退费" in long_docs[0]["chunks"][0]["content"]
-
-    # 未绑定旧会话默认不全量注入项目文档；兼容开关可回退
+    assert main_only == []
     assert await service.get_analysis_documents(pid) == []
-    monkeypatch.setenv("ANALYSIS_FULL_PROJECT_DOCUMENTS_ENABLED", "true")
-    fallback = await service.get_analysis_documents(pid)
-    assert {doc["raw_context_id"] for doc in fallback} == {str(raw_main), str(raw_attach)}
 
 
 async def test_chunk_reindex_loop_schedules_missing_vectors(runtime_pg, seed_project):
@@ -683,3 +664,83 @@ async def test_retrieve_requirement_chunks_hybrid_and_project_isolation(runtime_
             limit=5,
         )
         assert all_docs == []
+
+
+async def test_requirement_release_chunks_endpoint_and_consistency(runtime_pg, seed_project):
+    from reqradar.ingestion.chunking.chunker import MARKDOWN_CHUNKER_VERSION
+    from reqradar.kernel.models import RequirementRelease
+    from services.api import app as api_app
+
+    factory = runtime_pg["async_factory"]
+    pid = await seed_project(factory, name="release-chunks")
+    project_uuid = uuid.UUID(pid)
+    user = await _user(factory)
+    async with factory() as session:
+        doc = RequirementDocument(
+            project_id=project_uuid,
+            user_id=uuid.UUID(user["user_id"]),
+            title="chunk 需求",
+            consolidated_text="# 需求\n\n第一段内容\n\n第二段内容",
+            status="ready",
+            release_code="REQ-CHUNK",
+            version=1,
+        )
+        session.add(doc)
+        await session.flush()
+        release = RequirementRelease(
+            project_id=project_uuid,
+            user_id=uuid.UUID(user["user_id"]),
+            release_code="REQ-CHUNK",
+            version=1,
+            title="chunk 需求",
+            content="# 需求\n\n第一段内容\n\n第二段内容",
+            context_json={"requirement_document_id": doc.id},
+            status="published",
+        )
+        session.add(release)
+        await session.flush()
+        doc_id, release_id = doc.id, release.id
+        await session.commit()
+
+    async with factory() as session:
+        out = await api_app.get_requirement_release_chunks(
+            pid, doc_id, release_id, session, user
+        )
+    assert out["release_code"] == "REQ-CHUNK"
+    assert out["version"] == 1
+    assert out["chunker_version"] == MARKDOWN_CHUNKER_VERSION
+    assert out["chunk_count"] == len(out["chunks"]) > 0
+    first = out["chunks"][0]
+    assert first["position"] == 0
+    assert first["content"]
+    assert first["content_hash"]
+    assert first["chunker_version"] == MARKDOWN_CHUNKER_VERSION
+    assert "offset_start" in first and "offset_end" in first
+
+    async with factory() as session:
+        again = await api_app.get_requirement_release_chunks(
+            pid, doc_id, release_id, session, user
+        )
+    assert [c["content"] for c in again["chunks"]] == [c["content"] for c in out["chunks"]]
+
+    async with factory() as session:
+        draft = RequirementRelease(
+            project_id=project_uuid,
+            user_id=uuid.UUID(user["user_id"]),
+            release_code="REQ-CHUNK",
+            version=2,
+            title="chunk 需求",
+            content="# 需求\n\n未发布内容",
+            context_json={"requirement_document_id": doc_id},
+            status="draft",
+        )
+        session.add(draft)
+        await session.flush()
+        draft_id = draft.id
+        await session.commit()
+    async with factory() as session:
+        with pytest.raises(HTTPException) as exc:
+            await api_app.get_requirement_release_chunks(
+                pid, doc_id, draft_id, session, user
+            )
+    assert exc.value.status_code == 409

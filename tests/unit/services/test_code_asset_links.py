@@ -852,18 +852,19 @@ async def test_cognitive_requirement_code_evidence_and_format(runtime_pg, seed_p
                 version=1,
             )
         )
-        session.add(
-            RequirementRelease(
-                project_id=pid,
-                user_id=user_id,
-                release_code="REL-1",
-                version=2,
-                title="登录",
-                content="登录需求正文",
-                context_json={"requirement_document_id": doc_id},
-                status="published",
-            )
+        release = RequirementRelease(
+            project_id=pid,
+            user_id=user_id,
+            release_code="REL-1",
+            version=2,
+            title="登录",
+            content="登录需求正文",
+            context_json={"requirement_document_id": doc_id},
+            status="published",
         )
+        session.add(release)
+        await session.flush()
+        release_id = release.id
         await session.commit()
 
     asset_node = {
@@ -895,7 +896,7 @@ async def test_cognitive_requirement_code_evidence_and_format(runtime_pg, seed_p
         sync_db_session_factory=sync_factory,
         knowledge_client=EvidenceClient(),
         project_id=project_id,
-        requirement_document_id=doc_id,
+        release_ids=[release_id],
     )
     assert len(evidence) == 1
     assert evidence[0]["stale"] is True
@@ -914,6 +915,39 @@ async def test_cognitive_requirement_code_evidence_and_format(runtime_pg, seed_p
         sync_db_session_factory=sync_factory,
         knowledge_client=EmptyClient(),
         project_id=project_id,
-        requirement_document_id=doc_id,
+        release_ids=[release_id],
     )
     assert none == []
+
+    # 多版本输入按选中版本读取并合并去重
+    evidence_client = EvidenceClient()
+
+    class MultiEvidenceClient(evidence_client.__class__):
+        async def list_nodes(self, principal, *, params=None):
+            key = (params or {}).get("requirement_key")
+            assert key in {"REL-1:v2", "REL-1:v3"}
+            return {"items": [{"node_id": f"req-{key}", "requirement_key": key}]}
+
+    async with factory() as session:
+        v3 = RequirementRelease(
+            project_id=pid,
+            user_id=user_id,
+            release_code="REL-1",
+            version=3,
+            title="登录",
+            content="登录需求正文 v3",
+            context_json={"requirement_document_id": doc_id},
+            status="published",
+        )
+        session.add(v3)
+        await session.commit()
+        v3_id = v3.id
+
+    merged = await collect_requirement_code_evidence(
+        sync_db_session_factory=sync_factory,
+        knowledge_client=MultiEvidenceClient(),
+        project_id=project_id,
+        release_ids=[release_id, v3_id],
+    )
+    assert len(merged) == 2
+    assert {item["requirement_key"] for item in merged} == {"REL-1:v2", "REL-1:v3"}

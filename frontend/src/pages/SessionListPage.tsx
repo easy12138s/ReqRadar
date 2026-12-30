@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table } from 'antd';
+import { Select, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Activity, Plus, RefreshCw, Search } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
+import { listProjects } from '@/api/projects';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionResponse, SessionStatus } from '@/types';
 import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
@@ -24,12 +25,11 @@ const FILTER_MAP: Record<string, string> = {
   error: 'error',
 };
 
-export default function SessionListPage({ projectId }: { projectId?: string }) {
+export default function SessionListPage() {
   const navigate = useNavigate();
-  const params = useParams<{ projectId?: string }>();
-  const effectiveProjectId = projectId ?? params.projectId;
-  const perm = usePermission(effectiveProjectId);
   const [searchParams, setSearchParams] = useSearchParams();
+  const projectId = searchParams.get('projectId') ?? '';
+  const perm = usePermission(projectId || undefined);
   const filterParam = searchParams.get('filter') ?? '';
   const statusParam = (searchParams.get('status') ?? '') as SessionStatus | '';
   const qParam = searchParams.get('q') ?? '';
@@ -53,9 +53,13 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debounced]);
 
+  const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ limit: 100 }), retry: false });
+  const projects = projectsQuery.data?.items ?? [];
+
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['sessions', effectiveProjectId ?? 'all'],
-    queryFn: () => listSessions({ limit: 100, ...(effectiveProjectId ? { project_id: effectiveProjectId } : {}) }),
+    queryKey: ['sessions', projectId],
+    queryFn: () => listSessions({ limit: 100, project_id: projectId }),
+    enabled: !!projectId,
   });
 
   const allSessions = useMemo(() => data?.sessions ?? [], [data]);
@@ -77,6 +81,24 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
     Object.entries(updates).forEach(([k, v]) => { if (v) next.set(k, v); else next.delete(k); });
     setSearchParams(next, { replace: true });
   };
+
+  const projectSelect = (
+    <Select
+      showSearch
+      optionFilterProp="label"
+      placeholder="请选择项目"
+      value={projectId || undefined}
+      style={{ minWidth: 240 }}
+      aria-label="选择项目"
+      options={projects.map((p) => ({ value: p.id, label: p.name }))}
+      notFoundContent={projectsQuery.isLoading ? '加载中…' : '暂无项目'}
+      onChange={(value: string) => {
+        const next = new URLSearchParams();
+        next.set('projectId', value);
+        setSearchParams(next, { replace: true });
+      }}
+    />
+  );
 
   const columns: ColumnsType<SessionResponse> = [
     {
@@ -131,77 +153,98 @@ export default function SessionListPage({ projectId }: { projectId?: string }) {
   ];
 
   return (
-    <div className={`rr-page${effectiveProjectId ? '' : ' rr-page--workspace'}`}>
-      {!effectiveProjectId && (
-        <PageHeader title="全部分析（跨项目）" subtitle="汇总所有可见项目的分析会话。" />
-      )}
+    <div className="rr-page rr-page--workspace">
+      <PageHeader
+        title="分析"
+        subtitle="选择项目后发起或查看需求分析会话；分析只产出报告等结果，不负责需求发布。"
+        actions={
+          <>
+            {projectSelect}
+            {projectId && perm.canWrite && (
+              <Button variant="primary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button>
+            )}
+          </>
+        }
+      />
 
-      <div className="rr-filter-bar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
-            <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
-            <input
-              type="search"
-              aria-label="搜索需求摘要"
-              placeholder="搜索需求摘要…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              className="knowledge-input"
-              style={{ width: '100%', paddingLeft: 32 }}
-            />
-          </div>
-          <select
-            className="knowledge-select"
-            aria-label="会话状态"
-            value={statusFilter}
-            onChange={(e) => {
-              const value = e.target.value as SessionStatus | '';
-              setStatusFilter(value);
-              updateParams({ status: value, filter: '', page: '' });
-            }}
-          >
-            <option value="">全部状态</option>
-            {(Object.entries(sessionStatusConfig) as [SessionStatus, { label: string }][]).map(([key, cfg]) => (
-              <option key={key} value={key}>{cfg.label}</option>
-            ))}
-          </select>
-          {(statusFilter || filterParam || qParam) && (
-            <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { setSearchInput(''); setStatusFilter(''); const next = new URLSearchParams(searchParams); ['q', 'status', 'filter', 'page'].forEach((k) => next.delete(k)); setSearchParams(next, { replace: true }); }}>清除筛选</Button>
-          )}
-          <span className="rr-muted" style={{ marginLeft: 'auto' }}>共 {filteredSessions.length} 条</span>
-        </div>
-      </div>
-
-      <div className="rr-panel rr-panel--flush">
-        {isLoading ? (
-          <div style={{ padding: 16 }}><Skeleton variant="table" rows={6} /></div>
-        ) : isError ? (
-          <ErrorState title="分析列表加载失败" description="暂时无法获取会话列表，请稍后重试。" onRetry={() => void refetch()} />
-        ) : filteredSessions.length === 0 ? (
+      {!projectId ? (
+        <div className="rr-panel">
           <EmptyState
             icon={<Activity size={22} />}
-            title={allSessions.length === 0 ? '暂无分析会话' : '没有符合筛选条件的会话'}
-            description={allSessions.length === 0 ? '提交需求变更描述后，ReqRadar 会生成分析过程、报告与证据。' : '可清除筛选查看全部会话。'}
-            actions={effectiveProjectId && perm.canWrite && allSessions.length === 0 ? <Button variant="secondary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${effectiveProjectId}`)}>新建分析</Button> : undefined}
+            title="请选择项目"
+            description="分析会话按项目隔离，请先在页面顶部选择项目。"
           />
-        ) : (
-          <Table<SessionResponse>
-            dataSource={paged}
-            columns={columns}
-            rowKey="session_id"
-            size="small"
-            scroll={{ x: 760 }}
-            pagination={{
-              pageSize: 20,
-              current: safePage,
-              total: filteredSessions.length,
-              showSizeChanger: false,
-              onChange: (p) => updateParams({ page: p > 1 ? String(p) : '' }),
-              showTotal: (total) => `共 ${total} 条`,
-            }}
-          />
-        )}
-      </div>
+        </div>
+      ) : (
+        <>
+          <div className="rr-filter-bar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
+                <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
+                <input
+                  type="search"
+                  aria-label="搜索需求摘要"
+                  placeholder="搜索需求摘要…"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  className="knowledge-input"
+                  style={{ width: '100%', paddingLeft: 32 }}
+                />
+              </div>
+              <select
+                className="knowledge-select"
+                aria-label="会话状态"
+                value={statusFilter}
+                onChange={(e) => {
+                  const value = e.target.value as SessionStatus | '';
+                  setStatusFilter(value);
+                  updateParams({ status: value, filter: '', page: '' });
+                }}
+              >
+                <option value="">全部状态</option>
+                {(Object.entries(sessionStatusConfig) as [SessionStatus, { label: string }][]).map(([key, cfg]) => (
+                  <option key={key} value={key}>{cfg.label}</option>
+                ))}
+              </select>
+              {(statusFilter || filterParam || qParam) && (
+                <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { setSearchInput(''); setStatusFilter(''); const next = new URLSearchParams(searchParams); ['q', 'status', 'filter', 'page'].forEach((k) => next.delete(k)); setSearchParams(next, { replace: true }); }}>清除筛选</Button>
+              )}
+              <span className="rr-muted" style={{ marginLeft: 'auto' }}>共 {filteredSessions.length} 条</span>
+            </div>
+          </div>
+
+          <div className="rr-panel rr-panel--flush">
+            {isLoading ? (
+              <div style={{ padding: 16 }}><Skeleton variant="table" rows={6} /></div>
+            ) : isError ? (
+              <ErrorState title="分析列表加载失败" description="暂时无法获取会话列表，请稍后重试。" onRetry={() => void refetch()} />
+            ) : filteredSessions.length === 0 ? (
+              <EmptyState
+                icon={<Activity size={22} />}
+                title={allSessions.length === 0 ? '暂无分析会话' : '没有符合筛选条件的会话'}
+                description={allSessions.length === 0 ? '选择需求输入后，ReqRadar 会生成分析过程、报告与证据。' : '可清除筛选查看全部会话。'}
+                actions={perm.canWrite && allSessions.length === 0 ? <Button variant="secondary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button> : undefined}
+              />
+            ) : (
+              <Table<SessionResponse>
+                dataSource={paged}
+                columns={columns}
+                rowKey="session_id"
+                size="small"
+                scroll={{ x: 760 }}
+                pagination={{
+                  pageSize: 20,
+                  current: safePage,
+                  total: filteredSessions.length,
+                  showSizeChanger: false,
+                  onChange: (p) => updateParams({ page: p > 1 ? String(p) : '' }),
+                  showTotal: (total) => `共 ${total} 条`,
+                }}
+              />
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

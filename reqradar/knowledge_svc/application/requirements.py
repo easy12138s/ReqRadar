@@ -30,8 +30,9 @@ from reqradar.knowledge_svc.application.serializers import (
     approval_result_to_dict,
     node_to_dict,
 )
-from reqradar.knowledge_svc.application.submit import submit_knowledge
-from reqradar.knowledge_svc.approval.executor import review_reject
+from reqradar.knowledge_svc.application.submit import _safe_enqueue_embed, submit_knowledge
+from reqradar.knowledge_svc.approval.executor import review_approve, review_reject
+from reqradar.knowledge_svc.approval.models import collect_created_node_ids
 from reqradar.knowledge_svc.approval.repository import (
     BatchStatusError,
     find_batch_by_operation_id,
@@ -248,6 +249,7 @@ async def sync_requirement(
     external_id: str,
     requirement: dict[str, Any] | None = None,
     archived: bool = False,
+    auto_approve: bool = False,
     graph_store: GraphStore,
     embedding_client: EmbeddingClient,
     vector_searcher: VectorSearcher,
@@ -540,8 +542,38 @@ async def sync_requirement(
             vector_searcher=vector_searcher,
             policy=policy,
             session_factory=session_factory,
-            enqueue_embed=enqueue_embed,
+            enqueue_embed=False,
         )
+        # Requirement 是已发布需求的权威只读投影：outbox 发布同步批次由系统自动通过，
+        # 发布完成且 outbox 投递成功后 dev Agent 即可查询 Requirement 节点。
+        if (
+            auto_approve
+            and result.get("status") == "pending_review"
+            and result.get("batch_id")
+        ):
+            approved = await review_approve(
+                session,
+                batch_id=uuid.UUID(str(result["batch_id"])),
+                reviewed_by=principal.actor_id,
+                graph_store=graph_store,
+                embedding_client=embedding_client,
+                vector_searcher=vector_searcher,
+                review_comment="sync_requirement: auto_approved",
+            )
+            await session.commit()
+            created_ids = collect_created_node_ids(approved)
+            result = approval_result_to_dict(
+                approved,
+                decision="auto_approved",
+                conflict_hint=approved.conflict_hint,
+            )
+            if enqueue_embed and created_ids:
+                await _safe_enqueue_embed(
+                    project_id,
+                    created_ids,
+                    session_factory=session_factory,
+                    embedding_client=embedding_client,
+                )
     except BaseException:
         # 拒绝旧待审批次与新批次提交必须原子；任一失败回滚本会话内未提交的拒绝动作。
         try:

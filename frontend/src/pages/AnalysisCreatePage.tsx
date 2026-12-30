@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Select } from 'antd';
+import { Select, message } from 'antd';
 import { AlertTriangle, BookMarked, CheckCircle2, FileText, GitBranch, Paperclip, Sparkles, Upload, X } from 'lucide-react';
 import { cancelSession, createSession, startSession } from '@/api/sessions';
 import {
   createRequirementTextDraft,
   getProjectProfile,
   getProjectRequirement,
+  getRequirementReleaseChunks,
   listProjectRequirements,
   listProjects,
   parseRequirementDocument,
@@ -15,6 +16,7 @@ import {
 import type {
   RequirementDocumentDetail,
   RequirementParsePreview,
+  RequirementReleaseChunk,
   RequirementReleaseRecord,
 } from '@/api/projects';
 import { getCognition } from '@/api/cognition';
@@ -33,7 +35,6 @@ import MarkdownContent from '@/components/ui/MarkdownContent';
 
 type AnalysisDepth = 'quick' | 'standard' | 'deep';
 type SourceMode = 'upload' | 'text';
-type ExistingMode = 'current' | 'update';
 
 const DEPTH_OPTIONS: Array<{ value: AnalysisDepth; label: string; desc: string; recommended?: boolean }> = [
   { value: 'quick', label: '快速扫描', desc: '快速识别主要影响面，适合确认方向与初步排查。' },
@@ -44,7 +45,6 @@ const DEPTH_OPTIONS: Array<{ value: AnalysisDepth; label: string; desc: string; 
 const ACCEPT_ATTR = '.md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.html,.htm';
 const ACCEPTED_EXT = ['.md', '.markdown', '.txt', '.pdf', '.docx', '.pptx', '.xlsx', '.html', '.htm'];
 const MAX_FILE_MB = 20;
-const PRIORITIES = ['P0', 'P1', 'P2', 'P3'];
 
 interface Suggestion {
   icon: React.ReactNode;
@@ -52,6 +52,18 @@ interface Suggestion {
   title: string;
   source: string;
   fill: string;
+}
+
+interface PublishedInput {
+  documentId: number;
+  title: string;
+  releaseCode: string | null;
+  releases: RequirementReleaseRecord[];
+  releaseId?: number;
+  chunks: RequirementReleaseChunk[];
+  selectedPositions: number[];
+  loadingChunks: boolean;
+  chunkError: string;
 }
 
 function buildSuggestions(profile: Record<string, unknown> | null | undefined, knowledge: KnowledgeEntry[]): Suggestion[] {
@@ -89,28 +101,44 @@ function validateFile(file: File): string | null {
   return null;
 }
 
+function composeRequirementText(inputs: Array<Record<string, unknown>>): string {
+  const sections: string[] = [];
+  for (const input of inputs) {
+    if (input.kind === 'published') {
+      const header = `## 需求来源：${String(input.title || '未命名需求')}（${String(input.release_code || '')} v${String(input.version || '')}）`;
+      const chunks = Array.isArray(input.selected_chunks) ? (input.selected_chunks as RequirementReleaseChunk[]) : [];
+      const lines = [header];
+      for (const chunk of [...chunks].sort((a, b) => a.position - b.position)) {
+        if (chunk.section_path) lines.push(`### ${chunk.section_path}`);
+        lines.push(chunk.content);
+      }
+      sections.push(lines.join('\n\n'));
+    } else if (input.kind === 'draft') {
+      sections.push(`## 新需求草稿：${String(input.title || '新需求')}\n\n${String(input.content || '')}`);
+    }
+  }
+  return sections.join('\n\n');
+}
+
 export default function AnalysisCreatePage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const queriedProjectId = searchParams.get('projectId') ?? '';
   const [projectId, setProjectId] = useState(queriedProjectId);
+  const [publishedInputs, setPublishedInputs] = useState<PublishedInput[]>([]);
   const [requirementTitle, setRequirementTitle] = useState('');
   const [sourceMode, setSourceMode] = useState<SourceMode>('upload');
   const [requirementText, setRequirementText] = useState('');
+  const [savedDraftId, setSavedDraftId] = useState<number | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
   const [analysisFocus, setAnalysisFocus] = useState('');
   const [mainFile, setMainFile] = useState<File | null>(null);
   const [mainParse, setMainParse] = useState<RequirementParsePreview | null>(null);
   const [parsingMain, setParsingMain] = useState(false);
-  const [priority, setPriority] = useState('P2');
-  const [moduleName, setModuleName] = useState('');
-  const [acceptanceCriteria, setAcceptanceCriteria] = useState('');
-  const [existingDocId, setExistingDocId] = useState<number | null>(null);
-  const [existingMode, setExistingMode] = useState<ExistingMode>('current');
-  const [existingDetail, setExistingDetail] = useState<RequirementDocumentDetail | null>(null);
   const [depth, setDepth] = useState<AnalysisDepth>('standard');
   const [attachments, setAttachments] = useState<File[]>([]);
-  const [errors, setErrors] = useState<{ project?: string; requirement?: string; attachment?: string; title?: string }>({});
+  const [errors, setErrors] = useState<{ project?: string; requirement?: string; attachment?: string; title?: string; inputs?: string }>({});
   const [submitError, setSubmitError] = useState('');
   const [leaveOpen, setLeaveOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -119,7 +147,7 @@ export default function AnalysisCreatePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const dirty = Boolean(
-    projectId || requirementTitle.trim() || requirementText.trim() || analysisFocus.trim() || attachments.length || mainFile,
+    projectId || publishedInputs.length || requirementTitle.trim() || requirementText.trim() || savedDraftId || analysisFocus.trim() || attachments.length || mainFile,
   );
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ limit: 100 }), retry: false });
@@ -134,40 +162,15 @@ export default function AnalysisCreatePage() {
     enabled: !!projectId,
     retry: false,
   });
-  const requirementOptions = useMemo(() => {
-    const items = requirementsQuery.data?.items ?? [];
-    return items.map((item) => ({
-      value: item.id,
-      label: `${item.title || '未命名需求'} · ${item.release_code || '草稿'}${item.latest_version ? ` v${item.latest_version}` : ''}`,
-    }));
-  }, [requirementsQuery.data]);
-
-  useEffect(() => {
-    if (!existingDocId || !projectId) {
-      setExistingDetail(null);
-      return;
-    }
-    let cancelled = false;
-    void getProjectRequirement(projectId, existingDocId)
-      .then((detail) => {
-        if (cancelled) return;
-        setExistingDetail(detail);
-      })
-      .catch(() => { if (!cancelled) setExistingDetail(null); });
-    return () => { cancelled = true; };
-  }, [existingDocId, projectId]);
-
-  useEffect(() => {
-    if (!existingDocId || !existingDetail) return;
-    const latest = existingDetail.latest_release;
-    setRequirementTitle(latest?.title || existingDetail.title || '');
-    setRequirementText(latest?.content || existingDetail.content || '');
-    setPriority(String(latest?.context_json?.priority || 'P2'));
-    setModuleName(String(latest?.context_json?.module || ''));
-    setAcceptanceCriteria(String(latest?.context_json?.acceptance_criteria || ''));
-    setMainParse(null);
-    setMainFile(null);
-  }, [existingDocId, existingDetail]);
+  const publishedRequirementOptions = useMemo(() => {
+    const added = new Set(publishedInputs.map((item) => item.documentId));
+    return (requirementsQuery.data?.items ?? [])
+      .filter((item) => item.latest_release_id && !added.has(item.id))
+      .map((item) => ({
+        value: item.id,
+        label: `${item.title || '未命名需求'} · ${item.release_code || '草稿'}${item.latest_version ? ` v${item.latest_version}` : ''}`,
+      }));
+  }, [requirementsQuery.data, publishedInputs]);
 
   useEffect(() => {
     if (!dirty || submitting) return;
@@ -185,8 +188,77 @@ export default function AnalysisCreatePage() {
   const knowledgeQuery = useQuery({ queryKey: ['project-knowledge', projectId], queryFn: () => getProjectKnowledge(projectId, { limit: 20 }), enabled: !!projectId, retry: false });
   const suggestions = useMemo(() => buildSuggestions(profileQuery.data?.profile_data, knowledgeQuery.data?.items ?? []), [profileQuery.data, knowledgeQuery.data]);
 
-  const latestBaseline: RequirementReleaseRecord | null = existingDetail?.latest_release ?? null;
-  const isExistingCurrentMode = Boolean(existingDocId && existingMode === 'current');
+  const addPublishedRequirement = async (docId: number) => {
+    if (!projectId || publishedInputs.some((item) => item.documentId === docId)) return;
+    try {
+      const detail: RequirementDocumentDetail = await getProjectRequirement(projectId, docId);
+      const releases = (detail.releases ?? []).filter((rel) => rel.status === 'published');
+      setPublishedInputs((prev) => [
+        ...prev,
+        {
+          documentId: detail.id,
+          title: detail.title || '未命名需求',
+          releaseCode: detail.release_code,
+          releases,
+          chunks: [],
+          selectedPositions: [],
+          loadingChunks: false,
+          chunkError: '',
+        },
+      ]);
+    } catch (err) {
+      setErrors((prev) => ({ ...prev, inputs: extractErrorMessage(err, '加载需求版本失败') }));
+    }
+  };
+
+  const loadChunks = async (docId: number, releaseId: number) => {
+    setPublishedInputs((prev) =>
+      prev.map((item) =>
+        item.documentId === docId
+          ? { ...item, releaseId, chunks: [], selectedPositions: [], loadingChunks: true, chunkError: '' }
+          : item,
+      ),
+    );
+    try {
+      const res = await getRequirementReleaseChunks(projectId, docId, releaseId);
+      setPublishedInputs((prev) =>
+        prev.map((item) =>
+          item.documentId === docId && item.releaseId === releaseId
+            ? { ...item, chunks: res.chunks, loadingChunks: false }
+            : item,
+        ),
+      );
+    } catch (err) {
+      setPublishedInputs((prev) =>
+        prev.map((item) =>
+          item.documentId === docId && item.releaseId === releaseId
+            ? { ...item, chunks: [], loadingChunks: false, chunkError: extractErrorMessage(err, '加载 RAG chunk 失败') }
+            : item,
+        ),
+      );
+    }
+  };
+
+  const toggleChunk = (docId: number, position: number, checked: boolean) => {
+    setPublishedInputs((prev) =>
+      prev.map((item) => {
+        if (item.documentId !== docId) return item;
+        const next = new Set(item.selectedPositions);
+        if (checked) next.add(position); else next.delete(position);
+        return { ...item, selectedPositions: Array.from(next) };
+      }),
+    );
+  };
+
+  const toggleAllChunks = (docId: number, checked: boolean) => {
+    setPublishedInputs((prev) =>
+      prev.map((item) =>
+        item.documentId === docId
+          ? { ...item, selectedPositions: checked ? item.chunks.map((chunk) => chunk.position) : [] }
+          : item,
+      ),
+    );
+  };
 
   const parseMainFile = async (file: File) => {
     if (!projectId) {
@@ -204,12 +276,11 @@ export default function AnalysisCreatePage() {
     try {
       const parsed = await parseRequirementDocument(projectId, file, {
         role: 'requirement',
-        requirementDocumentId:
-          existingDocId && existingMode === 'update' ? existingDocId : undefined,
         title: requirementTitle.trim() || undefined,
       });
       setMainFile(file);
       setMainParse(parsed);
+      setSavedDraftId(parsed.requirement_document_id ?? null);
       if (parsed.title) setRequirementTitle(parsed.title);
       setRequirementText(parsed.markdown_text || parsed.markdown_preview || '');
     } catch (err) {
@@ -233,22 +304,72 @@ export default function AnalysisCreatePage() {
     setErrors((prev) => ({ ...prev, attachment: errs[0] }));
   };
 
+  const hasNewRequirement = sourceMode === 'upload' ? Boolean(mainFile || mainParse) : Boolean(requirementTitle.trim() || requirementText.trim());
+
+  const saveTextDraft = async () => {
+    if (!projectId) {
+      setErrors((prev) => ({ ...prev, project: '请选择要分析的项目' }));
+      return null;
+    }
+    if (!requirementTitle.trim()) {
+      setErrors((prev) => ({ ...prev, title: '请填写需求标题' }));
+      return null;
+    }
+    if (requirementText.trim().length < 10) {
+      setErrors((prev) => ({ ...prev, requirement: '原始需求正文至少需要 10 个字符' }));
+      return null;
+    }
+    setSavingDraft(true);
+    try {
+      const draft = await createRequirementTextDraft(projectId, {
+        title: requirementTitle.trim(),
+        content: requirementText.trim(),
+        requirement_document_id: savedDraftId ?? undefined,
+      });
+      setSavedDraftId(draft.requirement_document_id);
+      if (draft.markdown_text) setRequirementText(draft.markdown_text);
+      return draft;
+    } catch (err) {
+      setSubmitError(extractErrorMessage(err, '保存需求草稿失败'));
+      return null;
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleSaveDraftClick = async () => {
+    const draft = await saveTextDraft();
+    if (draft) message.success('需求草稿已保存，可在需求模块编辑并发布');
+  };
+
   const validate = () => {
     const next: typeof errors = {};
     if (!projectId.trim()) next.project = '请选择要分析的项目';
     if (projectId && !perm.canWrite && !canCreateAny) next.project = '当前项目角色没有新建分析权限';
-    if (isExistingCurrentMode) {
-      if (!latestBaseline) next.requirement = '该需求尚未发布可分析版本，请先选择更新需求内容';
-      else if (!requirementTitle.trim()) next.requirement = '需求标题不能为空';
-    } else if (sourceMode === 'upload') {
-      if (!mainFile) next.requirement = '请上传主需求文档';
-      else if (parsingMain) next.requirement = '主需求文档正在解析，请稍候';
-      else if (!mainParse || !mainParse.requirement_document_id) next.requirement = '主需求文档尚未解析成功';
-      if (!requirementTitle.trim()) next.title = '请填写需求标题';
-    } else {
-      if (!requirementTitle.trim()) next.title = '请填写需求标题';
-      if (!requirementText.trim()) next.requirement = '请填写原始需求正文';
-      else if (requirementText.trim().length < 10) next.requirement = `原始需求正文至少需要 10 个字符，当前 ${requirementText.trim().length} 个`;
+    if (publishedInputs.length === 0 && !hasNewRequirement) {
+      next.inputs = '请至少选择已发布需求的 chunk 或录入一份新需求';
+    }
+    for (const input of publishedInputs) {
+      if (!input.releaseId) {
+        next.inputs = `请为需求「${input.title}」选择发布版本`;
+        break;
+      }
+      if (input.selectedPositions.length === 0) {
+        next.inputs = `请为需求「${input.title}」至少勾选一个 RAG chunk`;
+        break;
+      }
+    }
+    if (hasNewRequirement) {
+      if (sourceMode === 'upload') {
+        if (!mainFile) next.requirement = '请上传主需求文档';
+        else if (parsingMain) next.requirement = '主需求文档正在解析，请稍候';
+        else if (!mainParse?.requirement_document_id) next.requirement = '主需求文档尚未解析成功';
+        if (!requirementTitle.trim()) next.title = '请填写需求标题';
+      } else {
+        if (!requirementTitle.trim()) next.title = '请填写需求标题';
+        if (!requirementText.trim()) next.requirement = '请填写原始需求正文';
+        else if (requirementText.trim().length < 10) next.requirement = `原始需求正文至少需要 10 个字符，当前 ${requirementText.trim().length} 个`;
+      }
     }
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -259,19 +380,67 @@ export default function AnalysisCreatePage() {
     if (!validate() || submitting) return;
     setSubmitting(true);
     try {
-      let docId: number | undefined = existingDocId ?? undefined;
-      let finalText = requirementText.trim();
-      let finalTitle = requirementTitle.trim();
-      const mainRawIds: string[] = [];
-      const attachmentRawIds: string[] = [];
-      const attachmentWarnings: string[] = [];
-      if (existingDocId && existingDetail?.source_files?.length && !(sourceMode === 'upload' && mainParse)) {
-        for (const item of existingDetail.source_files) {
-          const rawId = typeof item?.raw_context_id === 'string' ? item.raw_context_id : '';
-          if (rawId) mainRawIds.push(rawId);
-        }
+      const requirementInputs: Array<Record<string, unknown>> = [];
+      for (const input of publishedInputs) {
+        const release = input.releases.find((rel) => rel.id === input.releaseId);
+        const selected = input.chunks
+          .filter((chunk) => input.selectedPositions.includes(chunk.position))
+          .sort((a, b) => a.position - b.position)
+          .map((chunk) => ({
+            position: chunk.position,
+            chunk_type: chunk.chunk_type,
+            section_path: chunk.section_path,
+            content: chunk.content,
+            content_hash: chunk.content_hash,
+            offset_start: chunk.offset_start,
+            offset_end: chunk.offset_end,
+            chunker_version: chunk.chunker_version,
+          }));
+        requirementInputs.push({
+          kind: 'published',
+          requirement_document_id: input.documentId,
+          release_id: input.releaseId,
+          release_code: release?.release_code || input.releaseCode || '',
+          version: release?.version,
+          requirement_key: release ? `${release.release_code}:v${release.version}` : '',
+          title: release?.title || input.title,
+          selected_chunks: selected,
+        });
       }
 
+      if (hasNewRequirement) {
+        let draftDocId: number | null = null;
+        let finalTitle = requirementTitle.trim();
+        let finalText = requirementText.trim();
+        let sourceFiles: Array<Record<string, unknown>> = [];
+        if (sourceMode === 'upload') {
+          if (!mainParse?.requirement_document_id) {
+            setSubmitError('主需求文档尚未解析成功');
+            return;
+          }
+          draftDocId = mainParse.requirement_document_id;
+          finalText = mainParse.markdown_text || requirementText.trim();
+          finalTitle = requirementTitle.trim() || mainParse.title;
+          sourceFiles = Array.isArray(mainParse.document?.source_files) ? (mainParse.document?.source_files as Array<Record<string, unknown>>) : [];
+        } else {
+          const draft = await saveTextDraft();
+          if (!draft) return;
+          draftDocId = draft.requirement_document_id;
+          finalTitle = draft.title || finalTitle;
+          finalText = draft.markdown_text || finalText;
+          sourceFiles = Array.isArray(draft.document?.source_files) ? (draft.document?.source_files as Array<Record<string, unknown>>) : [];
+        }
+        requirementInputs.push({
+          kind: 'draft',
+          requirement_document_id: draftDocId,
+          title: finalTitle,
+          content: finalText,
+          source_files: sourceFiles,
+        });
+      }
+
+      const attachmentRawIds: string[] = [];
+      const attachmentWarnings: string[] = [];
       for (const file of attachments) {
         try {
           const parsed = await parseRequirementDocument(projectId, file, { role: 'attachment' });
@@ -283,69 +452,17 @@ export default function AnalysisCreatePage() {
         }
       }
 
-      if (isExistingCurrentMode) {
-        if (!latestBaseline) {
-          setSubmitError('该需求尚未发布可分析版本');
-          return;
-        }
-        docId = existingDocId ?? undefined;
-        finalText = latestBaseline.content;
-        finalTitle = latestBaseline.title || finalTitle;
-      } else if (sourceMode === 'upload') {
-        if (!mainParse?.requirement_document_id) {
-          setSubmitError('主需求文档尚未解析成功');
-          return;
-        }
-        docId = mainParse.requirement_document_id;
-        finalText = mainParse.markdown_text || requirementText.trim();
-        finalTitle = requirementTitle.trim() || mainParse.title;
-        if (mainParse.raw_context_id) mainRawIds.push(mainParse.raw_context_id);
-      } else {
-        if (!finalTitle) {
-          setSubmitError('需求标题不能为空');
-          return;
-        }
-        if (finalText.length < 10) {
-          setSubmitError('原始需求正文至少需要 10 个字符');
-          return;
-        }
-        const draft = await createRequirementTextDraft(projectId, {
-          title: finalTitle,
-          content: finalText,
-          requirement_document_id: existingDocId ?? undefined,
-        });
-        docId = draft.requirement_document_id;
-        finalText = draft.markdown_text || finalText;
-      }
-
-      const draftSourceFiles = (!isExistingCurrentMode && sourceMode === 'text')
-        ? []
-        : (Array.isArray(mainParse?.document?.source_files)
-          ? mainParse?.document?.source_files
-          : existingDetail?.source_files ?? []);
-      const baseReleaseId = existingDocId ? (latestBaseline?.id ?? null) : null;
+      const composedText = composeRequirementText(requirementInputs);
       const config: Record<string, unknown> = {
         depth,
-        requirement_document_id: docId,
-        requirement_raw_context_ids: mainRawIds,
-        raw_context_ids: [...mainRawIds, ...attachmentRawIds],
+        raw_context_ids: attachmentRawIds,
+        requirement_inputs: requirementInputs,
         analysis_focus: analysisFocus.trim(),
-        base_release_id: baseReleaseId,
-        existing_requirement_mode: existingDocId ? (isExistingCurrentMode ? 'current' : 'update') : 'new',
-        requirement_draft: {
-          title: finalTitle,
-          content: finalText,
-          source_files: draftSourceFiles,
-          priority,
-          module: moduleName.trim(),
-          acceptance_criteria: acceptanceCriteria.trim(),
-          analysis_summary: '',
-        },
         attachment_warnings: attachmentWarnings,
       };
       const session = await createSession({
         project_id: projectId,
-        requirement_text: finalText,
+        requirement_text: composedText,
         config,
       });
       try {
@@ -354,6 +471,8 @@ export default function AnalysisCreatePage() {
         setRequirementText('');
         setRequirementTitle('');
         setAnalysisFocus('');
+        setPublishedInputs([]);
+        setSavedDraftId(null);
         setMainFile(null);
         setMainParse(null);
         navigate(`/sessions/${session.session_id}`);
@@ -368,7 +487,7 @@ export default function AnalysisCreatePage() {
     }
   };
 
-  const backTo = queriedProjectId ? `/projects/${queriedProjectId}/analysis` : '/dashboard';
+  const backTo = projectId ? `/analysis?projectId=${projectId}` : '/analysis';
   const canSubmit = !submitting && !parsingMain;
 
   if (!canCreateAny && queriedProjectId && !perm.canWrite) {
@@ -384,10 +503,10 @@ export default function AnalysisCreatePage() {
     <div className="rr-page rr-page--workspace">
       <PageHeader
         title="新建分析"
-        subtitle="录入原始需求并发起分析；发布时将把原始需求正式落为 Requirement 节点。"
+        subtitle="选择已发布需求版本与 RAG chunk，或录入新需求草稿并发起分析；需求发布请前往需求模块。"
         back
         backTo={backTo}
-        backLabel={queriedProjectId ? '返回项目分析' : '返回工作台'}
+        backLabel="返回分析列表"
       />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 16, alignItems: 'start' }}>
@@ -402,15 +521,17 @@ export default function AnalysisCreatePage() {
                 id="analysis-project"
                 showSearch
                 optionFilterProp="label"
-                placeholder="搜索并选择项目"
+                placeholder="请选择项目"
                 value={projectId || undefined}
                 onChange={(value) => {
                   setProjectId(value);
-                  setExistingDocId(null);
-                  setExistingDetail(null);
+                  setPublishedInputs([]);
+                  setSavedDraftId(null);
                   setMainParse(null);
                   setMainFile(null);
-                  setErrors((e) => ({ ...e, project: undefined }));
+                  setRequirementTitle('');
+                  setRequirementText('');
+                  setErrors((e) => ({ ...e, project: undefined, inputs: undefined }));
                 }}
                 options={projects.map((p) => ({ value: p.id, label: p.name }))}
                 status={errors.project ? 'error' : undefined}
@@ -420,167 +541,202 @@ export default function AnalysisCreatePage() {
             )}
           </FormField>
 
-          <FormField label="关联已有需求（可选）" help="选择已有需求可仅分析当前版本，或更新需求内容后分析；不选则为新需求">
-            <Select
-              allowClear
-              showSearch
-              optionFilterProp="label"
-              placeholder="新建需求"
-              disabled={!projectId || requirementsQuery.isLoading}
-              value={existingDocId ?? undefined}
-              onChange={(value) => {
-                const id = value == null ? null : Number(value);
-                setExistingDocId(id);
-                setExistingMode('current');
-                setMainParse(null);
-                setMainFile(null);
-                if (id == null) {
-                  setExistingDetail(null);
-                  setRequirementTitle('');
-                  setRequirementText('');
-                }
-              }}
-              options={requirementOptions}
+          <div className="rr-field">
+            <span className="rr-field-label">已发布需求（可多选，版本和 chunk 必须手动选择）</span>
+            <select
+              className="knowledge-select"
+              aria-label="添加已发布需求"
               style={{ width: '100%' }}
-              notFoundContent={requirementsQuery.isLoading ? '加载中…' : '暂无已有需求'}
-            />
-          </FormField>
-
-          {existingDocId && (
-            <div className="rr-panel" style={{ background: 'var(--color-bg)', padding: 12 }}>
-              <div className="rr-field-label" style={{ marginBottom: 8 }}>已有需求分析方式</div>
-              <div role="radiogroup" aria-label="已有需求分析方式" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-sm)' }}>
-                  <input type="radio" name="existing-mode" checked={existingMode === 'current'} onChange={() => { setExistingMode('current'); setMainParse(null); }} />
-                  仅分析当前已发布版本 {latestBaseline ? `v${latestBaseline.version}` : '（暂无已发布版本）'}
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-sm)' }}>
-                  <input type="radio" name="existing-mode" checked={existingMode === 'update'} onChange={() => setExistingMode('update')} />
-                  更新需求内容后分析（不发布不影响现有 Requirement 节点）
-                </label>
-              </div>
-              {existingDetail?.latest_release && (
-                <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>
-                  当前最新发布：{existingDetail.latest_release.release_code} · v{existingDetail.latest_release.version}
-                </div>
-              )}
-            </div>
-          )}
-
-          <FormField label="需求标题" required error={errors.title} htmlFor="analysis-title">
-            <input
-              id="analysis-title"
-              className="knowledge-input"
-              value={requirementTitle}
-              onChange={(e) => { setRequirementTitle(e.target.value); setErrors((er) => ({ ...er, title: undefined })); }}
-              placeholder="例如：医保限价规则按机构与药品目录配置"
-              aria-invalid={!!errors.title}
-            />
-          </FormField>
-
-          {!isExistingCurrentMode && (
-            <>
-              <div className="rr-field">
-                <span className="rr-field-label">主需求来源（二选一）</span>
-                <div role="radiogroup" aria-label="主需求来源" style={{ display: 'inline-flex', gap: 6, padding: 3, border: '1px solid var(--color-border)', borderRadius: 8, marginTop: 4 }}>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceMode === 'upload'}
-                    onClick={() => { setSourceMode('upload'); setErrors((er) => ({ ...er, requirement: undefined })); }}
-                    style={{ padding: '6px 12px', border: 'none', borderRadius: 6, cursor: 'pointer', background: sourceMode === 'upload' ? 'var(--rr-accent-bg)' : 'transparent', color: sourceMode === 'upload' ? 'var(--rr-accent)' : 'inherit', fontWeight: sourceMode === 'upload' ? 600 : 400 }}
-                  >
-                    上传主需求文档
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={sourceMode === 'text'}
-                    onClick={() => { setSourceMode('text'); setErrors((er) => ({ ...er, requirement: undefined })); }}
-                    style={{ padding: '6px 12px', border: 'none', borderRadius: 6, cursor: 'pointer', background: sourceMode === 'text' ? 'var(--rr-accent-bg)' : 'transparent', color: sourceMode === 'text' ? 'var(--rr-accent)' : 'inherit', fontWeight: sourceMode === 'text' ? 600 : 400 }}
-                  >
-                    直接填写需求正文
-                  </button>
-                </div>
-              </div>
-
-              {sourceMode === 'upload' ? (
-                <div className="rr-field">
-                  <span className="rr-field-label">主需求文档 *</span>
-                  <div
-                    onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
-                    onDragLeave={() => setDragActive(false)}
-                    onDrop={(e) => { e.preventDefault(); setDragActive(false); const file = e.dataTransfer.files?.[0]; if (file) void parseMainFile(file); }}
-                    style={{ border: `1px dashed ${dragActive ? 'var(--rr-accent)' : errors.requirement ? 'var(--state-error)' : 'var(--color-border)'}`, borderRadius: 'var(--radius-md)', padding: 12, background: dragActive ? 'var(--rr-accent-bg)' : 'var(--color-bg)', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
-                  >
-                    <Upload size={16} style={{ color: 'var(--color-text-tertiary)' }} />
-                    <span className="rr-muted">拖拽一个主需求文档到此处，或</span>
-                    <Button variant="secondary" size="sm" icon={<Paperclip size={13} />} loading={parsingMain} onClick={() => fileInputRef.current?.click()}>选择文件</Button>
-                    <span className="rr-muted">支持 {ACCEPT_ATTR}，单个不超过 {MAX_FILE_MB}MB</span>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept={ACCEPT_ATTR}
-                      hidden
-                      onChange={(e) => { const file = e.target.files?.[0]; if (file) void parseMainFile(file); e.target.value = ''; }}
-                    />
-                  </div>
-                  {errors.requirement && <div className="rr-field-error" role="alert">{errors.requirement}</div>}
-                  {mainFile && (
-                    <div className="rr-muted" style={{ marginTop: 6, fontSize: 'var(--text-xs)' }}>
-                      已选择：{mainFile.name}{mainParse ? ` · 解析完成：${mainParse.chunk_count ?? 0} chunks / ${mainParse.section_count ?? 0} 章节 / ${mainParse.assets?.length ?? 0} 张图片` : ' · 解析中…'}
-                    </div>
-                  )}
-                  {mainParse && (
-                    <div className="rr-panel" style={{ marginTop: 8, padding: 10, background: 'var(--color-bg)' }}>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-xs)', marginBottom: 6 }}>
-                        <span>标题：<strong>{mainParse.title}</strong></span>
-                        <span>转换器：{mainParse.converter || 'markitdown'}</span>
-                        {mainParse.assets?.length ? <span>图片：{mainParse.assets.length} 张</span> : null}
+              disabled={!projectId || requirementsQuery.isLoading}
+              value=""
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value) void addPublishedRequirement(Number(value));
+              }}
+            >
+              <option value="">{requirementsQuery.isLoading ? '加载中…' : '添加已发布需求'}</option>
+              {publishedRequirementOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+            {errors.inputs && <div className="rr-field-error" role="alert">{errors.inputs}</div>}
+            {publishedInputs.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+                {publishedInputs.map((input) => {
+                  const allSelected = input.chunks.length > 0 && input.chunks.every((chunk) => input.selectedPositions.includes(chunk.position));
+                  return (
+                    <div key={input.documentId} className="rr-panel" style={{ padding: 12 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 'var(--text-sm)' }}>{input.title}</strong>
+                        <select
+                          className="knowledge-select"
+                          aria-label={`${input.title} 版本`}
+                          value={input.releaseId ?? ''}
+                          onChange={(e) => {
+                            const value = e.target.value ? Number(e.target.value) : undefined;
+                            if (value === undefined) {
+                              setPublishedInputs((prev) => prev.map((item) => item.documentId === input.documentId ? { ...item, releaseId: undefined, chunks: [], selectedPositions: [] } : item));
+                            } else {
+                              void loadChunks(input.documentId, value);
+                            }
+                          }}
+                        >
+                          <option value="">请选择发布版本</option>
+                          {input.releases.map((rel) => <option key={rel.id} value={rel.id}>v{rel.version} · {rel.release_code}</option>)}
+                        </select>
+                        <button
+                          type="button"
+                          aria-label={`移除需求 ${input.title}`}
+                          onClick={() => setPublishedInputs((prev) => prev.filter((item) => item.documentId !== input.documentId))}
+                          style={{ marginLeft: 'auto', border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--color-text-tertiary)' }}
+                        >
+                          <X size={15} />
+                        </button>
                       </div>
-                      {mainParse.warnings?.length ? (
-                        <div className="rr-banner warning" style={{ marginBottom: 6, fontSize: 'var(--text-xs)' }}>解析提示：{mainParse.warnings.join('；')}</div>
-                      ) : null}
-                      <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 'var(--text-xs)', lineHeight: 1.5 }}>
-                        <MarkdownContent content={mainParse.markdown_text || mainParse.markdown_preview} projectId={projectId} />
-                      </div>
-                      {mainParse.assets?.length ? (
-                        <div className="rr-chip-row" style={{ marginTop: 6 }}>
-                          {mainParse.assets.slice(0, 8).map((asset) => (
-                            <span key={asset.asset_id} className="rr-muted" style={{ fontSize: 'var(--text-xs)' }}>
-                              图片资产 {asset.asset_id.slice(0, 8)}…
-                            </span>
-                          ))}
+                      {input.loadingChunks && <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>正在加载 chunk…</div>}
+                      {input.chunkError && <div className="rr-field-error" role="alert" style={{ marginTop: 8 }}>{input.chunkError}</div>}
+                      {!input.loadingChunks && input.releaseId && input.chunks.length > 0 && (
+                        <div style={{ marginTop: 10 }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', marginBottom: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={allSelected}
+                              onChange={(e) => toggleAllChunks(input.documentId, e.target.checked)}
+                            />
+                            全选本需求 chunk
+                          </label>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflow: 'auto' }}>
+                            {input.chunks.map((chunk) => {
+                              const checked = input.selectedPositions.includes(chunk.position);
+                              return (
+                                <label key={chunk.position} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', padding: '6px 8px', border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-sm)', fontSize: 'var(--text-xs)', cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`${input.title} chunk ${chunk.position + 1}`}
+                                    checked={checked}
+                                    onChange={(e) => toggleChunk(input.documentId, chunk.position, e.target.checked)}
+                                  />
+                                  <span>
+                                    <strong>片段 {chunk.position + 1}{chunk.section_path ? ` · ${chunk.section_path}` : ''}</strong>
+                                    <span className="rr-muted" style={{ display: 'block', marginTop: 2, lineHeight: 1.5 }}>{chunk.content.slice(0, 160)}</span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
                         </div>
-                      ) : null}
+                      )}
+                      {input.releaseId && !input.loadingChunks && input.chunks.length === 0 && !input.chunkError && (
+                        <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>该版本暂无 chunk。</div>
+                      )}
                     </div>
-                  )}
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="rr-field">
+            <span className="rr-field-label">录入新需求（可选，保存为需求草稿并全文参与分析）</span>
+            <div role="radiogroup" aria-label="新需求来源" style={{ display: 'inline-flex', gap: 6, padding: 3, border: '1px solid var(--color-border)', borderRadius: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sourceMode === 'upload'}
+                onClick={() => { setSourceMode('upload'); setSavedDraftId(null); setErrors((er) => ({ ...er, requirement: undefined })); }}
+                style={{ padding: '6px 12px', border: 'none', borderRadius: 6, cursor: 'pointer', background: sourceMode === 'upload' ? 'var(--rr-accent-bg)' : 'transparent', color: sourceMode === 'upload' ? 'var(--rr-accent)' : 'inherit', fontWeight: sourceMode === 'upload' ? 600 : 400 }}
+              >
+                上传需求文档
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sourceMode === 'text'}
+                onClick={() => { setSourceMode('text'); setMainFile(null); setMainParse(null); setSavedDraftId(null); setErrors((er) => ({ ...er, requirement: undefined })); }}
+                style={{ padding: '6px 12px', border: 'none', borderRadius: 6, cursor: 'pointer', background: sourceMode === 'text' ? 'var(--rr-accent-bg)' : 'transparent', color: sourceMode === 'text' ? 'var(--rr-accent)' : 'inherit', fontWeight: sourceMode === 'text' ? 600 : 400 }}
+              >
+                直接填写需求正文
+              </button>
+            </div>
+
+            <FormField label="新需求标题" error={errors.title} htmlFor="analysis-title">
+              <input
+                id="analysis-title"
+                className="knowledge-input"
+                value={requirementTitle}
+                onChange={(e) => { setRequirementTitle(e.target.value); setErrors((er) => ({ ...er, title: undefined })); }}
+                placeholder="例如：医保限价规则按机构与药品目录配置"
+                aria-invalid={!!errors.title}
+              />
+            </FormField>
+
+            {sourceMode === 'upload' ? (
+              <div className="rr-field">
+                <div
+                  onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => { e.preventDefault(); setDragActive(false); const file = e.dataTransfer.files?.[0]; if (file) void parseMainFile(file); }}
+                  style={{ border: `1px dashed ${dragActive ? 'var(--rr-accent)' : errors.requirement ? 'var(--state-error)' : 'var(--color-border)'}`, borderRadius: 'var(--radius-md)', padding: 12, background: dragActive ? 'var(--rr-accent-bg)' : 'var(--color-bg)', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
+                >
+                  <Upload size={16} style={{ color: 'var(--color-text-tertiary)' }} />
+                  <span className="rr-muted">拖拽需求文档到此处，或</span>
+                  <Button variant="secondary" size="sm" icon={<Paperclip size={13} />} loading={parsingMain} onClick={() => fileInputRef.current?.click()}>选择文件</Button>
+                  <span className="rr-muted">支持 {ACCEPT_ATTR}，单个不超过 {MAX_FILE_MB}MB</span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={ACCEPT_ATTR}
+                    hidden
+                    onChange={(e) => { const file = e.target.files?.[0]; if (file) void parseMainFile(file); e.target.value = ''; }}
+                  />
                 </div>
-              ) : (
-                <FormField label="原始需求正文" required error={errors.requirement} help={`至少 10 字；已输入 ${requirementText.trim().length} 字`} htmlFor="analysis-requirement">
+                {errors.requirement && <div className="rr-field-error" role="alert">{errors.requirement}</div>}
+                {mainFile && (
+                  <div className="rr-muted" style={{ marginTop: 6, fontSize: 'var(--text-xs)' }}>
+                    已选择：{mainFile.name}{mainParse ? ` · 解析完成：${mainParse.chunk_count ?? 0} chunks / ${mainParse.section_count ?? 0} 章节 / ${mainParse.assets?.length ?? 0} 张图片` : ' · 解析中…'}
+                  </div>
+                )}
+                {mainParse && (
+                  <div className="rr-panel" style={{ marginTop: 8, padding: 10, background: 'var(--color-bg)' }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-xs)', marginBottom: 6 }}>
+                      <span>标题：<strong>{mainParse.title}</strong></span>
+                      <span>转换器：{mainParse.converter || 'markitdown'}</span>
+                      {mainParse.requirement_document_id && (
+                        <Link to={`/requirements/${projectId}/${mainParse.requirement_document_id}`} style={{ marginLeft: 'auto' }}>查看需求草稿</Link>
+                      )}
+                    </div>
+                    {mainParse.warnings?.length ? (
+                      <div className="rr-banner warning" style={{ marginBottom: 6, fontSize: 'var(--text-xs)' }}>解析提示：{mainParse.warnings.join('；')}</div>
+                    ) : null}
+                    <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 'var(--text-xs)', lineHeight: 1.5 }}>
+                      <MarkdownContent content={mainParse.markdown_text || mainParse.markdown_preview} projectId={projectId} />
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <FormField label="原始需求正文" error={errors.requirement} help={`至少 10 字；已输入 ${requirementText.trim().length} 字`} htmlFor="analysis-requirement">
                   <textarea
                     id="analysis-requirement"
                     value={requirementText}
                     onChange={(e) => { setRequirementText(e.target.value); setErrors((er) => ({ ...er, requirement: undefined })); }}
-                    placeholder="粘贴原始需求正文（Markdown / 纯文本），例如：医保限价规则需要支持按机构与药品目录分别配置…"
-                    style={{ width: '100%', minHeight: 180, padding: '10px 12px', fontSize: 'var(--text-base)', lineHeight: 1.6, background: 'var(--color-surface)', border: `1px solid ${errors.requirement ? 'var(--state-error)' : 'var(--color-border)'}`, borderRadius: 'var(--radius-sm)', outline: 'none', color: 'var(--color-text-primary)', resize: 'vertical' }}
+                    placeholder="粘贴原始需求正文（Markdown / 纯文本）"
+                    style={{ width: '100%', minHeight: 160, padding: '10px 12px', fontSize: 'var(--text-base)', lineHeight: 1.6, background: 'var(--color-surface)', border: `1px solid ${errors.requirement ? 'var(--state-error)' : 'var(--color-border)'}`, borderRadius: 'var(--radius-sm)', outline: 'none', color: 'var(--color-text-primary)', resize: 'vertical' }}
                     aria-invalid={!!errors.requirement}
                   />
                 </FormField>
-              )}
-            </>
-          )}
-
-          {isExistingCurrentMode && (
-            <div className="rr-panel" style={{ background: 'var(--color-bg)', padding: 10 }}>
-              <div className="rr-muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 6 }}>当前已发布版本原始需求（仅分析，不修改需求内容）</div>
-              {latestBaseline ? (
-                <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 220, overflow: 'auto', fontSize: 'var(--text-xs)', lineHeight: 1.5, margin: 0 }}>{latestBaseline.content}</pre>
-              ) : (
-                <div className="rr-banner warning">该需求尚未发布版本，请切换为“更新需求内容后分析”。</div>
-              )}
-            </div>
-          )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 6 }}>
+                  <Button variant="secondary" size="sm" loading={savingDraft} onClick={() => void handleSaveDraftClick()}>保存需求草稿</Button>
+                  {savedDraftId != null && (
+                    <Link to={`/requirements/${projectId}/${savedDraftId}`} style={{ fontSize: 'var(--text-xs)' }}>
+                      已保存草稿，前往需求模块查看 / 发布 →
+                    </Link>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
 
           <FormField label="分析重点 / 变更说明（可选）" help="只作为分析指令，不进入需求正文" htmlFor="analysis-focus">
             <textarea
@@ -593,22 +749,8 @@ export default function AnalysisCreatePage() {
             />
           </FormField>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 }}>
-            <FormField label="优先级" htmlFor="analysis-priority">
-              <select id="analysis-priority" className="knowledge-select" value={priority} onChange={(e) => setPriority(e.target.value)}>
-                {PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
-              </select>
-            </FormField>
-            <FormField label="业务模块" htmlFor="analysis-module">
-              <input id="analysis-module" className="knowledge-input" value={moduleName} onChange={(e) => setModuleName(e.target.value)} placeholder="如：医保服务" />
-            </FormField>
-            <FormField label="验收标准（可选）" htmlFor="analysis-acceptance">
-              <input id="analysis-acceptance" className="knowledge-input" value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} placeholder="可选" />
-            </FormField>
-          </div>
-
           <div className="rr-field">
-            <span className="rr-field-label">补充材料（可选，可多个）</span>
+            <span className="rr-field-label">补充材料（可选，可多个，仅作为分析证据）</span>
             <div
               onDragOver={(e) => { e.preventDefault(); setAttachmentDragActive(true); }}
               onDragLeave={() => setAttachmentDragActive(false)}
@@ -618,7 +760,7 @@ export default function AnalysisCreatePage() {
               <Upload size={16} style={{ color: 'var(--color-text-tertiary)' }} />
               <span className="rr-muted">拖拽文件到此处，或</span>
               <Button variant="secondary" size="sm" icon={<Paperclip size={13} />} onClick={() => attachmentInputRef.current?.click()}>选择文件</Button>
-              <span className="rr-muted">仅作为分析证据，不进入需求正文；支持 {ACCEPT_ATTR}，单个不超过 {MAX_FILE_MB}MB</span>
+              <span className="rr-muted">支持 {ACCEPT_ATTR}，单个不超过 {MAX_FILE_MB}MB</span>
               <input ref={attachmentInputRef} type="file" accept={ACCEPT_ATTR} multiple hidden onChange={(e) => { if (e.target.files) addAttachments(e.target.files); e.target.value = ''; }} />
             </div>
             {errors.attachment && <div className="rr-field-error" role="alert">{errors.attachment}</div>}
@@ -699,7 +841,7 @@ export default function AnalysisCreatePage() {
           <div className="rr-panel">
             <h2 className="rr-card-title" style={{ marginBottom: 4 }}>推荐关注</h2>
             <p className="rr-muted" style={{ marginBottom: 10 }}>来自项目画像与知识，可点击填入分析重点。</p>
-            {!projectId ? <div className="rr-muted">选择项目后可查看建议。</div> : profileQuery.isLoading || knowledgeQuery.isLoading ? <Skeleton rows={3} /> : suggestions.length === 0 ? <div className="rr-muted">暂无可用建议，可直接填写原始需求。</div> : (
+            {!projectId ? <div className="rr-muted">选择项目后可查看建议。</div> : profileQuery.isLoading || knowledgeQuery.isLoading ? <Skeleton rows={3} /> : suggestions.length === 0 ? <div className="rr-muted">暂无可用建议，可直接录入新需求。</div> : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {suggestions.map((s, idx) => (
                   <div key={`${s.type}-${idx}`} style={{ border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-md)', padding: '8px 10px' }}>

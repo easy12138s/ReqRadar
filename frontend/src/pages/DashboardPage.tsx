@@ -155,7 +155,7 @@ export default function DashboardPage() {
               icon={<Activity size={15} />}
               tone="accent"
               loading={sessionsQuery.isLoading}
-              onClick={() => navigate('/sessions?filter=active')}
+              onClick={() => navigate('/analysis?filter=active')}
             />
             <StatCard
               label="待审批知识"
@@ -173,7 +173,7 @@ export default function DashboardPage() {
               icon={<CheckCircle2 size={15} />}
               tone="success"
               loading={sessionsQuery.isLoading}
-              onClick={() => navigate('/sessions?filter=completed')}
+              onClick={() => navigate('/analysis?filter=completed')}
             />
             <StatCard
               label="需要关注的认知"
@@ -239,7 +239,7 @@ export default function DashboardPage() {
 
               <Card
                 title="最近分析"
-                extra={<Link to="/sessions" style={{ fontSize: 'var(--text-sm)' }}>查看全部分析 <ArrowRight size={12} /></Link>}
+                extra={<Link to="/analysis" style={{ fontSize: 'var(--text-sm)' }}>查看全部分析 <ArrowRight size={12} /></Link>}
               >
                 <div style={{ marginBottom: 10 }}>
                   <Segmented
@@ -277,7 +277,7 @@ export default function DashboardPage() {
                     })}
                     {filteredSessions.length > visibleSessions.length && (
                       <div style={{ textAlign: 'center', marginTop: 10 }}>
-                        <Link to={`/sessions?filter=${filter}`} style={{ fontSize: 'var(--text-sm)' }}>查看全部 {filteredSessions.length} 条 <ArrowRight size={12} /></Link>
+                        <Link to={`/analysis?filter=${filter}`} style={{ fontSize: 'var(--text-sm)' }}>查看全部 {filteredSessions.length} 条 <ArrowRight size={12} /></Link>
                       </div>
                     )}
                   </div>

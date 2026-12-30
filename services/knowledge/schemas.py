@@ -136,6 +136,7 @@ class RequirementSyncRequest(BaseModel):
     operation_id: str = Field(min_length=1)
     external_id: str = Field(min_length=1)
     archived: bool = False
+    auto_approve: bool = False
     requirement_key: str | None = None
     title: str | None = None
     content: str | None = None

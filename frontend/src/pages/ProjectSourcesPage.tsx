@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Checkbox, Drawer, Dropdown, message } from 'antd';
-import { AlertTriangle, Clock3, Copy, Database, FileArchive, MoreHorizontal, Plus, RefreshCw, Rocket, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Clock3, Copy, Database, MoreHorizontal, Plus, RefreshCw, Rocket, Trash2 } from 'lucide-react';
 import { getCognition } from '@/api/cognition';
 import { rebuildProjectKnowledge } from '@/api/knowledge';
 import {
@@ -10,15 +10,12 @@ import {
   createCognitionBuildTask,
   createProjectSource,
   deleteProjectSource,
-  importRequirementArchive,
   listCognitionBuildTasks,
   listProjectSources,
-  previewRequirementArchive,
   scanProjectProfile,
   type CognitionBuildTask,
   type ProjectSource,
   type ProjectSourceCreateRequest,
-  type RequirementArchivePreview,
 } from '@/api/projects';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
@@ -63,12 +60,6 @@ export default function ProjectSourcesPage() {
   const [taskFeedback, setTaskFeedback] = useState<LocalTaskFeedback | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSource | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CognitionBuildTask | null>(null);
-  const archiveInputRef = useRef<HTMLInputElement>(null);
-  const [archiveFile, setArchiveFile] = useState<File | null>(null);
-  const [archivePreview, setArchivePreview] = useState<RequirementArchivePreview | null>(null);
-  const [archivePublish, setArchivePublish] = useState(true);
-  const [archiveBusy, setArchiveBusy] = useState(false);
-  const [archiveError, setArchiveError] = useState('');
 
   const cognitionQuery = useQuery({ queryKey: ['project-cognition', projectId], queryFn: () => getCognition(projectId), enabled: !!projectId, retry: false });
   const sourcesQuery = useQuery({ queryKey: ['project-sources', projectId], queryFn: () => listProjectSources(projectId), enabled: !!projectId, retry: false });
@@ -175,40 +166,6 @@ export default function ProjectSourcesPage() {
     createSourceMutation.mutate();
   };
 
-  const handleArchiveFile = async (file: File | null) => {
-    setArchiveError('');
-    setArchiveFile(file);
-    setArchivePreview(null);
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith('.zip')) { setArchiveError('仅支持 .zip 需求归档文件'); setArchiveFile(null); return; }
-    setArchiveBusy(true);
-    try {
-      setArchivePreview(await previewRequirementArchive(projectId, file));
-    } catch (err) {
-      setArchiveError(extractErrorMessage(err, '需求归档解析失败'));
-      setArchiveFile(null);
-    } finally {
-      setArchiveBusy(false);
-    }
-  };
-  const handleArchiveImport = async () => {
-    if (!archiveFile) return;
-    setArchiveBusy(true);
-    setArchiveError('');
-    try {
-      const result = await importRequirementArchive(projectId, archiveFile, archivePublish);
-      message.success(`需求归档导入完成：新增/更新 ${result.summary.created}，未变化 ${result.summary.unchanged}${archivePublish ? `，已发布 ${result.summary.published}` : ''}`);
-      setArchiveFile(null);
-      setArchivePreview(null);
-      invalidate();
-      void queryClient.invalidateQueries({ queryKey: ['knowledge-assets', projectId] });
-    } catch (err) {
-      setArchiveError(extractErrorMessage(err, '需求归档导入失败'));
-    } finally {
-      setArchiveBusy(false);
-    }
-  };
-
   const sources = sourcesQuery.data?.items ?? [];
   const hasRunningTask = tasks.some((t) => t.status === 'pending' || t.status === 'running');
   const latestTask = tasks[0];
@@ -236,7 +193,7 @@ export default function ProjectSourcesPage() {
         {sourcesQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton rows={4} /></div> : sourcesQuery.isError ? (
           <ErrorState title="数据源加载失败" description="暂时无法获取数据源配置。" onRetry={() => void sourcesQuery.refetch()} />
         ) : sources.length === 0 ? (
-          <EmptyState icon={<Database size={22} />} title="尚未配置数据源" description={canManage ? '点击“新增数据源”配置固定 commit 的仓库，或导入需求归档。' : '项目尚未配置数据源。'} actions={canManage ? <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => setDrawerOpen(true)}>新增数据源</Button> : undefined} />
+          <EmptyState icon={<Database size={22} />} title="尚未配置数据源" description={canManage ? '点击“新增数据源”配置固定 commit 的仓库或项目上传目录。' : '项目尚未配置数据源。'} actions={canManage ? <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => setDrawerOpen(true)}>新增数据源</Button> : undefined} />
         ) : (
           <div>
             {sources.map((src) => {
@@ -353,44 +310,6 @@ export default function ProjectSourcesPage() {
           </div>
         )}
       </div>
-
-      {canManage && (
-        <div className="rr-panel">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-            <FileArchive size={16} /><h2 className="rr-section-title">需求归档导入</h2>
-          </div>
-          <p className="rr-muted" style={{ marginBottom: 12 }}>上传包含需求文档（Markdown/PDF/DOCX/PPTX/XLSX/HTML/TXT）的 zip 归档，预览后导入为需求版本并同步知识投影（唯一入口，已从知识资产迁移至此）。</p>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <input ref={archiveInputRef} type="file" accept=".zip,application/zip" hidden onChange={(e) => { void handleArchiveFile(e.target.files?.[0] ?? null); e.target.value = ''; }} />
-            <Button variant="secondary" icon={<Upload size={13} />} loading={archiveBusy} onClick={() => archiveInputRef.current?.click()}>选择 zip 归档</Button>
-            <span className="rr-muted">{archiveFile ? archiveFile.name : '尚未选择文件'}</span>
-            {archiveFile && (
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)' }}>
-                <Checkbox checked={archivePublish} onChange={(e) => setArchivePublish(e.target.checked)} /> 导入后立即发布
-              </label>
-            )}
-            {archivePreview && (
-              <Button variant="primary" size="sm" loading={archiveBusy} onClick={() => void handleArchiveImport()}>{archivePublish ? '导入并发布' : '导入为草稿'}</Button>
-            )}
-          </div>
-          {archiveError && <div className="rr-banner error" role="alert" style={{ marginTop: 10 }}>{archiveError}</div>}
-          {archiveBusy && !archivePreview && <div style={{ marginTop: 10 }}><Skeleton rows={2} /></div>}
-          {archivePreview && (
-            <div style={{ marginTop: 12 }}>
-              <div style={{ fontSize: 'var(--text-sm)', marginBottom: 8 }}>共 {archivePreview.summary.total} 个文档：新增 {archivePreview.summary.new}，更新 {archivePreview.summary.updated}，未变化 {archivePreview.summary.unchanged}</div>
-              <div style={{ maxHeight: 220, overflow: 'auto', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}>
-                {archivePreview.documents.slice(0, 50).map((doc) => (
-                  <div key={doc.relative_path} style={{ padding: '7px 10px', borderBottom: '1px solid var(--color-divider)', fontSize: 'var(--text-xs)' }}>
-                    <div style={{ fontWeight: 500 }}>{doc.title}</div>
-                    <div className="rr-muted">{doc.release_code} · 下一步 v{doc.next_version}{doc.unchanged ? ' · 未变化将跳过' : ''}</div>
-                  </div>
-                ))}
-                {archivePreview.documents.length > 50 && <div className="rr-muted" style={{ padding: 8 }}>仅展示前 50 个文档，导入时会处理全部。</div>}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
 
       <Drawer
         title="新增数据源"

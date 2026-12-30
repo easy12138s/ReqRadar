@@ -249,7 +249,7 @@ export default function SessionDetailPage() {
   if (sessionQuery.isError) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="会话详情" back backTo="/sessions" backLabel="返回分析列表" />
+        <PageHeader title="会话详情" back backTo="/analysis" backLabel="返回分析列表" />
         <div className="rr-panel"><ErrorState title="会话加载失败" description="暂时无法获取该会话，请稍后重试。" onRetry={() => void sessionQuery.refetch()} /></div>
       </div>
     );
@@ -257,15 +257,15 @@ export default function SessionDetailPage() {
   if (!session) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="会话详情" back backTo="/sessions" backLabel="返回分析列表" />
-        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate('/sessions')}>返回分析列表</Button>} /></div>
+        <PageHeader title="会话详情" back backTo="/analysis" backLabel="返回分析列表" />
+        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate('/analysis')}>返回分析列表</Button>} /></div>
       </div>
     );
   }
 
   const statusCfg = sessionStatusConfig[session.status as SessionStatus];
   const projectId = session.project_id;
-  const backTo = projectId ? `/projects/${projectId}/analysis` : '/sessions';
+  const backTo = projectId ? `/analysis?projectId=${projectId}` : '/analysis';
   const evidenceItems = evidenceQuery.data?.items ?? [];
   const sessionMeta = [
     { label: '所属项目', value: projectQuery.data?.name || '—' },

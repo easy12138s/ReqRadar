@@ -3,9 +3,11 @@ import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Select } from 'antd';
 import {
+  Activity,
   Bell,
   ChevronLeft,
   ChevronRight,
+  FileStack,
   FolderKanban,
   LayoutDashboard,
   LogOut,
@@ -86,7 +88,21 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       label: '项目',
       icon: <FolderKanban size={18} />,
       path: '/projects',
-      match: (p) => p.startsWith('/projects') || p.startsWith('/sessions') || p.startsWith('/analysis'),
+      match: (p) => p.startsWith('/projects'),
+    },
+    {
+      key: 'requirements',
+      label: '需求',
+      icon: <FileStack size={18} />,
+      path: '/requirements',
+      match: (p) => p.startsWith('/requirements'),
+    },
+    {
+      key: 'analysis',
+      label: '分析',
+      icon: <Activity size={18} />,
+      path: '/analysis',
+      match: (p) => p.startsWith('/analysis') || p.startsWith('/sessions'),
     },
   ];
   const settingsItem: NavItemDef = {
@@ -263,7 +279,7 @@ function TopbarProjectSwitcher({ projectId }: { projectId: string }) {
         if (next === projectId) return;
         const match = /^\/projects\/[^/]+(\/.*)?$/.exec(location.pathname);
         const rest = match?.[1] ?? '';
-        const allowed = ['/cognition', '/analysis', '/knowledge', '/sources', '/evaluation', '/settings/general'];
+        const allowed = ['/cognition', '/knowledge', '/sources', '/evaluation', '/settings/general'];
         const targetRest = allowed.some((prefix) => rest.startsWith(prefix)) ? rest : '';
         navigate(`/projects/${next}${targetRest}`);
       }}
@@ -491,7 +507,7 @@ function TopbarActions({ admin, username, role, onLogout }: { admin: boolean; us
           <div style={{ position: 'absolute', top: 38, right: 0, width: 330, background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-lg)', zIndex: 120, overflow: 'hidden' }}>
             <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--color-divider)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <strong style={{ fontSize: 'var(--text-sm)' }}>最近会话动态</strong>
-              <button type="button" className="knowledge-link-btn" onClick={() => { setBellOpen(false); navigate('/sessions'); }}>全部分析</button>
+              <button type="button" className="knowledge-link-btn" onClick={() => { setBellOpen(false); navigate('/analysis'); }}>全部分析</button>
             </div>
             {notifications.length === 0 ? (
               <div style={{ padding: '20px 14px', fontSize: 'var(--text-sm)', color: 'var(--color-text-tertiary)', textAlign: 'center' }}>

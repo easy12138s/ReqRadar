@@ -1078,6 +1078,7 @@ async def sync_requirement(
         external_id=body.external_id,
         requirement=requirement,
         archived=body.archived,
+        auto_approve=body.auto_approve,
         graph_store=graph_store,
         embedding_client=embedding_client,
         vector_searcher=vector_searcher,

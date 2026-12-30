@@ -920,12 +920,14 @@ class KnowledgeServiceClient:
         external_id: str,
         requirement: dict[str, Any] | None = None,
         archived: bool = False,
+        auto_approve: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "project_id": project_id,
             "operation_id": operation_id,
             "external_id": external_id,
             "archived": archived,
+            "auto_approve": auto_approve,
         }
         if requirement:
             payload.update(requirement)

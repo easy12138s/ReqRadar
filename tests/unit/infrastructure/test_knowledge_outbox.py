@@ -36,6 +36,7 @@ class FakeSubmitClient:
         external_id,
         requirement=None,
         archived=False,
+        auto_approve=False,
     ):
         self.sync_calls.append(
             {
@@ -45,6 +46,7 @@ class FakeSubmitClient:
                 "external_id": external_id,
                 "requirement": requirement,
                 "archived": archived,
+                "auto_approve": auto_approve,
             }
         )
         if self.error is not None:
@@ -185,6 +187,7 @@ async def test_deliver_requirement_sync_uses_requirements_sync_endpoint(runtime_
     assert call["requirement"]["release_id"] == "42"
     assert call["requirement"]["acceptance_criteria"] == "满足限价规则"
     assert call["requirement"]["related_relations"][0]["target_node_id"] == "node-risk-1"
+    assert call["auto_approve"] is True
 
 
 @pytest.mark.asyncio

@@ -312,6 +312,7 @@ export interface RequirementDocumentSummary {
   latest_release_id: number | null;
   latest_version: number;
   latest_release_status: string | null;
+  latest_sync_status?: 'syncing' | 'synced' | 'failed' | 'unknown' | string;
   latest_published_at: string | null;
   updated_at: string | null;
 }
@@ -329,10 +330,33 @@ export interface RequirementReleaseRecord {
   title: string;
   content: string;
   status: string;
+  sync_status?: 'syncing' | 'synced' | 'failed' | 'unknown' | string;
   context_json: Record<string, unknown>;
   published_at: string | null;
   created_at: string | null;
   updated_at: string | null;
+}
+
+export interface RequirementReleaseChunk {
+  position: number;
+  chunk_type: string;
+  section_path: string | null;
+  content: string;
+  content_hash: string;
+  offset_start: number;
+  offset_end: number;
+  chunker_version: string;
+}
+
+export interface RequirementReleaseChunksResult {
+  project_id: string;
+  requirement_document_id: number;
+  release_id: number;
+  release_code: string;
+  version: number;
+  chunker_version: string;
+  chunk_count: number;
+  chunks: RequirementReleaseChunk[];
 }
 
 export interface RequirementAssetPreview {
@@ -409,7 +433,6 @@ export async function getProjectRequirement(projectId: string, documentId: numbe
 
 export interface RequirementPublishRequest {
   requirement_document_id: number;
-  session_id?: string | null;
   base_release_id?: number | null;
   title?: string | null;
   content?: string | null;
@@ -418,10 +441,6 @@ export interface RequirementPublishRequest {
   acceptance_criteria?: string | null;
   source_doc?: string | null;
   release_code?: string | null;
-  analysis_summary?: string | null;
-  confirmed_evidence?: Array<Record<string, unknown>>;
-  confirmed_doc_refs?: Array<Record<string, unknown>>;
-  confirmed_knowledge_node_ids?: Array<string | Record<string, unknown>>;
 }
 
 export interface RequirementPublishResult extends RequirementReleaseRecord {
@@ -432,5 +451,14 @@ export interface RequirementPublishResult extends RequirementReleaseRecord {
 
 export async function publishRequirement(projectId: string, req: RequirementPublishRequest): Promise<RequirementPublishResult> {
   const { data } = await client.post(`/projects/${projectId}/requirements/publish`, req, { timeout: 120_000 });
+  return data;
+}
+
+export async function getRequirementReleaseChunks(
+  projectId: string,
+  documentId: number,
+  releaseId: number,
+): Promise<RequirementReleaseChunksResult> {
+  const { data } = await client.get(`/projects/${projectId}/requirements/${documentId}/releases/${releaseId}/chunks`);
   return data;
 }

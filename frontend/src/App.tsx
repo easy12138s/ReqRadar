@@ -24,7 +24,7 @@ const KnowledgeOpsPage = lazy(() => import('@/pages/KnowledgeOpsPage'));
 const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
 const ProjectsPage = lazy(() => import('@/pages/ProjectsPage'));
 const ProjectProfilePage = lazy(() => import('@/pages/ProjectProfilePage'));
-const ReleaseControlPage = lazy(() => import('@/pages/ReleaseControlPage'));
+const RequirementsPage = lazy(() => import('@/pages/RequirementsPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
 const SessionListPage = lazy(() => import('@/pages/SessionListPage'));
 const SearchResultsPage = lazy(() => import('@/pages/SearchResultsPage'));
@@ -173,14 +173,15 @@ export default function App() {
                     <Routes>
                       <Route path="/" element={<Navigate to="/dashboard" replace />} />
                       <Route path="/dashboard" element={<DashboardPage />} />
-                      <Route path="/sessions" element={<SessionListPage />} />
                       <Route path="/search" element={<SearchResultsPage />} />
+                      <Route path="/analysis" element={<SessionListPage />} />
                       <Route path="/analysis/new" element={<AnalysisCreatePage />} />
                       <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
                       <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
                       <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
-                      <Route path="/sessions/:sessionId/report/release" element={<ReleaseControlPage />} />
                       <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
+                      <Route path="/requirements" element={<RequirementsPage />} />
+                      <Route path="/requirements/:projectId/:documentId" element={<RequirementsPage />} />
 
                       <Route path="/knowledge" element={<KnowledgeHubRedirect />} />
                       <Route path="/knowledge/:projectId/*" element={<LegacyKnowledgeRedirect />} />
@@ -221,7 +222,6 @@ export default function App() {
                           <Route path="pending" element={<KnowledgePendingPage />} />
                           <Route path="audit" element={<KnowledgeAuditPage />} />
                         </Route>
-                        <Route path="analysis" element={<SessionListPage />} />
                         <Route path="activity" element={<LegacyActivityRedirect />} />
                         <Route path="sources" element={<ProjectSourcesPage />} />
                         <Route path="evaluation" element={<EvaluationCenterPage />} />

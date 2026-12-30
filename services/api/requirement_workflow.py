@@ -15,18 +15,45 @@ from reqradar.cognition.tasks import write_operation_audit
 from reqradar.ingestion.requirement_docs import requirement_publish_v2_enabled
 from reqradar.kernel.enums import ReleaseStatus
 from reqradar.kernel.models import (
-    CognitiveSession,
+    KnowledgeOutbox,
     RawContext,
     RequirementDocument,
     RequirementRelease,
 )
-from reqradar.knowledge_svc.knowledge.schema import (
-    SchemaValidationError,
-    validate_edge_endpoints,
-    validate_edge_type,
-)
 
 _RELEASE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,58}$")
+_OUTBOX_SYNC_STATUS = {
+    "pending": "syncing",
+    "processing": "syncing",
+    "delivered": "synced",
+    "dead_letter": "failed",
+}
+
+
+def _release_sync_operation_id(release: RequirementRelease) -> str:
+    return f"req-sync:release:{release.id}:v{int(release.version)}"
+
+
+async def _sync_status_by_release(
+    session: AsyncSession, releases: list[RequirementRelease | None]
+) -> dict[int, str]:
+    unique = {rel.id: rel for rel in releases if rel is not None and rel.id is not None}
+    if not unique:
+        return {}
+    operation_ids = {_release_sync_operation_id(rel): rel.id for rel in unique.values()}
+    rows = (
+        await session.execute(
+            select(KnowledgeOutbox.operation_id, KnowledgeOutbox.status).where(
+                KnowledgeOutbox.operation_id.in_(operation_ids.keys())
+            )
+        )
+    ).all()
+    statuses = {rel_id: "unknown" for rel_id in unique}
+    for operation_id, raw_status in rows:
+        rel_id = operation_ids.get(str(operation_id))
+        if rel_id is not None:
+            statuses[rel_id] = _OUTBOX_SYNC_STATUS.get(str(raw_status or "").lower(), "unknown")
+    return statuses
 
 
 def is_publish_v2_enabled() -> bool:
@@ -60,6 +87,7 @@ def requirement_document_to_dict(
     doc: RequirementDocument,
     *,
     latest_release: RequirementRelease | None = None,
+    latest_sync_status: str = "unknown",
 ) -> dict[str, Any]:
     return {
         "id": doc.id,
@@ -74,6 +102,7 @@ def requirement_document_to_dict(
         "latest_release_id": latest_release.id if latest_release else None,
         "latest_version": int(latest_release.version) if latest_release else 0,
         "latest_release_status": latest_release.status if latest_release else None,
+        "latest_sync_status": latest_sync_status,
         "latest_published_at": (
             latest_release.published_at.isoformat()
             if latest_release and latest_release.published_at
@@ -84,7 +113,7 @@ def requirement_document_to_dict(
     }
 
 
-def release_to_dict(release: RequirementRelease) -> dict[str, Any]:
+def release_to_dict(release: RequirementRelease, *, sync_status: str = "unknown") -> dict[str, Any]:
     return {
         "id": release.id,
         "project_id": str(release.project_id),
@@ -93,6 +122,7 @@ def release_to_dict(release: RequirementRelease) -> dict[str, Any]:
         "title": release.title or "",
         "content": release.content or "",
         "status": release.status,
+        "sync_status": sync_status,
         "context_json": release.context_json or {},
         "published_at": release.published_at.isoformat() if release.published_at else None,
         "archived_at": release.archived_at.isoformat() if release.archived_at else None,
@@ -236,13 +266,22 @@ async def list_requirements(
             latest_by_code[rel.release_code] = _pick_latest(
                 latest_by_code.get(rel.release_code), rel
             )
+    latest_releases = [
+        latest_by_code.get(doc.release_code or "") or legacy_by_doc.get(int(doc.id))
+        for doc in docs
+    ]
+    sync_statuses = await _sync_status_by_release(session, latest_releases)
     items = [
         requirement_document_to_dict(
             doc,
-            latest_release=latest_by_code.get(doc.release_code or "")
-            or legacy_by_doc.get(int(doc.id)),
+            latest_release=latest_releases[index],
+            latest_sync_status=(
+                sync_statuses.get(latest_releases[index].id, "unknown")
+                if latest_releases[index]
+                else "unknown"
+            ),
         )
-        for doc in docs
+        for index, doc in enumerate(docs)
     ]
     return {"items": items, "total": len(items), "limit": limit, "offset": offset}
 
@@ -291,9 +330,20 @@ async def get_requirement_detail(
         latest = next((rel for rel in releases if rel.status == ReleaseStatus.PUBLISHED), None)
         if latest is None:
             latest = next((rel for rel in releases if rel.release_code), None)
-    result = requirement_document_to_dict(doc, latest_release=latest)
-    result["releases"] = [release_to_dict(rel) for rel in releases]
-    result["latest_release"] = release_to_dict(latest) if latest else None
+    sync_statuses = await _sync_status_by_release(session, [*releases, latest])
+    result = requirement_document_to_dict(
+        doc,
+        latest_release=latest,
+        latest_sync_status=sync_statuses.get(latest.id, "unknown") if latest else "unknown",
+    )
+    result["releases"] = [
+        release_to_dict(rel, sync_status=sync_statuses.get(rel.id, "unknown")) for rel in releases
+    ]
+    result["latest_release"] = (
+        release_to_dict(latest, sync_status=sync_statuses.get(latest.id, "unknown"))
+        if latest
+        else None
+    )
     return result
 
 
@@ -507,112 +557,14 @@ async def _resolve_doc_refs(
     return resolved
 
 
-def _sanitize_evidence(items: Any) -> list[dict[str, Any]]:
-    allowed = (
-        "evidence_id",
-        "kind",
-        "type",
-        "source_uri",
-        "source_display_name",
-        "excerpt",
-        "observed_at",
-        "session_id",
-        "source_revision",
-        "confidence",
-    )
-    cleaned: list[dict[str, Any]] = []
-    if not isinstance(items, list):
-        return cleaned
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        entry: dict[str, Any] = {}
-        for key in allowed:
-            value = item.get(key)
-            if value is None:
-                continue
-            if key == "excerpt":
-                entry[key] = str(value)[:500]
-            elif key == "confidence":
-                try:
-                    entry[key] = max(0.0, min(1.0, float(value)))
-                except (TypeError, ValueError):
-                    continue
-            else:
-                entry[key] = str(value)
-        if entry:
-            cleaned.append(entry)
-        if len(cleaned) >= 20:
-            break
-    return cleaned
-
-
-async def resolve_related_relations(
-    *,
-    user: dict[str, Any],
-    project_id: str,
-    confirmed_knowledge_node_ids: Any,
-    knowledge_detail_loader: Any,
-) -> list[dict[str, Any]]:
-    relations: list[dict[str, Any]] = []
-    if not isinstance(confirmed_knowledge_node_ids, list):
-        return relations
-    seen: set[tuple[str, str]] = set()
-    for raw in confirmed_knowledge_node_ids[:50]:
-        node_id = ""
-        edge_type = "relates_to"
-        if isinstance(raw, str):
-            node_id = raw.strip()
-        elif isinstance(raw, dict):
-            node_id = str(raw.get("node_id") or raw.get("id") or "").strip()
-            edge_type = str(raw.get("edge_type") or "relates_to").strip()
-        if not node_id:
-            continue
-        try:
-            validate_edge_type(edge_type)
-        except SchemaValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        try:
-            detail = await knowledge_detail_loader(user, project_id, node_id)
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(
-                status_code=400, detail=f"确认的历史知识节点无效或不属于当前项目: {node_id}"
-            ) from exc
-        node_type = str(
-            detail.get("node_type") or detail.get("knowledge_type") or ""
-        ).strip()
-        try:
-            validate_edge_endpoints(edge_type, "Requirement", node_type)
-        except SchemaValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        key = (node_id, edge_type)
-        if key in seen:
-            continue
-        seen.add(key)
-        relations.append(
-            {
-                "target_node_id": node_id,
-                "target_node_type": node_type,
-                "edge_type": edge_type,
-                "relation_basis": "analysis_confirmed",
-            }
-        )
-        if len(relations) >= 50:
-            break
-    return relations
-
-
 async def publish_requirement_for_project(
     session: AsyncSession,
     *,
     project_id: uuid.UUID,
     user: dict[str, Any],
     body: dict[str, Any],
-    knowledge_detail_loader: Any,
 ) -> dict[str, Any]:
-    """从需求草稿/session 快照发布原始需求版本（不做研发资产/代码挂载）。"""
+    """独立发布需求草稿为版本（不依赖分析会话，不做研发资产/代码挂载）。"""
     from services.api import knowledge_proxy
     from services.api.requirement_archive import publish_requirement_release
 
@@ -636,25 +588,8 @@ async def publish_requirement_for_project(
     if doc.status == "archived":
         raise HTTPException(status_code=409, detail="已归档需求不允许发布")
 
-    snapshot: dict[str, Any] = {}
-    session_row: CognitiveSession | None = None
-    session_id = str(body.get("session_id") or "").strip()
-    if session_id:
-        try:
-            sid = uuid.UUID(session_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="session_id 非法") from exc
-        session_row = await session.get(CognitiveSession, sid)
-        if session_row is None or str(session_row.project_id) != str(project_id):
-            raise HTTPException(status_code=404, detail="分析会话不存在或不属于当前项目")
-        config = session_row.config if isinstance(session_row.config, dict) else {}
-        if isinstance(config.get("requirement_draft"), dict):
-            snapshot = dict(config["requirement_draft"])
-        if config.get("requirement_document_id") not in (None, doc.id):
-            raise HTTPException(status_code=409, detail="分析会话绑定的需求文档不匹配")
-
-    draft_title = str(snapshot.get("title") or doc.title or "").strip()
-    draft_content = str(snapshot.get("content") or doc.consolidated_text or "").strip()
+    draft_title = str(doc.title or "").strip()
+    draft_content = str(doc.consolidated_text or "").strip()
     title = str(body.get("title") if body.get("title") is not None else draft_title).strip()
     content = str(body.get("content") if body.get("content") is not None else draft_content).strip()
     if not title:
@@ -707,27 +642,12 @@ async def publish_requirement_for_project(
                 },
             )
 
-    snapshot_files = (
-        snapshot.get("source_files")
-        if isinstance(snapshot.get("source_files"), list)
-        else doc.source_files
-    )
     doc_refs = await _resolve_doc_refs(
         session,
         project_id,
-        _normalize_doc_refs(snapshot_files),
+        _normalize_doc_refs(doc.source_files),
         strict=False,
     )
-    if isinstance(body.get("confirmed_doc_refs"), list):
-        doc_refs.extend(
-            await _resolve_doc_refs(
-                session,
-                project_id,
-                _normalize_doc_refs(body.get("confirmed_doc_refs")),
-                strict=True,
-            )
-        )
-    # 去重
     unique_refs: list[dict[str, Any]] = []
     seen_refs: set[str] = set()
     for ref in doc_refs:
@@ -737,28 +657,16 @@ async def publish_requirement_for_project(
             unique_refs.append(ref)
     doc_refs = unique_refs
 
-    evidence = _sanitize_evidence(body.get("confirmed_evidence") or snapshot.get("confirmed_evidence"))
-    relations = await resolve_related_relations(
-        user=user,
-        project_id=str(project_id),
-        confirmed_knowledge_node_ids=body.get("confirmed_knowledge_node_ids"),
-        knowledge_detail_loader=knowledge_detail_loader,
-    )
-
-    priority = str(body.get("priority") or snapshot.get("priority") or "P2").strip().upper()
+    priority = str(body.get("priority") or "P2").strip().upper()
     if priority not in {"P0", "P1", "P2", "P3"}:
         raise HTTPException(status_code=400, detail="priority 必须为 P0/P1/P2/P3")
-    module = str(body.get("module") or snapshot.get("module") or "general").strip() or "general"
+    module = str(body.get("module") or "general").strip() or "general"
     acceptance_criteria = body.get("acceptance_criteria")
-    if acceptance_criteria is None:
-        acceptance_criteria = snapshot.get("acceptance_criteria")
     source_doc = str(
         body.get("source_doc")
-        or snapshot.get("source_doc")
         or (doc_refs[0].get("filename") if doc_refs else "")
         or release_code
     )[:255]
-    analysis_summary = str(body.get("analysis_summary") or snapshot.get("analysis_summary") or "")[:4000]
 
     version = int(latest.version) + 1 if latest is not None else 1
     context_json: dict[str, Any] = {
@@ -766,12 +674,8 @@ async def publish_requirement_for_project(
         "priority": priority,
         "module": module,
         "source_doc": source_doc,
-        "analysis_session_id": session_id or None,
         "base_release_id": latest.id if latest is not None else None,
         "doc_refs": doc_refs,
-        "evidence": evidence,
-        "related_relations": relations,
-        "analysis_summary": analysis_summary,
     }
     if acceptance_criteria not in (None, ""):
         context_json["acceptance_criteria"] = str(acceptance_criteria)
@@ -798,15 +702,8 @@ async def publish_requirement_for_project(
     session.add(release)
     await session.flush()
     operation_id = await publish_requirement_release(session, release, user)
-    if session_row is not None:
-        updated_config = dict(session_row.config or {})
-        updated_config["base_release_id"] = release.id
-        updated_config["latest_release_id"] = release.id
-        updated_config["published_version"] = version
-        session_row.config = updated_config
     doc.title = title[:255]
     doc.consolidated_text = content
-    doc.source_files = snapshot_files if isinstance(snapshot_files, list) else doc.source_files
     doc.status = "ready"
     doc.updated_at = datetime.now(UTC)
     await write_operation_audit(
@@ -821,9 +718,6 @@ async def publish_requirement_for_project(
             "release_code": release_code,
             "version": version,
             "base_release_id": latest.id if latest is not None else None,
-            "session_id": session_id or None,
-            "confirmed_relations": len(relations),
-            "confirmed_evidence": len(evidence),
         },
     )
     await session.commit()

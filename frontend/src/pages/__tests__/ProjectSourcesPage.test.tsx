@@ -80,6 +80,12 @@ describe('ProjectSourcesPage', () => {
     expect(await screen.findByText(/已生成 2 条画像候选，待审批后展示/)).toBeInTheDocument();
   });
 
+  it('no longer hosts requirement archive import', async () => {
+    renderPage();
+    expect(await screen.findByText('新增数据源')).toBeInTheDocument();
+    expect(screen.queryByText('需求归档导入')).not.toBeInTheDocument();
+  });
+
   it('does not offer local directory source import', async () => {
     renderPage();
     const user = userEvent.setup();

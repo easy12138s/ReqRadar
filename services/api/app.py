@@ -4477,10 +4477,9 @@ class RequirementDocumentDraftRequest(BaseModel):
 
 
 class RequirementPublishRequest(BaseModel):
-    """需求发布请求：发布原始需求，不自动挂靠研发资产/代码。"""
+    """需求发布请求：独立发布需求草稿，不依赖分析会话。"""
 
     requirement_document_id: int
-    session_id: str | None = None
     base_release_id: int | None = None
     title: str | None = None
     content: str | None = None
@@ -4489,10 +4488,6 @@ class RequirementPublishRequest(BaseModel):
     acceptance_criteria: str | None = None
     source_doc: str | None = None
     release_code: str | None = None
-    analysis_summary: str | None = None
-    confirmed_evidence: list[dict[str, Any]] = Field(default_factory=list)
-    confirmed_doc_refs: list[dict[str, Any]] = Field(default_factory=list)
-    confirmed_knowledge_node_ids: list[Any] = Field(default_factory=list)
 
 
 @app.get("/api/v2/projects/{project_id}/requirements")
@@ -4736,6 +4731,69 @@ async def parse_requirement_document(
     return preview
 
 
+@app.get(
+    "/api/v2/projects/{project_id}/requirements/{requirement_document_id}"
+    "/releases/{release_id}/chunks"
+)
+async def get_requirement_release_chunks(
+    project_id: str,
+    requirement_document_id: int,
+    release_id: int,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """获取需求发布版本的 RAG chunk 列表（基于版本正文即时生成）。"""
+    from uuid import UUID
+
+    from reqradar.ingestion.chunking.chunker import MARKDOWN_CHUNKER_VERSION
+    from reqradar.kernel.models import RequirementDocument, RequirementRelease
+    from services.api.requirement_chunks import chunk_release_content
+
+    authz.require_project_access(user, project_id, action="查看需求版本 chunk")
+    try:
+        pid = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    doc = (
+        await session.execute(
+            select(RequirementDocument).where(
+                RequirementDocument.project_id == pid,
+                RequirementDocument.id == requirement_document_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise HTTPException(status_code=404, detail="需求文档不存在")
+    release = (
+        await session.execute(
+            select(RequirementRelease).where(
+                RequirementRelease.project_id == pid,
+                RequirementRelease.id == release_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if release is None:
+        raise HTTPException(status_code=404, detail="需求版本不存在")
+    context = release.context_json if isinstance(release.context_json, dict) else {}
+    same_release_code = bool(doc.release_code and release.release_code == doc.release_code)
+    same_document = str(context.get("requirement_document_id") or "") == str(doc.id)
+    if not (same_release_code or same_document):
+        raise HTTPException(status_code=404, detail="需求版本不存在")
+    if release.status != "published":
+        raise HTTPException(status_code=409, detail="需求版本尚未发布")
+    chunks = chunk_release_content(release.content or "")
+    return {
+        "project_id": str(pid),
+        "requirement_document_id": doc.id,
+        "release_id": release.id,
+        "release_code": release.release_code,
+        "version": int(release.version),
+        "chunker_version": MARKDOWN_CHUNKER_VERSION,
+        "chunk_count": len(chunks),
+        "chunks": chunks,
+    }
+
+
 @app.post("/api/v2/projects/{project_id}/requirements/publish", status_code=201)
 async def publish_requirement(
     project_id: str,
@@ -4761,7 +4819,6 @@ async def publish_requirement(
             project_id=pid,
             user=user,
             body=req.model_dump(),
-            knowledge_detail_loader=knowledge_proxy.get_knowledge_detail,
         )
     except HTTPException:
         raise
