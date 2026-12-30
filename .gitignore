@@ -125,7 +125,10 @@ docs/.superpowers/
 .worktrees/
 
 # 设计文档（V2 重构已完成使命，核心规则提取至 AGENTS.md）
-docs/
+docs/*
+!docs/getting-started.md
+!docs/mcp.md
+!docs/assets/
 
 # 临时测试/调试文件
 /test_req.md
