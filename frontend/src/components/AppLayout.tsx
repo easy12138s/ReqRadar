@@ -12,14 +12,13 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  Plus,
   Search,
   Settings,
   UserRound,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { isGlobalAdmin } from '@/hooks/usePermission';
-import { getProjectCapabilities, hasAnyProjectWrite } from '@/utils/projectCapabilities';
+import { getProjectCapabilities } from '@/utils/projectCapabilities';
 import { getSession, listSessions } from '@/api/sessions';
 import { getProject, listProjects } from '@/api/projects';
 import { globalSearch } from '@/api/search';
@@ -44,7 +43,6 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const admin = isGlobalAdmin(user);
-  const canCreateAnalysis = admin || hasAnyProjectWrite(user);
   const [collapsed, setCollapsed] = useState(() => {
     const stored = localStorage.getItem(COLLAPSE_KEY);
     if (stored != null) return stored === '1';
@@ -217,32 +215,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </nav>
 
           {projectId && canViewProject && <TopbarProjectSwitcher projectId={projectId} />}
-          <div style={{ flex: 1 }} />
           <SearchBox />
-          {canCreateAnalysis && (
-            <button
-              type="button"
-              className="rr-new-analysis-btn"
-              onClick={() => navigate(projectId ? `/analysis/new?projectId=${projectId}` : '/analysis/new')}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                height: 32,
-                padding: '0 12px',
-                border: '1px solid var(--color-primary)',
-                borderRadius: 'var(--radius-md)',
-                background: 'var(--color-primary)',
-                color: 'var(--color-text-inverse)',
-                fontSize: 'var(--text-sm)',
-                fontWeight: 500,
-                cursor: 'pointer',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              <Plus size={14} /> 新建分析
-            </button>
-          )}
           <TopbarActions admin={admin} onLogout={logout} username={user?.username ?? '未知用户'} role={user?.role ?? '用户'} />
         </header>
 

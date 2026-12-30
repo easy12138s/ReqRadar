@@ -239,7 +239,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .app-breadcrumb .crumb-current { color: var(--color-text-primary); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 .app-breadcrumb .crumb-sep { color: var(--color-text-disabled); flex-shrink: 0; }
 .app-topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.app-search-wrap { position: relative; width: 300px; max-width: 32vw; flex-shrink: 0; }
+.app-topbar > .app-search-wrap {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 300px; max-width: 32vw; flex-shrink: 0;
+}
 .app-search-input {
   width: 100%; height: 36px; padding: 0 32px 0 34px; border-radius: var(--radius-md);
   border: 1px solid var(--color-border); background: var(--color-bg); color: var(--color-text-primary);
@@ -494,7 +497,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 /* ── Responsive ── */
 @media (max-width: 1200px) {
-  .app-search-wrap { width: 240px; }
+  .app-topbar > .app-search-wrap { width: 240px; }
   .app-topbar { padding: 0 16px; gap: 8px; }
   .app-content.rr-content { padding: 20px 16px; }
   .project-shell-sticky { padding-left: 16px; padding-right: 16px; }
@@ -502,13 +505,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 @media (max-width: 1024px) {
   .app-breadcrumb { display: none; }
-  .app-search-wrap { width: 220px; max-width: 40vw; }
+  .app-topbar > .app-search-wrap { width: 220px; max-width: 40vw; }
   .rr-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 768px) {
   .app-sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 50; box-shadow: var(--shadow-lg); }
   .app-sidebar:not(.mobile-open) { display: none; }
-  .app-search-wrap { width: auto; flex: 1; max-width: none; }
+  .app-topbar > .app-search-wrap { position: relative; left: auto; top: auto; transform: none; width: auto; flex: 1; max-width: none; }
   .project-header-row { flex-direction: column; }
   .project-header-actions { width: 100%; }
   .rr-metric-grid, .rr-three-col { grid-template-columns: minmax(0, 1fr); }

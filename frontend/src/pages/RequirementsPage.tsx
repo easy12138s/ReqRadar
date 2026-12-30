@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Modal, Select, message } from 'antd';
+import { Modal, Select, Table, message } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { FileArchive, FileText, Plus, Save, Upload } from 'lucide-react';
 import {
   createRequirementTextDraft,
@@ -14,6 +15,7 @@ import {
   publishRequirement,
   type RequirementArchivePreview,
   type RequirementDocumentDetail,
+  type RequirementDocumentSummary,
 } from '@/api/projects';
 import { usePermission } from '@/hooks/usePermission';
 import { extractErrorMessage } from '@/utils/errors';
@@ -62,6 +64,7 @@ export default function RequirementsPage() {
   const [acceptanceCriteria, setAcceptanceCriteria] = useState('');
   const [detailError, setDetailError] = useState('');
   const archiveInputRef = useRef<HTMLInputElement>(null);
+  const detailUploadRef = useRef<HTMLInputElement>(null);
   const [archiveFile, setArchiveFile] = useState<File | null>(null);
   const [archivePreview, setArchivePreview] = useState<RequirementArchivePreview | null>(null);
   const [archivePublish, setArchivePublish] = useState(true);
@@ -298,12 +301,16 @@ export default function RequirementsPage() {
                 <input id="req-acceptance" className="knowledge-input" value={acceptanceCriteria} disabled={!canWrite} onChange={(e) => setAcceptanceCriteria(e.target.value)} />
               </FormField>
               {canWrite && (
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 8, borderTop: '1px solid var(--color-divider)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 10, borderTop: '1px solid var(--color-divider)' }}>
+                  <input
+                    ref={detailUploadRef}
+                    type="file"
+                    hidden
+                    accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.html,.htm"
+                    onChange={(e) => { const file = e.target.files?.[0]; if (file) uploadDraftMutation.mutate(file); e.target.value = ''; }}
+                  />
                   <Button variant="secondary" icon={<Save size={14} />} loading={saveDraftMutation.isPending} onClick={() => saveDraftMutation.mutate()}>保存草稿</Button>
-                  <label className="rr-btn rr-btn--secondary" style={{ cursor: 'pointer' }}>
-                    <Upload size={14} /> 上传需求文档
-                    <input type="file" hidden accept=".md,.markdown,.txt,.pdf,.docx,.pptx,.xlsx,.html,.htm" onChange={(e) => { const file = e.target.files?.[0]; if (file) uploadDraftMutation.mutate(file); e.target.value = ''; }} />
-                  </label>
+                  <Button variant="secondary" icon={<Upload size={14} />} loading={uploadDraftMutation.isPending} onClick={() => detailUploadRef.current?.click()}>上传需求文档</Button>
                   <Button variant="primary" icon={<Save size={14} />} loading={publishMutation.isPending} onClick={() => publishMutation.mutate()}>
                     {detail.latest_release ? `发布 v${detail.latest_release.version + 1}` : '发布 v1'}
                   </Button>
@@ -312,13 +319,20 @@ export default function RequirementsPage() {
             </div>
             <aside style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="rr-panel">
-                <h2 className="rr-card-title" style={{ marginBottom: 8 }}>需求信息</h2>
-                <div className="rr-definition" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
-                  <dt>发布标识</dt><dd className="mono">{detail.release_code || '—'}</dd>
-                  <dt>状态</dt><dd><StatusBadge label={detail.latest_release ? '已发布' : '草稿'} tone={detail.latest_release ? 'success' : 'neutral'} size="small" /></dd>
-                  <dt>最新版本</dt><dd>{detail.latest_version ? `v${detail.latest_version}` : '—'}</dd>
-                  <dt>同步状态</dt><dd><StatusBadge label={syncBadge(detail.latest_sync_status).label} tone={syncBadge(detail.latest_sync_status).tone} size="small" /></dd>
-                  <dt>更新时间</dt><dd>{formatDateTime(detail.updated_at)}</dd>
+                <h2 className="rr-card-title" style={{ marginBottom: 10 }}>需求信息</h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {[
+                    { label: '发布标识', value: <span className="mono">{detail.release_code || '—'}</span> },
+                    { label: '状态', value: <StatusBadge label={detail.latest_release ? '已发布' : '草稿'} tone={detail.latest_release ? 'success' : 'neutral'} size="small" /> },
+                    { label: '最新版本', value: detail.latest_version ? `v${detail.latest_version}` : '—' },
+                    { label: '同步状态', value: <StatusBadge label={syncBadge(detail.latest_sync_status).label} tone={syncBadge(detail.latest_sync_status).tone} size="small" /> },
+                    { label: '更新时间', value: formatDateTime(detail.updated_at) },
+                  ].map((row) => (
+                    <div key={row.label} style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+                      <span style={{ flexShrink: 0, color: 'var(--color-text-tertiary)', fontSize: 'var(--text-xs)', lineHeight: '22px' }}>{row.label}</span>
+                      <span style={{ minWidth: 0, color: 'var(--color-text-primary)', fontSize: 'var(--text-sm)', textAlign: 'right', wordBreak: 'break-word', lineHeight: '22px' }}>{row.value}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
               <div className="rr-panel">
@@ -348,6 +362,60 @@ export default function RequirementsPage() {
   }
 
   const items = requirementsQuery.data?.items ?? [];
+  const columns: ColumnsType<RequirementDocumentSummary> = [
+    {
+      title: '需求标题',
+      key: 'title',
+      render: (_: unknown, record) => (
+        <div style={{ minWidth: 0 }}>
+          <Link to={`/requirements/${projectId}/${record.id}`} style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>
+            {record.title || '未命名需求'}
+          </Link>
+          <div className="rr-muted mono" style={{ marginTop: 2, fontSize: 'var(--text-xs)' }}>{record.release_code || '未设置发布标识'}</div>
+        </div>
+      ),
+    },
+    {
+      title: '状态',
+      key: 'status',
+      width: 92,
+      render: (_: unknown, record) => (
+        <StatusBadge label={record.latest_release_id ? '已发布' : '草稿'} tone={record.latest_release_id ? 'success' : 'neutral'} size="small" />
+      ),
+    },
+    {
+      title: '最新版本',
+      key: 'version',
+      width: 88,
+      render: (_: unknown, record) => <span className="mono">{record.latest_version ? `v${record.latest_version}` : '—'}</span>,
+    },
+    {
+      title: '同步状态',
+      key: 'sync',
+      width: 104,
+      render: (_: unknown, record) => {
+        if (!record.latest_release_id) return <span className="rr-muted">—</span>;
+        const badge = syncBadge(record.latest_sync_status);
+        return <StatusBadge label={badge.label} tone={badge.tone} size="small" />;
+      },
+    },
+    {
+      title: '更新时间',
+      dataIndex: 'updated_at',
+      key: 'updated_at',
+      width: 156,
+      render: (value: string | null) => <span className="rr-muted" style={{ fontSize: 'var(--text-xs)' }}>{formatDateTime(value)}</span>,
+    },
+    {
+      title: '操作',
+      key: 'action',
+      width: 84,
+      render: (_: unknown, record) => (
+        <Link to={`/requirements/${projectId}/${record.id}`} style={{ fontSize: 'var(--text-sm)' }}>查看</Link>
+      ),
+    },
+  ];
+
   return (
     <div className="rr-page rr-page--workspace">
       <PageHeader
@@ -367,25 +435,14 @@ export default function RequirementsPage() {
         ) : items.length === 0 ? (
           <EmptyState icon={<FileText size={22} />} title="暂无需求" description="新建需求草稿或导入需求归档，独立发布后即可供 dev Agent 查询。" />
         ) : (
-          <div>
-            {items.map((item) => {
-              const badge = syncBadge(item.latest_sync_status);
-              return (
-                <Link key={item.id} to={`/requirements/${projectId}/${item.id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
-                  <div className="rr-list-row-main">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <strong>{item.title || '未命名需求'}</strong>
-                      <StatusBadge label={item.latest_release_id ? '已发布' : '草稿'} tone={item.latest_release_id ? 'success' : 'neutral'} size="small" />
-                      {item.latest_release_id && <StatusBadge label={badge.label} tone={badge.tone} size="small" />}
-                    </div>
-                    <div className="rr-muted" style={{ marginTop: 4, fontSize: 'var(--text-xs)' }}>
-                      {item.release_code || '未设置 release_code'} · {item.latest_version ? `v${item.latest_version}` : '未发布'} · 更新于 {formatDateTime(item.updated_at)}
-                    </div>
-                  </div>
-                </Link>
-              );
-            })}
-          </div>
+          <Table<RequirementDocumentSummary>
+            dataSource={items}
+            columns={columns}
+            rowKey="id"
+            size="middle"
+            pagination={false}
+            scroll={{ x: 720 }}
+          />
         )}
       </div>
 
