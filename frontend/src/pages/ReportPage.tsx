@@ -18,6 +18,9 @@ import Skeleton from '@/components/ui/Skeleton';
 import ErrorState from '@/components/ui/ErrorState';
 import EmptyState from '@/components/ui/EmptyState';
 import DefinitionList from '@/components/ui/DefinitionList';
+import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths } from '@/utils/analysisContext';
 
 function storageKey(sessionId: string) {
   return `rr-report-task:${sessionId}`;
@@ -51,6 +54,9 @@ function errorStatus(err: unknown): number | undefined {
 export default function ReportPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
+  const scope = useAnalysisScope();
+  const paths = analysisPaths(scope);
+  const isProjectScope = scope.kind === 'project';
   const [taskId, setTaskId] = useState<string | null>(() => (sessionId ? readStoredTaskId(sessionId) : null));
   const [discardedEmbeddedTask, setDiscardedEmbeddedTask] = useState(false);
   const [highlightCode, setHighlightCode] = useState<string | null>(null);
@@ -168,8 +174,8 @@ export default function ReportPage() {
         title="分析报告"
         subtitle={session?.requirement_text ? sanitizeDisplayText(session.requirement_text, 80) : undefined}
         back
-        backTo={`/sessions/${sessionId}`}
-        backLabel="返回会话"
+        backTo={paths.list}
+        backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'}
         actions={
           <>
             <StatusBadge label={statusCfg?.label ?? '未生成'} tone={statusCfg?.tone ?? 'neutral'} />
@@ -177,6 +183,8 @@ export default function ReportPage() {
           </>
         }
       />
+
+      <SessionViewTabs sessionId={sessionId} active="report" />
 
       <div className="rr-layout-toc rr-layout-toc--reading">
         <nav className="rr-toc" aria-label="报告目录">
@@ -206,7 +214,7 @@ export default function ReportPage() {
                 description="查询报告生成状态失败，请重试；不会因此自动创建新的生成任务。"
                 onRetry={() => void statusQuery.refetch()}
                 retryLabel="重试查询"
-                extra={<Button variant="ghost" size="sm" onClick={() => navigate(`/sessions/${sessionId}/events`)}>查看事件流</Button>}
+                extra={<Button variant="ghost" size="sm" onClick={() => navigate(paths.events(sessionId))}>查看事件流</Button>}
               />
             </div>
           ) : contentError ? (
@@ -216,7 +224,7 @@ export default function ReportPage() {
                 description="报告已生成但内容加载失败，请重试；不会因此自动创建新的生成任务。"
                 onRetry={() => void contentQuery.refetch()}
                 retryLabel="重试加载"
-                extra={<Button variant="ghost" size="sm" onClick={() => navigate(`/sessions/${sessionId}/events`)}>查看事件流</Button>}
+                extra={<Button variant="ghost" size="sm" onClick={() => navigate(paths.events(sessionId))}>查看事件流</Button>}
               />
             </div>
           ) : failed ? (
@@ -226,7 +234,7 @@ export default function ReportPage() {
                 description={statusQuery.data?.error || extractErrorMessage(generateMutation.error, '生成报告时出现错误，请重试。')}
                 onRetry={() => generateMutation.mutate()}
                 retryLabel="重新生成"
-                extra={<Button variant="ghost" size="sm" onClick={() => navigate(`/sessions/${sessionId}/events`)}>查看事件流</Button>}
+                extra={<Button variant="ghost" size="sm" onClick={() => navigate(paths.events(sessionId))}>查看事件流</Button>}
               />
             </div>
           ) : (

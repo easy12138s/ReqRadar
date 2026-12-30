@@ -20,7 +20,10 @@ import { getProject } from '@/api/projects';
 import { getAllSessionEvidence } from '@/api/evidence';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
 import { useAuth } from '@/context/AuthContext';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths } from '@/utils/analysisContext';
 import { usePermission } from '@/hooks/usePermission';
+import SessionViewTabs from '@/components/analysis/SessionViewTabs';
 import type { DimensionState, EventRecord, WsEvent } from '@/types';
 import { dimensionDefs, dimensionStatusConfig } from '@/constants/statusMappings';
 import type { DimensionStatus } from '@/types/dimension';
@@ -134,6 +137,10 @@ function applyDimensionPayload(payload: Record<string, unknown>, prev: Record<st
 export default function SessionDetailPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
+  const scope = useAnalysisScope();
+  const paths = analysisPaths(scope);
+  const isProjectScope = scope.kind === 'project';
+  const backToList = paths.list;
   const queryClient = useQueryClient();
   const { token } = useAuth();
   const [cancelOpen, setCancelOpen] = useState(false);
@@ -249,23 +256,31 @@ export default function SessionDetailPage() {
   if (sessionQuery.isError) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="会话详情" back backTo="/analysis" backLabel="返回分析列表" />
+        <PageHeader title="分析详情" back backTo={backToList} backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'} />
         <div className="rr-panel"><ErrorState title="会话加载失败" description="暂时无法获取该会话，请稍后重试。" onRetry={() => void sessionQuery.refetch()} /></div>
+      </div>
+    );
+  }
+  if (isProjectScope && session && session.project_id && session.project_id !== scope.projectId) {
+    return (
+      <div className="rr-page rr-page--workspace">
+        <PageHeader title="分析详情" back backTo={backToList} backLabel="返回变更分析" />
+        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不属于当前项目" description="请返回当前项目的变更分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate(backToList)}>返回变更分析</Button>} /></div>
       </div>
     );
   }
   if (!session) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="会话详情" back backTo="/analysis" backLabel="返回分析列表" />
-        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate('/analysis')}>返回分析列表</Button>} /></div>
+        <PageHeader title="分析详情" back backTo={backToList} backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'} />
+        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate(backToList)}>返回分析列表</Button>} /></div>
       </div>
     );
   }
 
   const statusCfg = sessionStatusConfig[session.status as SessionStatus];
   const projectId = session.project_id;
-  const backTo = projectId ? `/analysis?projectId=${projectId}` : '/analysis';
+  const backTo = backToList;
   const evidenceItems = evidenceQuery.data?.items ?? [];
   const sessionMeta = [
     { label: '所属项目', value: projectQuery.data?.name || '—' },
@@ -278,8 +293,8 @@ export default function SessionDetailPage() {
 
   const moreItems = [
     ...(perm.canWrite && running ? [{ key: 'cancel', danger: true, icon: <XCircle size={14} />, label: '取消会话', onClick: () => setCancelOpen(true) }] : []),
-    { key: 'events', icon: <ListOrdered size={14} />, label: '事件流', onClick: () => navigate(`/sessions/${sessionId}/events`) },
-    { key: 'checkpoints', icon: <Clock3 size={14} />, label: '检查点历史', onClick: () => navigate(`/sessions/${sessionId}/checkpoints`) },
+    { key: 'events', icon: <ListOrdered size={14} />, label: '事件流', onClick: () => navigate(paths.events(sessionId)) },
+    { key: 'checkpoints', icon: <Clock3 size={14} />, label: '检查点历史', onClick: () => navigate(paths.checkpoints(sessionId)) },
   ];
 
   return (
@@ -290,11 +305,11 @@ export default function SessionDetailPage() {
         subtitle={projectQuery.data?.name ? `所属项目：${projectQuery.data.name}` : undefined}
         back
         backTo={backTo}
-        backLabel={projectId ? '返回项目分析' : '返回分析列表'}
+        backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'}
         actions={
           <>
             <StatusBadge label={statusCfg?.label ?? session.status} tone={statusCfg?.tone ?? 'neutral'} dot />
-            <Button variant="primary" icon={<FileText size={14} />} onClick={() => navigate(`/sessions/${sessionId}/report`)}>查看报告</Button>
+            <Button variant="primary" icon={<FileText size={14} />} onClick={() => navigate(paths.report(sessionId))}>查看报告</Button>
             <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
               <span><IconButton label="更多会话操作" variant="secondary"><MoreHorizontal size={16} /></IconButton></span>
             </Dropdown>
@@ -302,13 +317,10 @@ export default function SessionDetailPage() {
         }
       />
 
-      <nav className="rr-tabs" aria-label="会话视图" role="tablist">
-        <NavLink to={`/sessions/${sessionId}`} end className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>过程</NavLink>
-        <NavLink to={`/sessions/${sessionId}/report`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>报告</NavLink>
-        <NavLink to={`/sessions/${sessionId}/events`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>事件流</NavLink>
-        <NavLink to={`/sessions/${sessionId}/checkpoints`} className={({ isActive }) => `rr-tab${isActive ? ' active' : ''}`}>检查点</NavLink>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <SessionViewTabs sessionId={sessionId} active="process" />
         <a href="#evidence-section" className="rr-tab" style={{ marginLeft: 'auto' }}>证据清单 {evidenceItems.length}</a>
-      </nav>
+      </div>
 
       <div className="rr-two-col rr-two-col--wide-left">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>

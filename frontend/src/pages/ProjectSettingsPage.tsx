@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { message } from 'antd';
-import { AlertTriangle, ClipboardCheck, Copy, LockKeyhole, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, Copy, LockKeyhole, Save, Trash2 } from 'lucide-react';
 import { deleteProject, getProject, updateProject } from '@/api/projects';
 import { usePermission } from '@/hooks/usePermission';
 import { extractErrorMessage } from '@/utils/errors';
@@ -24,7 +24,8 @@ export default function ProjectSettingsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
-  const section = paramSection ?? location.pathname.split('/').filter(Boolean).pop() ?? 'general';
+  const rawSection = paramSection ?? location.pathname.split('/').filter(Boolean).pop() ?? 'general';
+  const section = rawSection === 'danger' ? 'danger' : 'general';
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [nameError, setNameError] = useState('');
@@ -98,7 +99,7 @@ export default function ProjectSettingsPage() {
 
   return (
     <div className="rr-page">
-      <PageHeader level={2} title="项目设置" subtitle={project?.name ? `管理「${project.name}」的基础信息、评测入口与危险操作。` : undefined} />
+      <PageHeader level={2} title="项目设置" subtitle={project?.name ? `管理「${project.name}」的基础信息与危险操作。` : undefined} />
       <div style={{ display: 'grid', gridTemplateColumns: '180px minmax(0, 1fr)', gap: 20, alignItems: 'start' }}>
         <nav className="rr-panel" aria-label="项目设置分区" style={{ padding: 8, position: 'sticky', top: 0 }}>
           {PROJECT_SETTINGS_SECTIONS.map((item) => {
@@ -122,21 +123,6 @@ export default function ProjectSettingsPage() {
             <div className="rr-panel"><Skeleton rows={6} /></div>
           ) : projectQuery.isError || !project ? (
             <div className="rr-panel"><ErrorState title="项目加载失败" description="无法读取项目信息，请检查链接或权限。" onRetry={() => void projectQuery.refetch()} /></div>
-          ) : section === 'evaluation' ? (
-            <div className="rr-panel rr-panel--lg">
-              <h2 className="rr-section-title" style={{ marginBottom: 6 }}>评测与验证</h2>
-              <p className="rr-muted" style={{ marginBottom: 16 }}>评测中心已作为项目次级页面收口，用于管理评测任务、运行记录与 A/B/C 对照结果；不占用项目一级导航。</p>
-              <div className="rr-panel" style={{ background: 'var(--color-bg)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span className="rr-empty-icon"><ClipboardCheck size={18} /></span>
-                  <div>
-                    <div style={{ fontWeight: 600 }}>评测中心</div>
-                    <div className="rr-muted">任务管理、运行记录与对照评测结果</div>
-                  </div>
-                </div>
-                <Link to={`/projects/${projectId}/evaluation`}><Button variant="primary">进入评测与验证 →</Button></Link>
-              </div>
-            </div>
           ) : section === 'danger' ? (
             <div className="rr-panel rr-panel--lg" style={{ borderColor: 'var(--state-error-border)' }}>
               <h2 className="rr-section-title" style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6, color: 'var(--state-error)' }}><AlertTriangle size={16} /> 危险区</h2>

@@ -16,6 +16,7 @@ import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
 import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
+import ProjectProfilePage from '@/pages/ProjectProfilePage';
 
 const ENTITY_GROUPS: Array<{ type: string; title: string }> = [
   { type: 'Requirement', title: '重要需求' },
@@ -132,8 +133,8 @@ export default function CognitionOverviewPage() {
           <span className="rr-muted">过期 <strong style={{ color: staleCount > 0 ? 'var(--state-warning)' : 'var(--color-text-primary)' }}>{staleCount}</strong></span>
           <span className="rr-muted">关注 <strong style={{ color: cognition.attention.length > 0 ? 'var(--state-warning)' : 'var(--color-text-primary)' }}>{cognition.attention.length}</strong></span>
           <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 12, flexWrap: 'wrap' }}>
-            <Link to={`/projects/${projectId}/cognition/blueprint`} style={{ fontSize: 'var(--text-sm)' }}>查看画像蓝图 <ArrowRight size={12} /></Link>
-            <Link to={`/projects/${projectId}/cognition/graph`} style={{ fontSize: 'var(--text-sm)' }}>打开关系图谱 <ArrowRight size={12} /></Link>
+            <Link to={`/projects/${projectId}/cognition#overview`} style={{ fontSize: 'var(--text-sm)' }}>查看画像蓝图 <ArrowRight size={12} /></Link>
+            <Link to={`/projects/${projectId}/cognition/structure?view=graph`} style={{ fontSize: 'var(--text-sm)' }}>打开关系图谱 <ArrowRight size={12} /></Link>
           </span>
         </div>
       </div>
@@ -144,7 +145,7 @@ export default function CognitionOverviewPage() {
             const tone = dimensionToneMap[dim.status] ?? { label: dim.status, tone: 'neutral' as const };
             const label = dimensionLabels[dim.key] ?? dim.label;
             return (
-              <Link key={dim.key} to={`/projects/${projectId}/cognition/blueprint#${dim.key}`} className="rr-card rr-card--interactive" style={{ textDecoration: 'none', color: 'inherit', padding: 12, background: 'var(--color-bg)' }}>
+              <Link key={dim.key} to={`/projects/${projectId}/cognition#${dim.key}`} className="rr-card rr-card--interactive" style={{ textDecoration: 'none', color: 'inherit', padding: 12, background: 'var(--color-bg)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
                   <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>{label}</span>
                   <StatusBadge label={tone.label} tone={tone.tone} size="small" />
@@ -199,7 +200,7 @@ export default function CognitionOverviewPage() {
       )}
 
       <div className="rr-two-col">
-        <Card title="核心认知实体" extra={<Link to={`/projects/${projectId}/knowledge/assets`} style={{ fontSize: 'var(--text-sm)' }}>查看全部知识 <ArrowRight size={12} /></Link>}>
+        <Card title="核心认知实体" extra={<Link to={`/projects/${projectId}/cognition/knowledge`} style={{ fontSize: 'var(--text-sm)' }}>查看全部知识 <ArrowRight size={12} /></Link>}>
           {knowledgeQuery.isLoading ? <Skeleton rows={4} /> : !hasAnyEntity ? (
             <EmptyState compact title="暂无已入库认知实体" description="可通过数据源导入或审批知识候选生成。" />
           ) : (
@@ -218,7 +219,7 @@ export default function CognitionOverviewPage() {
                         const fresh = freshnessConfig[entry.freshness];
                         const nodeId = entry.knowledge_id ?? entry.id;
                         return (
-                          <Link key={nodeId} to={`/projects/${projectId}/knowledge/assets?node=${nodeId}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit', padding: '6px 0' }}>
+                          <Link key={nodeId} to={`/projects/${projectId}/cognition/knowledge?node=${nodeId}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit', padding: '6px 0' }}>
                             <span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-sm)' }} title={entry.title || entry.topic}>{entry.title || entry.topic}</span>
                             <StatusBadge label={fresh?.label ?? entry.freshness} tone={fresh?.tone ?? 'neutral'} size="small" />
                           </Link>
@@ -248,14 +249,14 @@ export default function CognitionOverviewPage() {
                   </div>
                 ))}
                 <div style={{ display: 'flex', gap: 12, marginTop: 8, flexWrap: 'wrap' }}>
-                  <Link to={`/projects/${projectId}/knowledge/pending`} style={{ fontSize: 'var(--text-sm)' }}>前往待审批 <ArrowRight size={12} /></Link>
-                  <Link to={`/projects/${projectId}/cognition/evolution`} style={{ fontSize: 'var(--text-sm)' }}>查看认知演进 <ArrowRight size={12} /></Link>
+                  <Link to={`/projects/${projectId}/cognition/knowledge?section=pending`} style={{ fontSize: 'var(--text-sm)' }}>前往待审批 <ArrowRight size={12} /></Link>
+                  <Link to={`/projects/${projectId}/cognition/history?view=evolution`} style={{ fontSize: 'var(--text-sm)' }}>查看认知演进 <ArrowRight size={12} /></Link>
                 </div>
               </div>
             )}
           </Card>
 
-          <Card title="最近认知活动" extra={<Link to={`/projects/${projectId}/cognition/evolution`} style={{ fontSize: 'var(--text-sm)' }}>演进 <ArrowRight size={12} /></Link>}>
+          <Card title="最近认知活动" extra={<Link to={`/projects/${projectId}/cognition/history?view=evolution`} style={{ fontSize: 'var(--text-sm)' }}>演进 <ArrowRight size={12} /></Link>}>
             {cognition.recent_activity.length === 0 ? <div className="rr-muted">暂无近期活动</div> : (
               <div>
                 {cognition.recent_activity.slice(0, 8).map((item, idx) => (
@@ -276,6 +277,8 @@ export default function CognitionOverviewPage() {
       {knowledgeQuery.isError && (
         <div className="rr-banner warning"><Clock3 size={14} /> 核心实体与知识统计加载失败，可稍后刷新页面重试。</div>
       )}
+
+      <ProjectProfilePage embedded />
     </div>
   );
 }

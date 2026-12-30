@@ -1,12 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal, message } from 'antd';
 import { ArrowRight, Boxes, Copy, FileCode2, History, Search } from 'lucide-react';
 import { getKnowledgeDetail, getProjectKnowledge } from '@/api/knowledge';
 import { getModuleCode, listCodeModules, listNodeRevisions, updateKnowledgeNode, type CodeModuleItem } from '@/api/cognition';
 import type { KnowledgeEntry } from '@/types/knowledge';
-import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusBadge from '@/components/ui/StatusBadge';
@@ -27,8 +26,8 @@ export default function ProjectModuleDetailPage() {
   const { projectId = '', nodeId = '' } = useParams<{ projectId: string; nodeId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
+  const navigate = useNavigate();
   const [codeKeyword, setCodeKeyword] = useState('');
-  const [drawerNodeId, setDrawerNodeId] = useState<string | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState({ name: '', responsibility: '', boundary: '', domain: '' });
   const [editError, setEditError] = useState('');
@@ -120,16 +119,16 @@ export default function ProjectModuleDetailPage() {
     if (status === 404 || !nodeQuery.isError) {
       return (
         <div className="rr-page">
-          <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/modules`} backLabel="返回模块与代码" />
+          <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/structure`} backLabel="返回模块与代码" />
           <div className="rr-panel">
-            <EmptyState icon={<Boxes size={22} />} title="模块不存在或已删除" description="该模块可能已被归档或删除，请返回模块列表重新选择。" actions={<Link to={`/projects/${projectId}/cognition/modules`}><Button variant="primary">返回模块与代码</Button></Link>} />
+            <EmptyState icon={<Boxes size={22} />} title="模块不存在或已删除" description="该模块可能已被归档或删除，请返回模块列表重新选择。" actions={<Link to={`/projects/${projectId}/cognition/structure`}><Button variant="primary">返回模块与代码</Button></Link>} />
           </div>
         </div>
       );
     }
     return (
       <div className="rr-page">
-        <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/modules`} backLabel="返回模块与代码" />
+        <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/structure`} backLabel="返回模块与代码" />
         <div className="rr-panel"><ErrorState title="模块详情加载失败" description="暂时无法获取模块信息，请稍后重试。" onRetry={() => void nodeQuery.refetch()} /></div>
       </div>
     );
@@ -137,8 +136,8 @@ export default function ProjectModuleDetailPage() {
   if (!node) {
     return (
       <div className="rr-page">
-        <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/modules`} backLabel="返回模块与代码" />
-        <div className="rr-panel"><EmptyState icon={<Boxes size={22} />} title="模块不存在或已删除" description="请返回模块与代码重新选择。" actions={<Link to={`/projects/${projectId}/cognition/modules`}><Button variant="primary">返回模块与代码</Button></Link>} /></div>
+        <PageHeader level={2} title="模块详情" back backTo={`/projects/${projectId}/cognition/structure`} backLabel="返回模块与代码" />
+        <div className="rr-panel"><EmptyState icon={<Boxes size={22} />} title="模块不存在或已删除" description="请返回模块与代码重新选择。" actions={<Link to={`/projects/${projectId}/cognition/structure`}><Button variant="primary">返回模块与代码</Button></Link>} /></div>
       </div>
     );
   }
@@ -155,7 +154,7 @@ export default function ProjectModuleDetailPage() {
         title={moduleName || '模块详情'}
         subtitle={`领域：${String(props.business_domain || '—')} · 职责与边界、代码实现、关联需求与知识`}
         back
-        backTo={`/projects/${projectId}/cognition/modules`}
+        backTo={`/projects/${projectId}/cognition/structure`}
         backLabel="返回模块与代码"
         actions={
           <>
@@ -264,12 +263,12 @@ export default function ProjectModuleDetailPage() {
             {relatedRequirementEntries.length > 0 ? (
               <div>{relatedRequirementEntries.slice(0, 8).map((req) => {
                 const id = req.knowledge_id ?? req.id;
-                return <button key={id} type="button" className="rr-list-row" style={{ width: '100%', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left' }} onClick={() => setDrawerNodeId(id)}><span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{req.title || req.topic}</span><ArrowRight size={13} /></button>;
+                return <Link key={id} to={`/projects/${projectId}/cognition/nodes/${id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}><span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{req.title || req.topic}</span><ArrowRight size={13} /></Link>;
               })}</div>
             ) : relatedRequirementsKeys.length > 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 {relatedRequirementsKeys.map((key) => isLikelyUuid(key)
-                  ? <button key={key} type="button" className="knowledge-link-btn" onClick={() => setDrawerNodeId(key)}>查看需求节点 {key.slice(0, 8)}…</button>
+                  ? <Link key={key} to={`/projects/${projectId}/cognition/nodes/${key}`} className="knowledge-link-btn">查看需求节点 {key.slice(0, 8)}…</Link>
                   : <span key={key} className="rr-muted">{key}</span>)}
                 <span className="rr-muted">（未在已加载知识资产中匹配到对应需求节点）</span>
               </div>
@@ -283,11 +282,11 @@ export default function ProjectModuleDetailPage() {
                 const id = entry.knowledge_id ?? entry.id;
                 const tCfg = knowledgeTypeConfig[entryType(entry) as keyof typeof knowledgeTypeConfig];
                 return (
-                  <button key={id} type="button" className="rr-list-row" style={{ width: '100%', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left', gap: 8 }} onClick={() => setDrawerNodeId(id)}>
+                  <Link key={id} to={`/projects/${projectId}/cognition/nodes/${id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit', gap: 8 }}>
                     <StatusBadge label={tCfg?.label ?? entryType(entry)} tone={tCfg?.tone ?? 'neutral'} size="small" />
                     <span className="rr-truncate" style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{entry.title || entry.topic}</span>
                     <ArrowRight size={13} />
-                  </button>
+                  </Link>
                 );
               })}</div>
             )}
@@ -322,7 +321,6 @@ export default function ProjectModuleDetailPage() {
         </div>
       </Modal>
 
-      <NodeDetailDrawer projectId={projectId} nodeId={drawerNodeId} open={!!drawerNodeId} onClose={() => setDrawerNodeId(null)} onSelectNode={setDrawerNodeId} />
     </div>
   );
 }

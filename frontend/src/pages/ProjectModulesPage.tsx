@@ -20,6 +20,7 @@ import { buildModuleSource, moduleCodeRefsOf, type ModuleCodeRefDraft } from '@/
 import { extractErrorMessage } from '@/utils/errors';
 import { stripMarkdown } from '@/utils/format';
 import { freshnessConfig } from '@/constants/statusMappings';
+import NodeDetailDrawer from '@/components/knowledge/NodeDetailDrawer';
 
 type ViewMode = 'modules' | 'code' | 'deps';
 
@@ -81,7 +82,7 @@ function DependencyRow({ projectId, entry }: { projectId: string; entry: Knowled
   );
 }
 
-export default function ProjectModulesPage() {
+export default function ProjectModulesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
@@ -106,6 +107,7 @@ export default function ProjectModulesPage() {
     return () => window.clearTimeout(timer);
   }, [keyword]);
   const [formOpen, setFormOpen] = useState(false);
+  const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
   const [form, setForm] = useState<ModuleFormState>(EMPTY_FORM);
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
@@ -229,27 +231,33 @@ export default function ProjectModulesPage() {
   const retry = () => { if (view === 'code') void codeQuery.refetch(); else void modulesQuery.refetch(); };
 
   return (
-    <div className="rr-page">
-      <PageHeader
-        level={2}
-        title="模块与代码"
-        subtitle="按业务模块理解职责边界，并查看代码结构与依赖关系。"
-        actions={
-          <>
-            <Segmented<ViewMode>
-              ariaLabel="模块与代码视图"
-              value={view}
-              onChange={setView}
-              options={[
-                { value: 'modules', label: '模块', icon: <Boxes size={13} /> },
-                { value: 'code', label: '代码结构', icon: <FileCode2 size={13} /> },
-                { value: 'deps', label: '依赖关系', icon: <GitBranch size={13} /> },
-              ]}
-            />
-            {perm.canWrite && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button>}
-          </>
-        }
-      />
+    <div className={embedded ? '' : 'rr-page'}>
+      {!embedded ? (
+        <PageHeader
+          level={2}
+          title="模块与代码"
+          subtitle="按业务模块理解职责边界，并查看代码结构与依赖关系。"
+          actions={
+            <>
+              <Segmented<ViewMode>
+                ariaLabel="模块与代码视图"
+                value={view}
+                onChange={setView}
+                options={[
+                  { value: 'modules', label: '模块', icon: <Boxes size={13} /> },
+                  { value: 'code', label: '代码结构', icon: <FileCode2 size={13} /> },
+                  { value: 'deps', label: '依赖关系', icon: <GitBranch size={13} /> },
+                ]}
+              />
+              {perm.canWrite && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button>}
+            </>
+          }
+        />
+      ) : (
+        <div className="rr-toolbar" style={{ marginBottom: 12 }}>
+          {perm.canWrite && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={openCreate}>新建模块</Button>}
+        </div>
+      )}
 
       {view !== 'deps' && (
         <div className="rr-filter-bar">
@@ -288,17 +296,31 @@ export default function ProjectModulesPage() {
               const related = Array.isArray(props.related_requirements) ? props.related_requirements : [];
               const fresh = freshnessConfig[entry.freshness];
               return (
-                <article key={id} className="rr-panel rr-card--interactive" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <article
+                  key={id}
+                  className="rr-panel rr-card--interactive"
+                  role="button"
+                  tabIndex={0}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 8, cursor: 'pointer' }}
+                  onClick={() => setPreviewNodeId(id)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPreviewNodeId(id); } }}
+                >
                   <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
-                    <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)', lineHeight: 1.4 }}>{String(props.module_name ?? entry.title ?? '模块')}</Link>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setPreviewNodeId(id); }}
+                      style={{ border: 'none', background: 'transparent', padding: 0, textAlign: 'left', fontFamily: 'inherit', cursor: 'pointer', fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--color-text-primary)', lineHeight: 1.4 }}
+                    >
+                      {String(props.module_name ?? entry.title ?? '模块')}
+                    </button>
                     <StatusBadge label={fresh?.label ?? entry.freshness} tone={fresh?.tone ?? 'neutral'} size="small" />
                   </div>
                   <div className="rr-muted">领域：{String(props.business_domain || '—')}</div>
                   <p className="rr-clamp-2" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>{stripMarkdown(entry.content) || '暂无职责说明'}</p>
                   <div className="rr-muted">代码路径 {refs.length} · 关联需求 {related.length}</div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 2, paddingTop: 8, borderTop: '1px solid var(--color-divider)' }}>
-                    <Link to={`/projects/${projectId}/cognition/modules/${id}`} style={{ fontSize: 'var(--text-sm)' }}>进入模块 →</Link>
-                    {perm.canWrite && <Button variant="ghost" size="sm" onClick={() => openEdit(entry)}>编辑</Button>}
+                    <Link to={`/projects/${projectId}/cognition/structure/modules/${id}`} onClick={(e) => e.stopPropagation()} style={{ fontSize: 'var(--text-sm)' }}>进入完整详情 →</Link>
+                    {perm.canWrite && <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); openEdit(entry); }}>编辑</Button>}
                   </div>
                 </article>
               );
@@ -323,6 +345,14 @@ export default function ProjectModulesPage() {
           </div>
         )
       )}
+
+      <NodeDetailDrawer
+        projectId={projectId}
+        nodeId={previewNodeId}
+        open={!!previewNodeId}
+        onClose={() => setPreviewNodeId(null)}
+        onSelectNode={(id) => setPreviewNodeId(id)}
+      />
 
       <Modal open={formOpen} title={editing ? '编辑业务模块' : '新建业务模块'} okText="提交候选" cancelText="取消" confirmLoading={saveMutation.isPending} onCancel={() => setFormOpen(false)} onOk={submitForm} width={680}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '65vh', overflowY: 'auto', paddingRight: 4 }}>

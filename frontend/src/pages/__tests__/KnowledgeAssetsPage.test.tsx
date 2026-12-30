@@ -49,13 +49,13 @@ const entry = {
   vector_ready: true,
 };
 
-function renderPage(entryPath = '/projects/p-1/knowledge/assets') {
+function renderPage(entryPath = '/projects/p-1/cognition/knowledge') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[entryPath]}>
         <Routes>
-          <Route path="/projects/:projectId/knowledge/assets" element={<KnowledgeAssetsPage />} />
+          <Route path="/projects/:projectId/cognition/knowledge" element={<KnowledgeAssetsPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,

@@ -31,7 +31,7 @@ function localizedAction(action: string): string {
   return auditActionConfig[action]?.label ?? map[action] ?? action;
 }
 
-export default function ProjectActivityPage() {
+export default function ProjectActivityPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
@@ -79,19 +79,25 @@ export default function ProjectActivityPage() {
   const activities = cognitionQuery.data?.recent_activity ?? [];
   const changes = changesQuery.data;
 
+  const actions = (
+    <>
+      <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { void watermarksQuery.refetch(); void cognitionQuery.refetch(); }}>刷新</Button>
+      {perm.canManage && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => { setLabel(''); setLabelError(''); setCreateOpen(true); }}>创建认知水位</Button>}
+    </>
+  );
+
   return (
-    <div className="rr-page">
-      <PageHeader
-        level={2}
-        title="认知演进"
-        subtitle="通过认知水位与差异对比，查看项目认知如何随时间变化。"
-        actions={
-          <>
-            <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { void watermarksQuery.refetch(); void cognitionQuery.refetch(); }}>刷新</Button>
-            {perm.canManage && <Button variant="primary" size="sm" icon={<Plus size={13} />} onClick={() => { setLabel(''); setLabelError(''); setCreateOpen(true); }}>创建认知水位</Button>}
-          </>
-        }
-      />
+    <div className={embedded ? '' : 'rr-page'}>
+      {!embedded ? (
+        <PageHeader
+          level={2}
+          title="认知演进"
+          subtitle="通过认知水位与差异对比，查看项目认知如何随时间变化。"
+          actions={actions}
+        />
+      ) : (
+        <div className="rr-toolbar" style={{ marginBottom: 12, justifyContent: 'flex-end' }}>{actions}</div>
+      )}
 
       {watermarksQuery.isError ? (
         <div className="rr-panel"><ErrorState title="认知水位加载失败" description="暂时无法获取水位记录，请稍后重试。" onRetry={() => void watermarksQuery.refetch()} /></div>
@@ -144,7 +150,7 @@ export default function ProjectActivityPage() {
                       {items.map((item: ChangeItem) => {
                         const fresh = freshnessConfig[item.freshness as FreshnessStatus];
                         return (
-                          <Link key={`${item.node_id}-${item.version}`} to={`/projects/${projectId}/knowledge/assets?node=${item.node_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit', padding: '7px 0' }}>
+                          <Link key={`${item.node_id}-${item.version}`} to={`/projects/${projectId}/cognition/nodes/${item.node_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit', padding: '7px 0' }}>
                             <div className="rr-list-row-main">
                               <div className="rr-truncate" style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>{item.title}</div>
                               <div className="rr-muted">v{item.version} · {localizedAction(item.action)} · {item.actor || '系统'}</div>

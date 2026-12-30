@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Select, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { Activity, Plus, RefreshCw, Search } from 'lucide-react';
+import { Activity, ClipboardCheck, Plus, RefreshCw, Search } from 'lucide-react';
 import { listSessions } from '@/api/sessions';
 import { listProjects } from '@/api/projects';
 import { sessionStatusConfig } from '@/constants/statusMappings';
@@ -11,6 +11,8 @@ import type { SessionResponse, SessionStatus } from '@/types';
 import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
 import { matchesSessionFilter } from '@/utils/dashboard';
 import { usePermission } from '@/hooks/usePermission';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths, globalAnalysisScope } from '@/utils/analysisContext';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusBadge from '@/components/ui/StatusBadge';
@@ -27,8 +29,12 @@ const FILTER_MAP: Record<string, string> = {
 
 export default function SessionListPage() {
   const navigate = useNavigate();
+  const scope = useAnalysisScope();
+  const isProjectScope = scope.kind === 'project';
   const [searchParams, setSearchParams] = useSearchParams();
-  const projectId = searchParams.get('projectId') ?? '';
+  const projectId = isProjectScope ? scope.projectId : (searchParams.get('projectId') ?? '');
+  const paths = analysisPaths(isProjectScope ? scope : globalAnalysisScope());
+  const newPath = isProjectScope ? paths.new : (projectId ? `${paths.new}?projectId=${projectId}` : paths.new);
   const perm = usePermission(projectId || undefined);
   const filterParam = searchParams.get('filter') ?? '';
   const statusParam = (searchParams.get('status') ?? '') as SessionStatus | '';
@@ -57,9 +63,9 @@ export default function SessionListPage() {
   const projects = projectsQuery.data?.items ?? [];
 
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['sessions', projectId],
-    queryFn: () => listSessions({ limit: 100, project_id: projectId }),
-    enabled: !!projectId,
+    queryKey: ['sessions', isProjectScope ? 'project' : 'global', projectId],
+    queryFn: () => listSessions({ limit: 100, project_id: projectId || undefined }),
+    enabled: isProjectScope ? !!projectId : true,
   });
 
   const allSessions = useMemo(() => data?.sessions ?? [], [data]);
@@ -101,12 +107,19 @@ export default function SessionListPage() {
   );
 
   const columns: ColumnsType<SessionResponse> = [
+    ...(!isProjectScope ? [{
+      title: '项目',
+      dataIndex: 'project_id',
+      key: 'project_id',
+      width: 150,
+      render: (pid: string) => <span className="rr-truncate" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>{projects.find((p) => p.id === pid)?.name ?? pid.slice(0, 8)}</span>,
+    } as ColumnsType<SessionResponse>[number]] : []),
     {
       title: '需求摘要',
       dataIndex: 'requirement_text',
       key: 'requirement_text',
       render: (text: string | null, record) => (
-        <Link to={`/sessions/${record.session_id}`} className="rr-clamp-2" style={{ color: 'var(--color-text-primary)', fontWeight: 500, lineHeight: 1.5 }} title={sanitizeDisplayText(text)}>
+        <Link to={paths.detail(record.session_id)} className="rr-clamp-2" style={{ color: 'var(--color-text-primary)', fontWeight: 500, lineHeight: 1.5 }} title={sanitizeDisplayText(text)}>
           {sanitizeDisplayText(text) || '未命名会话'}
         </Link>
       ),
@@ -147,7 +160,7 @@ export default function SessionListPage() {
       key: 'action',
       width: 96,
       render: (_: unknown, record) => (
-        <Button variant="ghost" size="small" onClick={() => navigate(`/sessions/${record.session_id}`)}>查看</Button>
+        <Button variant="ghost" size="small" onClick={() => navigate(paths.detail(record.session_id))}>查看</Button>
       ),
     },
   ];
@@ -155,29 +168,22 @@ export default function SessionListPage() {
   return (
     <div className="rr-page rr-page--workspace">
       <PageHeader
-        title="分析"
-        subtitle="选择项目后发起或查看需求分析会话；分析只产出报告等结果，不负责需求发布。"
+        title={isProjectScope ? '变更分析' : '分析中心'}
+        subtitle={isProjectScope ? '当前项目的变更分析任务；新建分析自动绑定当前项目，需求输入限定在当前项目。' : '跨项目查看与分析变更任务；可按项目筛选，点击详情保持全局分析上下文。'}
         actions={
           <>
-            {projectSelect}
+            {!isProjectScope && projectSelect}
+            {isProjectScope && (
+              <Link to={`/projects/${scope.projectId}/evaluation`}><Button variant="secondary" icon={<ClipboardCheck size={14} />}>评测与验证</Button></Link>
+            )}
             {projectId && perm.canWrite && (
-              <Button variant="primary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button>
+              <Button variant="primary" icon={<Plus size={14} />} onClick={() => navigate(newPath)}>新建分析</Button>
             )}
           </>
         }
       />
 
-      {!projectId ? (
-        <div className="rr-panel">
-          <EmptyState
-            icon={<Activity size={22} />}
-            title="请选择项目"
-            description="分析会话按项目隔离，请先在页面顶部选择项目。"
-          />
-        </div>
-      ) : (
-        <>
-          <div className="rr-filter-bar">
+      <div className="rr-filter-bar">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
                 <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
@@ -223,7 +229,7 @@ export default function SessionListPage() {
                 icon={<Activity size={22} />}
                 title={allSessions.length === 0 ? '暂无分析会话' : '没有符合筛选条件的会话'}
                 description={allSessions.length === 0 ? '选择需求输入后，ReqRadar 会生成分析过程、报告与证据。' : '可清除筛选查看全部会话。'}
-                actions={perm.canWrite && allSessions.length === 0 ? <Button variant="secondary" icon={<Plus size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button> : undefined}
+                actions={projectId && perm.canWrite && allSessions.length === 0 ? <Button variant="secondary" icon={<Plus size={14} />} onClick={() => navigate(newPath)}>新建分析</Button> : undefined}
               />
             ) : (
               <Table<SessionResponse>
@@ -243,8 +249,6 @@ export default function SessionListPage() {
               />
             )}
           </div>
-        </>
-      )}
     </div>
   );
 }

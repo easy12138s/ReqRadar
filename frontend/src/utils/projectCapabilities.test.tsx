@@ -43,9 +43,9 @@ function renderModules() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/projects/p-1/cognition/modules']}>
+      <MemoryRouter initialEntries={['/projects/p-1/cognition/structure']}>
         <Routes>
-          <Route path="/projects/:projectId/cognition/modules" element={<ProjectModulesPage />} />
+          <Route path="/projects/:projectId/cognition/structure" element={<ProjectModulesPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,

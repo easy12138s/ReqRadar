@@ -31,7 +31,7 @@ function batchEntityLabel(type: string): string {
   return knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig] ? getKnowledgeTypeLabel(type) : type;
 }
 
-export default function KnowledgePendingPage() {
+export default function KnowledgePendingPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
@@ -136,13 +136,20 @@ export default function KnowledgePendingPage() {
   const openDetail = (batch: PendingKnowledgeBatch) => setDetailBatch(batch);
 
   return (
-    <div className="rr-page">
-      <PageHeader
-        level={2}
-        title="待审批"
-        subtitle={`${pendingTotal} 个待审批批次 · 本页冲突 ${conflictCount} 个`}
-        actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { void pendingQuery.refetch(); }} loading={pendingQuery.isFetching}>刷新</Button>}
-      />
+    <div className={embedded ? '' : 'rr-page'}>
+      {!embedded ? (
+        <PageHeader
+          level={2}
+          title="待审批"
+          subtitle={`${pendingTotal} 个待审批批次 · 本页冲突 ${conflictCount} 个`}
+          actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { void pendingQuery.refetch(); }} loading={pendingQuery.isFetching}>刷新</Button>}
+        />
+      ) : (
+        <div className="rr-toolbar" style={{ marginBottom: 8 }}>
+          <span className="rr-muted">{pendingTotal} 个待审批批次 · 本页冲突 {conflictCount} 个</span>
+          <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { void pendingQuery.refetch(); }} loading={pendingQuery.isFetching} style={{ marginLeft: 'auto' }}>刷新</Button>
+        </div>
+      )}
 
       {!canReview && <div className="rr-banner info" role="status">当前项目角色无可用的审批操作，仅可查看候选详情；审批需项目管理员或 PM 角色。</div>}
 
@@ -179,7 +186,7 @@ export default function KnowledgePendingPage() {
         <div className="rr-panel"><ErrorState title="待审批列表加载失败" description="暂时无法获取待审批批次，请稍后重试。" onRetry={() => void pendingQuery.refetch()} /></div>
       ) : batches.length === 0 ? (
         <div className="rr-panel">
-          <EmptyState icon={<CheckCircle2 size={22} />} title="暂无待审候选" description="当前没有需要人工审批的知识候选批次。" actions={<Link to={`/projects/${projectId}/knowledge/assets`}><Button variant="primary">查看知识资产</Button></Link>} />
+          <EmptyState icon={<CheckCircle2 size={22} />} title="暂无待审候选" description="当前没有需要人工审批的知识候选批次。" actions={<Link to={`/projects/${projectId}/cognition/knowledge`}><Button variant="primary">查看知识资产</Button></Link>} />
         </div>
       ) : filtered.length === 0 ? (
         <div className="rr-panel">

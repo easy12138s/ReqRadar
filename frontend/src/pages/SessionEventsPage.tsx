@@ -17,6 +17,9 @@ import EmptyState from '@/components/ui/EmptyState';
 import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
+import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths } from '@/utils/analysisContext';
 
 interface DisplayEvent {
   key: string;
@@ -80,6 +83,8 @@ function normalizeEvent(event: EventRecord | WsEvent): DisplayEvent {
 
 export default function SessionEventsPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
+  const scope = useAnalysisScope();
+  const paths = analysisPaths(scope);
   const { token } = useAuth();
   const [typeFilter, setTypeFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState('');
@@ -175,8 +180,8 @@ export default function SessionEventsPage() {
         title="事件流"
         subtitle={session?.requirement_text ? `会话：${sanitizeDisplayText(session.requirement_text, 60)}` : undefined}
         back
-        backTo={`/sessions/${sessionId}`}
-        backLabel="返回会话"
+        backTo={paths.detail(sessionId)}
+        backLabel="返回分析详情"
         actions={
           <>
             <StatusBadge label={liveLabel} tone={running ? (wsState.connected ? 'success' : wsState.reconnecting ? 'warning' : 'neutral') : 'neutral'} dot />
@@ -184,6 +189,8 @@ export default function SessionEventsPage() {
           </>
         }
       />
+
+      <SessionViewTabs sessionId={sessionId} active="events" />
 
       <div className="rr-filter-bar">
         <div className="rr-toolbar">

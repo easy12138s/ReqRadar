@@ -61,7 +61,7 @@ function flattenTechStack(raw: unknown): string[] {
   return [];
 }
 
-export default function ProjectProfilePage() {
+export default function ProjectProfilePage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
@@ -212,7 +212,7 @@ export default function ProjectProfilePage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
           <button type="button" className="knowledge-link-btn" onClick={(e) => { e.stopPropagation(); openNode(nodeId); }}>查看详情 →</button>
           {isModule && (
-            <Link to={`/projects/${projectId}/cognition/modules/${nodeId}`} onClick={(e) => e.stopPropagation()} style={{ fontSize: 'var(--text-xs)' }}>
+            <Link to={`/projects/${projectId}/cognition/structure/modules/${nodeId}`} onClick={(e) => e.stopPropagation()} style={{ fontSize: 'var(--text-xs)' }}>
               进入模块 →
             </Link>
           )}
@@ -221,21 +221,33 @@ export default function ProjectProfilePage() {
     );
   };
 
+  const headerActions = (
+    <>
+      {perm.canReview && <Link to={`/projects/${projectId}/cognition/knowledge?section=pending`}><Button variant="secondary" size="sm">去待审批</Button></Link>}
+      {perm.canManage && <Button variant="secondary" size="sm" loading={rebuildMutation.isPending} onClick={() => rebuildMutation.mutate()}>重建知识画像</Button>}
+      {perm.canManage && <Button variant="primary" size="sm" icon={<Pencil size={13} />} onClick={openEdit}>编辑画像</Button>}
+      <Link to={`/projects/${projectId}/sources`}><Button variant="ghost" size="sm" icon={<Database size={13} />}>去数据源构建</Button></Link>
+    </>
+  );
+
   return (
-    <div className="rr-page">
-      <PageHeader
-        level={2}
-        title="画像蓝图"
-        subtitle={`7 维度覆盖 ${readyCount}/${dimensions.length || 7} · ${knowledgeProfile ? '画像已建立' : '画像未建立'} · 结构化阅读视图`}
-        actions={
-          <>
-            {perm.canReview && <Link to={`/projects/${projectId}/knowledge/pending`}><Button variant="secondary" size="sm">去待审批</Button></Link>}
-            {perm.canManage && <Button variant="secondary" size="sm" loading={rebuildMutation.isPending} onClick={() => rebuildMutation.mutate()}>重建知识画像</Button>}
-            {perm.canManage && <Button variant="primary" size="sm" icon={<Pencil size={13} />} onClick={openEdit}>编辑画像</Button>}
-            <Link to={`/projects/${projectId}/sources`}><Button variant="ghost" size="sm" icon={<Database size={13} />}>去数据源构建</Button></Link>
-          </>
-        }
-      />
+    <div className={embedded ? 'profile-embedded' : 'rr-page'}>
+      {!embedded ? (
+        <PageHeader
+          level={2}
+          title="画像蓝图"
+          subtitle={`7 维度覆盖 ${readyCount}/${dimensions.length || 7} · ${knowledgeProfile ? '画像已建立' : '画像未建立'} · 结构化阅读视图`}
+          actions={headerActions}
+        />
+      ) : (
+        <div className="rr-toolbar" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
+          <div>
+            <h2 className="rr-section-title" style={{ marginBottom: 2 }}>画像蓝图</h2>
+            <span className="rr-muted">7 维度覆盖 {readyCount}/{dimensions.length || 7} · {knowledgeProfile ? '画像已建立' : '画像未建立'} · 结构化阅读视图</span>
+          </div>
+          <div className="rr-toolbar">{headerActions}</div>
+        </div>
+      )}
 
       {warnings.length > 0 && <div className="rr-banner warning"><ShieldCheck size={14} /> 提示：{warnings.join('；')}</div>}
 
@@ -281,12 +293,12 @@ export default function ProjectProfilePage() {
             <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 1.7 }}>
               <div>架构风格：{architecture}</div>
               <div>项目描述：{String(profileProps.description ?? projectQuery.data?.description ?? '—')}</div>
-              <div style={{ marginTop: 8 }}><Link to={`/projects/${projectId}/cognition/modules`} style={{ fontSize: 'var(--text-sm)' }}>查看模块与代码结构 <ArrowRight size={12} /></Link></div>
+              <div style={{ marginTop: 8 }}><Link to={`/projects/${projectId}/cognition/structure`} style={{ fontSize: 'var(--text-sm)' }}>查看模块与代码结构 <ArrowRight size={12} /></Link></div>
             </div>
           </section>
 
           <section id="technology" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">技术与代码</h3><Link to={`/projects/${projectId}/cognition/modules?view=code`} style={{ fontSize: 'var(--text-sm)' }}>打开代码结构 <ArrowRight size={12} /></Link></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">技术与代码</h3><Link to={`/projects/${projectId}/cognition/structure?view=code`} style={{ fontSize: 'var(--text-sm)' }}>打开代码结构 <ArrowRight size={12} /></Link></div>
             {techList.length > 0 && <div className="rr-chip-row" style={{ marginBottom: 10 }}>{techList.map((t) => <StatusBadge key={t} label={t} tone="info" size="small" />)}</div>}
             {grouped.technology?.length ? <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>{grouped.technology.slice(0, 12).map(renderCard)}</div> : <div className="rr-muted">暂无代码目录型知识条目；可前往“模块与代码”查看完整代码结构。</div>}
           </section>
@@ -311,7 +323,7 @@ export default function ProjectProfilePage() {
           </section>
 
           <section id="runtime_evolution" className="rr-panel rr-anchor" style={{ scrollMarginTop: 80 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">运行与演进</h3><Link to={`/projects/${projectId}/cognition/evolution`} style={{ fontSize: 'var(--text-sm)' }}>查看认知演进 <ArrowRight size={12} /></Link></div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}><h3 className="rr-card-title">运行与演进</h3><Link to={`/projects/${projectId}/cognition/history?view=evolution`} style={{ fontSize: 'var(--text-sm)' }}>查看认知演进 <ArrowRight size={12} /></Link></div>
             {(cognitionQuery.data?.recent_activity ?? []).length === 0 ? <div className="rr-muted">暂无认知演进记录。</div> : (
               <div>
                 {(cognitionQuery.data?.recent_activity ?? []).slice(0, 5).map((item, idx) => (

@@ -66,9 +66,9 @@ function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/projects/p-1/knowledge/pending']}>
+      <MemoryRouter initialEntries={['/projects/p-1/cognition/knowledge?section=pending']}>
         <Routes>
-          <Route path="/projects/:projectId/knowledge/pending" element={<KnowledgePendingPage />} />
+          <Route path="/projects/:projectId/cognition/knowledge" element={<KnowledgePendingPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,

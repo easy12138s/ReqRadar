@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { UserProfile } from '@/types/auth';
+import { AnalysisScopeProvider } from '@/context/AnalysisContext';
+import { projectAnalysisScope } from '@/utils/analysisContext';
 
 const authUser: { current: UserProfile | null } = { current: null };
 vi.mock('@/context/AuthContext', () => ({
@@ -33,18 +35,21 @@ function adminUser(): UserProfile {
   };
 }
 
-function renderPage(path: string) {
+function renderPage(path: string, projectScope = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const page = projectScope
+    ? <AnalysisScopeProvider scope={projectAnalysisScope('p1')}><SessionListPage /></AnalysisScopeProvider>
+    : <SessionListPage />;
   return render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[path]}>
-        <SessionListPage />
+        {page}
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
-describe('SessionListPage global analysis module', () => {
+describe('SessionListPage analysis contexts', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     authUser.current = adminUser();
@@ -66,10 +71,11 @@ describe('SessionListPage global analysis module', () => {
     });
   });
 
-  it('requires manual project selection', async () => {
+  it('global analysis center lists accessible sessions across projects and keeps project filter', async () => {
     renderPage('/analysis');
-    expect(await screen.findByText(/请先在页面顶部选择项目/)).toBeInTheDocument();
-    expect(apiMocks.listSessions).not.toHaveBeenCalled();
+    expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '分析中心' })).toBeInTheDocument();
+    expect(apiMocks.listSessions).toHaveBeenCalledWith({ limit: 100, project_id: undefined });
   });
 
   it('loads project analysis sessions and provides global create entry', async () => {
@@ -77,5 +83,15 @@ describe('SessionListPage global analysis module', () => {
     expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
     expect(apiMocks.listSessions).toHaveBeenCalledWith({ limit: 100, project_id: 'p1' });
     expect(screen.getByRole('button', { name: '新建分析' })).toBeInTheDocument();
+  });
+
+  it('project-bound analysis auto binds current project and hides project selector', async () => {
+    renderPage('/projects/p1/analysis', true);
+    expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '变更分析' })).toBeInTheDocument();
+    expect(apiMocks.listSessions).toHaveBeenCalledWith({ limit: 100, project_id: 'p1' });
+    expect(screen.queryByLabelText('选择项目')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /评测与验证/ })).toHaveAttribute('href', '/projects/p1/evaluation');
+    expect(screen.getByRole('link', { name: '分析需求摘要' })).toHaveAttribute('href', '/projects/p1/analysis/s1');
   });
 });

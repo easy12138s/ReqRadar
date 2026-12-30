@@ -103,7 +103,7 @@ export default function SearchResultsPage() {
         time: k.updated_at ?? null,
         status: k.freshness,
         typeLabel: getKnowledgeTypeLabel(k.knowledge_type ?? k.node_type),
-        to: k.project_id ? `/projects/${k.project_id}/knowledge/assets?node=${k.knowledge_id}` : '/projects',
+        to: k.project_id ? `/projects/${k.project_id}/cognition/nodes/${k.knowledge_id}` : '/projects',
         searchText: `${title} ${k.content ?? ''} ${k.project_name ?? ''}`.toLowerCase(),
       });
     });

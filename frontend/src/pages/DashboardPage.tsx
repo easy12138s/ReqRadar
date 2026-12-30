@@ -92,7 +92,7 @@ export default function DashboardPage() {
     mutationFn: (id: string) => startSession(id),
     onSuccess: (_res, id) => {
       void queryClient.invalidateQueries({ queryKey: ['sessions'] });
-      navigate(`/sessions/${id}`);
+      navigate(`/sessions/${id}/process`);
     },
     onError: (err) => message.error(extractErrorMessage(err, '启动分析失败，请稍后重试')),
   });
@@ -118,7 +118,7 @@ export default function DashboardPage() {
     if ((session.status === 'READY' || session.status === 'CREATED') && caps.canWrite) {
       return <Button variant="secondary" size="sm" icon={<Rocket size={12} />} loading={startingId === session.session_id} onClick={(e) => { e.stopPropagation(); handleStart(session.session_id); }}>开始分析</Button>;
     }
-    if (session.status === 'WAITING_INPUT') return <Button variant="ghost" size="sm" icon={<AlertCircle size={12} />} onClick={(e) => { e.stopPropagation(); navigate(`/sessions/${session.session_id}`); }}>继续处理</Button>;
+    if (session.status === 'WAITING_INPUT') return <Button variant="ghost" size="sm" icon={<AlertCircle size={12} />} onClick={(e) => { e.stopPropagation(); navigate(`/sessions/${session.session_id}/process`); }}>继续处理</Button>;
     return <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); navigate(`/sessions/${session.session_id}`); }}>查看详情</Button>;
   };
 
@@ -164,7 +164,7 @@ export default function DashboardPage() {
               icon={<FileCheck size={15} />}
               tone="warning"
               loading={portfolioQuery.isLoading}
-              onClick={() => navigate(pendingProjects[0] ? `/projects/${pendingProjects[0].id}/knowledge/pending` : '/projects')}
+              onClick={() => navigate(pendingProjects[0] ? `/projects/${pendingProjects[0].id}/cognition/knowledge?section=pending` : '/projects')}
             />
             <StatCard
               label="近 7 天完成"
@@ -203,7 +203,7 @@ export default function DashboardPage() {
                             <Link to={`/sessions/${s.session_id}`} className="rr-truncate" style={{ display: 'block', color: 'var(--color-text-primary)', fontWeight: 500 }}>{getSessionTitle(s)}</Link>
                             <div className="rr-muted">{projectMap.get(s.project_id) ?? '未知项目'} · {formatTimeAgo(getSessionTimestamp(s).iso ?? s.created_at)}</div>
                           </div>
-                          <Link to={`/sessions/${s.session_id}`}><Button variant="ghost" size="sm">继续处理 <ArrowRight size={12} /></Button></Link>
+                          <Link to={`/sessions/${s.session_id}/process`}><Button variant="ghost" size="sm">继续处理 <ArrowRight size={12} /></Button></Link>
                         </div>
                       ))}
                     </div>
@@ -212,10 +212,10 @@ export default function DashboardPage() {
                       {pendingProjects.length === 0 ? <div className="rr-muted">暂无待审批知识</div> : pendingProjects.slice(0, 4).map((item) => (
                         <div key={item.id} className="rr-list-row">
                           <div className="rr-list-row-main">
-                            <Link to={`/projects/${item.id}/knowledge/pending`} style={{ display: 'block', color: 'var(--color-text-primary)', fontWeight: 500 }}>{item.name}</Link>
+                            <Link to={`/projects/${item.id}/cognition/knowledge?section=pending`} style={{ display: 'block', color: 'var(--color-text-primary)', fontWeight: 500 }}>{item.name}</Link>
                             <div className="rr-muted">{item.pending_reviews} 个待审批批次</div>
                           </div>
-                          <Link to={`/projects/${item.id}/knowledge/pending`}><Button variant="ghost" size="sm">去审批 <ArrowRight size={12} /></Button></Link>
+                          <Link to={`/projects/${item.id}/cognition/knowledge?section=pending`}><Button variant="ghost" size="sm">去审批 <ArrowRight size={12} /></Button></Link>
                         </div>
                       ))}
                     </div>
@@ -316,7 +316,7 @@ export default function DashboardPage() {
                     {recentKnowledge.slice(0, 6).map((item: RecentKnowledgeItem) => {
                       const title = getKnowledgeRecentTitle(item);
                       const projectName = item.project_id ? projectMap.get(item.project_id) ?? '未知项目' : '未归属项目';
-                      const to = item.project_id ? `/projects/${item.project_id}/knowledge/assets?node=${item.id}` : '/projects';
+                      const to = item.project_id ? `/projects/${item.project_id}/cognition/nodes/${item.id}` : '/projects';
                       return (
                         <Link key={item.id} to={to} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
                           <div className="rr-list-row-main">

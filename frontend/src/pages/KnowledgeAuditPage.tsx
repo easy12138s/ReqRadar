@@ -19,7 +19,7 @@ import { useAuth } from '@/context/AuthContext';
 import { formatDateTime, formatTimeAgo, isLikelyUuid, shortId, summarizeValue } from '@/utils/format';
 import { auditItemSummary, getAuditActionLabel, getBatchTypeLabel, getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
 
-export default function KnowledgeAuditPage() {
+export default function KnowledgeAuditPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -165,8 +165,8 @@ export default function KnowledgeAuditPage() {
   ];
 
   return (
-    <div className="rr-page">
-      <PageHeader level={2} title="变更记录" subtitle="追溯谁在什么时候对哪个知识对象做了什么操作。" />
+    <div className={embedded ? '' : 'rr-page'}>
+      {!embedded && <PageHeader level={2} title="变更记录" subtitle="追溯谁在什么时候对哪个知识对象做了什么操作。" />}
 
       <div className="rr-filter-bar">
         <div className="rr-toolbar">

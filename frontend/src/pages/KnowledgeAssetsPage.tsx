@@ -36,7 +36,7 @@ const CREATE_TYPES: Array<{ value: string; label: string }> = [
   { value: 'Solution', label: '方案' },
 ];
 
-export default function KnowledgeAssetsPage() {
+export default function KnowledgeAssetsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const queryClient = useQueryClient();
   const perm = usePermission(projectId);
@@ -225,7 +225,7 @@ export default function KnowledgeAssetsPage() {
       fixed: 'right',
       render: (_: unknown, record) => {
         const items = [
-          { key: 'copy', icon: <Copy size={13} />, label: '复制链接', onClick: () => { const url = `${window.location.origin}${import.meta.env.BASE_URL}projects/${projectId}/knowledge/assets?node=${record.knowledge_id}`; void navigator.clipboard?.writeText(url); message.success('节点链接已复制'); } },
+          { key: 'copy', icon: <Copy size={13} />, label: '复制链接', onClick: () => { const url = `${window.location.origin}${import.meta.env.BASE_URL}projects/${projectId}/cognition/knowledge?node=${record.knowledge_id}`; void navigator.clipboard?.writeText(url); message.success('节点链接已复制'); } },
           ...(perm.canManage ? [{ key: 'deprecate', danger: true, icon: <Trash2 size={13} />, label: '废弃', disabled: record.freshness === 'deprecated' || deprecateMutation.isPending, onClick: () => setDeprecateTarget(record) }] : []),
         ];
         return (
@@ -245,17 +245,19 @@ export default function KnowledgeAssetsPage() {
   const retry = () => { if (searchActive) void searchQuery.refetch(); else void listQuery.refetch(); };
 
   return (
-    <div className="rr-page">
-      <PageHeader
-        level={2}
-        title="知识资产"
-        subtitle="知识库：经审批沉淀的知识资产与治理入口；项目结构、模块关系与演进请见「项目认知」。"
-        actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { invalidateProjectKnowledge(queryClient, projectId); void listQuery.refetch(); void overviewQuery.refetch(); }}>刷新</Button>}
-      />
+    <div className={embedded ? '' : 'rr-page'}>
+      {!embedded && (
+        <PageHeader
+          level={2}
+          title="知识资产"
+          subtitle="经审批沉淀的知识资产与治理入口。"
+          actions={<Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { invalidateProjectKnowledge(queryClient, projectId); void listQuery.refetch(); void overviewQuery.refetch(); }}>刷新</Button>}
+        />
+      )}
 
       <div className="rr-metric-grid">
-        <Link to={`/projects/${projectId}/knowledge/assets`} className="rr-metric-card" style={{ textDecoration: 'none' }}><div className="rr-metric-label">知识总数</div><div className="rr-metric-value">{stats.total}</div><div className="rr-metric-hint">项目内已生效与历史知识</div></Link>
-        <Link to={`/projects/${projectId}/knowledge/pending`} className="rr-metric-card" style={{ textDecoration: 'none' }}><div className="rr-metric-label">待审批</div><div className="rr-metric-value" style={{ color: stats.pending > 0 ? 'var(--state-warning)' : undefined }}>{stats.pending}</div><div className="rr-metric-hint">待人工审核的候选批次</div></Link>
+        <Link to={`/projects/${projectId}/cognition/knowledge`} className="rr-metric-card" style={{ textDecoration: 'none' }}><div className="rr-metric-label">知识总数</div><div className="rr-metric-value">{stats.total}</div><div className="rr-metric-hint">项目内已生效与历史知识</div></Link>
+        <Link to={`/projects/${projectId}/cognition/knowledge?section=pending`} className="rr-metric-card" style={{ textDecoration: 'none' }}><div className="rr-metric-label">待审批</div><div className="rr-metric-value" style={{ color: stats.pending > 0 ? 'var(--state-warning)' : undefined }}>{stats.pending}</div><div className="rr-metric-hint">待人工审核的候选批次</div></Link>
         <button type="button" className="rr-metric-card" style={{ fontFamily: 'inherit' }} onClick={() => updateParams({ freshness: freshFilter === 'stale' ? null : 'stale', page: null })}><div className="rr-metric-label">过期知识</div><div className="rr-metric-value" style={{ color: stats.stale > 0 ? 'var(--state-warning)' : undefined }}>{stats.stale}</div><div className="rr-metric-hint">点击筛选过期知识</div></button>
         <button type="button" className="rr-metric-card" style={{ fontFamily: 'inherit' }} onClick={() => updateParams({ freshness: freshFilter === 'conflicted' ? null : 'conflicted', page: null })}><div className="rr-metric-label">质量告警</div><div className="rr-metric-value" style={{ color: stats.conflicted > 0 ? 'var(--state-warning)' : undefined }}>{stats.conflicted}</div><div className="rr-metric-hint">冲突或需治理的知识</div></button>
       </div>

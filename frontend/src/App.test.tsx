@@ -1,15 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { LegacyKnowledgeRedirect, LegacyProfileRedirect } from '@/App';
+import { ProjectSettingsIndexRedirect, SettingsIndexRedirect } from '@/App';
 
 function LocationDisplay() {
   const location = useLocation();
   return <div data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</div>;
 }
 
-function renderLegacy(entry: string, routePath: string, element: ReactNode) {
+function renderRoute(entry: string, routePath: string, element: React.ReactNode) {
   return render(
     <MemoryRouter initialEntries={[entry]}>
       <Routes>
@@ -20,24 +19,24 @@ function renderLegacy(entry: string, routePath: string, element: ReactNode) {
   );
 }
 
-describe('legacy route redirects', () => {
-  it('redirects old knowledge graph route to cognition graph and preserves query/hash', () => {
-    renderLegacy('/knowledge/p-1/graph?q=login#top', '/knowledge/:projectId/*', <LegacyKnowledgeRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-1/cognition/graph?q=login#top');
+describe('settings redirects', () => {
+  it('redirects project settings evaluation tab to general settings (removed jump-only section)', () => {
+    renderRoute('/projects/p-2/settings?tab=evaluation', '/projects/:projectId/settings', <ProjectSettingsIndexRedirect />);
+    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-2/settings/general');
   });
 
-  it('redirects old entries route to knowledge assets cards view and preserves node', () => {
-    renderLegacy('/knowledge/p-1/entries?node=n-1', '/knowledge/:projectId/*', <LegacyKnowledgeRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-1/knowledge/assets?view=cards&node=n-1');
+  it('redirects project settings danger tab and keeps query/hash', () => {
+    renderRoute('/projects/p-2/settings?tab=danger#delete', '/projects/:projectId/settings', <ProjectSettingsIndexRedirect />);
+    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-2/settings/danger');
   });
 
-  it('redirects old manage route to knowledge assets table view', () => {
-    renderLegacy('/knowledge/p-1/manage?type=Requirement', '/knowledge/:projectId/*', <LegacyKnowledgeRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-1/knowledge/assets?view=table&type=Requirement');
+  it('supports system ops settings section', () => {
+    renderRoute('/settings?tab=ops', '/settings', <SettingsIndexRedirect />);
+    expect(screen.getByTestId('location')).toHaveTextContent('/settings/ops');
   });
 
-  it('redirects /projects/:projectId/profile to cognition blueprint route with query/hash', () => {
-    renderLegacy('/projects/p-2/profile?tab=scan#identity', '/projects/:projectId/profile', <LegacyProfileRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-2/cognition/blueprint?tab=scan#identity');
+  it('falls back to general for unknown system settings tab', () => {
+    renderRoute('/settings?tab=unknown', '/settings', <SettingsIndexRedirect />);
+    expect(screen.getByTestId('location')).toHaveTextContent('/settings/general');
   });
 });

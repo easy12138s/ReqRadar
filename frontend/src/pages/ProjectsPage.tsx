@@ -113,7 +113,7 @@ export default function ProjectsPage() {
                 const caps = getProjectCapabilities(user, item.id);
                 const moreItems = [
                   { key: 'cognition', icon: <BookOpen size={14} />, label: '项目认知', onClick: () => navigate(`/projects/${item.id}/cognition`) },
-                  { key: 'knowledge', icon: <Sparkles size={14} />, label: '知识资产', onClick: () => navigate(`/projects/${item.id}/knowledge/assets`) },
+                  { key: 'knowledge', icon: <Sparkles size={14} />, label: '知识资产', onClick: () => navigate(`/projects/${item.id}/cognition/knowledge`) },
                   ...(caps.canManage ? [{ key: 'settings', icon: <Settings size={14} />, label: '项目设置', onClick: () => navigate(`/projects/${item.id}/settings/general`) }] : []),
                   { key: 'copy', label: '复制项目链接', onClick: () => { void navigator.clipboard?.writeText(`${window.location.origin}${import.meta.env.BASE_URL}projects/${item.id}`); message.success('项目链接已复制'); } },
                 ];

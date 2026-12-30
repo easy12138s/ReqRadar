@@ -1993,6 +1993,35 @@ class TestSecurityAuthorization:
         assert client.post("/api/v2/mcp/restart", headers=AUTH_HEADER).status_code == 403
         mock_client.list_mcp_keys.assert_not_called()
 
+    def test_normal_user_cannot_access_system_ops_outbox(self, client: TestClient):
+        assert client.get("/api/v2/knowledge/outbox", headers=AUTH_HEADER).status_code == 403
+        assert client.get("/api/v2/knowledge/outbox/stats", headers=AUTH_HEADER).status_code == 403
+        assert (
+            client.post(
+                "/api/v2/knowledge/outbox/11111111-1111-1111-1111-111111111111/requeue",
+                headers=AUTH_HEADER,
+            ).status_code
+            == 403
+        )
+        assert client.post("/api/v2/knowledge/outbox/cleanup", headers=AUTH_HEADER).status_code == 403
+
+    def test_normal_user_cannot_reindex_unowned_project(
+        self, client: TestClient, mock_knowledge: AsyncMock
+    ):
+        resp = client.get(
+            "/api/v2/projects/33333333-3333-3333-3333-333333333333/knowledge/reindex",
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 403
+        resp = client.post(
+            "/api/v2/projects/33333333-3333-3333-3333-333333333333/knowledge/reindex",
+            json={"node_ids": ["n-1"]},
+            headers=AUTH_HEADER,
+        )
+        assert resp.status_code == 403
+        mock_knowledge.list_reindex.assert_not_called()
+        mock_knowledge.create_reindex.assert_not_called()
+
     def test_revoke_other_users_key_forbidden(self, client: TestClient, mock_client: AsyncMock):
         mock_client.list_mcp_keys.return_value = {
             "keys": [

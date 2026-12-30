@@ -25,6 +25,8 @@ import type { KnowledgeEntry } from '@/types';
 import { extractErrorMessage } from '@/utils/errors';
 import { hasAnyProjectWrite, getProjectCapabilities } from '@/utils/projectCapabilities';
 import { useAuth } from '@/context/AuthContext';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths, globalAnalysisScope } from '@/utils/analysisContext';
 import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import FormField from '@/components/ui/FormField';
@@ -122,10 +124,16 @@ function composeRequirementText(inputs: Array<Record<string, unknown>>): string 
 
 export default function AnalysisCreatePage() {
   const navigate = useNavigate();
+  const scope = useAnalysisScope();
+  const isProjectScope = scope.kind === 'project';
+  const scopedProjectId = isProjectScope ? scope.projectId : '';
+  const paths = analysisPaths(isProjectScope ? scope : globalAnalysisScope());
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const queriedProjectId = searchParams.get('projectId') ?? '';
-  const [projectId, setProjectId] = useState(queriedProjectId);
+  const [selectedProjectId, setSelectedProjectId] = useState(queriedProjectId);
+  const projectId = scopedProjectId || selectedProjectId;
+  const setProjectId = setSelectedProjectId;
   const [publishedInputs, setPublishedInputs] = useState<PublishedInput[]>([]);
   const [requirementTitle, setRequirementTitle] = useState('');
   const [sourceMode, setSourceMode] = useState<SourceMode>('upload');
@@ -147,7 +155,7 @@ export default function AnalysisCreatePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const dirty = Boolean(
-    projectId || publishedInputs.length || requirementTitle.trim() || requirementText.trim() || savedDraftId || analysisFocus.trim() || attachments.length || mainFile,
+    (!isProjectScope && projectId) || publishedInputs.length || requirementTitle.trim() || requirementText.trim() || savedDraftId || analysisFocus.trim() || attachments.length || mainFile,
   );
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ limit: 100 }), retry: false });
@@ -339,7 +347,7 @@ export default function AnalysisCreatePage() {
 
   const handleSaveDraftClick = async () => {
     const draft = await saveTextDraft();
-    if (draft) message.success('需求草稿已保存，可在需求模块编辑并发布');
+    if (draft) message.success('需求草稿已保存，可在需求库编辑并发布');
   };
 
   const validate = () => {
@@ -475,7 +483,7 @@ export default function AnalysisCreatePage() {
         setSavedDraftId(null);
         setMainFile(null);
         setMainParse(null);
-        navigate(`/sessions/${session.session_id}`);
+        navigate(paths.detail(session.session_id));
       } catch (err) {
         try { await cancelSession(session.session_id); } catch { /* ignore */ }
         setSubmitError(extractErrorMessage(err, '启动分析失败，请稍后重试'));
@@ -487,10 +495,10 @@ export default function AnalysisCreatePage() {
     }
   };
 
-  const backTo = projectId ? `/analysis?projectId=${projectId}` : '/analysis';
+  const backTo = isProjectScope ? paths.list : (projectId ? `/analysis?projectId=${projectId}` : '/analysis');
   const canSubmit = !submitting && !parsingMain;
 
-  if (!canCreateAny && queriedProjectId && !perm.canWrite) {
+  if (!canCreateAny && (isProjectScope || queriedProjectId) && !perm.canWrite) {
     return (
       <div className="rr-page rr-page--workspace">
         <PageHeader title="新建分析" back backTo={backTo} backLabel="返回" />
@@ -503,10 +511,10 @@ export default function AnalysisCreatePage() {
     <div className="rr-page rr-page--workspace">
       <PageHeader
         title="新建分析"
-        subtitle="选择已发布需求版本与 RAG chunk，或录入新需求草稿并发起分析；需求发布请前往需求模块。"
+        subtitle={isProjectScope ? '自动绑定当前项目；选择已发布需求版本与 RAG chunk，或录入新需求草稿并发起分析。' : '选择项目后，选择已发布需求版本与 RAG chunk，或录入新需求草稿并发起分析；需求发布请前往需求库。'}
         back
         backTo={backTo}
-        backLabel="返回分析列表"
+        backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'}
       />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 16, alignItems: 'start' }}>
@@ -514,7 +522,12 @@ export default function AnalysisCreatePage() {
           {submitError && <div className="rr-banner error" role="alert"><AlertTriangle size={15} /> {submitError}</div>}
 
           <FormField label="项目" required error={errors.project} htmlFor="analysis-project">
-            {projectsQuery.isLoading ? <Skeleton rows={1} /> : projectsQuery.isError ? (
+            {isProjectScope ? (
+              <div id="analysis-project" className="rr-panel" style={{ padding: '8px 10px', fontSize: 'var(--text-sm)' }} title={selectedProject?.name ?? '当前项目'}>
+                {selectedProject?.name ?? '当前项目'}
+                <span className="rr-muted" style={{ marginLeft: 8, fontSize: 'var(--text-xs)' }}>已绑定当前项目</span>
+              </div>
+            ) : projectsQuery.isLoading ? <Skeleton rows={1} /> : projectsQuery.isError ? (
               <ErrorState compact title="项目列表加载失败" onRetry={() => void projectsQuery.refetch()} />
             ) : (
               <Select
@@ -730,7 +743,7 @@ export default function AnalysisCreatePage() {
                   <Button variant="secondary" size="sm" loading={savingDraft} onClick={() => void handleSaveDraftClick()}>保存需求草稿</Button>
                   {savedDraftId != null && (
                     <Link to={`/requirements/${projectId}/${savedDraftId}`} style={{ fontSize: 'var(--text-xs)' }}>
-                      已保存草稿，前往需求模块查看 / 发布 →
+                      已保存草稿，前往需求库查看 / 发布 →
                     </Link>
                   )}
                 </div>

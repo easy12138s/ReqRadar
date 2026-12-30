@@ -35,9 +35,9 @@ function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/projects/p-1/cognition/blueprint']}>
+      <MemoryRouter initialEntries={['/projects/p-1/cognition']}>
         <Routes>
-          <Route path="/projects/:projectId/cognition/blueprint" element={<ProjectProfilePage />} />
+          <Route path="/projects/:projectId/cognition" element={<ProjectProfilePage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,

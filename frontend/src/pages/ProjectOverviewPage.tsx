@@ -81,7 +81,7 @@ export default function ProjectOverviewPage() {
       <div className="rr-metric-grid">
         <MetricCard label="项目状态" value={pStatus.label} hint={`来源类型：${sourceLabel}`} tone={project.status === 'ready' ? 'success' : project.status === 'error' || project.status === 'failed' || project.status === 'stale' ? 'warning' : 'default'} />
         <MetricCard label="认知覆盖" value={`${readyDimensions}/${dimensions.length || 7}`} hint="已就绪的认知维度" to={`/projects/${projectId}/cognition`} tone="accent" />
-        <MetricCard label="知识资产" value={overview?.nodes.total ?? '—'} hint={`待审批 ${pendingCount} 批次`} to={`/projects/${projectId}/knowledge/assets`} />
+        <MetricCard label="知识资产" value={overview?.nodes.total ?? '—'} hint={`待审批 ${pendingCount} 批次`} to={`/projects/${projectId}/cognition/knowledge`} />
         <MetricCard label="需要关注" value={attention.length} hint="认知缺口、冲突或数据源异常" tone={attention.length > 0 ? 'warning' : 'success'} to={`/projects/${projectId}/cognition`} />
       </div>
 
@@ -100,7 +100,7 @@ export default function ProjectOverviewPage() {
                     <div style={{ fontWeight: 500 }}>待审批知识 · {pendingCount} 个批次</div>
                     <div className="rr-muted">分析或提交产生的知识候选等待人工审批</div>
                   </div>
-                  <Link to={`/projects/${projectId}/knowledge/pending`}><Button variant="primary" size="sm">去审批</Button></Link>
+                  <Link to={`/projects/${projectId}/cognition/knowledge?section=pending`}><Button variant="primary" size="sm">去审批</Button></Link>
                 </div>
               )}
               {attention.map((item, idx) => (
@@ -134,13 +134,13 @@ export default function ProjectOverviewPage() {
           {sessionsQuery.isLoading ? <Skeleton rows={4} /> : sessionsQuery.isError ? (
             <ErrorState compact title="最近分析加载失败" onRetry={() => void sessionsQuery.refetch()} />
           ) : recentSessions.length === 0 ? (
-            <EmptyState compact icon={<Activity size={20} />} title="暂无分析会话" description="新建一次需求影响分析，结果会出现在这里。" actions={perm.canWrite ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>新建分析</Button> : undefined} />
+            <EmptyState compact icon={<Activity size={20} />} title="暂无分析会话" description="新建一次需求影响分析，结果会出现在这里。" actions={perm.canWrite ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate(`/projects/${projectId}/analysis/new`)}>新建分析</Button> : undefined} />
           ) : (
             <div>
               {recentSessions.slice(0, 5).map((session) => {
                 const cfg = sessionStatusConfig[session.status as SessionStatus];
                 return (
-                  <Link key={session.session_id} to={`/sessions/${session.session_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
+                  <Link key={session.session_id} to={`/projects/${projectId}/analysis/${session.session_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
                     <div className="rr-list-row-main">
                       <div className="rr-truncate" style={{ fontWeight: 500, color: 'var(--color-text-primary)' }} title={sanitizeDisplayText(session.requirement_text)}>{sanitizeDisplayText(session.requirement_text, 56) || '未命名会话'}</div>
                       <div style={{ marginTop: 4, display: 'flex', gap: 6, alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
@@ -160,12 +160,12 @@ export default function ProjectOverviewPage() {
       <div className="rr-two-col">
         <Card
           title="最近知识变化"
-          extra={<Link to={`/projects/${projectId}/knowledge/audit`} style={{ fontSize: 'var(--text-sm)' }}>查看变更记录 <ArrowRight size={12} /></Link>}
+          extra={<Link to={`/projects/${projectId}/cognition/history`} style={{ fontSize: 'var(--text-sm)' }}>查看变更记录 <ArrowRight size={12} /></Link>}
         >
           {overviewQuery.isLoading ? <Skeleton rows={4} /> : overviewQuery.isError ? (
             <ErrorState compact title="知识变化加载失败" onRetry={() => void overviewQuery.refetch()} />
           ) : changes.length === 0 ? (
-            <EmptyState compact icon={<BookOpen size={20} />} title="暂无知识变化" description="审批或写入知识后，这里会显示最近的变更摘要。" actions={<Link to={`/projects/${projectId}/knowledge/assets`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>} />
+            <EmptyState compact icon={<BookOpen size={20} />} title="暂无知识变化" description="审批或写入知识后，这里会显示最近的变更摘要。" actions={<Link to={`/projects/${projectId}/cognition/knowledge`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>} />
           ) : (
             <div>
               {changes.slice(0, 7).map((change, index) => {
@@ -176,7 +176,7 @@ export default function ProjectOverviewPage() {
                     ? detail.title
                     : `${getAuditActionLabel(change.action)} · ${getKnowledgeTypeLabel(change.node_type ?? ((typeof detail.node_type === 'string' ? detail.node_type : '') || '知识'))}`;
                 const nodeId = change.knowledge_id ?? change.target_id ?? (typeof detail.node_id === 'string' ? detail.node_id : '');
-                const to = nodeId ? `/projects/${projectId}/knowledge/assets?node=${nodeId}` : `/projects/${projectId}/knowledge/audit`;
+                const to = nodeId ? `/projects/${projectId}/cognition/nodes/${nodeId}` : `/projects/${projectId}/cognition/history`;
                 return (
                   <Link key={`${change.id ?? change.operation_id ?? index}`} to={to} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
                     <div className="rr-list-row-main">
@@ -189,7 +189,7 @@ export default function ProjectOverviewPage() {
                 );
               })}
               <div style={{ marginTop: 8 }}>
-                <Link to={`/projects/${projectId}/knowledge/assets`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>
+                <Link to={`/projects/${projectId}/cognition/knowledge`} style={{ fontSize: 'var(--text-sm)' }}>进入知识资产 <ArrowRight size={12} /></Link>
               </div>
             </div>
           )}
@@ -202,7 +202,7 @@ export default function ProjectOverviewPage() {
               return (
                 <Link
                   key={dim.key}
-                  to={`/projects/${projectId}/cognition/blueprint#${dim.key}`}
+                  to={`/projects/${projectId}/cognition#${dim.key}`}
                   style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', textDecoration: 'none', color: 'inherit', padding: '6px 0', borderBottom: '1px solid var(--color-divider)', fontSize: 'var(--text-sm)' }}
                 >
                   <span>{dimensionLabels[dim.key] ?? dim.label}</span>
@@ -216,7 +216,7 @@ export default function ProjectOverviewPage() {
             {dimensions.length === 0 && <span className="rr-muted">暂无维度数据</span>}
           </div>
           <div style={{ marginTop: 10 }}>
-            <Link to={`/projects/${projectId}/cognition/blueprint`} style={{ fontSize: 'var(--text-sm)' }}>打开画像蓝图 <ArrowRight size={12} /></Link>
+            <Link to={`/projects/${projectId}/cognition`} style={{ fontSize: 'var(--text-sm)' }}>打开认知全景 <ArrowRight size={12} /></Link>
           </div>
         </Card>
       </div>

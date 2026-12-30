@@ -1,58 +1,47 @@
-import { useRef } from 'react';
 import { NavLink, Outlet, useLocation, useParams } from 'react-router-dom';
 
-const TABS = [
-  { key: 'overview', label: '概览', path: '', exact: true },
-  { key: 'blueprint', label: '画像蓝图', path: '/blueprint' },
-  { key: 'modules', label: '模块与代码', path: '/modules' },
-  { key: 'graph', label: '关系图谱', path: '/graph' },
-  { key: 'evolution', label: '演进', path: '/evolution' },
+export const COGNITION_NAV_ITEMS = [
+  { key: 'overview', label: '全景', path: '', desc: '画像、覆盖与核心实体' },
+  { key: 'structure', label: '结构与关系', path: '/structure', desc: '模块、代码与图谱' },
+  { key: 'knowledge', label: '知识', path: '/knowledge', desc: '知识资产与待审批' },
+  { key: 'history', label: '历史', path: '/history', desc: '变更记录与认知演进' },
 ];
+
+export function isCognitionNavActive(pathname: string, base: string, path: string): boolean {
+  if (!path) return pathname === base || pathname === `${base}/`;
+  if (path === '/structure') return pathname === `${base}/structure` || pathname.startsWith(`${base}/structure/`) || pathname.startsWith(`${base}/modules`);
+  return pathname === `${base}${path}` || pathname.startsWith(`${base}${path}/`);
+}
 
 export default function ProjectCognitionShell() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const location = useLocation();
   const base = `/projects/${projectId}/cognition`;
-  const refs = useRef<Array<HTMLAnchorElement | null>>([]);
-
-  const isActive = (tab: (typeof TABS)[number]) => {
-    if (tab.exact) return location.pathname === base || location.pathname === `${base}/` || location.pathname.includes('/profile');
-    return location.pathname === `${base}${tab.path}` || location.pathname.startsWith(`${base}${tab.path}/`);
-  };
-
-  const onKeyDown = (event: React.KeyboardEvent, index: number) => {
-    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    let next = index;
-    if (event.key === 'ArrowLeft') next = (index - 1 + TABS.length) % TABS.length;
-    if (event.key === 'ArrowRight') next = (index + 1) % TABS.length;
-    if (event.key === 'Home') next = 0;
-    if (event.key === 'End') next = TABS.length - 1;
-    refs.current[next]?.focus();
-  };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <nav className="rr-tabs" aria-label="项目认知导航" role="tablist">
-        {TABS.map((tab, idx) => {
-          const active = isActive(tab);
+    <div className="cognition-workspace">
+      <nav className="cognition-local-nav" aria-label="认知局部导航">
+        <div className="cognition-local-nav-title">项目认知</div>
+        {COGNITION_NAV_ITEMS.map((item) => {
+          const active = isCognitionNavActive(location.pathname, base, item.path);
           return (
             <NavLink
-              key={tab.key}
-              ref={(el) => { refs.current[idx] = el; }}
-              to={`${base}${tab.path}`}
-              end={tab.exact}
-              role="tab"
-              aria-selected={active}
-              className={() => `rr-tab${active ? ' active' : ''}`}
-              onKeyDown={(e) => onKeyDown(e, idx)}
+              key={item.key}
+              to={`${base}${item.path}`}
+              end={!item.path}
+              title={item.desc}
+              className={() => `cognition-local-link${active ? ' active' : ''}`}
+              aria-current={active ? 'page' : undefined}
             >
-              {tab.label}
+              <span>{item.label}</span>
+              <small>{item.desc}</small>
             </NavLink>
           );
         })}
       </nav>
-      <Outlet />
+      <div className="cognition-workspace-body">
+        <Outlet />
+      </div>
     </div>
   );
 }

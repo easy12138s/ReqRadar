@@ -18,6 +18,9 @@ import EmptyState from '@/components/ui/EmptyState';
 import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
+import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import { useAnalysisScope } from '@/context/AnalysisContext';
+import { analysisPaths } from '@/utils/analysisContext';
 
 const stateKeyLabels: Record<string, string> = {
   current_step: '当前步骤',
@@ -30,6 +33,8 @@ const stateKeyLabels: Record<string, string> = {
 
 export default function CheckpointsPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
+  const scope = useAnalysisScope();
+  const paths = analysisPaths(scope);
   const queryClient = useQueryClient();
   const [restoreTarget, setRestoreTarget] = useState<CheckpointRecord | null>(null);
   const sessionQuery = useQuery({ queryKey: ['session', sessionId], queryFn: () => getSession(sessionId), enabled: !!sessionId, staleTime: 30_000 });
@@ -59,10 +64,12 @@ export default function CheckpointsPage() {
         title="检查点历史"
         subtitle={sessionTitle ? `会话：${sessionTitle.slice(0, 60)}` : undefined}
         back
-        backTo={`/sessions/${sessionId}`}
-        backLabel="返回会话"
+        backTo={paths.detail(sessionId)}
+        backLabel="返回分析详情"
         actions={<StatusBadge label={`${sorted.length} 个检查点`} tone="neutral" />}
       />
+
+      <SessionViewTabs sessionId={sessionId} active="checkpoints" />
 
       {checkpointsQuery.isLoading ? (
         <div className="rr-panel"><Skeleton rows={6} /></div>

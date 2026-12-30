@@ -248,7 +248,7 @@ export default function RequirementsPage() {
   if (!projectId) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="需求" subtitle="独立维护需求草稿、发布版本并同步 Requirement 知识节点。" actions={projectSelect} />
+        <PageHeader title="需求库" subtitle="跨项目维护需求草稿、发布版本并同步 Requirement 知识节点。" actions={projectSelect} />
         <div className="rr-panel">
           <EmptyState
             icon={<FileText size={22} />}
@@ -419,8 +419,8 @@ export default function RequirementsPage() {
   return (
     <div className="rr-page rr-page--workspace">
       <PageHeader
-        title="需求"
-        subtitle="独立维护需求草稿、发布版本并同步 Requirement 知识节点，不依赖分析会话。"
+        title="需求库"
+        subtitle="跨项目维护需求草稿、发布版本并同步 Requirement 知识节点，不依赖分析会话。"
         actions={
           <>
             {projectSelect}

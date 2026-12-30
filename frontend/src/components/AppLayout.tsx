@@ -61,7 +61,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    mainRef.current?.scrollTo({ top: 0 });
+    mainRef.current?.scrollTo?.({ top: 0 });
     setMobileOpen(false);
     const first = mainRef.current?.querySelector('h1');
     if (first) setAnnouncement(first.textContent ?? '');
@@ -90,14 +90,14 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     },
     {
       key: 'requirements',
-      label: '需求',
+      label: '需求库',
       icon: <FileStack size={18} />,
       path: '/requirements',
       match: (p) => p.startsWith('/requirements'),
     },
     {
       key: 'analysis',
-      label: '分析',
+      label: '分析中心',
       icon: <Activity size={18} />,
       path: '/analysis',
       match: (p) => p.startsWith('/analysis') || p.startsWith('/sessions'),
@@ -114,7 +114,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const projectIdMatch = /^\/projects\/([^/]+)/.exec(location.pathname);
   const projectId = projectIdMatch && projectIdMatch[1] !== 'new' ? projectIdMatch[1] : null;
   const sessionIdMatch = /^\/sessions\/([^/]+)/.exec(location.pathname);
-  const sessionId = sessionIdMatch ? sessionIdMatch[1] : null;
+  const projectSessionMatch = /^\/projects\/[^/]+\/analysis\/([^/]+)/.exec(location.pathname);
+  const projectSessionId = projectSessionMatch && projectSessionMatch[1] !== 'new' ? projectSessionMatch[1] : null;
+  const sessionId = sessionIdMatch ? sessionIdMatch[1] : projectSessionId;
   const canViewProject = projectId ? getProjectCapabilities(user, projectId).canView : false;
 
   const projectQuery = useQuery({
@@ -254,7 +256,7 @@ function TopbarProjectSwitcher({ projectId }: { projectId: string }) {
         if (next === projectId) return;
         const match = /^\/projects\/[^/]+(\/.*)?$/.exec(location.pathname);
         const rest = match?.[1] ?? '';
-        const allowed = ['/cognition', '/knowledge', '/sources', '/evaluation', '/settings/general'];
+        const allowed = ['/cognition', '/analysis', '/sources', '/evaluation', '/settings/general'];
         const targetRest = allowed.some((prefix) => rest.startsWith(prefix)) ? rest : '';
         navigate(`/projects/${next}${targetRest}`);
       }}
@@ -314,7 +316,7 @@ export function SearchBox() {
       key: `k-${k.project_id}-${k.knowledge_id}`,
       label: k.title || k.topic,
       sub: k.project_name || '知识',
-      to: k.project_id ? `/projects/${k.project_id}/knowledge/assets?node=${k.knowledge_id}` : '/projects',
+      to: k.project_id ? `/projects/${k.project_id}/cognition/knowledge?node=${k.knowledge_id}` : '/projects',
       group: '知识',
     }));
     return rows;

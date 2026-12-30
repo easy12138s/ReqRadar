@@ -14,6 +14,7 @@ import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
 import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import McpPage from '@/pages/McpPage';
+import SystemOpsPage from '@/pages/SystemOpsPage';
 
 const LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR'];
 const LLM_PROVIDERS = [
@@ -29,7 +30,7 @@ export default function SettingsPage() {
   const { section: paramSection } = useParams<{ section?: string }>();
   const perm = usePermission();
   const rawSection = paramSection ?? location.pathname.split('/').filter(Boolean)[1] ?? 'general';
-  const section = ['general', 'llm', 'integrations', 'audit'].includes(rawSection) ? rawSection : 'general';
+  const section = ['general', 'llm', 'integrations', 'ops', 'audit'].includes(rawSection) ? rawSection : 'general';
   const [dirty, setDirty] = useState(false);
   const [pendingPath, setPendingPath] = useState<string | null>(null);
 
@@ -64,10 +65,10 @@ export default function SettingsPage() {
 
   return (
     <div className="rr-page rr-page--workspace">
-      <PageHeader title="系统设置" subtitle="系统运行参数、模型接入、平台集成与审计策略。" />
+      <PageHeader title="系统设置" subtitle="系统运行参数、模型接入、平台集成、系统运维与审计策略。" />
       <div style={{ display: 'grid', gridTemplateColumns: '200px minmax(0, 1fr)', gap: 20, alignItems: 'start' }}>
         <nav className="rr-panel" aria-label="系统设置分区" style={{ padding: 8, position: 'sticky', top: 0 }}>
-          {SETTINGS_SECTIONS.map((item) => {
+          {SETTINGS_SECTIONS.filter((item) => !('adminOnly' in item && item.adminOnly) || perm.isGlobalAdmin).map((item) => {
             const active = section === item.key;
             return (
               <button
@@ -82,8 +83,8 @@ export default function SettingsPage() {
             );
           })}
         </nav>
-        <div style={{ maxWidth: 880, minWidth: 0, width: '100%' }}>
-          {section === 'integrations' ? <McpPage embedded /> : <SettingsForms section={section as 'general' | 'llm' | 'audit'} onDirtyChange={setDirty} />}
+        <div style={{ maxWidth: section === 'ops' ? '100%' : 880, minWidth: 0, width: '100%' }}>
+          {section === 'integrations' ? <McpPage embedded /> : section === 'ops' ? <SystemOpsPage /> : <SettingsForms section={section as 'general' | 'llm' | 'audit'} onDirtyChange={setDirty} />}
         </div>
       </div>
       <ConfirmDialog
