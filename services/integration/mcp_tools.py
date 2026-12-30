@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import time
 from typing import Any
 from uuid import UUID
 
+from reqradar.knowledge_svc.application.cognition import CODE_REFS_MAX_ITEMS
 from services.integration import mcp_project_data
 from services.integration.client import canonical_knowledge_types
 from services.integration.mcp_format import (
@@ -4745,8 +4747,20 @@ def register_tools(
                     raw_code_refs = merged_source.get("code_refs")
                     if not isinstance(raw_code_refs, list):
                         raise ValueError("source.code_refs 必须为数组")
+                    deduped_raw_refs: list[Any] = []
+                    seen_raw_refs: set[str] = set()
+                    for raw_ref in raw_code_refs:
+                        raw_key = json.dumps(
+                            raw_ref, sort_keys=True, ensure_ascii=False, default=str
+                        )
+                        if raw_key in seen_raw_refs:
+                            continue
+                        seen_raw_refs.add(raw_key)
+                        deduped_raw_refs.append(raw_ref)
+                        if len(deduped_raw_refs) >= CODE_REFS_MAX_ITEMS:
+                            break
                     validated_refs: list[dict[str, Any]] = []
-                    for ref_index, raw_ref in enumerate(raw_code_refs):
+                    for ref_index, raw_ref in enumerate(deduped_raw_refs):
                         try:
                             validated_refs.append(await _validated_code_ref(raw_ref))
                         except Exception as exc:  # noqa: BLE001 - 补充列表下标
@@ -4951,14 +4965,34 @@ def register_tools(
                         "operation_id 对应批次不属于当前 Key 绑定项目",
                         status_code=403,
                     )
+                same_actor = str(existing_batch.get("submitted_by") or "") == str(
+                    principal.actor_id
+                )
+                matches_update = any(
+                    isinstance(item, dict)
+                    and item.get("item_type") == "node"
+                    and item.get("action") == "update"
+                    and str((item.get("payload") or {}).get("node_id") or "").strip()
+                    == str(node_id).strip()
+                    for item in (existing_batch.get("items") or [])
+                )
+                if not (same_actor and matches_update):
+                    if same_actor and existing_batch.get("batch_type") == "update_node":
+                        raise ValueError(
+                            "operation_id 已被用于其他更新请求，请更换 operation_id"
+                        )
+                    existing_batch = None
+            if existing_batch is not None:
                 status = existing_batch.get("status")
                 replay_decision = (
                     "auto_approved"
                     if status == "approved"
-                    and existing_batch.get("reviewed_by") == existing_batch.get("submitted_by")
+                    and str(existing_batch.get("review_comment") or "").startswith(
+                        "auto_approved"
+                    )
                     else None
                 )
-                payload = {
+                replay_payload = {
                     "project_id": effective,
                     "node_id": node_id,
                     "operation_id": operation_id,
@@ -4969,24 +5003,24 @@ def register_tools(
                     "decision": replay_decision,
                 }
                 if source is not None:
-                    payload["source_summary"] = source_summary(source)
+                    replay_payload["source_summary"] = source_summary(source)
                 hint = compact_conflict_hint(existing_batch.get("conflict_hint"))
                 if hint:
-                    payload["conflict_hint"] = hint
-                payload = enforce_budget(payload)
+                    replay_payload["conflict_hint"] = hint
+                replay_payload = enforce_budget(replay_payload)
                 return _success(
                     audit_log,
                     tool_name,
                     args,
                     started,
-                    result=payload,
+                    result=replay_payload,
                     key=key,
                     project_id=effective,
                     detail={
-                        "submission_id": payload.get("submission_id"),
-                        "batch_id": payload.get("batch_id"),
+                        "submission_id": replay_payload.get("submission_id"),
+                        "batch_id": replay_payload.get("batch_id"),
                         "status": status,
-                        "node_id": payload["node_id"],
+                        "node_id": replay_payload["node_id"],
                         "base_version": int(expected_version),
                         "idempotent_replay": True,
                     },

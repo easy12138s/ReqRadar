@@ -124,4 +124,23 @@ describe('project role capabilities', () => {
     expect(await screen.findByText('OrderService')).toBeInTheDocument();
     expect(screen.getByTitle('services/order/order_service.py')).toBeInTheDocument();
   });
+
+  it('debounces server-side code search input', async () => {
+    authUser.current = user('viewer');
+    renderModules();
+    fireEvent.click(await screen.findByRole('tab', { name: /代码结构/ }));
+    await waitFor(() => expect(listCodeModulesMock).toHaveBeenCalled());
+    listCodeModulesMock.mockClear();
+    const input = screen.getByLabelText('搜索模块或代码');
+    fireEvent.change(input, { target: { value: 'O' } });
+    fireEvent.change(input, { target: { value: 'Order' } });
+    await waitFor(() =>
+      expect(listCodeModulesMock).toHaveBeenCalledWith('p-1', {
+        limit: 20,
+        offset: 0,
+        q: 'Order',
+      }),
+    );
+    expect(listCodeModulesMock.mock.calls.some((call) => call[1]?.q === 'O')).toBe(false);
+  });
 });

@@ -549,9 +549,18 @@ class TestDevTools:
                     "project_id": project_id,
                     "submission_id": "sub-old",
                     "operation_id": operation_id,
+                    "batch_type": "update_node",
                     "status": "approved",
                     "submitted_by": USER_A,
                     "reviewed_by": USER_A,
+                    "review_comment": "auto_approved: no conflict detected",
+                    "items": [
+                        {
+                            "item_type": "node",
+                            "action": "update",
+                            "payload": {"node_id": "n-1"},
+                        }
+                    ],
                     "conflict_hint": None,
                 }
 
@@ -572,6 +581,130 @@ class TestDevTools:
             assert replay["status"] == "approved"
             assert replay["decision"] == "auto_approved"
             assert all(call[0] != "submit" for call in client.calls)
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_update_knowledge_replay_does_not_match_foreign_or_other_node_batch(self):
+        def batch_for(submitted_by: str, node_id: str, batch_type: str = "update_node"):
+            return {
+                "batch_id": "b-other",
+                "project_id": PROJECT_A,
+                "submission_id": "sub-other",
+                "operation_id": "op-shared",
+                "batch_type": batch_type,
+                "status": "approved",
+                "submitted_by": submitted_by,
+                "reviewed_by": submitted_by,
+                "review_comment": "auto_approved: no conflict detected",
+                "items": [
+                    {
+                        "item_type": "node",
+                        "action": "update",
+                        "payload": {"node_id": node_id},
+                    }
+                ],
+            }
+
+        class ForeignClient(FakeServiceClient):
+            async def get_batch_by_operation(self, principal, project_id, operation_id):
+                self.calls.append(("batch_op", project_id, operation_id, principal))
+                return batch_for("another-user", "n-1")
+
+        tools, client, _ = _register(ForeignClient())
+        tokens = set_mcp_context(self._search_key(), "req-update-foreign")
+        try:
+            result = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-shared",
+                expected_version=2,
+                content="新内容",
+            )
+            assert result["batch_id"] == "b-1"
+            assert result["submission_id"] == "sub-1"
+            assert any(call[0] == "submit" for call in client.calls)
+        finally:
+            reset_mcp_context(tokens)
+
+        class ReusedClient(FakeServiceClient):
+            async def get_batch_by_operation(self, principal, project_id, operation_id):
+                self.calls.append(("batch_op", project_id, operation_id, principal))
+                return batch_for(USER_A, "n-other")
+
+        tools, client, _ = _register(ReusedClient())
+        tokens = set_mcp_context(self._search_key(), "req-update-reused")
+        try:
+            result = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-shared",
+                expected_version=2,
+                content="新内容",
+            )
+            assert result["error"]["code"] == "INVALID_ARGUMENTS"
+            assert all(call[0] != "submit" for call in client.calls)
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_update_knowledge_replay_does_not_call_human_approval_auto(self):
+        class HumanReplayClient(FakeServiceClient):
+            async def get_batch_by_operation(self, principal, project_id, operation_id):
+                self.calls.append(("batch_op", project_id, operation_id, principal))
+                return {
+                    "batch_id": "b-human",
+                    "project_id": project_id,
+                    "submission_id": "sub-human",
+                    "operation_id": operation_id,
+                    "batch_type": "update_node",
+                    "status": "approved",
+                    "submitted_by": USER_A,
+                    "reviewed_by": USER_A,
+                    "review_comment": "人工复核通过",
+                    "items": [
+                        {
+                            "item_type": "node",
+                            "action": "update",
+                            "payload": {"node_id": "n-1"},
+                        }
+                    ],
+                }
+
+        tools, _, _ = _register(HumanReplayClient())
+        tokens = set_mcp_context(self._search_key(), "req-update-human")
+        try:
+            replay = await tools["update_knowledge"](
+                node_id="n-1",
+                operation_id="op-human",
+                expected_version=1,
+                content="新内容",
+            )
+            assert replay["batch_id"] == "b-human"
+            assert replay["decision"] is None
+        finally:
+            reset_mcp_context(tokens)
+
+    async def test_propose_knowledge_caps_and_dedupes_code_refs(self):
+        tools, client, _ = _register()
+        tokens = set_mcp_context(self._search_key(), "req-code-refs-cap")
+        try:
+            refs = [{"file_path": "src/dup.py"}] * 5 + [
+                {"file_path": f"src/file_{index}.py"} for index in range(60)
+            ]
+            result = await tools["propose_knowledge"](
+                operation_id="op-code-refs-cap",
+                entity_type="CodeSnippet",
+                title="代码引用上限",
+                content="def run(): ...",
+                properties={
+                    "name": "run",
+                    "type": "function",
+                    "responsibility": "运行",
+                    "file_path": "src/dup.py",
+                },
+                source={"code_refs": refs},
+            )
+            assert "error" not in result
+            sent_refs = client.calls[-1][3][0]["payload"]["source"]["code_refs"]
+            assert len(sent_refs) == 50
+            assert sum(1 for ref in sent_refs if ref["file_path"] == "src/dup.py") == 1
         finally:
             reset_mcp_context(tokens)
 
@@ -1045,4 +1178,13 @@ def test_compact_batch_uses_reported_item_count():
     out = compact_batch({'batch_id': 'b', 'items': None, 'item_count': 3}, 'summary')
     assert out['item_count'] == 3
     assert 'items' not in out
+
+
+def test_compact_batch_marks_omitted_items_without_item_list():
+    out = compact_batch({'batch_id': 'b', 'items': None, 'item_count': 3}, 'standard')
+    assert out['item_count'] == 3
+    assert out['items'] == []
+    assert out['items_omitted'] is True
+    assert out['truncated'] is True
+    assert out['omitted_count'] == 3
 

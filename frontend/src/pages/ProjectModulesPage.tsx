@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal, Table, message } from 'antd';
@@ -95,8 +95,16 @@ export default function ProjectModulesPage() {
     setCodePage(1);
   };
   const [keyword, setKeyword] = useState('');
+  const [codeKeyword, setCodeKeyword] = useState('');
   const [codePage, setCodePage] = useState(1);
   const [domainFilter, setDomainFilter] = useState('');
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setCodeKeyword(keyword.trim());
+      setCodePage(1);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
   const [form, setForm] = useState<ModuleFormState>(EMPTY_FORM);
@@ -108,11 +116,11 @@ export default function ProjectModulesPage() {
     enabled: !!projectId,
   });
   const codeQuery = useQuery({
-    queryKey: ['code-modules', projectId, codePage, keyword],
+    queryKey: ['code-modules', projectId, codePage, codeKeyword],
     queryFn: () => listCodeModules(projectId, {
       limit: 20,
       offset: (codePage - 1) * 20,
-      q: keyword.trim() || undefined,
+      q: codeKeyword || undefined,
     }),
     enabled: !!projectId && view === 'code',
   });
@@ -248,7 +256,7 @@ export default function ProjectModulesPage() {
           <div className="rr-toolbar">
             <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 380 }}>
               <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
-              <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} value={keyword} onChange={(e) => { setKeyword(e.target.value); setCodePage(1); }} placeholder={view === 'modules' ? '搜索模块名称、职责或代码路径…' : '搜索符号名、路径或类型…'} aria-label="搜索模块或代码" />
+              <input className="knowledge-input" style={{ width: '100%', paddingLeft: 32 }} value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder={view === 'modules' ? '搜索模块名称、职责或代码路径…' : '搜索符号名、路径或类型…'} aria-label="搜索模块或代码" />
             </div>
             {view === 'modules' && (
               <select className="knowledge-select" value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)} aria-label="按业务领域筛选">
@@ -257,7 +265,7 @@ export default function ProjectModulesPage() {
               </select>
             )}
             <span className="rr-muted" style={{ marginLeft: 'auto' }}>{view === 'modules' ? `共 ${filteredModules.length} 个业务模块` : `共 ${codeTotal} 个代码模块`}</span>
-            {(keyword || domainFilter) && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDomainFilter(''); setCodePage(1); }}>清除筛选</Button>}
+            {(keyword || domainFilter) && <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setDomainFilter(''); setCodeKeyword(''); setCodePage(1); }}>清除筛选</Button>}
           </div>
         </div>
       )}

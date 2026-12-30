@@ -226,7 +226,7 @@ function LlmForm({ settings, saving, onSave, onDirty }: { settings: SettingsResp
     if (!modelName.trim()) next.model = '请填写模型名';
     if (!apiBaseUrl.trim()) next.baseUrl = '请填写 API Base URL';
     if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) next.temperature = '温度需在 0–2 之间';
-    if (!Number.isFinite(maxTokens) || maxTokens < 1) next.maxTokens = '最大输出 Tokens 必须大于 0';
+    if (!Number.isFinite(maxTokens) || maxTokens < 1 || maxTokens > 131072) next.maxTokens = '最大输出 Tokens 需在 1–131072 之间';
     setErrors(next);
     if (Object.keys(next).length) return;
     onSave({ llm: { provider, model: modelName.trim(), base_url: apiBaseUrl.trim(), temperature, max_tokens: maxTokens } });

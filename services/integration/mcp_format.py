@@ -1044,7 +1044,8 @@ def compact_batch(batch: dict[str, Any], detail_level: str = "summary") -> dict[
         out["created_count"] = len(created)
     if batch.get("edges_created") not in (None, 0):
         out["edges_created"] = batch.get("edges_created")
-    items = batch.get("items") or []
+    has_items = isinstance(batch.get("items"), list)
+    items = batch["items"] if has_items else []
     reported_count = batch.get("item_count")
     item_count = (
         int(reported_count)
@@ -1053,16 +1054,23 @@ def compact_batch(batch: dict[str, Any], detail_level: str = "summary") -> dict[
     )
     targets = batch.get("targets") if isinstance(batch.get("targets"), dict) else {}
     if level in {"standard", "full"}:
-        compact_items = [
-            _compact_batch_item(item, level, targets)
-            for item in items[:50]
-            if isinstance(item, dict)
-        ]
-        out["items"] = compact_items
         out["item_count"] = item_count
-        if len(items) > len(compact_items):
-            out["truncated"] = True
-            out["omitted_count"] = len(items) - len(compact_items)
+        if not has_items:
+            out["items"] = []
+            if item_count > 0:
+                out["items_omitted"] = True
+                out["truncated"] = True
+                out["omitted_count"] = item_count
+        else:
+            compact_items = [
+                _compact_batch_item(item, level, targets)
+                for item in items[:50]
+                if isinstance(item, dict)
+            ]
+            out["items"] = compact_items
+            if len(items) > len(compact_items):
+                out["truncated"] = True
+                out["omitted_count"] = len(items) - len(compact_items)
     else:
         out["item_count"] = item_count
     return out

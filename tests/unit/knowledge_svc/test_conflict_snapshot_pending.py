@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from reqradar.knowledge_svc.application.principal import PrincipalContext
+from reqradar.knowledge_svc.application.serializers import batch_to_dict
 from reqradar.knowledge_svc.application.submit import _prepare_items
 from reqradar.knowledge_svc.approval.models import ApprovalBatch, ApprovalItem
 from reqradar.knowledge_svc.approval.pending import (
@@ -22,7 +23,6 @@ from reqradar.knowledge_svc.approval.snapshot import (
     snapshot_is_complete,
     snapshot_to_auto_hint,
 )
-from reqradar.knowledge_svc.application.serializers import batch_to_dict
 from reqradar.knowledge_svc.errors import UserInputError
 
 
