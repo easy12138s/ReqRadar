@@ -12,7 +12,7 @@ ReqRadar 将这些分散的信息构建成持续演进、可追溯的项目认�
 
 > 当前版本：`2.0.0-alpha` · 支持本地部署 · MCP 集成 · MIT License
 
-![变更影响分析报告](docs/assets/impact-report.png)
+![变更影响分析报告](docs/assets/readme-impact-report.png)
 
 ---
 
@@ -74,25 +74,25 @@ Agent 可以检索项目知识、探索实体关系、分析变更影响，并�
 
 ## 产品展示
 
-![项目认知全景](docs/assets/cognition-overview.png)
+![项目认知全景](docs/assets/readme-cognition-overview.png)
 
 **项目认知**
 
 从需求、代码、架构和历史资料中构建项目画像，了解项目的业务领域、系统结构和关键知识。
 
-![结构与关系图谱](docs/assets/cognition-structure.png)
+![结构与关系图谱](docs/assets/readme-cognition-structure.png)
 
 **结构与关系**
 
 探索业务模块、代码模块及其依赖关系，理解项目内部的结构和关联。
 
-![变更影响分析报告](docs/assets/impact-report.png)
+![变更影响分析报告](docs/assets/readme-impact-report.png)
 
 **变更影响分析**
 
 围绕具体需求开展分析，查看受影响模块、相关知识、风险判断和验证建议，并追溯结论依据。
 
-![知识管理](docs/assets/knowledge.png)
+![知识管理](docs/assets/readme-knowledge.png)
 
 **知识管理**
 
