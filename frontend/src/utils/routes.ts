@@ -87,7 +87,7 @@ const PROJECT_SETTINGS_LABELS: Record<string, string> = {
   danger: '危险区',
 };
 
-/** 路由元数据面包屑：只表达当前页面对象层级，不重复完整导航路径。 */
+/** 路由元数据面包屑：只表达当前页面对象层级（如 项目 / 云 HIS / 认知 / 结构与关系）。 */
 export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = {}): BreadcrumbItem[] {
   const segments = pathname.split('/').filter(Boolean);
   if (segments.length === 0) return [{ label: '工作台', to: '/dashboard' }];
@@ -99,38 +99,32 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
     const projectId = segments[1];
     const projectLabel = ctx.projectName?.trim() || '项目详情';
     const projectRoot = `/projects/${projectId}`;
-    const items: BreadcrumbItem[] = [{ label: projectLabel, to: projectRoot }];
+    const items: BreadcrumbItem[] = [
+      { label: '项目', to: '/projects' },
+      { label: projectLabel, to: projectRoot },
+    ];
     const sub = segments[2];
-    if (!sub) return [{ label: projectLabel, to: projectRoot }];
+    if (!sub) return items;
     if (sub === 'cognition') {
       const cSub = segments[3] ?? '';
+      const cognitionBase = `${projectRoot}/cognition`;
       if (!cSub) return [...items, { label: '认知' }];
       if (cSub === 'structure' && segments[4] === 'modules' && segments[5]) {
-        return [...items, { label: '认知', to: `${projectRoot}/cognition` }, { label: '模块详情' }];
+        return [...items, { label: '认知', to: cognitionBase }, { label: '模块详情' }];
       }
       if (cSub === 'nodes' && segments[4]) {
-        return [...items, { label: '认知', to: `${projectRoot}/cognition` }, { label: '节点详情' }];
+        return [...items, { label: '认知', to: cognitionBase }, { label: '节点详情' }];
       }
-      if (cSub === 'structure' && segments[4]) return [...items, { label: '认知', to: `${projectRoot}/cognition` }, { label: '结构与关系' }];
-      return [...items, { label: '认知', to: `${projectRoot}/cognition` }, { label: COGNITION_SUBPAGE_LABELS[cSub] ?? '认知' }];
+      return [...items, { label: '认知', to: cognitionBase }, { label: COGNITION_SUBPAGE_LABELS[cSub] ?? '认知' }];
     }
     if (sub === 'analysis') {
       const aSub = segments[3] ?? '';
-      const sessionTitle = ctx.sessionTitle?.trim() || '会话详情';
       const analysisBase = `${projectRoot}/analysis`;
-      if (!aSub) return [...items, { label: '变更分析' }];
+      if (!aSub) return [...items, { label: '变更分析', to: analysisBase }];
       if (aSub === 'new') return [...items, { label: '变更分析', to: analysisBase }, { label: '新建分析' }];
-      const detailItems: BreadcrumbItem[] = [
-        ...items,
-        { label: '变更分析', to: analysisBase },
-        { label: sessionTitle, to: `${analysisBase}/${aSub}` },
-      ];
       const leaf = segments[4];
-      if (leaf === 'report') return [...detailItems, { label: '报告' }];
-      if (leaf === 'process') return [...detailItems, { label: '过程' }];
-      if (leaf === 'events') return [...detailItems, { label: '事件流' }];
-      if (leaf === 'checkpoints') return [...detailItems, { label: '检查点' }];
-      return detailItems;
+      const leafLabel = leaf === 'process' ? '过程' : leaf === 'events' ? '事件流' : leaf === 'checkpoints' ? '检查点' : '分析报告';
+      return [...items, { label: '变更分析', to: analysisBase }, { label: leafLabel }];
     }
     if (sub === 'sources') return [...items, { label: '数据源' }];
     if (sub === 'evaluation') return [...items, { label: '评测与验证' }];
@@ -138,7 +132,7 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
       const sSub = segments[3] ?? 'general';
       return [...items, { label: '项目设置', to: `${projectRoot}/settings/general` }, { label: PROJECT_SETTINGS_LABELS[sSub] ?? '通用' }];
     }
-    return [...items, { label: '项目' }];
+    return items;
   }
   if (root === 'sessions') {
     const sessionId = segments[1];
@@ -149,15 +143,16 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
       { label: title, to: `/sessions/${sessionId}` },
     ];
     const sub = segments[2];
-    if (!sub) return items;
+    if (!sub) return [{ label: '分析中心', to: '/analysis' }, { label: '分析报告' }];
     if (sub === 'events') return [...items, { label: '事件流' }];
     if (sub === 'checkpoints') return [...items, { label: '检查点' }];
     if (sub === 'report') return [...items, { label: '报告' }];
+    if (sub === 'process') return [...items, { label: '过程' }];
     return items;
   }
   if (root === 'requirements') {
     if (segments.length === 1) return [{ label: '需求库' }];
-    return [{ label: '需求库', to: `/requirements?projectId=${segments[1]}` }, { label: '需求详情' }];
+    return [{ label: '需求库', to: '/requirements' }, { label: '需求详情' }];
   }
   if (root === 'analysis') {
     if (segments[1] === 'new') return [{ label: '分析中心', to: '/analysis' }, { label: '新建分析' }];

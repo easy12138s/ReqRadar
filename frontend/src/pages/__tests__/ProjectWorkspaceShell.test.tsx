@@ -4,10 +4,12 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const getProjectMock = vi.fn();
+const listProjectsMock = vi.fn();
 vi.mock('@/api/projects', () => ({
   getProject: (...args: unknown[]) => getProjectMock(...args),
-  listProjects: vi.fn().mockResolvedValue({ items: [] }),
+  listProjects: (...args: unknown[]) => listProjectsMock(...args),
 }));
+vi.mock('@/api/sessions', () => ({ getSession: vi.fn().mockResolvedValue(null) }));
 
 const perm = { current: { canManage: true, canWrite: true, canView: true, canReview: true, isGlobalAdmin: false } };
 vi.mock('@/hooks/usePermission', () => ({ usePermission: () => perm.current }));
@@ -32,26 +34,29 @@ function renderShell() {
 describe('ProjectWorkspaceShell navigation', () => {
   beforeEach(() => {
     getProjectMock.mockReset();
+    listProjectsMock.mockReset();
     getProjectMock.mockResolvedValue({ id: 'p-1', name: '医保项目', status: 'ready', source_type: 'git', description: '项目描述' });
+    listProjectsMock.mockResolvedValue({ items: [{ id: 'p-1', name: '医保项目' }, { id: 'p-2', name: '另一个项目' }] });
     perm.current = { canManage: true, canWrite: true, canView: true, canReview: true, isGlobalAdmin: false };
   });
 
-  it('shows exactly the four project first-level navigation entries', async () => {
+  it('renders one project context bar with name, single switcher, four tabs and settings gear', async () => {
     renderShell();
-    expect(await screen.findByText('医保项目')).toBeInTheDocument();
-    expect(screen.getByText('项目描述')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: '医保项目' })).toBeInTheDocument();
+    expect(screen.queryByText('项目描述')).not.toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: '项目导航' });
     const labels = Array.from(nav.querySelectorAll('a')).map((a) => a.textContent?.trim());
     expect(labels).toEqual(['总览', '认知', '变更分析', '数据源']);
-    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('combobox', { name: '当前项目切换器' })).toHaveLength(1);
     expect(screen.queryByText('知识库')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '项目设置' })).toBeInTheDocument();
+    expect(screen.getByRole('navigation', { name: '面包屑' })).toHaveTextContent('项目/医保项目');
   });
 
   it('hides project settings entry without manage capability', async () => {
     perm.current = { canManage: false, canWrite: false, canView: true, canReview: false, isGlobalAdmin: false };
     renderShell();
-    expect(await screen.findByText('医保项目')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: '医保项目' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '项目设置' })).not.toBeInTheDocument();
   });
 });

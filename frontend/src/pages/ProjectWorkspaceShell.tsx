@@ -1,11 +1,11 @@
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
+import { Select } from 'antd';
 import { Settings } from 'lucide-react';
-import { getProject } from '@/api/projects';
+import { getProject, listProjects } from '@/api/projects';
 import { usePermission } from '@/hooks/usePermission';
-import { projectStatusLabel, sourceTypeLabel } from '@/utils/routes';
-import StatusBadge from '@/components/ui/StatusBadge';
 import IconButton from '@/components/ui/IconButton';
+import AppBreadcrumb from '@/components/AppBreadcrumb';
 
 export const PROJECT_NAV_ITEMS = [
   { to: '', label: '总览', title: '项目状态与工作入口', match: (p: string, base: string) => p === base || p === `${base}/` },
@@ -13,6 +13,40 @@ export const PROJECT_NAV_ITEMS = [
   { to: 'analysis', label: '变更分析', title: '当前项目的变更分析任务', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
   { to: 'sources', label: '数据源', title: '代码仓库、上传目录与索引构建', match: (p: string, base: string) => p.startsWith(`${base}/sources`) },
 ];
+
+export function ProjectSwitcher({ projectId }: { projectId: string }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { data } = useQuery({
+    queryKey: ['projects', 'switcher'],
+    queryFn: () => listProjects({ limit: 100 }),
+    staleTime: 60_000,
+  });
+  const projects = data?.items ?? [];
+  const hasCurrentProject = projects.some((p) => p.id === projectId);
+  return (
+    <Select
+      aria-label="当前项目切换器"
+      showSearch
+      optionFilterProp="label"
+      value={hasCurrentProject ? projectId : undefined}
+      size="small"
+      className="project-switcher-select"
+      style={{ width: 176, flexShrink: 0 }}
+      options={projects.map((p) => ({ value: p.id, label: p.name }))}
+      placeholder="切换项目"
+      onChange={(next) => {
+        if (next === projectId) return;
+        const match = /^\/projects\/[^/]+(\/.*)?$/.exec(location.pathname);
+        const rest = match?.[1] ?? '';
+        const allowed = ['/cognition', '/analysis', '/sources', '/evaluation', '/settings/general'];
+        const targetRest = allowed.some((prefix) => rest.startsWith(prefix)) ? rest : '';
+        navigate(`/projects/${next}${targetRest}`);
+      }}
+      notFoundContent="暂无项目"
+    />
+  );
+}
 
 export default function ProjectWorkspaceShell() {
   const { projectId = '' } = useParams<{ projectId: string }>();
@@ -28,31 +62,13 @@ export default function ProjectWorkspaceShell() {
   });
 
   const base = `/projects/${projectId}`;
-  const status = project?.status ?? '';
 
   return (
-    <div>
-      <div className="project-shell-sticky">
-        <div className="project-header-row">
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div className="project-title-line">
-              <h1 title={project?.name}>{project?.name ?? '项目工作空间'}</h1>
-              <StatusBadge label={projectStatusLabel(status)} tone={status === 'ready' ? 'success' : status === 'failed' || status === 'error' ? 'error' : status === 'indexing' ? 'accent' : status === 'stale' ? 'warning' : 'neutral'} dot />
-              {project?.source_type && <span className="rr-muted">{sourceTypeLabel(project.source_type)}</span>}
-            </div>
-            {project?.description && (
-              <div className="project-subline">
-                <span title={project.description} className="rr-truncate" style={{ maxWidth: 720 }}>{project.description}</span>
-              </div>
-            )}
-          </div>
-          {perm.canManage && (
-            <div className="project-header-actions">
-              <IconButton label="项目设置" variant="secondary" onClick={() => navigate(`${base}/settings/general`)}>
-                <Settings size={16} />
-              </IconButton>
-            </div>
-          )}
+    <div className="project-workspace">
+      <div className="project-context-bar">
+        <div className="project-context-identity">
+          <h1 className="project-context-name" title={project?.name}>{project?.name ?? '项目工作空间'}</h1>
+          <ProjectSwitcher projectId={projectId} />
         </div>
 
         <nav className="project-tabs" aria-label="项目导航">
@@ -73,9 +89,18 @@ export default function ProjectWorkspaceShell() {
             );
           })}
         </nav>
+
+        {perm.canManage && (
+          <div className="project-context-actions">
+            <IconButton label="项目设置" variant="secondary" onClick={() => navigate(`${base}/settings/general`)}>
+              <Settings size={16} />
+            </IconButton>
+          </div>
+        )}
       </div>
 
       <div className="project-shell-body">
+        <AppBreadcrumb className="app-breadcrumb-content" />
         <Outlet />
       </div>
     </div>

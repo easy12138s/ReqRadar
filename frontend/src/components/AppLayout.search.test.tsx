@@ -1,74 +1,86 @@
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { UserProfile } from '@/types/auth';
 
+const authUser: { current: UserProfile | null } = { current: null };
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({ user: authUser.current, token: 't', loading: false, login: vi.fn(), logout: vi.fn() }),
+}));
+vi.mock('@/api/projects', () => ({
+  getProject: vi.fn().mockResolvedValue({ id: 'p-1', name: '项目一' }),
+  listProjects: vi.fn().mockResolvedValue({ items: [] }),
+}));
+vi.mock('@/api/sessions', () => ({
+  getSession: vi.fn().mockResolvedValue(null),
+  listSessions: vi.fn().mockResolvedValue({ sessions: [] }),
+}));
 const globalSearchMock = vi.fn();
 vi.mock('@/api/search', () => ({
   globalSearch: (...args: unknown[]) => globalSearchMock(...args),
 }));
 
-import { SearchBox } from './AppLayout';
+import AppLayout from '@/components/AppLayout';
 
-function ResultsStub() {
-  const navigate = useNavigate();
-  return <button type="button" onClick={() => navigate('/search?q=新词')}>改词</button>;
+function adminUser(): UserProfile {
+  return {
+    user_id: 'u1',
+    username: 'admin',
+    email: 'admin@example.com',
+    role: 'admin',
+    is_active: true,
+    is_superuser: true,
+    project_scope: ['p-1'],
+    project_roles: { 'p-1': 'owner' },
+  };
 }
 
-function renderSearch(path: string) {
+function renderLayout() {
+  authUser.current = adminUser();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[path]}>
-        <SearchBox />
-        <Routes>
-          <Route path="/search" element={<ResultsStub />} />
-          <Route path="/dashboard" element={<div>dashboard</div>} />
-        </Routes>
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <AppLayout><div>内容</div></AppLayout>
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
-describe('AppLayout SearchBox', () => {
-  it('does not duplicate the page search request on /search and syncs query from URL', async () => {
+describe('AppLayout global search entry', () => {
+  beforeEach(() => {
+    localStorage.clear();
     globalSearchMock.mockReset();
-    globalSearchMock.mockResolvedValue({
-      query: '',
-      projects: [],
-      sessions: [],
-      knowledge: [],
-      counts: { projects: 0, sessions: 0, knowledge: 0 },
-    });
-    const user = userEvent.setup();
-    renderSearch('/search?q=医保');
-
-    const input = screen.getByRole('combobox', { name: '全局搜索项目、需求、知识、会话' });
-    expect(input).toHaveValue('医保');
-    await new Promise((resolve) => setTimeout(resolve, 320));
-    expect(globalSearchMock).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole('button', { name: '改词' }));
-    await waitFor(() => expect(input).toHaveValue('新词'));
-    await new Promise((resolve) => setTimeout(resolve, 320));
-    expect(globalSearchMock).not.toHaveBeenCalled();
+    globalSearchMock.mockResolvedValue({ projects: [], sessions: [], knowledge: [], counts: { projects: 0, sessions: 0, knowledge: 0 } });
   });
 
-  it('still queries topbar preview outside /search', async () => {
-    globalSearchMock.mockReset();
-    globalSearchMock.mockResolvedValue({
-      query: '医保',
-      projects: [],
-      sessions: [],
-      knowledge: [],
-      counts: { projects: 0, sessions: 0, knowledge: 0 },
-    });
-    const user = userEvent.setup();
-    renderSearch('/dashboard');
+  it('does not render a permanent topbar search input', () => {
+    renderLayout();
+    expect(screen.queryByPlaceholderText(/搜索项目、需求、知识、会话/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /全局搜索/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '搜索' })).toBeInTheDocument();
+  });
 
-    const input = screen.getByRole('combobox', { name: '全局搜索项目、需求、知识、会话' });
-    await user.type(input, '医保');
-    await waitFor(() => expect(globalSearchMock).toHaveBeenCalledWith({ q: '医保', limit: 6 }));
+  it('opens the search dialog from the icon, focuses input and closes with Escape', async () => {
+    const user = userEvent.setup();
+    renderLayout();
+    await user.click(screen.getByRole('button', { name: '搜索' }));
+    const input = await screen.findByRole('combobox', { name: '全局搜索' });
+    expect(input).toHaveFocus();
+    expect(screen.getByRole('dialog', { name: '全局搜索' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: '全局搜索' })).not.toBeInTheDocument();
+  });
+
+  it('opens the search dialog with Ctrl+K and Cmd+K', async () => {
+    renderLayout();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(await screen.findByRole('dialog', { name: '全局搜索' })).toBeInTheDocument();
+    await screen.findByRole('combobox', { name: '全局搜索' });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(await screen.findByRole('dialog', { name: '全局搜索' })).toBeInTheDocument();
   });
 });

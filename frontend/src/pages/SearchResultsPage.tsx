@@ -162,7 +162,7 @@ export default function SearchResultsPage() {
 
   return (
     <div className="rr-page rr-page--workspace">
-      <PageHeader title="全局搜索" subtitle="在项目、需求、知识资产与分析会话中查找对象。" />
+      <PageHeader title="全局搜索" subtitle="顶栏搜索图标或 Ctrl/⌘ + K 打开命令面板；本页保留完整结果与项目、类型筛选。" />
 
       <div className="rr-filter-bar" role="search">
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

@@ -2,37 +2,47 @@ import { describe, expect, it } from 'vitest';
 import { buildBreadcrumbItems } from './routes';
 
 describe('buildBreadcrumbItems', () => {
-  it('expresses project object hierarchy without global nav duplication', () => {
-    expect(buildBreadcrumbItems('/projects/p-1', { projectName: '医保项目' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
+  it('expresses project object hierarchy with root 项目', () => {
+    expect(buildBreadcrumbItems('/projects/p-1', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
     ]);
-    expect(buildBreadcrumbItems('/projects/p-1/cognition/structure/modules/m-1', { projectName: '医保项目' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
+    expect(buildBreadcrumbItems('/projects/p-1/cognition/structure', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
+      { label: '认知', to: '/projects/p-1/cognition' },
+      { label: '结构与关系' },
+    ]);
+    expect(buildBreadcrumbItems('/projects/p-1/cognition/structure/modules/m-1', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
       { label: '认知', to: '/projects/p-1/cognition' },
       { label: '模块详情' },
     ]);
-    expect(buildBreadcrumbItems('/projects/p-1/cognition/knowledge', { projectName: '医保项目' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
+    expect(buildBreadcrumbItems('/projects/p-1/cognition/knowledge', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
       { label: '认知', to: '/projects/p-1/cognition' },
       { label: '知识' },
     ]);
   });
 
-  it('builds project analysis breadcrumbs with session title and report leaf', () => {
-    expect(buildBreadcrumbItems('/projects/p-1/analysis', { projectName: '医保项目' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
-      { label: '变更分析' },
-    ]);
-    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1/report', { projectName: '医保项目', sessionTitle: '退费改造' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
+  it('builds compact project analysis breadcrumbs without session title duplication', () => {
+    expect(buildBreadcrumbItems('/projects/p-1/analysis', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
       { label: '变更分析', to: '/projects/p-1/analysis' },
-      { label: '退费改造', to: '/projects/p-1/analysis/s-1' },
-      { label: '报告' },
     ]);
-    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1/process', { projectName: '医保项目', sessionTitle: '退费改造' })).toEqual([
-      { label: '医保项目', to: '/projects/p-1' },
+    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
       { label: '变更分析', to: '/projects/p-1/analysis' },
-      { label: '退费改造', to: '/projects/p-1/analysis/s-1' },
+      { label: '分析报告' },
+    ]);
+    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1/process', { projectName: '云 HIS' })).toEqual([
+      { label: '项目', to: '/projects' },
+      { label: '云 HIS', to: '/projects/p-1' },
+      { label: '变更分析', to: '/projects/p-1/analysis' },
       { label: '过程' },
     ]);
   });
@@ -48,7 +58,7 @@ describe('buildBreadcrumbItems', () => {
       { label: '报告' },
     ]);
     expect(buildBreadcrumbItems('/requirements/p-1/12')).toEqual([
-      { label: '需求库', to: '/requirements?projectId=p-1' },
+      { label: '需求库', to: '/requirements' },
       { label: '需求详情' },
     ]);
   });
