@@ -9,6 +9,7 @@ import ErrorBoundary from '@/components/ErrorBoundary';
 import { AnalysisScopeProvider } from '@/context/AnalysisContext';
 import { globalAnalysisScope, projectAnalysisScope } from '@/utils/analysisContext';
 import { withSearchAndHash } from '@/utils/routes';
+import OldSessionRedirect from '@/components/analysis/OldSessionRedirect';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
@@ -35,18 +36,6 @@ const ProjectModuleDetailPage = lazy(() => import('@/pages/ProjectModuleDetailPa
 const ProjectSourcesPage = lazy(() => import('@/pages/ProjectSourcesPage'));
 const ProjectSettingsPage = lazy(() => import('@/pages/ProjectSettingsPage'));
 const ProjectOnboardingPage = lazy(() => import('@/pages/ProjectOnboardingPage'));
-
-export function SettingsIndexRedirect() {
-  const [params] = useSearchParams();
-  const location = useLocation();
-  const tab = params.get('tab');
-  const allowed = ['general', 'llm', 'integrations', 'ops', 'audit'];
-  const target = tab && allowed.includes(tab) ? tab : 'general';
-  const next = new URLSearchParams(location.search);
-  next.delete('tab');
-  const search = next.toString() ? `?${next.toString()}` : '';
-  return <Navigate to={withSearchAndHash(`/settings/${target}`, search, location.hash)} replace />;
-}
 
 export function ProjectSettingsIndexRedirect() {
   const { projectId } = useParams<{ projectId: string }>();
@@ -132,11 +121,11 @@ export default function App() {
                       <Route path="/search" element={<SearchResultsPage />} />
                       <Route path="/analysis" element={<GlobalAnalysisList />} />
                       <Route path="/analysis/new" element={<GlobalAnalysisCreate />} />
-                      <Route path="/sessions/:sessionId" element={<GlobalReport />} />
-                      <Route path="/sessions/:sessionId/report" element={<GlobalReport />} />
-                      <Route path="/sessions/:sessionId/process" element={<GlobalSessionDetail />} />
-                      <Route path="/sessions/:sessionId/events" element={<GlobalEvents />} />
-                      <Route path="/sessions/:sessionId/checkpoints" element={<GlobalCheckpoints />} />
+                      <Route path="/sessions/:sessionId" element={<OldSessionRedirect><GlobalReport /></OldSessionRedirect>} />
+                      <Route path="/sessions/:sessionId/report" element={<OldSessionRedirect view="report"><GlobalReport /></OldSessionRedirect>} />
+                      <Route path="/sessions/:sessionId/process" element={<OldSessionRedirect view="process"><GlobalSessionDetail /></OldSessionRedirect>} />
+                      <Route path="/sessions/:sessionId/events" element={<OldSessionRedirect view="events"><GlobalEvents /></OldSessionRedirect>} />
+                      <Route path="/sessions/:sessionId/checkpoints" element={<OldSessionRedirect view="checkpoints"><GlobalCheckpoints /></OldSessionRedirect>} />
                       <Route path="/requirements" element={<RequirementsPage />} />
                       <Route path="/requirements/:projectId/:documentId" element={<RequirementsPage />} />
 
@@ -172,7 +161,7 @@ export default function App() {
                         <Route path="settings/:section" element={<ProjectSettingsPage />} />
                       </Route>
 
-                      <Route path="/settings" element={<SettingsIndexRedirect />} />
+                      <Route path="/settings" element={<Navigate to="/settings/general" replace />} />
                       <Route path="/settings/:section" element={<SettingsPage />} />
                       <Route path="*" element={<Navigate to="/dashboard" replace />} />
                     </Routes>

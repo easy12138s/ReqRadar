@@ -19,6 +19,7 @@ import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
 import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
@@ -69,6 +70,7 @@ export default function CheckpointsPage() {
         actions={<StatusBadge label={`${sorted.length} 个检查点`} tone="neutral" />}
       />
 
+      <AnalysisContextBar />
       <SessionViewTabs sessionId={sessionId} active="checkpoints" />
 
       {checkpointsQuery.isLoading ? (

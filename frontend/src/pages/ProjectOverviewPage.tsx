@@ -195,7 +195,7 @@ export default function ProjectOverviewPage() {
           )}
         </Card>
 
-        <Card title="认知维度" extra={<span className="rr-muted">就绪 {readyDimensions}/{dimensions.length || 7}</span>}>
+        <Card title="认知维度">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             {dimensions.map((dim) => {
               const tone = dimensionToneMap[dim.status] ?? { label: dim.status, tone: 'neutral' as const };

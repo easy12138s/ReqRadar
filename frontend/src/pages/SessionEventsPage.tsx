@@ -18,6 +18,7 @@ import ErrorState from '@/components/ui/ErrorState';
 import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
 import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
@@ -190,6 +191,7 @@ export default function SessionEventsPage() {
         }
       />
 
+      <AnalysisContextBar />
       <SessionViewTabs sessionId={sessionId} active="events" />
 
       <div className="rr-filter-bar">

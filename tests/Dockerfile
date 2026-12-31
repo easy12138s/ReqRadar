@@ -21,7 +21,8 @@ RUN pip install --no-cache-dir \
     pyyaml \
     fastmcp \
     jinja2 \
-    python-multipart
+    python-multipart \
+    cryptography
 
 COPY tests /app/tests
 

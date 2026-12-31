@@ -272,6 +272,11 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.cn/v1}
       LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-medium}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8192}
+      LLM_EXECUTION_MODE: ${LLM_EXECUTION_MODE:-unified}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
+      # 主密钥支持单 base64 32 字节或 JSON keyring {"active":"v2","keys":{"v1":"...","v2":"..."}}；
+      # 轮换时新增密钥并设为 active，重启后执行重新加密，全部完成后移除旧密钥。三服务需一致注入。
+      LLM_CREDENTIAL_MASTER_KEY: ${LLM_CREDENTIAL_MASTER_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
     expose:
@@ -321,6 +326,10 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.cn/v1}
       LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-medium}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8192}
+      LLM_EXECUTION_MODE: ${LLM_EXECUTION_MODE:-unified}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
+      # 与 api-service 相同的 LLM_CREDENTIAL_MASTER_KEY / keyring 轮换配置（详见 .env.example）
+      LLM_CREDENTIAL_MASTER_KEY: ${LLM_CREDENTIAL_MASTER_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
     expose:
@@ -357,6 +366,10 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimax.cn/v1}
       LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-medium}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8192}
+      LLM_EXECUTION_MODE: ${LLM_EXECUTION_MODE:-unified}
+      LLM_ALLOWED_PRIVATE_HOSTS: ${LLM_ALLOWED_PRIVATE_HOSTS:-}
+      # 与 api-service 相同的 LLM_CREDENTIAL_MASTER_KEY / keyring 轮换配置（详见 .env.example）
+      LLM_CREDENTIAL_MASTER_KEY: ${LLM_CREDENTIAL_MASTER_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBS_LOG_FORMAT: ${OBS_LOG_FORMAT:-json}
     expose:

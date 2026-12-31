@@ -3,7 +3,9 @@ import type { SessionStatus } from '@/types/session';
 
 export const SETTINGS_SECTIONS = [
   { key: 'general', label: '基础配置', path: '/settings/general' },
-  { key: 'llm', label: '模型与 LLM', path: '/settings/llm' },
+  { key: 'models', label: '模型配置', path: '/settings/models', adminOnly: true },
+  { key: 'agents', label: 'Agent 配置', path: '/settings/agents', adminOnly: true },
+  { key: 'observability', label: '执行观测', path: '/settings/observability', adminOnly: true },
   { key: 'integrations', label: '平台与 Agent 集成', path: '/settings/integrations' },
   { key: 'ops', label: '系统运维', path: '/settings/ops', adminOnly: true },
   { key: 'audit', label: '审计与安全', path: '/settings/audit' },
@@ -68,7 +70,9 @@ interface BreadcrumbContext {
 
 const SETTINGS_SUBPAGE_LABELS: Record<string, string> = {
   general: '基础配置',
-  llm: '模型与 LLM',
+  models: '模型配置',
+  agents: 'Agent 配置',
+  observability: '执行观测',
   integrations: '平台与 Agent 集成',
   ops: '系统运维',
   audit: '审计与安全',

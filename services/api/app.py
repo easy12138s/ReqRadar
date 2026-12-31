@@ -29,6 +29,7 @@ from services.api import (
     code_links,
     cognition_view,
     knowledge_proxy,
+    llm_admin,
     project_profile,
     requirement_code_link_sync,
 )
@@ -474,6 +475,28 @@ async def lifespan(app: FastAPI):
 
     engine = create_engine(database_url)
     app.state.db_session_factory = create_session_factory(engine)
+    try:
+        from reqradar.llm.env_seed import seed_default_llm_config_async
+
+        await seed_default_llm_config_async(app.state.db_session_factory)
+    except Exception as exc:  # noqa: BLE001 - 初始化失败不阻断服务启动
+        logger.warning("默认 LLM 配置幂等初始化失败: %s", exc)
+    try:
+        from reqradar.llm import records as llm_records
+
+        threshold = int(os.environ.get("LLM_RUN_STALE_SECONDS", "3600"))
+        async with app.state.db_session_factory() as recovery_session:
+            recovered_sessions = await llm_records.recover_stale_running_runs(
+                recovery_session, threshold_seconds=threshold, commit=True
+            )
+            if recovered_sessions:
+                logger.warning(
+                    "启动恢复：%d 个超时 running run 标记失败，关联会话 %s 待 cognitive-rt 统一处理",
+                    len(recovered_sessions),
+                    recovered_sessions,
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("running run 崩溃恢复扫描失败: %s", exc)
 
     logger.info("API-Service BFF 启动")
     yield
@@ -649,6 +672,19 @@ async def get_session(
         project_id = str((data or {}).get("project_id") or "")
         authz.require_project_access(user, project_id, action="查看会话")
     return data
+
+
+@app.get("/api/v2/sessions/{session_id}/runs")
+async def get_session_execution_runs(
+    session_id: str,
+    request: Request,
+    session: DBSession,
+    user: CurrentUser,
+):
+    """分析详情 run 汇总与调用追踪（项目权限可见、全局只读；不返回密钥/正文）。"""
+    jwt = _extract_jwt(request)
+    await _authorize_session(user, session_id, jwt)
+    return await llm_admin.session_execution_trace(session, session_id)
 
 
 @app.post("/api/v2/sessions/{session_id}/cancel", status_code=202)
@@ -2109,9 +2145,14 @@ async def generate_report(
                 }
             },
         )
+    triggered_by = str(user.get("username") or user.get("user_id") or "").strip() or None
     try:
         return await service_client.generate_report(
-            req.session_id, req.template_id, req.output_format, jwt
+            req.session_id,
+            req.template_id,
+            req.output_format,
+            jwt,
+            triggered_by=triggered_by,
         )
     except httpx.HTTPStatusError as exc:
         raise await _proxy_error(exc) from exc
@@ -5835,6 +5876,26 @@ async def _build_settings_response(session: AsyncSession, jwt: str | None) -> di
 
     base_url = get("llm.base_url")
     provider = stored.get("llm.provider") or _infer_llm_provider(base_url)
+    llm_model_value = get("llm.model")
+    llm_provider_configured = False
+    llm_model_default_params: dict = {}
+    try:
+        default_provider, default_model = await llm_admin.get_default_llm_entities(session)
+        if default_provider is not None:
+            base_url = default_provider.base_url or base_url
+            llm_provider_configured = bool(default_provider.credentials_encrypted)
+        if default_model is not None:
+            llm_model_value = default_model.model_id or llm_model_value
+            llm_model_default_params = dict(default_model.default_params or {})
+    except Exception as exc:  # noqa: BLE001 - 桥接读取失败回退 system_configs
+        logger.debug("读取默认 Provider/Model 失败: %s", exc)
+    temperature_value = llm_model_default_params.get("temperature", get_float("llm.temperature", 0.7))
+    max_tokens_value = llm_model_default_params.get(
+        "max_output_tokens", get_int("llm.max_tokens", 4096)
+    )
+    env_key_configured = bool(os.environ.get("LLM_API_KEY", ""))
+    api_key_configured = llm_provider_configured or env_key_configured
+    api_key_source = "provider" if llm_provider_configured else ("env" if env_key_configured else "none")
 
     # MCP 实时状态：调用 integration-service，失败时如实标记不可用
     mcp_status: dict
@@ -5872,12 +5933,12 @@ async def _build_settings_response(session: AsyncSession, jwt: str | None) -> di
         },
         "llm": {
             "provider": provider,
-            "model": get("llm.model"),
+            "model": llm_model_value,
             "base_url": base_url,
-            "temperature": get_float("llm.temperature", 0.7),
-            "max_tokens": get_int("llm.max_tokens", 4096),
-            "api_key_configured": bool(os.environ.get("LLM_API_KEY", "")),
-            "api_key_source": "env",
+            "temperature": temperature_value,
+            "max_tokens": max_tokens_value,
+            "api_key_configured": api_key_configured,
+            "api_key_source": api_key_source,
         },
         "audit": {
             "retention_days": get_int("audit.retention_days", 30),
@@ -5914,11 +5975,28 @@ async def update_settings(
             updates[f"basic.{key}"] = value
     if req.llm is not None:
         payload = req.llm.model_dump()
-        # API Key 仅用于测试连接，不落库；其他字段持久化
+        # API Key 不写入 system_configs，仅桥接加密保存到默认 Provider
         payload.pop("api_key", None)
         base_url_value = str(payload.get("base_url") or "").strip()
         if base_url_value:
-            payload["base_url"] = await _validate_remote_url(base_url_value, label="LLM Base URL")
+            from reqradar.llm.ssrf import (
+                SSRFBlockedError,
+                allowed_private_hosts_from_env,
+                validate_llm_url,
+            )
+
+            try:
+                payload["base_url"] = await asyncio.to_thread(
+                    validate_llm_url,
+                    base_url_value,
+                    label="LLM Base URL",
+                    allowed_private_hosts=allowed_private_hosts_from_env(),
+                )
+            except SSRFBlockedError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": {"code": "INVALID_URL", "message": str(exc)}},
+                ) from exc
         for key, value in payload.items():
             updates[f"llm.{key}"] = value
     if req.audit is not None:
@@ -5953,6 +6031,12 @@ async def update_settings(
             row.description = description
             row.updated_at = now
 
+    if req.llm is not None:
+        try:
+            await llm_admin.bridge_llm_settings(session, user, req.llm.model_dump())
+        except Exception:
+            await session.rollback()
+            raise
     await session.commit()
     if req.llm is not None:
         reload_result = await service_client.reload_llm_config(_extract_jwt(request))
@@ -5961,86 +6045,40 @@ async def update_settings(
 
 
 class TestLlmConnectionRequest(BaseModel):
-    """测试 LLM 连接请求。"""
+    """测试 LLM 连接/能力请求（草稿或已保存配置）。"""
 
     provider: str = Field(default="custom", description="LLM 提供商: openai/anthropic/azure/custom")
     base_url: str = Field(default="", description="API 基础 URL，如 https://api.openai.com/v1")
     api_key: str = Field(default="", description="API Key（留空时回退环境变量 LLM_API_KEY）")
     model: str = Field(default="", description="模型名，如 gpt-4")
+    test_type: str = Field(default="connection", description="connection | capability")
 
 
 @app.post("/api/v2/settings/llm/test")
 async def test_llm_connection(
     req: TestLlmConnectionRequest,
+    session: DBSession,
     user: CurrentUser,
 ):
-    """测试 LLM 服务连通性 — 向 base_url 发送一个简单的 chat completions 请求。
-
-    使用 OpenAI 兼容协议（POST {base_url}/chat/completions），
-    覆盖 openai/azure/custom 等兼容场景；Anthropic 等非兼容协议需用户自行配置代理。
-    仅管理员可调用；环境变量 LLM_API_KEY 只能发送到当前配置的 LLM_BASE_URL。
-    """
+    """测试 LLM 连接/能力 — 统一 Adapter + SSRF + Runtime 并写入系统 run/call 记录。"""
     _require_admin_user(user)
-    configured_base = os.environ.get("LLM_BASE_URL", "").strip()
-    configured_key = os.environ.get("LLM_API_KEY", "").strip()
-    requested_base = (req.base_url or configured_base).strip()
-    model = (req.model or os.environ.get("LLM_MODEL", "")).strip()
-    if not requested_base or not model:
-        return {"ok": False, "message": "请先填写 Base URL 和模型名"}
-    api_key = (req.api_key or "").strip()
-    if not api_key:
-        if not configured_key:
-            return {"ok": False, "message": "未配置 API Key，请填写或配置环境变量 LLM_API_KEY"}
-        if not configured_base or requested_base.rstrip("/") != configured_base.rstrip("/"):
-            return {
-                "ok": False,
-                "message": "使用环境变量 API Key 时仅允许测试当前配置的 Base URL，请显式填写 API Key",
-            }
-        api_key = configured_key
+    return await llm_admin._draft_llm_test(
+        session,
+        llm_admin.LlmDraftTestRequest(
+            provider=req.provider,
+            base_url=req.base_url,
+            api_key=req.api_key,
+            model=req.model,
+            test_type=req.test_type,
+        ),
+        user,
+    )
 
-    base_url = await _validate_remote_url(requested_base, label="LLM Base URL")
-    # 拼接 chat completions 端点（避免重复斜杠）
-    base = base_url.rstrip("/")
-    url = f"{base}/chat/completions"
 
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, object] = {
-        "model": model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 32,
-    }
-    reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip()
-    if reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
-
-    start = time.perf_counter()
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as http_client:
-            resp = await http_client.post(url, json=payload, headers=headers)
-    except httpx.TimeoutException:
-        return {"ok": False, "message": "连接超时"}
-    except httpx.ConnectError:
-        return {"ok": False, "message": "无法连接到目标服务"}
-    except httpx.HTTPError as exc:
-        logger.warning("LLM 连接测试失败: url=%s, error=%s", url, exc)
-        return {"ok": False, "message": f"连接失败: {exc}"}
-
-    latency_ms = int((time.perf_counter() - start) * 1000)
-
-    # 401/403 视为认证失败
-    if resp.status_code in (401, 403):
-        return {"ok": False, "message": "API Key 无效"}
-
-    # 其他 4xx/5xx：提取下游错误信息（截断防止过长）
-    if resp.status_code >= 400:
-        try:
-            err_body = resp.json()
-            err_msg = err_body.get("error", {}).get("message", "") or resp.text
-        except Exception:
-            err_msg = resp.text
-        return {"ok": False, "message": f"下游返回 {resp.status_code}: {err_msg[:200]}"}
-
-    return {"ok": True, "message": "连接成功", "latency_ms": latency_ms}
+app.include_router(
+    llm_admin.build_llm_admin_router(
+        current_user_dep=get_current_user,
+        db_session_dep=get_db_session,
+        require_admin_fn=_require_admin_user,
+    )
+)

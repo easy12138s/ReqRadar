@@ -19,6 +19,8 @@ import ErrorState from '@/components/ui/ErrorState';
 import EmptyState from '@/components/ui/EmptyState';
 import DefinitionList from '@/components/ui/DefinitionList';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
+import ExecutionTracePanel from '@/components/analysis/ExecutionTracePanel';
 import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
@@ -184,6 +186,7 @@ export default function ReportPage() {
         }
       />
 
+      <AnalysisContextBar />
       <SessionViewTabs sessionId={sessionId} active="report" />
 
       <div className="rr-layout-toc rr-layout-toc--reading">
@@ -270,6 +273,10 @@ export default function ReportPage() {
             />
           </div>
         </aside>
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <ExecutionTracePanel sessionId={sessionId} title="执行追踪与调用记录" />
       </div>
     </div>
   );

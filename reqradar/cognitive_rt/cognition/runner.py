@@ -3,10 +3,13 @@ from __future__ import annotations
 """共享 ReAct 分析执行逻辑 - CLI 和 Web 共用"""
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import time
+import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -22,7 +25,7 @@ from reqradar.cognitive_rt.cognition.evidence import (
     confidence_to_score,
     normalize_evidence_type,
 )
-from reqradar.cognitive_rt.cognition.llm_client import LLMError
+from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient, LLMError
 from reqradar.cognitive_rt.cognition.llm_utils import (
     _call_llm_structured,
     _complete_with_tools,
@@ -43,6 +46,165 @@ logger = logging.getLogger("reqradar.cognitive_rt.cognition.runner")
 
 _RESULT_TRUNCATE_LENGTH = 4000
 _HEARTBEAT_INTERVAL_SECONDS = 30.0
+
+
+class _LegacyDirectExecutionClient:
+    """LLM_EXECUTION_MODE=legacy 紧急回退：保留旧客户端直接调用路径。"""
+
+    def __init__(self, client) -> None:
+        self.legacy_client = client
+        self.runtime = None
+        self.frozen = None
+        self.context = None
+        self.capabilities = None
+        self.supports_tool_calling = True
+
+    def api_key_configured(self) -> bool:
+        if self.legacy_client is None:
+            return False
+        if hasattr(self.legacy_client, "_api_key"):
+            return bool(self.legacy_client._api_key)
+        return True
+
+    def estimate_tokens(self, messages) -> int:
+        estimator = getattr(self.legacy_client, "estimate_tokens", None)
+        if callable(estimator):
+            return int(estimator(messages))
+        return len(str(messages)) // 4
+
+    async def complete_with_tools(self, messages, tools, *, step_index=None, **kwargs):
+        return await _complete_with_tools(self.legacy_client, messages, tools)
+
+    async def complete_structured(
+        self, messages, schema, *, step_index=None, max_tokens=None, task_type=None
+    ):
+        call_kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
+        return await _call_llm_structured(self.legacy_client, messages, schema, **call_kwargs)
+
+    async def complete_report(self, messages, schema, *, step_index=None, max_tokens=16384):
+        return await _call_llm_structured(
+            self.legacy_client, messages, schema, max_tokens=max_tokens
+        )
+
+    async def complete(self, messages, **kwargs):
+        return await self.legacy_client.complete(messages, **kwargs)
+
+    async def finish(self, status: str, error: str | None = None) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+@asynccontextmanager
+async def _open_execution_client(
+    llm_client,
+    *,
+    session_id: str | None,
+    project_id: str | None,
+    db_session_factory,
+):
+    mode = os.environ.get("LLM_EXECUTION_MODE", "unified").strip().lower()
+    if mode == "legacy":
+        client = _LegacyDirectExecutionClient(llm_client)
+        yield client
+        return
+
+    from reqradar.llm.contracts import ExecutionContext, LegacyExecutionContext
+    from reqradar.llm.execution_client import RuntimeExecutionClient
+    from reqradar.llm.runtime import LLMRuntime
+
+    own_engine = None
+    own_path = None
+    session_cm = None
+    if db_session_factory is not None:
+        session_cm = db_session_factory()
+    else:
+        import tempfile
+        from pathlib import Path
+
+        import reqradar.kernel.models  # noqa: F401
+        from reqradar.kernel.database import (
+            Base,
+            create_engine,
+            create_session_factory,
+        )
+
+        fd, path = tempfile.mkstemp(prefix="reqradar-runner-", suffix=".db")
+        os.close(fd)
+        own_path = Path(path)
+        own_engine = create_engine(f"sqlite+aiosqlite:///{own_path.as_posix()}")
+        async with own_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_cm = create_session_factory(own_engine)()
+
+    try:
+        async with session_cm as session:
+            adapter = None
+            bridge_client = None
+            if llm_client is not None and not isinstance(llm_client, LiteLLMClient):
+                from reqradar.llm.adapters.legacy_bridge import LegacyClientBridgeAdapter
+
+                adapter = LegacyClientBridgeAdapter(llm_client)
+                bridge_client = llm_client
+            runtime = LLMRuntime(session, adapter=adapter)
+            run_id = str(uuid.uuid4())
+            agent_row = None
+            profile_row = None
+            if db_session_factory is not None:
+                try:
+                    from sqlalchemy import select
+
+                    from reqradar.kernel.models import Agent, AgentProfile
+
+                    agent_row = (
+                        await session.execute(
+                            select(Agent).where(
+                                Agent.key == "default", Agent.deleted_at.is_(None)
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if agent_row is not None and agent_row.profile_id:
+                        profile_row = await session.get(
+                            AgentProfile, agent_row.profile_id
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("读取默认 Agent/Profile 失败，回退 LegacyExecutionContext: %s", exc)
+            if agent_row is not None:
+                context = ExecutionContext(
+                    run_id=run_id,
+                    task_type="requirement_analysis",
+                    project_id=str(project_id) if project_id else None,
+                    agent_id=str(agent_row.id),
+                    agent_version=agent_row.version,
+                    agent_key=agent_row.key,
+                    profile_id=str(agent_row.profile_id) if agent_row.profile_id else None,
+                    profile_version=profile_row.version if profile_row is not None else None,
+                    session_id=str(session_id) if session_id else None,
+                    metadata={"execution_mode": "unified"},
+                )
+            else:
+                context = LegacyExecutionContext(
+                    run_id=run_id,
+                    task_type="requirement_analysis",
+                    project_id=str(project_id) if project_id else None,
+                    session_id=str(session_id) if session_id else None,
+                    metadata={"execution_mode": "unified"},
+                )
+            frozen = await runtime.create_run(context)
+            execution_client = RuntimeExecutionClient(
+                runtime, frozen, context, legacy_client=bridge_client
+            )
+            try:
+                yield execution_client
+            finally:
+                await execution_client.close()
+    finally:
+        if own_engine is not None:
+            await own_engine.dispose()
+        if own_path is not None:
+            with contextlib.suppress(OSError):
+                own_path.unlink()
 
 
 def create_pipeline(
@@ -384,9 +546,17 @@ async def generate_report(
     try:
         # 推理模型的 reasoning tokens 也计入 completion 预算，报告 JSON 较大，
         # 4096 会被截断导致 JSON 解析失败；这里给足预算（已确认 DeepSeek-Flash 接受 16384）。
-        result = await _call_llm_structured(
-            llm_client, messages, REPORT_DATA_SCHEMA, max_tokens=16384
-        )
+        if hasattr(llm_client, "complete_report"):
+            result = await llm_client.complete_report(
+                messages,
+                REPORT_DATA_SCHEMA,
+                step_index=getattr(agent, "step_count", None),
+                max_tokens=16384,
+            )
+        else:
+            result = await _call_llm_structured(
+                llm_client, messages, REPORT_DATA_SCHEMA, max_tokens=16384
+            )
         if result:
             result.setdefault("requirement_title", agent.requirement_text[:100])
             result.setdefault("warnings", [])
@@ -814,8 +984,19 @@ async def run_react_analysis(
     effective_session_id = session_id or f"agent-{id(agent)}"
     report_start = time.monotonic()
     pipeline_owned = False
+    execution_stack = contextlib.AsyncExitStack()
+    execution_client = None
+    run_status_finished = False
 
     try:
+        execution_client = await execution_stack.enter_async_context(
+            _open_execution_client(
+                llm_client,
+                session_id=effective_session_id,
+                project_id=str(getattr(agent, "project_id", "") or "") or None,
+                db_session_factory=db_session_factory,
+            )
+        )
         if requirement_text:
             agent.requirement_text = requirement_text
 
@@ -915,7 +1096,7 @@ async def run_react_analysis(
         session.phase("analyze")
 
         # LLM 可用性预检：未配置 api_key 时直接失败，避免死循环
-        if not getattr(llm_client, "_api_key", ""):
+        if not execution_client.api_key_configured():
             raise LLMError("LLM_API_KEY 未配置，无法执行分析。请在设置页面配置 LLM 后重试。")
 
         while True:
@@ -1022,12 +1203,14 @@ async def run_react_analysis(
                 {"role": "user", "content": user_prompt},
             ]
             if conversation_history:
-                recent = _safe_truncate_history(conversation_history, llm_client, max_tokens=6000)
+                recent = _safe_truncate_history(conversation_history, execution_client, max_tokens=6000)
                 messages = messages[:1] + recent + messages[1:]
 
             if not tool_schemas:
                 result = await _await_with_heartbeat(
-                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    execution_client.complete_structured(
+                        messages, STEP_OUTPUT_SCHEMA, step_index=agent.step_count
+                    ),
                     event_publisher=event_publisher,
                     session_id=effective_session_id,
                     step=agent.step_count,
@@ -1042,10 +1225,12 @@ async def run_react_analysis(
                 await asyncio.sleep(0)
                 continue
 
-            supported = await llm_client.supports_tool_calling()
+            supported = bool(getattr(execution_client, "supports_tool_calling", True))
             if not supported:
                 result = await _await_with_heartbeat(
-                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    execution_client.complete_structured(
+                        messages, STEP_OUTPUT_SCHEMA, step_index=agent.step_count
+                    ),
                     event_publisher=event_publisher,
                     session_id=effective_session_id,
                     step=agent.step_count,
@@ -1063,7 +1248,9 @@ async def run_react_analysis(
             if agent.step_count >= agent.max_steps:
                 # 最后一步强制结构化评估，避免模型持续调用工具导致证据/维度始终为空
                 result = await _await_with_heartbeat(
-                    _call_llm_structured(llm_client, messages, STEP_OUTPUT_SCHEMA),
+                    execution_client.complete_structured(
+                        messages, STEP_OUTPUT_SCHEMA, step_index=agent.step_count
+                    ),
                     event_publisher=event_publisher,
                     session_id=effective_session_id,
                     step=agent.step_count,
@@ -1080,7 +1267,9 @@ async def run_react_analysis(
                 continue
 
             response = await _await_with_heartbeat(
-                _complete_with_tools(llm_client, messages, tool_schemas),
+                execution_client.complete_with_tools(
+                    messages, tool_schemas, step_index=agent.step_count
+                ),
                 event_publisher=event_publisher,
                 session_id=effective_session_id,
                 step=agent.step_count,
@@ -1180,7 +1369,7 @@ async def run_react_analysis(
             project_documents=getattr(agent, "project_documents_text", ""),
         )
         report_data = await _await_with_heartbeat(
-            generate_report(agent, llm_client, final_system_prompt, section_descriptions),
+            generate_report(agent, execution_client, final_system_prompt, section_descriptions),
             event_publisher=event_publisher,
             session_id=effective_session_id,
             step=agent.step_count,
@@ -1252,12 +1441,22 @@ async def run_react_analysis(
                         pass
 
         agent.state = AgentState.COMPLETED
+        if execution_client is not None:
+            await execution_client.finish("succeeded")
+            run_status_finished = True
         session.analysis_done(agent.step_count, "completed")
         if on_complete is not None:
             await on_complete(effective_session_id)
         return report_data
 
     except Exception as e:
+        if execution_client is not None and not run_status_finished:
+            await execution_client.finish(
+                "failed",
+                str(e),
+                error_code=getattr(e, "error_code", None),
+            )
+            run_status_finished = True
         session.error("analysis_failed", error=str(e))
         if on_fail is not None:
             await on_fail(effective_session_id, str(e))
@@ -1270,4 +1469,6 @@ async def run_react_analysis(
                     await close()
                 except Exception:  # noqa: BLE001
                     pass
+        with contextlib.suppress(Exception):
+            await execution_stack.aclose()
         session.exit()

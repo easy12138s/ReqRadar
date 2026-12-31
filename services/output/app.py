@@ -28,65 +28,6 @@ _start_time: float = 0.0
 INTERNAL_API_KEY = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
 
 
-class _OutputLLMClient:
-    """output-service 内部 LLM 客户端，不依赖 cognitive_rt。"""
-
-    def __init__(self) -> None:
-        self._api_key = os.environ.get("LLM_API_KEY", "")
-        self._model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
-        self._base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        self._reasoning_effort = os.environ.get("LLM_REASONING_EFFORT", "").strip()
-        try:
-            self._default_max_tokens = int(os.environ.get("LLM_MAX_TOKENS", "8192"))
-        except ValueError:
-            self._default_max_tokens = 8192
-        try:
-            self._default_temperature = float(os.environ.get("LLM_TEMPERATURE", "0.7"))
-        except ValueError:
-            self._default_temperature = 0.7
-
-    def apply_runtime_settings(self, stored: dict[str, str]) -> None:
-        if (stored.get("llm.model") or "").strip():
-            self._model = stored["llm.model"].strip()
-        if (stored.get("llm.base_url") or "").strip():
-            self._base_url = stored["llm.base_url"].strip().rstrip("/")
-        if stored.get("llm.temperature"):
-            try:
-                self._default_temperature = float(stored["llm.temperature"])
-            except ValueError:
-                pass
-        if stored.get("llm.max_tokens"):
-            try:
-                self._default_max_tokens = int(float(stored["llm.max_tokens"]))
-            except ValueError:
-                pass
-
-    async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> str | None:
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "messages": messages,
-            "temperature": kwargs.get("temperature", self._default_temperature),
-            "max_tokens": kwargs.get("max_tokens", self._default_max_tokens),
-        }
-        if self._reasoning_effort:
-            payload["reasoning_effort"] = self._reasoning_effort
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{self._base_url}/chat/completions",
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("choices", [{}])[0].get("message", {}).get("content")
-
-    async def close(self) -> None:
-        pass
-
-
 # ---------------------------------------------------------------------------
 # 数据模型
 # ---------------------------------------------------------------------------
@@ -98,6 +39,7 @@ class GenerateRequest(BaseModel):
     session_id: str = Field(description="Session ID")
     template_id: str | None = Field(default=None, description="模板 ID，null 使用默认模板")
     output_format: str = Field(default="markdown", description="输出格式（markdown/html/json）")
+    triggered_by: str | None = Field(default=None, description="触发人/调用方标识")
 
 
 class GenerateResponse(BaseModel):
@@ -143,6 +85,7 @@ class ReportTask:
     status: str = TaskStatus.PENDING.value
     output_format: str = "markdown"
     template_id: str | None = None
+    triggered_by: str | None = None
     output_uri: str | None = None
     content: str = ""
     size_bytes: int = 0
@@ -216,13 +159,18 @@ class TaskStore:
             self._session_tasks.pop(session_id, None)
 
     def create(
-        self, session_id: str, output_format: str = "markdown", template_id: str | None = None
+        self,
+        session_id: str,
+        output_format: str = "markdown",
+        template_id: str | None = None,
+        triggered_by: str | None = None,
     ) -> ReportTask:
         task = ReportTask(
             task_id=str(uuid4()),
             session_id=session_id,
             output_format=output_format,
             template_id=template_id,
+            triggered_by=triggered_by,
         )
         self._cache_task(task)
 
@@ -454,6 +402,7 @@ class ReportGenerator:
         session_id: str,
         template_id: str | None = None,
         output_format: str = "markdown",
+        triggered_by: str | None = None,
     ) -> str:
         try:
             session_data, events, evidence = await self._fetch_session_data(session_id)
@@ -494,7 +443,12 @@ class ReportGenerator:
         if self._llm_client and session_data:
             try:
                 return await self._generate_with_llm(
-                    session_id, session_data, events, evidence, output_format
+                    session_id,
+                    session_data,
+                    events,
+                    evidence,
+                    output_format,
+                    triggered_by=triggered_by,
                 )
             except Exception as e:
                 logger.warning("LLM 报告生成失败，降级到模板: %s", e)
@@ -539,6 +493,8 @@ class ReportGenerator:
         events: list[dict[str, Any]],
         evidence: list[dict[str, Any]],
         output_format: str,
+        *,
+        triggered_by: str | None = None,
     ) -> str:
         prompt = self._build_report_prompt(
             session_id, session_data, events, evidence, output_format
@@ -555,7 +511,15 @@ class ReportGenerator:
             {"role": "user", "content": prompt},
         ]
         max_tokens = int(os.environ.get("LLM_REPORT_MAX_TOKENS", "8192"))
-        result = await self._llm_client.complete(messages, temperature=0.3, max_tokens=max_tokens)
+        actor = triggered_by or session_data.get("user_id")
+        result = await self._llm_client.complete(
+            messages,
+            session_id=session_id,
+            project_id=session_data.get("project_id"),
+            triggered_by=str(actor) if actor else None,
+            temperature=0.3,
+            max_tokens=max_tokens,
+        )
         if not result:
             raise ValueError("LLM 返回空内容")
         return result
@@ -647,12 +611,47 @@ async def lifespan(app: FastAPI):
     sync_db_session_factory = sessionmaker(create_engine(sync_url))
     _task_store.set_session_factory(sync_db_session_factory)
 
+    async_url = database_url
+    if async_url.startswith("sqlite:///"):
+        async_url = async_url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
+    elif async_url.startswith("postgresql://"):
+        async_url = async_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    from reqradar.kernel.database import create_engine as create_async_engine
+    from reqradar.kernel.database import create_session_factory as create_async_session_factory
+
+    async_engine = create_async_engine(async_url)
+    async_db_session_factory = create_async_session_factory(async_engine)
+    app.state.async_engine = async_engine
+    app.state.async_db_session_factory = async_db_session_factory
+    try:
+        from reqradar.llm.env_seed import seed_default_llm_config_sync
+
+        seed_default_llm_config_sync(sync_db_session_factory)
+    except Exception as exc:  # noqa: BLE001 - 初始化失败不阻断服务启动
+        logger.warning("默认 LLM 配置幂等初始化失败: %s", exc)
+    try:
+        from reqradar.llm import records as llm_records
+
+        threshold = int(os.environ.get("LLM_RUN_STALE_SECONDS", "3600"))
+        async with async_db_session_factory() as recovery_session:
+            recovered_sessions = await llm_records.recover_stale_running_runs(
+                recovery_session, threshold_seconds=threshold, commit=True
+            )
+            if recovered_sessions:
+                logger.warning(
+                    "启动恢复：output-service 标记超时 running run 失败，关联会话 %s 由 cognitive-rt 统一处理",
+                    recovered_sessions,
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("output-service 启动崩溃恢复扫描失败: %s", exc)
+
     # 从 PG 加载最近 7 天的历史任务到内存缓存
     await _task_store.load_from_pg()
 
-    llm_client = _OutputLLMClient()
     from reqradar.kernel.runtime_settings import read_llm_settings
+    from services.output.llm_client import RuntimeReportLLMClient
 
+    llm_client = RuntimeReportLLMClient(async_session_factory=async_db_session_factory)
     llm_client.apply_runtime_settings(read_llm_settings(sync_db_session_factory))
     app.state.llm_client = llm_client
     app.state.sync_db_session_factory = sync_db_session_factory
@@ -664,6 +663,7 @@ async def lifespan(app: FastAPI):
     _report_generator.load_templates()
     yield
     await llm_client.close()
+    await async_engine.dispose()
     _task_store.clear()
     logger.info("Output Service 关闭")
 
@@ -702,6 +702,7 @@ async def _run_generation(task: ReportTask) -> None:
             task.session_id,
             task.template_id,
             task.output_format,
+            triggered_by=task.triggered_by,
         )
         task.content = content
         task.size_bytes = len(content.encode("utf-8"))
@@ -718,13 +719,20 @@ async def _run_generation(task: ReportTask) -> None:
 
 @app.post("/internal/v2/runtime/llm-config")
 async def reload_runtime_llm_config(request: Request):
-    """重新加载 system_configs 中持久化的 LLM 配置。"""
+    """刷新默认 Provider/Model 凭据与 system_configs 配置（新调用生效，旧快照不变）。"""
     from reqradar.kernel.runtime_settings import read_llm_settings
+    from reqradar.llm.env_seed import seed_default_llm_config_sync
 
     llm_client = getattr(request.app.state, "llm_client", None)
     if llm_client is None:
         raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE"}})
-    stored = read_llm_settings(getattr(request.app.state, "sync_db_session_factory", None))
+    sync_factory = getattr(request.app.state, "sync_db_session_factory", None)
+    if sync_factory is not None:
+        try:
+            seed_default_llm_config_sync(sync_factory)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("刷新默认 LLM 配置失败: %s", exc)
+    stored = read_llm_settings(sync_factory)
     llm_client.apply_runtime_settings(stored)
     return {
         "reloaded": True,
@@ -743,7 +751,9 @@ async def health():
 @app.post("/internal/v2/reports/generate", status_code=202)
 async def generate_report(req: GenerateRequest, background_tasks: BackgroundTasks):
     """请求生成报告（I-01 §4.1）— 异步，返回 task_id。"""
-    task = _task_store.create(req.session_id, req.output_format, req.template_id)
+    task = _task_store.create(
+        req.session_id, req.output_format, req.template_id, triggered_by=req.triggered_by
+    )
     background_tasks.add_task(_run_generation, task)
 
     estimated = 5000 if req.output_format != "html" else 8000

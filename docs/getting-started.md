@@ -25,10 +25,13 @@ cp .env.example .env
 | `REQRADAR_DEFAULT_ADMIN_EMAIL` | 默认管理员邮箱，默认 `admin@reqradar.local`（登录用户名为 `admin`） |
 | `REQRADAR_DEFAULT_ADMIN_PASSWORD` | 默认管理员登录密码，生产环境必填 |
 | `REQRADAR_ENV` | 运行环境：`production` 或 `development` |
+| `LLM_CREDENTIAL_MASTER_KEY` | Provider/Model 凭据 AES-GCM 加密主密钥（base64 32 字节，或 JSON keyring）；页面保存 API Key/Header 时必填 |
 
 可按需调整的配置：
 
-- 模型与推理：`LLM_REASONING_EFFORT`、`LLM_MAX_TOKENS`
+- 模型与推理：`LLM_REASONING_EFFORT`、`LLM_MAX_TOKENS`、`LLM_EXECUTION_MODE`（`unified` 默认 / `legacy` 紧急回退）
+- 本地私有模型端点授权：`LLM_ALLOWED_PRIVATE_HOSTS`（逗号分隔主机名或 CIDR；默认拒绝回环/内网/链路本地/云元数据地址）
+- 主密钥轮换：使用 JSON keyring `{"active":"v2","keys":{"v1":"...","v2":"..."}}`，新密钥设为 active 后重启并执行重新加密轮换，全部密文更新后再移除旧密钥
 - Embedding / Rerank：`EMBEDDING_PROVIDER`、`EMBEDDING_DEVICE`、`DOWNLOAD_MODEL`、`DOWNLOAD_RERANK_MODEL`
 - 需求文档：`DOCUMENT_UPLOAD_MAX_BYTES`、`REQUIREMENT_DOCUMENT_MAX_BYTES`、`REQUIREMENT_IMAGE_OCR_ENABLED`
 - 数据源目录：`PROJECT_SOURCE_ROOTS`
@@ -65,6 +68,12 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml logs -f api-ser
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.local.yml down
 ```
+
+## 部署约束
+
+- 本期 LLM 执行平台与配置热更新按**单实例**设计与验证，不支持多实例配置广播；请勿同时启动多个 api-service / cognitive-rt / output-service 共享同一套配置写入。
+- 主密钥 `LLM_CREDENTIAL_MASTER_KEY` 必须同时注入 api-service、cognitive-rt、output-service；缺失时仅禁用页面凭据保存，`.env` 兜底与 legacy 模式仍可运行。
+- 本期不提供多 Agent 自动编排、流式消费、embedding/rerank 改造、vision OCR 迁移、MCP 协议变更与成本告警通知。
 
 ## 首次使用
 

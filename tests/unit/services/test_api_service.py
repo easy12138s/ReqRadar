@@ -1625,38 +1625,16 @@ class TestMCPProxyRoutes:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-def _make_mock_http_client(mock_response: MagicMock | None = None, side_effect=None):
-    """构造 mock httpx.AsyncClient，支持自定义响应或异常。
-
-    async with httpx.AsyncClient(...) as http_client:
-        resp = await http_client.post(...)
-    """
-    from unittest.mock import MagicMock
-
-    mock_http_client = MagicMock()
-    mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
-    mock_http_client.__aexit__ = AsyncMock(return_value=None)
-    if side_effect is not None:
-        mock_http_client.post = AsyncMock(side_effect=side_effect)
-    else:
-        mock_http_client.post = AsyncMock(return_value=mock_response)
-    return mock_http_client
-
-
 class TestSettingsRoutes:
-    """Settings 路由测试 — LLM 连接测试端点。"""
+    """Settings 路由测试 — LLM 连接/能力测试端点（统一执行层）。"""
 
     def test_llm_test_success(self, admin_client: TestClient):
-        """成功连接：返回 ok=True、message 和 latency_ms。"""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"choices": []}'
-
-        mock_http_client = _make_mock_http_client(mock_response)
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": True, "message": "连接成功", "latency_ms": 5, "run_id": "r-1"}),
+        ) as run_mock:
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1667,28 +1645,23 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is True
         assert body["message"] == "连接成功"
         assert body["latency_ms"] >= 0
-        # 验证下游请求 URL 拼接正确
-        mock_http_client.post.assert_called_once()
-        call_args = mock_http_client.post.call_args
-        assert call_args[0][0] == "https://api.openai.com/v1/chat/completions"
+        kwargs = run_mock.call_args.kwargs
+        assert kwargs["task_type"] == "connection_test"
+        assert kwargs["model_cfg"]["model_id"] == "gpt-4"
+        assert kwargs["provider_cfg"]["base_url"].rstrip("/") == "https://api.openai.com/v1"
 
     def test_llm_test_auth_failure(self, admin_client: TestClient):
-        """下游返回 401：返回 ok=False，message="API Key 无效"。"""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        mock_response = MagicMock()
-        mock_response.status_code = 401
-        mock_response.text = '{"error": {"message": "invalid api key"}}'
-
-        mock_http_client = _make_mock_http_client(mock_response)
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": False, "message": "API Key 无效", "error_type": "auth_error"}),
+        ):
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1699,21 +1672,18 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is False
         assert body["message"] == "API Key 无效"
 
     def test_llm_test_timeout(self, admin_client: TestClient):
-        """连接超时：返回 ok=False，message="连接超时"。"""
-        from unittest.mock import patch
+        from unittest.mock import AsyncMock, patch
 
-        import httpx
-
-        mock_http_client = _make_mock_http_client(side_effect=httpx.TimeoutException("timeout"))
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": False, "message": "连接超时"}),
+        ):
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1724,21 +1694,18 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is False
         assert body["message"] == "连接超时"
 
     def test_llm_test_connect_error(self, admin_client: TestClient):
-        """连接失败（ConnectError）：返回 ok=False，message="无法连接到目标服务"。"""
-        from unittest.mock import patch
+        from unittest.mock import AsyncMock, patch
 
-        import httpx
-
-        mock_http_client = _make_mock_http_client(side_effect=httpx.ConnectError("refused"))
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": False, "message": "无法连接到目标服务"}),
+        ):
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1749,24 +1716,18 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is False
         assert body["message"] == "无法连接到目标服务"
 
     def test_llm_test_downstream_4xx(self, admin_client: TestClient):
-        """下游返回 400：返回 ok=False，message 包含状态码和错误信息。"""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        mock_response = MagicMock()
-        mock_response.status_code = 400
-        mock_response.text = '{"error": {"message": "model not found"}}'
-        mock_response.json.return_value = {"error": {"message": "model not found"}}
-
-        mock_http_client = _make_mock_http_client(mock_response)
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": False, "message": "下游返回 400: model not found"}),
+        ):
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1777,7 +1738,6 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is False
@@ -1807,16 +1767,12 @@ class TestSettingsRoutes:
         app.dependency_overrides[get_current_user] = lambda: VALID_USER
 
     def test_llm_test_base_url_trailing_slash(self, admin_client: TestClient):
-        """base_url 末尾斜杠：拼接时去重，避免双斜杠。"""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.text = '{"choices": []}'
-
-        mock_http_client = _make_mock_http_client(mock_response)
-
-        with patch("services.api.app.httpx.AsyncClient", return_value=mock_http_client):
+        with patch(
+            "services.api.llm_admin.run_test_call",
+            new=AsyncMock(return_value={"ok": True, "message": "连接成功", "latency_ms": 3}),
+        ) as run_mock:
             resp = admin_client.post(
                 "/api/v2/settings/llm/test",
                 json={
@@ -1827,13 +1783,11 @@ class TestSettingsRoutes:
                 },
                 headers=AUTH_HEADER,
             )
-
         assert resp.status_code == 200
         body = resp.json()
         assert body["ok"] is True
-        # 验证 URL 拼接去重了末尾斜杠
-        call_args = mock_http_client.post.call_args
-        assert call_args[0][0] == "https://api.openai.com/v1/chat/completions"
+        kwargs = run_mock.call_args.kwargs
+        assert kwargs["provider_cfg"]["base_url"].rstrip("/") == "https://api.openai.com/v1"
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

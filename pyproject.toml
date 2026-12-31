@@ -28,6 +28,7 @@ dependencies = [
     "prometheus-client>=0.20",
     "structlog>=24.0",
     "pgvector>=0.3",
+    "cryptography>=42.0",
 ]
 
 [project.optional-dependencies]

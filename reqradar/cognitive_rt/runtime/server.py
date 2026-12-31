@@ -163,6 +163,12 @@ async def lifespan(app: FastAPI):
 
     engine = create_engine(DATABASE_URL)
     app.state.db_session_factory = create_session_factory(engine)
+    try:
+        from reqradar.llm.env_seed import seed_default_llm_config_async
+
+        await seed_default_llm_config_async(app.state.db_session_factory)
+    except Exception as exc:  # noqa: BLE001 - 初始化失败不阻断服务启动
+        logger.warning("默认 LLM 配置幂等初始化失败: %s", exc)
 
     # 创建同步引擎和会话工厂（用于 asyncio.to_thread 线程中的同步 PG 查询/状态更新）
     sync_database_url = DATABASE_URL.replace("sqlite+aiosqlite", "sqlite").replace(
@@ -232,6 +238,28 @@ async def lifespan(app: FastAPI):
     _service.set_llm_client(app.state.llm_client)
     _service.set_knowledge_client(knowledge_client)
 
+    # 崩溃恢复：扫描超时 running run → failed；关联非终态 Session 统一 FAILED 并写事件。先于 load_active_sessions 执行，避免把矛盾状态载入内存或自动续跑。
+    try:
+        from reqradar.llm import records as llm_records
+
+        threshold = int(os.environ.get("LLM_RUN_STALE_SECONDS", "3600"))
+        async with app.state.db_session_factory() as recovery_session:
+            recovered_session_ids = await llm_records.recover_stale_running_runs(
+                recovery_session, threshold_seconds=threshold
+            )
+            if recovered_session_ids:
+                marked = await llm_records.mark_crashed_sessions_failed(
+                    recovery_session, recovered_session_ids
+                )
+                await recovery_session.commit()
+                logger.warning(
+                    "启动崩溃恢复：标记失败 session=%s（不自动续跑）", marked
+                )
+            else:
+                await recovery_session.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("启动崩溃恢复扫描失败: %s", exc)
+
     # 从 PG 恢复活跃 Session
     loaded_count = await _service.load_active_sessions()
     if loaded_count > 0:
@@ -300,12 +328,19 @@ async def health():
 
 @app.post("/internal/v2/runtime/llm-config")
 async def reload_runtime_llm_config(request: Request):
-    """重新加载 system_configs 中持久化的 LLM 配置并热更新当前客户端。"""
+    """刷新默认 Provider/Model 凭据与 system_configs 配置；新调用生效，旧快照不变。"""
     from reqradar.kernel.runtime_settings import read_llm_settings
+    from reqradar.llm.env_seed import seed_default_llm_config_async
 
     client = getattr(request.app.state, "llm_client", None)
     if client is None:
         raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE"}})
+    session_factory = getattr(request.app.state, "db_session_factory", None)
+    if session_factory is not None:
+        try:
+            await seed_default_llm_config_async(session_factory)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("刷新默认 LLM 配置失败: %s", exc)
     stored = read_llm_settings(getattr(request.app.state, "sync_db_session_factory", None))
     await client.apply_runtime_settings(stored)
     return {

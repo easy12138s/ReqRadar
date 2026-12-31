@@ -4,7 +4,8 @@ V1 搬迁表（19 张）：
   users, revoked_tokens, user_configs, system_configs, projects, project_configs,
   requirement_documents, analysis_tasks, reports, uploaded_files, pending_changes,
   synonym_mappings, report_templates, report_versions, report_chats,
-  llm_call_logs, mcp_access_keys, requirement_releases, mcp_tool_calls
+  mcp_access_keys, requirement_releases, mcp_tool_calls
+  （llm_call_logs 已删除，由 llm_call_record 取代）
 
 V2 新增核心表（14 张）：
   Batch 3: cognitive_sessions, events, checkpoints,
@@ -517,28 +518,353 @@ class ReportChat(Base):
     task: Mapped[AnalysisTask] = relationship(back_populates="chats")
 
 
-class LLMCallLog(Base):
-    """LLM 调用日志表。"""
+class LLMProvider(Base):
+    """LLM Provider 配置（连接字段与加密凭据）。"""
 
-    __tablename__ = "llm_call_logs"
+    __tablename__ = "llm_provider"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    task_id: Mapped[int | None] = mapped_column(ForeignKey("analysis_tasks.id"), nullable=True)
-    caller: Mapped[str] = mapped_column(String(100), nullable=False)
-    model: Mapped[str] = mapped_column(String(100), nullable=False)
-    method: Mapped[str] = mapped_column(String(50), nullable=False)
-    prompt_chars: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
-    completion_chars: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
-    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    duration_ms: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
-    success: Mapped[bool] = mapped_column(Boolean, server_default=text("true"), nullable=False)
-    tool_calls_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
-    tool_names: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    protocol: Mapped[str] = mapped_column(
+        String(32), server_default="openai_compatible", nullable=False
+    )
+    base_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    credentials_encrypted: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    headers_encrypted: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    proxy_encrypted: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    api_key_last4: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    delete_state: Mapped[str] = mapped_column(
+        String(20), server_default="active", default="active", nullable=False
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("true"), default=True, nullable=False
+    )
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utc_now, nullable=False
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "delete_state IN ('active', 'disabled', 'soft_deleted', 'purged')",
+            name="ck_llm_provider_delete_state",
+        ),
+    )
+
+
+class LLMModel(Base):
+    """LLM Model 声明（能力、默认参数；定价见 llm_pricing_snapshot）。"""
+
+    __tablename__ = "llm_model"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    provider_id: Mapped[UUID] = mapped_column(
+        ForeignKey("llm_provider.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    model_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    capabilities: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    default_params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    delete_state: Mapped[str] = mapped_column(
+        String(20), server_default="active", default="active", nullable=False
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("true"), default=True, nullable=False
+    )
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    provider: Mapped[LLMProvider] = relationship()
+
+    __table_args__ = (
+        CheckConstraint(
+            "delete_state IN ('active', 'disabled', 'soft_deleted', 'purged')",
+            name="ck_llm_model_delete_state",
+        ),
+        Index("ix_llm_model_provider_model", "provider_id", "model_id"),
+    )
+
+
+class LLMPricingSnapshot(Base):
+    """模型定价快照（不可变，多币种，按生效时间匹配）。"""
+
+    __tablename__ = "llm_pricing_snapshot"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    model_id: Mapped[UUID] = mapped_column(
+        ForeignKey("llm_model.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    input_price_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_price_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cached_input_price_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reasoning_price_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_free: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), default=False, nullable=False
+    )
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    model: Mapped[LLMModel] = relationship()
+
+    __table_args__ = (
+        Index("ix_llm_pricing_model_effective", "model_id", "effective_from"),
+    )
+
+
+class AgentProfile(Base):
+    """Profile — 主备模型、默认参数覆盖、预算、超时与重试策略。"""
+
+    __tablename__ = "agent_profile"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    primary_model_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("llm_model.id", ondelete="RESTRICT"), nullable=True
+    )
+    fallback_model_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("llm_model.id", ondelete="RESTRICT"), nullable=True
+    )
+    params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    budget: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    timeout_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retry_policy: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, server_default="1", default=1, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("true"), default=True, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+
+class Agent(Base):
+    """Agent 配置 — 指令、Profile、上下文、工具白名单、运行参数与输出约束。"""
+
+    __tablename__ = "agent"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    system_prompt: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
+    profile_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("agent_profile.id", ondelete="RESTRICT"), nullable=True
+    )
+    context_config: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    tools: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    tools_mode: Mapped[str] = mapped_column(
+        String(16), server_default="intersect", default="intersect", nullable=False
+    )
+    run_params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    output_constraints: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    allowed_override_fields: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, server_default="1", default=1, nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("true"), default=True, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    profile: Mapped[AgentProfile | None] = relationship()
+
+
+class ConfigVersion(Base):
+    """Agent/Profile 完整配置版本快照（append-only，回滚生成新版本）。"""
+
+    __tablename__ = "config_version"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[UUID] = mapped_column(nullable=False)
+    target_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    full_snapshot_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    diff_json: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    change_summary: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "target_type", "target_id", "version", name="uq_config_version_target_version"
+        ),
+        Index("ix_config_version_target", "target_type", "target_id"),
+        CheckConstraint("target_type IN ('agent', 'agent_profile')", name="ck_config_version_type"),
+    )
+
+
+class ExecutionSnapshot(Base):
+    """执行快照（run / call，append-only）。"""
+
+    __tablename__ = "execution_snapshot"
+
+    snapshot_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    snapshot_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    run_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    call_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    agent_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    agent_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    profile_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    profile_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    model_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    model_config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    effective_params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    degraded_params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    config_resolution_trace: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint("snapshot_type IN ('run', 'call')", name="ck_execution_snapshot_type"),
+    )
+
+
+class AnalysisRunRecord(Base):
+    """任务级 run 记录（会话 1:N，系统测试 run 允许无项目/会话）。"""
+
+    __tablename__ = "analysis_run_record"
+
+    run_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    session_id: Mapped[UUID | None] = mapped_column(nullable=True, index=True)
+    task_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    requirement_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    triggered_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    agent_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    agent_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    profile_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    profile_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_snapshot_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    primary_model_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20), server_default="running", default="running", nullable=False
+    )
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    call_count: Mapped[int] = mapped_column(Integer, server_default="0", default=0, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, server_default="0", default=0, nullable=False)
+    fallback_count: Mapped[int] = mapped_column(Integer, server_default="0", default=0, nullable=False)
+    usage: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    cost_total: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    report_ref: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "task_type IN ('requirement_analysis', 'report_generation', 'capability_test', 'connection_test')",
+            name="ck_analysis_run_task_type",
+        ),
+        Index("ix_analysis_run_project_created", "project_id", "created_at"),
+    )
+
+
+class LLMCallRecord(Base):
+    """LLM 调用记录（每次尝试一条，append-only）。"""
+
+    __tablename__ = "llm_call_record"
+
+    call_id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        ForeignKey("analysis_run_record.run_id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    task_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    session_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    step_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attempt_index: Mapped[int] = mapped_column(Integer, server_default="0", default=0, nullable=False)
+    retry_of_call_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    fallback_of_call_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    call_snapshot_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    agent_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    agent_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    profile_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    profile_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    model_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    requested_model_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    actual_model_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    adapter_protocol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), server_default="success", nullable=False)
+    error_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    usage: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    cache: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    io_meta: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ttft_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ttft_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    degraded_params: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
+    fallback_used: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), default=False, nullable=False
+    )
+    fallback_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    pricing_snapshot_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    cost_source: Mapped[str] = mapped_column(
+        String(32), server_default="estimated", default="estimated", nullable=False
+    )
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    input_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cached_input_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reasoning_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_llm_call_record_created_at", "created_at"),
+        Index("ix_llm_call_record_provider_model", "provider_id", "actual_model_id"),
     )
 
 

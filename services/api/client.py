@@ -332,6 +332,8 @@ class ServiceClient:
         template_id: str | None,
         output_format: str,
         jwt: str | None = None,
+        *,
+        triggered_by: str | None = None,
     ) -> dict:
         """请求生成报告。"""
         client = await self._get_client()
@@ -341,6 +343,7 @@ class ServiceClient:
                 "session_id": session_id,
                 "template_id": template_id,
                 "output_format": output_format,
+                "triggered_by": triggered_by,
             },
             timeout=_REPORT_TIMEOUT,
             headers=self._headers(jwt),

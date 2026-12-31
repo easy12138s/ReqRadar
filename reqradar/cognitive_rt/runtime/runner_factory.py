@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 from reqradar.cognitive_rt.cognition.analysis_agent import AnalysisAgent
 from reqradar.cognitive_rt.cognition.llm_client import LiteLLMClient
@@ -22,7 +23,7 @@ def create_runner_components(
     wiki_service: object | None = None,
     knowledge_client: object | None = None,
     project_documents: list[dict] | None = None,
-) -> tuple[AnalysisAgent, LiteLLMClient, ToolRegistry]:
+) -> tuple[AnalysisAgent, LiteLLMClient | None, ToolRegistry]:
     """创建 Runner 运行所需的三个核心组件。
 
     Args:
@@ -36,8 +37,15 @@ def create_runner_components(
     config = config or {}
     depth = config.get("depth", "standard")
 
-    # 使用注入的客户端，避免测试或嵌入场景隐式创建第二个真实客户端
-    client = llm_client if llm_client is not None else LiteLLMClient()
+    # 统一执行模式不创建旧 LiteLLMClient（由共享 Runtime 按配置调用 Adapter）；
+    # LLM_EXECUTION_MODE=legacy 紧急回退时才创建旧客户端。
+    execution_mode = os.environ.get("LLM_EXECUTION_MODE", "unified").strip().lower()
+    if llm_client is not None:
+        client = llm_client
+    elif execution_mode == "legacy":
+        client = LiteLLMClient()
+    else:
+        client = None
 
     # 创建 AnalysisAgent
     agent = AnalysisAgent(

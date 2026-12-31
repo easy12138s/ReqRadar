@@ -12,6 +12,6 @@ COPY reqradar/ reqradar/
 RUN pip install --no-cache-dir --break-system-packages --default-timeout=300 \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
     alembic "sqlalchemy>=2.0,<2.1" "psycopg[binary]>=3.2" asyncpg aiosqlite \
-    pydantic pydantic-settings pgvector greenlet httpx prometheus-client
+    pydantic pydantic-settings pgvector greenlet httpx prometheus-client cryptography
 
 ENTRYPOINT ["python", "scripts/migrate.py"]

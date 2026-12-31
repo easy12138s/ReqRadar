@@ -60,6 +60,7 @@ services:
       LLM_API_KEY: test-llm-key
       LLM_MODEL: mock-model
       LLM_BASE_URL: http://mock-llm:8000/v1
+      LLM_ALLOWED_PRIVATE_HOSTS: mock-llm
 
   api-service:
     # E2E 只走 Compose 内部网络，避免与宿主机其他 8000 服务冲突
@@ -70,6 +71,7 @@ services:
       LLM_API_KEY: test-llm-key
       LLM_MODEL: mock-model
       LLM_BASE_URL: http://mock-llm:8000/v1
+      LLM_ALLOWED_PRIVATE_HOSTS: mock-llm
 
   ingestion-service:
     environment:

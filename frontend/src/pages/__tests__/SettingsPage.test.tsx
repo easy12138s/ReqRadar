@@ -42,10 +42,16 @@ describe('SettingsPage system ops access', () => {
     expect(screen.queryByTestId('system-ops-page')).not.toBeInTheDocument();
   });
 
+  it('denies non-admin users from observability route', () => {
+    perm.current = { isGlobalAdmin: false };
+    renderPage('/settings/observability');
+    expect(screen.getByText('无权限访问系统设置')).toBeInTheDocument();
+  });
+
   it('shows system ops navigation entry and page for admin', () => {
     renderPage('/settings/ops');
     const nav = screen.getByRole('navigation', { name: '系统设置分区' });
-    expect(Array.from(nav.querySelectorAll('button')).map((b) => b.textContent?.trim())).toEqual(['基础配置', '模型与 LLM', '平台与 Agent 集成', '系统运维', '审计与安全']);
+    expect(Array.from(nav.querySelectorAll('button')).map((b) => b.textContent?.trim())).toEqual(['基础配置', '模型配置', 'Agent 配置', '执行观测', '平台与 Agent 集成', '系统运维', '审计与安全']);
     expect(screen.getByTestId('system-ops-page')).toBeInTheDocument();
   });
 });

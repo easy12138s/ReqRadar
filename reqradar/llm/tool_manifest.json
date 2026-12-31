@@ -1,0 +1,298 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "get_contributors",
+      "description": "查询指定文件的主要贡献者（代码作者和维护者）",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string",
+            "description": "文件路径（相对于项目根目录）"
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      },
+      "required_permissions": [
+        "read:git"
+      ]
+    },
+    {
+      "name": "get_dependencies",
+      "description": "查询指定模块的上下游依赖关系",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "module": {
+            "type": "string",
+            "description": "模块名称（如 agent、modules/memory）"
+          }
+        },
+        "required": [
+          "module"
+        ]
+      },
+      "required_permissions": [
+        "read:code"
+      ]
+    },
+    {
+      "name": "get_project_profile",
+      "description": "获取项目画像信息，包括项目描述、技术栈和架构风格",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
+      "name": "get_terminology",
+      "description": "获取项目已知的术语定义列表",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
+      "name": "list_modules",
+      "description": "列出项目中的所有模块及其职责",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "include_code_directories": {
+            "type": "boolean",
+            "description": "是否包含代码目录型 ModuleProfile（默认仅业务模块）"
+          }
+        }
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
+      "name": "promote_wiki_entry",
+      "description": "显式将当前会话 Runtime Wiki 的一条条目提炼为长期知识候选，提交到 knowledge-service 待审队列（analysis 来源默认待审）。同一 entry/revision 重复调用幂等。",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "Wiki 条目 ID（优先使用 write_runtime_wiki 返回的 entry_id；也兼容 section/key 或当前 Wiki 内唯一的 key）"
+          },
+          "entity_type": {
+            "type": "string",
+            "description": "目标知识节点类型（本体 canonical 名，如 Glossary/Risk/Constraint）"
+          },
+          "title": {
+            "type": "string",
+            "description": "知识标题"
+          },
+          "content": {
+            "type": "string",
+            "description": "知识正文（缺省使用条目内容）"
+          },
+          "properties": {
+            "type": "object",
+            "description": "类型特有属性"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "标签（缺省使用条目 tags）"
+          }
+        },
+        "required": [
+          "entry_id",
+          "entity_type",
+          "title"
+        ]
+      },
+      "required_permissions": [
+        "write:memory"
+      ]
+    },
+    {
+      "name": "read_file",
+      "description": "读取项目中指定文件的源代码内容",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "文件路径（相对于项目根目录）"
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "起始行号（从1开始），不指定则从文件开头"
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "结束行号，不指定则到文件末尾（最多2000行）"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "required_permissions": [
+        "read:code"
+      ]
+    },
+    {
+      "name": "read_module_summary",
+      "description": "获取指定模块的职责描述和代码摘要",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string",
+            "description": "模块名称（如 agent、modules/memory）"
+          }
+        },
+        "required": [
+          "module_name"
+        ]
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
+      "name": "read_runtime_wiki",
+      "description": "读取当前分析会话的 Runtime Wiki（工作记忆草稿/发现/待验证假设）。仅限当前会话/项目，只读。",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
+      "name": "search_code",
+      "description": "在项目代码中搜索包含指定关键词的类、函数或变量",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "keyword": {
+            "type": "string",
+            "description": "搜索关键词（英文，如 auth、scheduler、memory）"
+          },
+          "symbol_type": {
+            "type": "string",
+            "enum": [
+              "class",
+              "function",
+              "all"
+            ],
+            "description": "要搜索的符号类型，默认 all"
+          }
+        },
+        "required": [
+          "keyword"
+        ]
+      },
+      "required_permissions": [
+        "read:code"
+      ]
+    },
+    {
+      "name": "search_git_history",
+      "description": "在历史事故、踩坑记录与决策知识中进行语义搜索",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "语义搜索查询文本"
+          },
+          "top_k": {
+            "type": "integer",
+            "description": "返回结果数量，默认5"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "required_permissions": [
+        "read:git"
+      ]
+    },
+    {
+      "name": "search_requirements",
+      "description": "在历史需求文档与相关方案知识中进行语义搜索，查找与指定查询相似的需求",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "语义搜索查询文本"
+          },
+          "top_k": {
+            "type": "integer",
+            "description": "返回结果数量，默认5"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "required_permissions": [
+        "read:history"
+      ]
+    },
+    {
+      "name": "write_runtime_wiki",
+      "description": "在当前分析会话的 Runtime Wiki 中新增或更新一条工作记忆条目（section/key 唯一），用于记录发现、决策草案、待验证问题等。不会自动写入长期知识库；冻结后拒绝写入。",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string",
+            "description": "章节，如 findings / decisions / open_questions"
+          },
+          "key": {
+            "type": "string",
+            "description": "同章节内唯一键"
+          },
+          "content": {
+            "type": "string",
+            "description": "条目内容"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "标签列表"
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "置信度 0~1"
+          }
+        },
+        "required": [
+          "section",
+          "key",
+          "content"
+        ]
+      },
+      "required_permissions": [
+        "write:memory"
+      ]
+    }
+  ]
+}

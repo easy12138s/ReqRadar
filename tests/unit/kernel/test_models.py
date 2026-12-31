@@ -5,18 +5,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.kernel.database import Base, create_engine, create_session_factory
 from reqradar.kernel.models import (
+    Agent,
+    AgentProfile,
+    AnalysisRunRecord,
     AnalysisTask,
     Checkpoint,
     CognitionBuildStep,
     CognitionBuildTask,
     CognitiveSession,
+    ConfigVersion,
     DimensionResult,
     EvaluationRun,
     EvaluationTask,
     Event,
     EvidenceRecord,
     EvidenceRelation,
-    LLMCallLog,
+    ExecutionSnapshot,
+    LLMCallRecord,
+    LLMModel,
+    LLMPricingSnapshot,
+    LLMProvider,
     MCPAccessKey,
     MCPToolCall,
     OperationAuditLog,
@@ -78,7 +86,15 @@ class TestModelMapping:
             SynonymMapping,
             ReportVersion,
             ReportChat,
-            LLMCallLog,
+            LLMProvider,
+            LLMModel,
+            LLMPricingSnapshot,
+            Agent,
+            AgentProfile,
+            ConfigVersion,
+            AnalysisRunRecord,
+            LLMCallRecord,
+            ExecutionSnapshot,
             MCPAccessKey,
             RequirementRelease,
             MCPToolCall,
@@ -109,7 +125,15 @@ class TestModelMapping:
             "synonym_mappings",
             "report_versions",
             "report_chats",
-            "llm_call_logs",
+            "llm_provider",
+            "llm_model",
+            "llm_pricing_snapshot",
+            "agent",
+            "agent_profile",
+            "config_version",
+            "analysis_run_record",
+            "llm_call_record",
+            "execution_snapshot",
             "mcp_access_keys",
             "requirement_releases",
             "mcp_tool_calls",
@@ -136,7 +160,22 @@ class TestModelMapping:
         )
 
     def test_total_table_count(self):
-        assert len(Base.metadata.tables) == 43
+        assert len(Base.metadata.tables) == 51
+        assert "llm_call_logs" not in Base.metadata.tables
+
+    def test_llm_execution_key_columns(self):
+        assert set(LLMCallRecord.__table__.columns.keys()) >= {
+            "call_id", "run_id", "call_snapshot_id", "retry_of_call_id", "fallback_of_call_id",
+            "requested_model_id", "actual_model_id", "pricing_snapshot_id", "total_cost",
+        }
+        assert "run_snapshot_id" in AnalysisRunRecord.__table__.columns
+        assert "run_type" not in AnalysisRunRecord.__table__.columns
+        assert "pricing_json" not in LLMModel.__table__.columns
+        assert "proxy_encrypted" in LLMProvider.__table__.columns
+        assert "version" in Agent.__table__.columns
+        assert "deleted_at" in Agent.__table__.columns
+        assert "enabled" in AgentProfile.__table__.columns
+        assert Agent.__table__.columns["key"].unique is True
 
 
 class TestUserModel:

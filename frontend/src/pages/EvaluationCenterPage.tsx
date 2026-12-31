@@ -320,10 +320,10 @@ export default function EvaluationCenterPage() {
       <PageHeader
         level={2}
         title="评测与验证"
-        subtitle="管理评测任务与运行记录，查看 A/B/C 对照结果；低频评测工具已从项目一级导航迁移至此。"
+        subtitle="评测配置与运行记录，查看 A/B/C 对照结果；评测配置归属评测与验证工作台。"
         back
-        backTo={`/projects/${projectId}/settings/evaluation`}
-        backLabel="返回项目设置"
+        backTo={`/projects/${projectId}/analysis`}
+        backLabel="返回变更分析"
         actions={
           <>
             <Segmented ariaLabel="评测视图" value={tab} onChange={(next) => updateParams({ tab: next === 'tasks' ? null : next, page: null })} options={[{ value: 'tasks', label: `评测任务 ${tasks.length}` }, { value: 'runs', label: '运行记录' }]} />

@@ -24,6 +24,8 @@ import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 import { usePermission } from '@/hooks/usePermission';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
+import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
+import ExecutionTracePanel from '@/components/analysis/ExecutionTracePanel';
 import type { DimensionState, EventRecord, WsEvent } from '@/types';
 import { dimensionDefs, dimensionStatusConfig } from '@/constants/statusMappings';
 import type { DimensionStatus } from '@/types/dimension';
@@ -317,6 +319,7 @@ export default function SessionDetailPage() {
         }
       />
 
+      <AnalysisContextBar />
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <SessionViewTabs sessionId={sessionId} active="process" />
         <a href="#evidence-section" className="rr-tab" style={{ marginLeft: 'auto' }}>证据清单 {evidenceItems.length}</a>
@@ -372,6 +375,10 @@ export default function SessionDetailPage() {
             </div>
           </div>
         </div>
+      </div>
+
+      <div style={{ marginTop: 16 }}>
+        <ExecutionTracePanel sessionId={sessionId} title="Run 汇总与调用追踪" />
       </div>
 
       <ConfirmDialog

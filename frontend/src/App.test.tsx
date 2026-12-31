@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { ProjectSettingsIndexRedirect, SettingsIndexRedirect } from '@/App';
+import { ProjectSettingsIndexRedirect } from '@/App';
 import { buildBreadcrumbItems } from '@/utils/routes';
 
 function LocationDisplay() {
@@ -31,15 +31,6 @@ describe('settings redirects', () => {
     expect(screen.getByTestId('location')).toHaveTextContent('/projects/p-2/settings/danger');
   });
 
-  it('supports system ops settings section', () => {
-    renderRoute('/settings?tab=ops', '/settings', <SettingsIndexRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/settings/ops');
-  });
-
-  it('falls back to general for unknown system settings tab', () => {
-    renderRoute('/settings?tab=unknown', '/settings', <SettingsIndexRedirect />);
-    expect(screen.getByTestId('location')).toHaveTextContent('/settings/general');
-  });
 });
 
 describe('shell breadcrumb mapping', () => {
