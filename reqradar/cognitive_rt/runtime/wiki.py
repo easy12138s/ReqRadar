@@ -92,8 +92,30 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
+VALID_MEMORY_TYPES = frozenset({"FACT", "DECISION", "FINDING", "ASSUMPTION", "EXPERIENCE"})
+VALID_WIKI_STATUSES = frozenset({"ACTIVE", "SUPERSEDED", "CONFLICTED", "ARCHIVED"})
+
+
+def _is_archived(status: Any) -> bool:
+    return str(status or "").lower() in ("archived", "archive")
+
+
+def _normalize_status(status: Any, default: str = "ACTIVE") -> str:
+    value = str(status or default).strip()
+    if not value:
+        value = default
+    upper = value.upper()
+    if upper in VALID_WIKI_STATUSES:
+        return upper
+    raise WikiValidationError(f"非法 Wiki 状态: {status}")
+
+
 def entry_to_dict(entry: RuntimeWikiEntry) -> dict[str, Any]:
-    return {
+    memory_type = str(getattr(entry, "memory_type", None) or "FACT")
+    status_value = str(entry.status or "ACTIVE")
+    if status_value.lower() in ("active", "archived", "superseded", "conflicted"):
+        status_value = status_value.upper()
+    data = {
         "id": str(entry.id),
         "wiki_id": str(entry.wiki_id),
         "section": entry.section,
@@ -102,10 +124,20 @@ def entry_to_dict(entry: RuntimeWikiEntry) -> dict[str, Any]:
         "tags": list(entry.tags or []),
         "source_refs": list(entry.source_refs or []),
         "confidence": float(entry.confidence or 0.0),
-        "status": entry.status,
+        "status": status_value,
+        "memory_type": memory_type,
+        "expires_at": _iso(getattr(entry, "expires_at", None)),
+        "supersedes": getattr(entry, "supersedes", None),
+        "conflicts_with": list(getattr(entry, "conflicts_with", None) or []),
+        "schema_version": str(getattr(entry, "schema_version", None) or "v1"),
+        "source_session_id": getattr(entry, "source_session_id", None),
+        "source_run_id": getattr(entry, "source_run_id", None),
+        "created_by": getattr(entry, "created_by", None),
+        "unverified": memory_type == "ASSUMPTION" and status_value == "ACTIVE",
         "created_at": _iso(entry.created_at),
         "updated_at": _iso(entry.updated_at),
     }
+    return data
 
 
 def _entry_snapshot(entry: RuntimeWikiEntry) -> dict[str, Any]:
@@ -115,21 +147,30 @@ def _entry_snapshot(entry: RuntimeWikiEntry) -> dict[str, Any]:
 
 
 def _build_content(
-    entries: list[RuntimeWikiEntry], previous_content: dict[str, Any] | None = None
+    entries: list[RuntimeWikiEntry],
+    previous_content: dict[str, Any] | None = None,
+    *,
+    preserve_extra: bool = True,
 ) -> dict[str, Any]:
     """由条目重建 sections，同时保留整文档模式写入的非 sections 顶层字段。"""
     sections: dict[str, dict[str, Any]] = {}
     for entry in entries:
-        if entry.status == "archived":
+        if _is_archived(entry.status):
             continue
         sections.setdefault(entry.section, {})[entry.key] = {
             "content": entry.content,
             "tags": list(entry.tags or []),
             "source_refs": list(entry.source_refs or []),
             "confidence": float(entry.confidence or 0.0),
+            "memory_type": str(getattr(entry, "memory_type", None) or "FACT"),
+            "status": str(entry.status or "ACTIVE"),
+            "supersedes": getattr(entry, "supersedes", None),
+            "conflicts_with": list(getattr(entry, "conflicts_with", None) or []),
+            "expires_at": _iso(getattr(entry, "expires_at", None)),
+            "schema_version": str(getattr(entry, "schema_version", None) or "v1"),
         }
     content: dict[str, Any] = {}
-    if isinstance(previous_content, dict):
+    if preserve_extra and isinstance(previous_content, dict):
         content.update({k: v for k, v in previous_content.items() if k != "sections"})
     content["sections"] = sections
     return content
@@ -323,6 +364,15 @@ class RuntimeWikiService:
         confidence: float | None = None,
         expected_revision: int | None = None,
         actor: str = "cognitive-rt",
+        memory_type: str = "FACT",
+        status: str = "ACTIVE",
+        expires_at: datetime | None = None,
+        supersedes: str | None = None,
+        conflicts_with: list[str] | None = None,
+        schema_version: str = "v1",
+        source_session_id: str | None = None,
+        source_run_id: str | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         """新增/更新 Wiki 条目，revision += 1 并保存快照。"""
         section = str(section or "").strip()
@@ -334,6 +384,16 @@ class RuntimeWikiService:
         confidence_value = 0.5 if confidence is None else float(confidence)
         if not 0.0 <= confidence_value <= 1.0:
             raise WikiValidationError("confidence 必须在 0~1 范围内")
+        memory_type_value = str(memory_type or "FACT").upper()
+        if memory_type_value not in VALID_MEMORY_TYPES:
+            raise WikiValidationError(f"非法 memory_type: {memory_type}")
+        status_value = _normalize_status(status, "ACTIVE")
+        if expires_at is not None and isinstance(expires_at, str):
+            try:
+                expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise WikiValidationError("expires_at 格式非法") from exc
+        now_ts = datetime.now(UTC)
 
         session_uuid = _to_uuid(session_id, label="session_id")
         project_uuid = _to_uuid(project_id, label="project_id")
@@ -367,7 +427,15 @@ class RuntimeWikiService:
                     tags=list(tags or []),
                     source_refs=list(source_refs or []),
                     confidence=confidence_value,
-                    status="active",
+                    status=status_value,
+                    memory_type=memory_type_value,
+                    expires_at=expires_at,
+                    supersedes=supersedes,
+                    conflicts_with=list(conflicts_with or []),
+                    schema_version=schema_version,
+                    source_session_id=source_session_id or str(session_uuid),
+                    source_run_id=source_run_id,
+                    created_by=created_by or actor,
                     created_at=now,
                     updated_at=now,
                 )
@@ -379,7 +447,15 @@ class RuntimeWikiService:
                     source_refs if source_refs is not None else (existing.source_refs or [])
                 )
                 existing.confidence = confidence_value
-                existing.status = "active"
+                existing.status = status_value
+                existing.memory_type = memory_type_value
+                existing.expires_at = expires_at if expires_at is not None else getattr(existing, "expires_at", None)
+                existing.supersedes = supersedes if supersedes is not None else getattr(existing, "supersedes", None)
+                existing.conflicts_with = list(conflicts_with if conflicts_with is not None else (getattr(existing, "conflicts_with", None) or []))
+                existing.schema_version = schema_version
+                existing.source_session_id = source_session_id or str(session_uuid)
+                existing.source_run_id = source_run_id or getattr(existing, "source_run_id", None)
+                existing.created_by = created_by or actor
                 existing.updated_at = now
             await session.flush()
             result_wiki, entries = await self._bump_revision(
@@ -449,7 +525,7 @@ class RuntimeWikiService:
             if entry is None:
                 raise WikiNotFoundError(f"Wiki 条目不存在: {entry_id}")
             now = datetime.now(UTC)
-            entry.status = "archived"
+            entry.status = "ARCHIVED"
             entry.updated_at = now
             await session.flush()
             result_wiki, entries = await self._bump_revision(
@@ -552,7 +628,11 @@ class RuntimeWikiService:
                         tags=list(raw.get("tags") or []),
                         source_refs=list(raw.get("source_refs") or []),
                         confidence=float(raw.get("confidence", 0.5) or 0.0),
-                        status=str(raw.get("status") or "active"),
+                        status=_normalize_status(raw.get("status"), "ACTIVE"),
+                        memory_type=str(raw.get("memory_type") or "FACT"),
+                        supersedes=raw.get("supersedes"),
+                        conflicts_with=list(raw.get("conflicts_with") or []),
+                        schema_version=str(raw.get("schema_version") or "v1"),
                         created_at=now,
                         updated_at=now,
                     )
@@ -627,6 +707,39 @@ class RuntimeWikiService:
                 if is_referenced:
                     protected += 1
                     continue
+                entries = await self._load_entries(session, wiki.id)
+                metadata = {
+                    "wiki_id": str(wiki.id),
+                    "session_id": str(wiki.session_id),
+                    "project_id": str(wiki.project_id),
+                    "revision": int(wiki.revision or 0),
+                    "frozen_at": _iso(wiki.frozen_at),
+                    "cleaned_at": datetime.now(UTC).isoformat(),
+                    "entry_refs": [
+                        {
+                            "id": str(e.id),
+                            "section": e.section,
+                            "key": e.key,
+                            "memory_type": str(getattr(e, "memory_type", None) or "FACT"),
+                            "source_refs": list(e.source_refs or []),
+                        }
+                        for e in entries
+                    ],
+                }
+                from reqradar.cognitive_rt.domain.models import AnalysisAuditLog
+
+                session.add(
+                    AnalysisAuditLog(
+                        project_id=wiki.project_id,
+                        session_id=wiki.session_id,
+                        actor="system:wiki-cleanup",
+                        action="session_wiki.cleanup",
+                        target_type="runtime_wiki",
+                        target_id=str(wiki.id),
+                        result="success",
+                        context=metadata,
+                    )
+                )
                 await session.execute(
                     delete(RuntimeWikiRevision).where(RuntimeWikiRevision.wiki_id == wiki.id)
                 )
@@ -637,6 +750,79 @@ class RuntimeWikiService:
                 deleted += 1
             await session.commit()
         return {"checked": checked, "deleted": deleted, "protected": protected}
+
+    # ── Session Wiki 检索 / 投影重建（v1.3） ────────────────────
+
+    async def search_entries(
+        self,
+        session_id: str | UUID,
+        *,
+        project_id: str | UUID | None = None,
+        section: str | None = None,
+        key: str | None = None,
+        keyword: str | None = None,
+        memory_type: str | None = None,
+        status: str | None = None,
+        include_history: bool = False,
+        min_confidence: float | None = None,
+        max_confidence: float | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """按过滤条件检索条目（非向量/非语义）；默认仅 ACTIVE+CONFLICTED。"""
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid)
+            if wiki is None:
+                raise WikiNotFoundError(f"Session {session_id} 的 Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            entries = await self._load_entries(session, wiki.id)
+            matched: list[dict[str, Any]] = []
+            for entry in entries:
+                data = entry_to_dict(entry)
+                st = data["status"]
+                if status:
+                    if st != str(status).upper():
+                        continue
+                elif not include_history:
+                    if st not in ("ACTIVE", "CONFLICTED"):
+                        continue
+                if section and entry.section != section:
+                    continue
+                if key and entry.key != key:
+                    continue
+                if memory_type and data["memory_type"] != str(memory_type).upper():
+                    continue
+                if keyword:
+                    needle = str(keyword).lower()
+                    if needle not in (entry.content or "").lower() and needle not in (entry.key or "").lower() and needle not in (entry.section or "").lower():
+                        continue
+                if min_confidence is not None and float(entry.confidence or 0.0) < float(min_confidence):
+                    continue
+                if max_confidence is not None and float(entry.confidence or 0.0) > float(max_confidence):
+                    continue
+                data["conflict_with_note"] = "该条目存在显式冲突，不得作为确定事实" if st == "CONFLICTED" else None
+                matched.append(data)
+            matched.sort(key=lambda x: (x.get("updated_at") or "", x.get("key") or ""), reverse=True)
+            return matched[: int(limit)]
+
+    async def rebuild_projection(
+        self,
+        session_id: str | UUID,
+        *,
+        project_id: str | UUID | None = None,
+    ) -> dict[str, Any]:
+        """以 runtime_wiki_entries 为事实源重建 runtime_wikis.content 投影。"""
+        session_uuid = _to_uuid(session_id, label="session_id")
+        async with self._session() as session:
+            wiki = await self._get_wiki_orm(session, session_uuid, for_update=True)
+            if wiki is None:
+                raise WikiNotFoundError("Runtime Wiki 不存在")
+            self._check_project(wiki, project_id)
+            entries = await self._load_entries(session, wiki.id)
+            wiki.content = _build_content(entries, previous_content=None, preserve_extra=False)
+            wiki.updated_at = datetime.now(UTC)
+            await session.commit()
+            return wiki_to_dict(wiki, entries)
 
     # ── 内部辅助 ────────────────────────────────────────────────
 
@@ -807,11 +993,11 @@ class RuntimeWikiService:
                         refs_value if isinstance(refs_value, list) else (entry.source_refs or [])
                     )
                     entry.confidence = confidence_value
-                    entry.status = "active"
+                    entry.status = "ACTIVE"
                     entry.updated_at = now
         for entry in existing_entries:
-            if (entry.section, entry.key) not in keep and entry.status != "archived":
-                entry.status = "archived"
+            if (entry.section, entry.key) not in keep and not _is_archived(entry.status):
+                entry.status = "ARCHIVED"
                 entry.updated_at = now
 
     async def _bump_revision(

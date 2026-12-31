@@ -140,7 +140,7 @@ class TestRuntimeWikiService:
         archived = await service.archive_entry(
             entry_id, session_id=session_id, project_id=project_id
         )
-        assert archived["entry"]["status"] == "archived"
+        assert archived["entry"]["status"] == "ARCHIVED"
         assert archived["wiki"]["revision"] == 3
         assert "q1" not in archived["wiki"]["content"]["sections"].get("open_questions", {})
 

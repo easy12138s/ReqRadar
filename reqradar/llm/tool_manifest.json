@@ -172,7 +172,45 @@
       "description": "读取当前分析会话的 Runtime Wiki（工作记忆草稿/发现/待验证假设）。仅限当前会话/项目，只读。",
       "parameters_schema": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "section": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "memory_type": {
+            "type": "string",
+            "enum": [
+              "FACT",
+              "DECISION",
+              "FINDING",
+              "ASSUMPTION",
+              "EXPERIENCE"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUPERSEDED",
+              "CONFLICTED",
+              "ARCHIVED"
+            ]
+          },
+          "include_history": {
+            "type": "boolean"
+          },
+          "min_confidence": {
+            "type": "number"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        }
       },
       "required_permissions": [
         "read:memory"
@@ -230,6 +268,55 @@
       ]
     },
     {
+      "name": "search_project_wiki",
+      "description": "按 section/key/关键字/memory_type/status/confidence 过滤检索项目级 Project Wiki（不向量化、不返回全量文档）。",
+      "parameters_schema": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "memory_type": {
+            "type": "string",
+            "enum": [
+              "FACT",
+              "DECISION",
+              "FINDING",
+              "ASSUMPTION",
+              "EXPERIENCE"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUPERSEDED",
+              "CONFLICTED",
+              "ARCHIVED"
+            ]
+          },
+          "include_history": {
+            "type": "boolean"
+          },
+          "min_confidence": {
+            "type": "number"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        }
+      },
+      "required_permissions": [
+        "read:memory"
+      ]
+    },
+    {
       "name": "search_requirements",
       "description": "在历史需求文档与相关方案知识中进行语义搜索，查找与指定查询相似的需求",
       "parameters_schema": {
@@ -282,6 +369,40 @@
             "minimum": 0,
             "maximum": 1,
             "description": "置信度 0~1"
+          },
+          "memory_type": {
+            "type": "string",
+            "enum": [
+              "FACT",
+              "DECISION",
+              "FINDING",
+              "ASSUMPTION",
+              "EXPERIENCE"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUPERSEDED",
+              "CONFLICTED",
+              "ARCHIVED"
+            ]
+          },
+          "supersedes": {
+            "type": "string"
+          },
+          "conflicts_with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source_refs": {
+            "type": "array"
+          },
+          "expires_at": {
+            "type": "string"
           }
         },
         "required": [

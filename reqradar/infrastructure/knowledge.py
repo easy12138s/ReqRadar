@@ -266,6 +266,56 @@ class KnowledgeServiceClient:
             ) from exc
         return self._parse(resp)
 
+    # ── v1.3 Project Wiki / Nomination / Consumption ─────────
+
+    async def project_wiki_upsert(self, principal: PrincipalContext, **payload: Any) -> Any:
+        return await self.request(
+            "PUT", "/internal/v2/knowledge/wiki/entries", principal=principal, payload=payload
+        )
+
+    async def project_wiki_search(self, principal: PrincipalContext, **payload: Any) -> Any:
+        return await self.request(
+            "POST", "/internal/v2/knowledge/wiki/search", principal=principal, payload=payload
+        )
+
+    async def project_wiki_revisions(self, principal: PrincipalContext, entry_id: str, project_id: str) -> Any:
+        return await self.request(
+            "GET", f"/internal/v2/knowledge/wiki/entries/{entry_id}/revisions",
+            principal=principal, params={"project_id": project_id},
+        )
+
+    async def create_nomination(self, principal: PrincipalContext, **payload: Any) -> Any:
+        return await self.request(
+            "POST", "/internal/v2/knowledge/nominations", principal=principal, payload=payload
+        )
+
+    async def list_nominations(self, principal: PrincipalContext, project_id: str, **params: Any) -> Any:
+        return await self.request(
+            "GET", "/internal/v2/knowledge/nominations", principal=principal,
+            params={"project_id": project_id, **params},
+        )
+
+    async def submit_nomination(self, principal: PrincipalContext, nomination_id: str, **payload: Any) -> Any:
+        return await self.request(
+            "POST", f"/internal/v2/knowledge/nominations/{nomination_id}/submit",
+            principal=principal, payload=payload,
+        )
+
+    async def update_nomination_processing(
+        self, principal: PrincipalContext, nomination_id: str, *, stage: str, status: str,
+        error: str | None = None, approval_batch_id: str | None = None,
+    ) -> Any:
+        return await self.request(
+            "POST", f"/internal/v2/knowledge/nominations/{nomination_id}/processing",
+            principal=principal,
+            payload={"stage": stage, "status": status, "error": error, "approval_batch_id": approval_batch_id},
+        )
+
+    async def record_consumption(self, principal: PrincipalContext, **payload: Any) -> Any:
+        return await self.request(
+            "POST", "/internal/v2/knowledge/consumption", principal=principal, payload=payload
+        )
+
     # ── 便捷 API ──────────────────────────────────────────────
 
     async def search(

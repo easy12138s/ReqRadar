@@ -1536,21 +1536,7 @@ class SessionService:
                 record.evaluated_at = prepared["updated_at"]
                 record.updated_at = prepared["updated_at"]
 
-            # 知识候选 outbox 与 Session 完成同事务写入：Session 完成失败则候选不落库。
-            candidates = prepared.get("knowledge_candidates") or []
-            if candidates:
-                from reqradar.cognitive_rt.cognition.knowledge_precipitator import (
-                    enqueue_candidate_outbox,
-                )
-
-                project_id_raw = str(prepared.get("project_id") or "")
-                if project_id_raw:
-                    await enqueue_candidate_outbox(
-                        db_session,
-                        candidates,
-                        project_id=project_id_raw,
-                        session_id=session_id,
-                    )
+            # v1.3: 知识候选检测由 Finalization 阶段执行，旧 outbox 提取已下线
 
             # Runtime Wiki 冻结与 Session 完成同事务：崩溃/失败不会留下“已完成但未冻结”。
             await db_session.execute(

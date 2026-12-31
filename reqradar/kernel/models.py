@@ -1721,6 +1721,28 @@ class CognitionBuildStep(Base):
     )
 
 
+class ProjectCognitionVersion(Base):
+    """项目认知版本（ingestion-service 独占写入，BFF/cognitive-rt 只读）。"""
+
+    __tablename__ = "project_cognition_version"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(nullable=False, index=True)
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_nomination_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approval_batch_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    build_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="ACTIVE", nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "version_no", name="uq_project_cognition_version"),
+    )
+
+
 class EvaluationTask(Base):
     """基准评测任务（独立于项目知识库，禁止进入检索/图谱/MCP）。"""
 

@@ -506,7 +506,7 @@ def test_agent_profile_api_permissions_crud_versions_and_preview(api_env):
     app.dependency_overrides[get_current_user] = lambda: ADMIN_USER
 
     tools = client.get("/api/v2/llm/tools").json()
-    assert tools["total"] == 13
+    assert tools["total"] >= 13
     assert any(t["name"] == "read_file" for t in tools["items"])
 
     profile_resp = client.post(

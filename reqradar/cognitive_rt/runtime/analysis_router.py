@@ -334,6 +334,13 @@ async def create_run_v13(session_id: str, body: CreateRunRequest, request: Reque
                 idempotency_key=_idem(request, principal),
                 actor=principal.user_id,
             )
+            from reqradar.cognitive_rt.harness import input_snapshot as input_snapshot_service
+
+            snapshot = await input_snapshot_service.build_run_input_snapshot(
+                db, run_id=data["id"], session_row=sess,
+                project_wiki_search=getattr(request.app.state, "project_wiki_search", None),
+            )
+            data["input_snapshot"] = snapshot
             await db.commit()
             return data
         except Exception as exc:  # noqa: BLE001

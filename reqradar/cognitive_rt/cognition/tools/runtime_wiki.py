@@ -27,7 +27,19 @@ class ReadRuntimeWikiTool(BaseTool):
     parameters_schema = {
         "name": "read_runtime_wiki",
         "description": description,
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "section": {"type": "string"},
+                "key": {"type": "string"},
+                "keyword": {"type": "string"},
+                "memory_type": {"type": "string", "enum": ["FACT", "DECISION", "FINDING", "ASSUMPTION", "EXPERIENCE"]},
+                "status": {"type": "string", "enum": ["ACTIVE", "SUPERSEDED", "CONFLICTED", "ARCHIVED"]},
+                "include_history": {"type": "boolean"},
+                "min_confidence": {"type": "number"},
+                "limit": {"type": "integer"},
+            },
+        },
     }
 
     def __init__(
@@ -44,7 +56,23 @@ class ReadRuntimeWikiTool(BaseTool):
     async def execute(self, **kwargs) -> ToolResult:
         if self.wiki_service is None:
             return ToolResult(success=False, data="", error="Runtime Wiki service not configured")
+        filters = {k: kwargs.get(k) for k in ("section", "key", "keyword", "memory_type", "status", "include_history", "min_confidence", "limit") if kwargs.get(k) not in (None, "", False)}
         try:
+            if filters:
+                hits = await self.wiki_service.search_entries(
+                    self.session_id,
+                    project_id=self.project_id,
+                    section=kwargs.get("section"),
+                    key=kwargs.get("key"),
+                    keyword=kwargs.get("keyword"),
+                    memory_type=kwargs.get("memory_type"),
+                    status=kwargs.get("status"),
+                    include_history=bool(kwargs.get("include_history") or False),
+                    min_confidence=kwargs.get("min_confidence"),
+                    limit=int(kwargs.get("limit") or 20),
+                )
+                payload = {"entries": hits, "total": len(hits), "filtered": True}
+                return ToolResult(success=True, data=json.dumps(payload, ensure_ascii=False), structured_data={"wiki": payload, "entries": hits, "total": len(hits)})
             try:
                 wiki = await self.wiki_service.get_wiki(self.session_id, project_id=self.project_id)
             except WikiNotFoundError:
@@ -88,6 +116,12 @@ class WriteRuntimeWikiTool(BaseTool):
                     "maximum": 1,
                     "description": "置信度 0~1",
                 },
+                "memory_type": {"type": "string", "enum": ["FACT", "DECISION", "FINDING", "ASSUMPTION", "EXPERIENCE"]},
+                "status": {"type": "string", "enum": ["ACTIVE", "SUPERSEDED", "CONFLICTED", "ARCHIVED"]},
+                "supersedes": {"type": "string"},
+                "conflicts_with": {"type": "array", "items": {"type": "string"}},
+                "source_refs": {"type": "array"},
+                "expires_at": {"type": "string"},
             },
             "required": ["section", "key", "content"],
         },
@@ -123,6 +157,12 @@ class WriteRuntimeWikiTool(BaseTool):
                 content=str(content),
                 tags=list(tags) if isinstance(tags, list) else None,
                 confidence=float(confidence) if confidence is not None else None,
+                memory_type=str(kwargs.get("memory_type") or "FACT"),
+                status=str(kwargs.get("status") or "ACTIVE"),
+                supersedes=kwargs.get("supersedes"),
+                conflicts_with=list(kwargs.get("conflicts_with") or []) if isinstance(kwargs.get("conflicts_with"), list) else None,
+                source_refs=list(kwargs.get("source_refs") or []) if isinstance(kwargs.get("source_refs"), list) else None,
+                expires_at=kwargs.get("expires_at"),
             )
         except WikiError as exc:
             return ToolResult(success=False, data="", error=f"{exc.code}: {exc.message}")

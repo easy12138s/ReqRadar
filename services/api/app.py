@@ -2941,7 +2941,11 @@ async def get_project_cognition(
 ):
     """项目认知读模型（七维度状态/attention/活动/数据源）。"""
     authz.require_project_access(user, project_id, action="查看项目认知")
-    return await cognition_view.build_cognition_view(session, user, project_id)
+    data = await cognition_view.build_cognition_view(session, user, project_id)
+    from services.api.cognition_version import fetch_cognition_version
+
+    data["cognition_version"] = await fetch_cognition_version(project_id)
+    return data
 
 
 @app.post("/internal/v2/projects/{project_id}/requirement-code-links/recompute")
@@ -6084,7 +6088,9 @@ app.include_router(
 )
 
 from services.api import analysis_notifications, analysis_proxy, analysis_sse  # noqa: E402
+from services.api.cognition_version import build_cognition_version_router  # noqa: E402
 
 app.include_router(analysis_proxy.build_analysis_router(current_user_dep=get_current_user))
 app.include_router(analysis_sse.build_sse_router(current_user_dep=get_current_user))
 app.include_router(analysis_notifications.build_notification_router(current_user_dep=get_current_user))
+app.include_router(build_cognition_version_router(current_user_dep=get_current_user))

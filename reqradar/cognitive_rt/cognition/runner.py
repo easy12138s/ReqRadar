@@ -1387,64 +1387,7 @@ async def run_react_analysis(
 
         agent.final_report_data = report_data
 
-        # 知识候选沉淀：
-        # - 默认（runner 独立调用）：写 knowledge_outbox 并 best-effort 立即投递；
-        # - defer_knowledge_outbox=True（SessionService 调用）：仅提取候选挂到 agent，
-        #   由 _commit_completion 与 Session 完成状态写入同一数据库事务，保证原子性。
-        precip_owned = False
-        precipitator = None
-        try:
-            from reqradar.cognitive_rt.cognition.knowledge_precipitator import KnowledgePrecipitator
-
-            precipitator = knowledge_precipitator
-            if precipitator is None:
-                precipitator = KnowledgePrecipitator(
-                    client=knowledge_client,
-                    session_factory=db_session_factory,
-                )
-                precip_owned = True
-            agent_snapshot = agent.get_context_snapshot()
-            agent_snapshot["final_report_data"] = agent.final_report_data or {}
-            if db_session_factory is not None:
-                try:
-                    from uuid import UUID as _UUID
-
-                    from reqradar.kernel.models import Project as _Project
-
-                    async with db_session_factory() as _db:
-                        _project_row = await _db.get(_Project, _UUID(str(agent.project_id)))
-                        if _project_row is not None and getattr(
-                            _project_row, "indexed_revision", None
-                        ):
-                            agent_snapshot["project_indexed_revision"] = str(
-                                _project_row.indexed_revision
-                            )
-                except Exception:  # noqa: BLE001 - 取不到 indexed_revision 时不编造 code_ref
-                    pass
-            if defer_knowledge_outbox:
-                agent._pending_knowledge_candidates = precipitator.extract_candidates(
-                    agent_snapshot,
-                    project_id=str(agent.project_id),
-                    session_id=effective_session_id,
-                    user_id=getattr(agent, "user_id", None),
-                )
-            else:
-                await precipitator.precipitate(
-                    project_id=str(agent.project_id),
-                    session_id=effective_session_id,
-                    agent_data=agent_snapshot,
-                    user_id=getattr(agent, "user_id", None),
-                )
-        except Exception as e:
-            logger.warning("知识候选沉淀失败（不阻断分析）: %s", e)
-        finally:
-            if precip_owned and precipitator is not None:
-                close = getattr(precipitator, "close", None)
-                if callable(close):
-                    try:
-                        await close()
-                    except Exception:  # noqa: BLE001
-                        pass
+        # v1.3: 知识候选检测移至 Finalization KNOWLEDGE_CANDIDATE_DETECTION 阶段
 
         agent.state = AgentState.COMPLETED
         if execution_client is not None:

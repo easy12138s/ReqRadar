@@ -434,6 +434,34 @@ async def metrics():
         return PlainTextResponse("", media_type="text/plain")
 
 
+# ── 分析 v1.3 认知版本与审批消费 ────────────────────────────────────────
+
+
+@app.get("/internal/v2/projects/{project_id}/cognition/version")
+async def get_cognition_version(project_id: str, session: DBSession):
+    """项目认知版本查询（BFF/cognitive-rt 只读内部接口）。"""
+    from reqradar.ingestion.cognition_version import get_project_cognition_version
+
+    return await get_project_cognition_version(session, project_id)
+
+
+@app.post("/internal/v2/cognition/approval-events")
+async def consume_approval_event(request: Request):
+    """消费审批通过事件（幂等）：knowledge_index → reconcile → version bump。"""
+    from reqradar.ingestion.cognition_version import consume_approval_event as consume
+
+    body = await request.json()
+    factory = request.app.state.db_session_factory
+    return await consume(
+        factory,
+        project_id=body.get("project_id"),
+        nomination_id=body.get("nomination_id"),
+        approval_batch_id=body.get("approval_batch_id"),
+        idempotency_key=str(body.get("idempotency_key") or body.get("operation_id") or ""),
+        reconcile_fn=getattr(request.app.state, "reconcile_fn", None),
+    )
+
+
 # ── 摄取端点 ────────────────────────────────────────────────────────────
 
 from reqradar.kernel.generic_tokens import GENERIC_LINK_TOKENS

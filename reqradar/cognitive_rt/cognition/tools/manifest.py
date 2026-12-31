@@ -24,6 +24,7 @@ def build_tool_manifest() -> list[dict[str, Any]]:
         SearchRequirementsTool,
         WriteRuntimeWikiTool,
     )
+    from reqradar.cognitive_rt.cognition.tools.project_wiki import SearchProjectWikiTool
 
     tool_classes = [
         ReadFileTool,
@@ -39,6 +40,7 @@ def build_tool_manifest() -> list[dict[str, Any]]:
         ReadRuntimeWikiTool,
         WriteRuntimeWikiTool,
         PromoteWikiEntryTool,
+        SearchProjectWikiTool,
     ]
     manifest: list[dict[str, Any]] = []
     for cls in tool_classes:
