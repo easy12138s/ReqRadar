@@ -129,6 +129,8 @@ docs/*
 !docs/getting-started.md
 !docs/mcp.md
 !docs/assets/
+!docs/analysis-refactor-p0-design.md
+!docs/analysis-refactor-acceptance.md
 
 # 临时测试/调试文件
 /test_req.md
