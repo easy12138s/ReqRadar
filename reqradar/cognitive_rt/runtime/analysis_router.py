@@ -770,6 +770,9 @@ async def stream_v13(
                     after = int(m["sequence"])
                     yield f"id: {m['sequence']}\nevent: {m['message_type']}\ndata: {json.dumps(m, ensure_ascii=False)}\n\n"
                 sent_empty = 0
+                if not follow:
+                    yield f"event: RUN_STATE\ndata: {json.dumps({'type': 'RUN_STATE', 'run': run_payload}, ensure_ascii=False)}\n\n"
+                    break
             else:
                 sent_empty += 1
                 if sent_empty == 1:

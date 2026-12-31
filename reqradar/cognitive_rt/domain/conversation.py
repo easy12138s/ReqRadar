@@ -158,6 +158,17 @@ async def append_message(
         )
     if message_type not in {m.value for m in MessageType}:
         raise ConversationError(f"未知消息类型: {message_type}", code="VALIDATION_ERROR", status_code=422)
+    from reqradar.cognitive_rt.domain.message_schema import (
+        MessageSchemaError,
+        validate_message_payload,
+    )
+
+    try:
+        payload = validate_message_payload(
+            message_type, payload, schema_version=payload_schema_version
+        )
+    except MessageSchemaError as exc:
+        raise ConversationError(str(exc), code="VALIDATION_ERROR", status_code=422) from exc
 
     async def _do() -> dict[str, Any]:
         max_seq = (

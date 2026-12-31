@@ -835,6 +835,13 @@ async def session_ws(websocket: WebSocket, session_id: str):
         await websocket.close(code=4403, reason="无权访问该会话")
         return
 
+    # v1.3 下线旧会话 WS 事件流：改用 POST + SSE 会话流与全局通知 WS
+    await websocket.close(
+        code=4410,
+        reason="会话 WS 事件流已下线，请使用 /api/v2/sessions/{id}/conversation/stream 与 /api/v2/ws/notifications",
+    )
+    return
+
     await websocket.accept()
     redis_url = os.environ.get("REDIS_URL", "")
 

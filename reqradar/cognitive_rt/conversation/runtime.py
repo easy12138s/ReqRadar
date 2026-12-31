@@ -257,6 +257,7 @@ class ConversationRuntime:
 
         card_payload = {
             "schema_version": "v1",
+            "action": dispatch_result.get("intent") or dispatch_result.get("status"),
             "intent": dispatch_result.get("intent"),
             "status": dispatch_result.get("status"),
             "operation_id": dispatch_result.get("operation_id"),
@@ -267,7 +268,7 @@ class ConversationRuntime:
             "_processed": True,
         }
         msg_type = MessageType.ACTION_REQUEST.value if dispatch_result.get("status") == "action_required" else (
-            MessageType.KNOWLEDGE_NOMINATION.value if dispatch_result.get("intent") == Intent.KNOWLEDGE_NOMINATION.value and dispatch_result.get("executed") else MessageType.TEXT.value
+            MessageType.KNOWLEDGE_SUGGESTION.value if dispatch_result.get("intent") == Intent.KNOWLEDGE_NOMINATION.value and dispatch_result.get("executed") else MessageType.TEXT.value
         )
         assistant_msg = await conv_service.append_message(
             db,
