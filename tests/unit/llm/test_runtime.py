@@ -702,6 +702,288 @@ async def test_runtime_multicurrency_profile_budget_compares_same_currency_only(
 
 
 @pytest.mark.asyncio
+async def test_runtime_rejects_disabled_or_deleted_db_config(runtime_pg):
+    factory = runtime_pg["async_factory"]
+    from reqradar.kernel.models import Agent, AgentProfile, LLMModel, LLMProvider
+
+    async with factory() as session:
+        provider = LLMProvider(
+            id=uuid4(),
+            key="db-provider",
+            name="DB Provider",
+            protocol="openai_compatible",
+            base_url="https://api.example.com/v1",
+            delete_state="active",
+            enabled=True,
+        )
+        model = LLMModel(
+            id=uuid4(),
+            key="db-model",
+            provider_id=provider.id,
+            name="DB Model",
+            model_id="db-model",
+            capabilities=_caps(),
+            default_params={},
+            delete_state="active",
+            enabled=True,
+        )
+        profile = AgentProfile(
+            id=uuid4(),
+            key="db-profile",
+            name="DB Profile",
+            primary_model_id=model.id,
+            params={},
+            budget={},
+            retry_policy={},
+            version=1,
+            enabled=True,
+        )
+        agent = Agent(
+            id=uuid4(),
+            key="db-agent",
+            name="DB Agent",
+            profile_id=profile.id,
+            tools=list_tool_names(),
+            tools_mode="intersect",
+            allowed_override_fields=["temperature"],
+            run_params={},
+            context_config={},
+            output_constraints={},
+            version=1,
+            enabled=True,
+        )
+        session.add_all([provider, model])
+        await session.flush()
+        session.add_all([profile, agent])
+        await session.commit()
+        provider_id, model_id, profile_id, agent_id = (
+            provider.id,
+            model.id,
+            profile.id,
+            agent.id,
+        )
+
+    ctx = _ctx(
+        agent_id=str(agent_id),
+        profile_id=str(profile_id),
+        agent_key="db-agent",
+        profile_version=1,
+    )
+
+    async with factory() as session:
+        model_row = await session.get(LLMModel, model_id)
+        model_row.enabled = False
+        model_row.delete_state = "disabled"
+        await session.commit()
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=FakeAdapter([]))
+        with pytest.raises(LLMError) as exc:
+            await runtime.create_run(ctx)
+        assert exc.value.error_code == "config_unavailable"
+
+    async with factory() as session:
+        model_row = await session.get(LLMModel, model_id)
+        model_row.enabled = True
+        model_row.delete_state = "active"
+        profile_row = await session.get(AgentProfile, profile_id)
+        profile_row.enabled = False
+        profile_row.deleted_at = datetime.now(UTC)
+        await session.commit()
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=FakeAdapter([]))
+        with pytest.raises(LLMError) as exc:
+            await runtime.create_run(ctx)
+        assert exc.value.error_code == "config_unavailable"
+
+    async with factory() as session:
+        profile_row = await session.get(AgentProfile, profile_id)
+        profile_row.enabled = True
+        profile_row.deleted_at = None
+        provider_row = await session.get(LLMProvider, provider_id)
+        provider_row.enabled = False
+        provider_row.delete_state = "disabled"
+        await session.commit()
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=FakeAdapter([]))
+        with pytest.raises(LLMError) as exc:
+            await runtime.create_run(ctx)
+        assert exc.value.error_code == "config_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_runtime_master_key_error_does_not_fallback_to_env(runtime_pg, monkeypatch):
+    factory = runtime_pg["async_factory"]
+    import json
+
+    from reqradar.kernel.models import Agent, AgentProfile, LLMModel, LLMProvider
+    from reqradar.llm.crypto import encrypt_secret
+
+    encrypted = encrypt_secret(
+        json.dumps({"api_key": "sk-db-secret"}),
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    )
+    async with factory() as session:
+        provider = LLMProvider(
+            id=uuid4(),
+            key="db-provider",
+            name="DB Provider",
+            protocol="openai_compatible",
+            base_url="https://api.example.com/v1",
+            credentials_encrypted=encrypted,
+            api_key_last4="cret",
+            delete_state="active",
+            enabled=True,
+        )
+        model = LLMModel(
+            id=uuid4(),
+            key="db-model",
+            provider_id=provider.id,
+            name="DB Model",
+            model_id="db-model",
+            capabilities=_caps(),
+            default_params={},
+            delete_state="active",
+            enabled=True,
+        )
+        profile = AgentProfile(
+            id=uuid4(),
+            key="db-profile",
+            name="DB Profile",
+            primary_model_id=model.id,
+            params={},
+            budget={},
+            retry_policy={},
+            version=1,
+            enabled=True,
+        )
+        agent = Agent(
+            id=uuid4(),
+            key="db-agent",
+            name="DB Agent",
+            profile_id=profile.id,
+            tools=list_tool_names(),
+            tools_mode="intersect",
+            allowed_override_fields=["temperature"],
+            run_params={},
+            context_config={},
+            output_constraints={},
+            version=1,
+            enabled=True,
+        )
+        session.add_all([provider, model])
+        await session.flush()
+        session.add_all([profile, agent])
+        await session.commit()
+        ctx = _ctx(
+            agent_id=str(agent.id),
+            profile_id=str(profile.id),
+            agent_key="db-agent",
+            profile_version=1,
+        )
+
+    monkeypatch.delenv("LLM_CREDENTIAL_MASTER_KEY", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "env-key")
+    monkeypatch.setenv("LLM_MODEL", "env-model")
+    monkeypatch.setenv("LLM_BASE_URL", "https://env.example.com/v1")
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=FakeAdapter([]))
+        with pytest.raises(LLMError) as exc:
+            await runtime.create_run(ctx)
+        assert exc.value.error_code == "config_unavailable"
+        assert "主密钥" in exc.value.message or "解密" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_runtime_rejects_output_over_model_capability_limit(runtime_pg):
+    factory = runtime_pg["async_factory"]
+    adapter = FakeAdapter([])
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=adapter)
+        ctx = _ctx()
+        await runtime.create_run(
+            ctx,
+            provider=_provider(),
+            model=_model(
+                capabilities=_caps(max_output_tokens=100),
+                default_params={"max_output_tokens": 200, "temperature": 0.2},
+            ),
+            profile=_profile(),
+            agent=_agent(),
+        )
+        with pytest.raises(LLMError) as exc:
+            await runtime.invoke(
+                ctx,
+                ModelRequest(
+                    model_id="primary-model",
+                    messages=[{"role": "user", "content": "hello"}],
+                ),
+            )
+        assert exc.value.error_code == "capability_error"
+        assert "max_output_tokens" in exc.value.message
+        assert len(adapter.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_runtime_fallback_rejects_context_window_overflow(runtime_pg):
+    factory = runtime_pg["async_factory"]
+    adapter = FakeAdapter([LLMError(LLMErrorType.TIMEOUT_ERROR, "timeout", retryable=True)])
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=adapter, sleep_fn=lambda _: None)
+        ctx = _ctx()
+        await runtime.create_run(
+            ctx,
+            provider=_provider(),
+            model=_model(),
+            fallback_model=_model(
+                "fallback-model",
+                capabilities=_caps(context_window=1000, max_output_tokens=100),
+            ),
+            profile=_profile(retry_policy={"max_retries": 0, "backoff_base_ms": 0}),
+            agent=_agent(),
+        )
+        with pytest.raises(LLMError) as exc:
+            await runtime.invoke(
+                ctx,
+                ModelRequest(
+                    model_id="primary-model",
+                    messages=[{"role": "user", "content": "x" * 5000}],
+                ),
+            )
+        assert exc.value.error_code == "fallback_capability_mismatch"
+        assert "context_window" in exc.value.message
+        assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_commit_failure_after_call_is_not_swallowed(runtime_pg, monkeypatch):
+    factory = runtime_pg["async_factory"]
+    adapter = FakeAdapter([ModelResponse(content="ok", usage=Usage(input_tokens=1, output_tokens=1))])
+    async with factory() as session:
+        runtime = LLMRuntime(session, adapter=adapter)
+        ctx = _ctx()
+        await runtime.create_run(
+            ctx, provider=_provider(), model=_model(), profile=_profile(), agent=_agent()
+        )
+        original_commit = session.commit
+        commit_calls = {"count": 0}
+
+        async def flaky_commit():
+            commit_calls["count"] += 1
+            if commit_calls["count"] >= 2:
+                raise RuntimeError("database commit failed")
+            return await original_commit()
+
+        monkeypatch.setattr(session, "commit", flaky_commit)
+        with pytest.raises(LLMError) as exc:
+            await runtime.invoke(
+                ctx,
+                ModelRequest(model_id="primary-model", messages=[{"role": "user", "content": "hi"}]),
+            )
+        assert exc.value.error_code == "record_commit_failed"
+        assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_runtime_frozen_config_ignores_admin_changes(runtime_pg):
     factory = runtime_pg["async_factory"]
     source = _agent(system_prompt="v1 prompt")

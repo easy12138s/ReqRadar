@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from reqradar.kernel.models import Agent, AgentProfile
 from reqradar.llm.contracts import (
+    CapabilityDeclaration,
     ExecutionContext,
     LegacyExecutionContext,
     LLMError,
@@ -86,15 +87,19 @@ class RuntimeReportLLMClient:
         actor = str(triggered_by or "").strip()[:128] or None
         async with self._async_session_factory() as session:
             agent_row = (
-                await session.execute(
-                    select(Agent).where(
-                        Agent.key == "default", Agent.deleted_at.is_(None)
-                    )
-                )
+                await session.execute(select(Agent).where(Agent.key == "default"))
             ).scalar_one_or_none()
+            if agent_row is not None and (
+                agent_row.deleted_at is not None or not agent_row.enabled
+            ):
+                raise RuntimeError("默认 Agent 已停用或已删除，无法生成报告")
             profile_row = None
             if agent_row is not None and agent_row.profile_id:
                 profile_row = await session.get(AgentProfile, agent_row.profile_id)
+                if profile_row is not None and (
+                    profile_row.deleted_at is not None or not profile_row.enabled
+                ):
+                    raise RuntimeError("默认 Profile 已停用或已删除，无法生成报告")
             if agent_row is not None:
                 context = ExecutionContext(
                     run_id=str(uuid4()),
@@ -127,6 +132,9 @@ class RuntimeReportLLMClient:
             overrides: dict[str, Any] = {}
             temperature = kwargs.get("temperature", self._default_temperature)
             max_tokens = kwargs.get("max_tokens", self._default_max_tokens)
+            cap = CapabilityDeclaration.from_dict(frozen.model.get("capabilities")).max_output_tokens
+            if max_tokens is not None and cap and int(max_tokens) > int(cap):
+                max_tokens = int(cap)
             if temperature is not None and "temperature" in allowed:
                 overrides["temperature"] = float(temperature)
             if max_tokens is not None and "max_output_tokens" in allowed:

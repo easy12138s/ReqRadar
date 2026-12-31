@@ -190,6 +190,31 @@ def test_provider_model_crud_masking_audit_and_admin_only(api_env):
     assert all("sk-super-secret" not in json.dumps(a.detail or {}) for a in audits)
 
 
+def test_updated_provider_credentials_rejected_after_soft_delete(api_env):
+    client = api_env["client"]
+    created = client.post(
+        "/api/v2/llm/providers",
+        json={
+            "key": "p-delete-creds",
+            "name": "Delete Creds",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "sk-old-secret-1111",
+        },
+    )
+    assert created.status_code == 201, created.text
+    provider_id = created.json()["id"]
+    deleted = client.delete(f"/api/v2/llm/providers/{provider_id}")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["delete_state"] == "soft_deleted"
+
+    updated = client.put(
+        f"/api/v2/llm/providers/{provider_id}/credentials",
+        json={"api_key": "sk-new-secret-2222"},
+    )
+    assert updated.status_code == 409
+    assert updated.json()["detail"]["error"]["code"] == "PROVIDER_DELETED"
+
+
 def test_provider_ssrf_master_key_and_reference_protection(api_env, monkeypatch):
     client = api_env["client"]
     blocked = client.post(

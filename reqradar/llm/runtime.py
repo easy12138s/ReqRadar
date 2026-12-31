@@ -39,7 +39,11 @@ from reqradar.llm.contracts import (
     compute_model_config_hash,
     thinking_effort_value,
 )
-from reqradar.llm.crypto import CryptoError, decrypt_secret
+from reqradar.llm.crypto import (
+    CryptoError,
+    MasterKeyError,
+    decrypt_provider_material,
+)
 from reqradar.llm.pricing import CostEstimate, estimate_cost, select_pricing_snapshot
 from reqradar.llm.resolver import (
     InvalidOverrideError,
@@ -61,6 +65,18 @@ _OVERRIDEABLE_FIELDS = {
     "model_id",
 }
 _ALL_OVERRIDEABLE = list(_OVERRIDEABLE_FIELDS)
+
+
+class RuntimeConfigError(LLMError):
+    """DB 中的 LLM 配置不可用（停用/删除/凭据无法解密等）。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            LLMErrorType.INVALID_REQUEST_ERROR,
+            message,
+            retryable=False,
+            error_code="config_unavailable",
+        )
 
 
 class SnapshotWriteError(LLMError):
@@ -789,6 +805,7 @@ class LLMRuntime:
                     params,
                     required_tool_names,
                     effective_response_format,
+                    req,
                 )
                 if not capability_ok:
                     fallback_error = LLMError(
@@ -869,50 +886,70 @@ class LLMRuntime:
         modalities = self._message_modalities(request.messages)
         if any(modality not in capabilities.input_modalities for modality in modalities):
             issues.append(("modalities", "模型不支持请求的输入模态"))
-        prompt_chars = len(self._messages_text(request.messages))
-        if prompt_chars // 4 > int(capabilities.context_window or 0):
-            issues.append(("context_window", "请求超出模型上下文窗口"))
-        if issues:
-            if policy == "degrade_params":
-                remaining: list[tuple[str, str]] = []
-                for field_name, message in issues:
-                    allowed_degrade = set(capabilities.degrade_params or [])
-                    if field_name == "tools" and ("tools" in allowed_degrade or "tool_calling" in allowed_degrade):
-                        degraded["tools"] = {"from": required_tool_names, "to": []}
-                        tools = []
-                        new_params["tools"] = []
-                    elif field_name == "thinking" and "thinking" in allowed_degrade:
-                        degraded["thinking"] = {"from": new_params.get("thinking"), "to": None}
-                        new_params.pop("thinking", None)
-                    elif field_name == "structured_output_kind" and (
-                        "structured_output_kind" in allowed_degrade
-                    ):
-                        degraded["structured_output_kind"] = {
-                            "from": response_format.get("kind") if response_format else None,
-                            "to": capabilities.structured_output_kind,
+
+        if issues and policy == "degrade_params":
+            remaining: list[tuple[str, str]] = []
+            for field_name, message in issues:
+                allowed_degrade = set(capabilities.degrade_params or [])
+                if field_name == "tools" and ("tools" in allowed_degrade or "tool_calling" in allowed_degrade):
+                    degraded["tools"] = {"from": required_tool_names, "to": []}
+                    tools = []
+                    new_params["tools"] = []
+                elif field_name == "thinking" and "thinking" in allowed_degrade:
+                    degraded["thinking"] = {"from": new_params.get("thinking"), "to": None}
+                    new_params.pop("thinking", None)
+                elif field_name == "structured_output_kind" and (
+                    "structured_output_kind" in allowed_degrade
+                ):
+                    degraded["structured_output_kind"] = {
+                        "from": response_format.get("kind") if response_format else None,
+                        "to": capabilities.structured_output_kind,
+                    }
+                    if response_format:
+                        response_format = {
+                            **response_format,
+                            "kind": capabilities.structured_output_kind,
                         }
-                        if response_format:
-                            response_format = {
-                                **response_format,
-                                "kind": capabilities.structured_output_kind,
-                            }
-                            new_params["response_format"] = response_format
-                    else:
-                        remaining.append((field_name, message))
-                issues = remaining
-            if issues:
-                field_name, message = issues[0]
-                return (
-                    LLMError(
-                        LLMErrorType.CAPABILITY_ERROR,
-                        f"{message}（{field_name}）",
-                        retryable=False,
-                        error_code="capability_error",
-                    ),
-                    degraded,
-                    tools,
-                    new_params,
+                        new_params["response_format"] = response_format
+                else:
+                    remaining.append((field_name, message))
+            issues = remaining
+
+        cap_max_output = int(capabilities.max_output_tokens or 0)
+        requested_output = int(new_params.get("max_output_tokens") or 0)
+        if cap_max_output and requested_output > cap_max_output:
+            if policy == "degrade_params" and "max_output_tokens" in set(capabilities.degrade_params or []):
+                degraded["max_output_tokens"] = {"from": requested_output, "to": cap_max_output}
+                new_params["max_output_tokens"] = cap_max_output
+                requested_output = cap_max_output
+            else:
+                issues.append(
+                    ("max_output_tokens", f"请求输出 {requested_output} 超过模型上限 {cap_max_output}")
                 )
+
+        context_window = int(capabilities.context_window or 0)
+        if context_window:
+            estimated_input = len(self._messages_text(request.messages)) // 4
+            if estimated_input + requested_output > context_window:
+                issues.append(
+                    (
+                        "context_window",
+                        f"预计输入 {estimated_input} + 输出 {requested_output} 超过模型上下文窗口 {context_window}",
+                    )
+                )
+        if issues:
+            field_name, message = issues[0]
+            return (
+                LLMError(
+                    LLMErrorType.CAPABILITY_ERROR,
+                    f"{message}（{field_name}）",
+                    retryable=False,
+                    error_code="capability_error",
+                ),
+                degraded,
+                tools,
+                new_params,
+            )
         return None, degraded, tools, new_params
 
     async def _check_budget(
@@ -982,6 +1019,7 @@ class LLMRuntime:
         params: dict[str, Any],
         required_tool_names: list[str],
         response_format: dict[str, Any] | None,
+        request: ModelRequest,
     ) -> tuple[bool, str]:
         cap = CapabilityDeclaration.from_dict(fallback_model.get("capabilities"))
         if required_tool_names and not cap.supports_tool_calling:
@@ -999,8 +1037,16 @@ class LLMRuntime:
                 allowed = allowed_reasoning_efforts(cap)
                 if allowed and thinking_effort_value(params.get("thinking")) not in allowed:
                     return False, "thinking"
-        if cap.context_window and int(params.get("max_output_tokens") or 0) > int(cap.context_window):
-            return False, "context_window"
+        modalities = self._message_modalities(request.messages)
+        if any(modality not in cap.input_modalities for modality in modalities):
+            return False, "input_modalities"
+        requested_output = int(params.get("max_output_tokens") or 0)
+        if cap.max_output_tokens and requested_output > int(cap.max_output_tokens):
+            return False, "max_output_tokens"
+        if cap.context_window:
+            estimated_input = len(self._messages_text(request.messages)) // 4
+            if estimated_input + requested_output > int(cap.context_window):
+                return False, "context_window"
         return True, ""
 
     def _build_model_request(
@@ -1257,6 +1303,12 @@ class LLMRuntime:
         except Exception as exc:  # noqa: BLE001
             logger.warning("提交执行记录失败: %s", exc)
             await self._safe_rollback()
+            raise LLMError(
+                LLMErrorType.PROVIDER_ERROR,
+                f"提交执行记录失败: {exc}",
+                retryable=False,
+                error_code="record_commit_failed",
+            ) from exc
 
     async def _maybe_commit(self, commit: bool) -> None:
         if commit:
@@ -1273,8 +1325,16 @@ class LLMRuntime:
     # ------------------------------------------------------------------
 
     async def _load_db_layers(self, context: ExecutionContext) -> dict[str, Any]:
+        from sqlalchemy import select
+
         result: dict[str, Any] = {}
         try:
+            def _model_available(row: LLMModel | None) -> bool:
+                return bool(row and row.enabled and row.delete_state == "active")
+
+            def _provider_available(row: LLMProvider | None) -> bool:
+                return bool(row and row.enabled and row.delete_state == "active")
+
             agent_row = None
             profile_row = None
             model_row = None
@@ -1283,32 +1343,40 @@ class LLMRuntime:
             profile_uuid = _safe_uuid(context.profile_id)
             if agent_uuid is not None:
                 agent_row = await self.session.get(Agent, agent_uuid)
-                if agent_row is not None and agent_row.deleted_at is None:
-                    profile_uuid = profile_uuid or agent_row.profile_id
-                else:
-                    agent_row = None
+                if agent_row is None or agent_row.deleted_at is not None or not agent_row.enabled:
+                    raise RuntimeConfigError("Agent 不存在、已停用或已删除")
+                profile_uuid = profile_uuid or agent_row.profile_id
             if profile_uuid is not None:
                 profile_row = await self.session.get(AgentProfile, profile_uuid)
-                if profile_row is not None and profile_row.deleted_at is not None:
-                    profile_row = None
-            if profile_row is not None and profile_row.primary_model_id:
+                if profile_row is None or profile_row.deleted_at is not None or not profile_row.enabled:
+                    raise RuntimeConfigError("Profile 不存在、已停用或已删除")
+                if not profile_row.primary_model_id:
+                    raise RuntimeConfigError("Profile 未配置主模型")
                 model_row = await self.session.get(LLMModel, profile_row.primary_model_id)
-            if model_row is None:
-                from sqlalchemy import select
-
+                if not _model_available(model_row):
+                    raise RuntimeConfigError("Profile 绑定的主模型不存在、已停用或已删除")
+            else:
                 model_row = (
                     await self.session.execute(
-                        select(LLMModel).where(LLMModel.key == "default-chat")
+                        select(LLMModel).where(
+                            LLMModel.key == "default-chat",
+                            LLMModel.enabled.is_(True),
+                            LLMModel.delete_state == "active",
+                        )
                     )
                 ).scalar_one_or_none()
             if model_row is not None:
                 provider_row = await self.session.get(LLMProvider, model_row.provider_id)
-            else:
-                from sqlalchemy import select
-
+                if not _provider_available(provider_row):
+                    raise RuntimeConfigError("模型绑定的 Provider 不存在、已停用或已删除")
+            elif profile_row is None:
                 provider_row = (
                     await self.session.execute(
-                        select(LLMProvider).where(LLMProvider.key == "default")
+                        select(LLMProvider).where(
+                            LLMProvider.key == "default",
+                            LLMProvider.enabled.is_(True),
+                            LLMProvider.delete_state == "active",
+                        )
                     )
                 ).scalar_one_or_none()
 
@@ -1328,19 +1396,21 @@ class LLMRuntime:
                     fb_model_row = await self.session.get(
                         LLMModel, profile_row.fallback_model_id
                     )
-                    if fb_model_row is not None:
-                        result["fallback_model"] = {
-                            "id": str(fb_model_row.id),
-                            "key": fb_model_row.key,
-                            "model_id": fb_model_row.model_id,
-                            "capabilities": dict(fb_model_row.capabilities or {}),
-                            "default_params": dict(fb_model_row.default_params or {}),
-                        }
-                        fb_provider_row = await self.session.get(
-                            LLMProvider, fb_model_row.provider_id
-                        )
-                        if fb_provider_row is not None:
-                            result["fallback_provider"] = self._provider_dict(fb_provider_row)
+                    if not _model_available(fb_model_row):
+                        raise RuntimeConfigError("Profile 的备用模型不存在、已停用或已删除")
+                    fb_provider_row = await self.session.get(
+                        LLMProvider, fb_model_row.provider_id
+                    )
+                    if not _provider_available(fb_provider_row):
+                        raise RuntimeConfigError("Profile 备用模型绑定的 Provider 不存在、已停用或已删除")
+                    result["fallback_model"] = {
+                        "id": str(fb_model_row.id),
+                        "key": fb_model_row.key,
+                        "model_id": fb_model_row.model_id,
+                        "capabilities": dict(fb_model_row.capabilities or {}),
+                        "default_params": dict(fb_model_row.default_params or {}),
+                    }
+                    result["fallback_provider"] = self._provider_dict(fb_provider_row)
             if agent_row is not None:
                 result["agent"] = {
                     "id": str(agent_row.id),
@@ -1355,36 +1425,24 @@ class LLMRuntime:
                     "output_constraints": dict(agent_row.output_constraints or {}),
                     "allowed_override_fields": list(agent_row.allowed_override_fields or []),
                 }
+        except LLMError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 无表/无库时降级为 env
             logger.debug("加载 DB LLM 配置失败，回退 env: %s", exc)
         return result
 
     def _provider_dict(self, row: LLMProvider) -> dict[str, Any]:
-        credentials: dict[str, Any] = {}
-        headers: dict[str, str] = {}
-        proxy: str | None = None
-        if row.credentials_encrypted:
-            try:
-                decrypted = decrypt_secret(row.credentials_encrypted)
-                try:
-                    parsed = json.loads(decrypted)
-                    credentials = parsed if isinstance(parsed, dict) else {"api_key": str(parsed)}
-                except json.JSONDecodeError:
-                    credentials = {"api_key": decrypted}
-            except CryptoError as exc:
-                logger.warning("Provider 凭据解密失败: %s", exc)
-        if row.headers_encrypted:
-            try:
-                parsed_headers = json.loads(decrypt_secret(row.headers_encrypted))
-                if isinstance(parsed_headers, dict):
-                    headers = {str(k): str(v) for k, v in parsed_headers.items()}
-            except (CryptoError, json.JSONDecodeError) as exc:
-                logger.warning("Provider Header 解密失败: %s", exc)
-        if row.proxy_encrypted:
-            try:
-                proxy = decrypt_secret(row.proxy_encrypted)
-            except CryptoError as exc:
-                logger.warning("Provider 代理解密失败: %s", exc)
+        try:
+            credentials, headers, proxy = decrypt_provider_material(
+                credentials_encrypted=row.credentials_encrypted,
+                headers_encrypted=row.headers_encrypted,
+                proxy_encrypted=row.proxy_encrypted,
+            )
+        except (CryptoError, MasterKeyError, json.JSONDecodeError) as exc:
+            logger.warning("Provider %s 凭据解密失败: %s", row.key, exc)
+            raise RuntimeConfigError(
+                f"Provider {row.key} 凭据解密失败，请检查 LLM_CREDENTIAL_MASTER_KEY 配置"
+            ) from exc
         return {
             "id": str(row.id),
             "key": row.key,

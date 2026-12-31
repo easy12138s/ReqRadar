@@ -125,6 +125,34 @@ def reencrypt_envelope(
     return encrypt_secret(plaintext, raw_key)
 
 
+def decrypt_provider_material(
+    *,
+    credentials_encrypted: dict | str | None,
+    headers_encrypted: dict | str | None = None,
+    proxy_encrypted: dict | str | None = None,
+) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """解密 Provider 的凭据、Header 与代理，供 Runtime 与管理端共用。"""
+    credentials: dict[str, str] = {}
+    if credentials_encrypted:
+        raw = decrypt_secret(credentials_encrypted)
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            credentials = {"api_key": raw}
+        else:
+            if isinstance(parsed, dict):
+                credentials = {str(k): str(v) for k, v in parsed.items()}
+            else:
+                credentials = {"api_key": str(parsed)}
+    headers: dict[str, str] = {}
+    if headers_encrypted:
+        parsed_headers = json.loads(decrypt_secret(headers_encrypted))
+        if isinstance(parsed_headers, dict):
+            headers = {str(k): str(v) for k, v in parsed_headers.items()}
+    proxy = decrypt_secret(proxy_encrypted) if proxy_encrypted else None
+    return credentials, headers, proxy
+
+
 def mask_secret(secret: str | None) -> str:
     """仅展示后 4 位。"""
     value = str(secret or "")

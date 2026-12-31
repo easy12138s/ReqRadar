@@ -199,6 +199,10 @@ class RuntimeExecutionClient:
         response_format = {"kind": structured_kind, "schema": schema}
         allowed = self._allowed_override_fields()
         overrides: dict[str, Any] = {}
+        if max_tokens is not None:
+            cap = int(self.capabilities.max_output_tokens or 0)
+            if cap > 0:
+                max_tokens = min(int(max_tokens), cap)
         if max_tokens is not None and "max_output_tokens" in allowed:
             overrides["max_output_tokens"] = int(max_tokens)
         request = ModelRequest(

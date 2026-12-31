@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 
@@ -161,6 +162,21 @@ def test_crypto_roundtrip_rotation_and_errors(monkeypatch):
         parse_master_key("not-base64")
     with pytest.raises(MasterKeyError):
         parse_master_key(base64.b64encode(b"short").decode())
+    from reqradar.llm.crypto import decrypt_provider_material
+
+    creds_env = encrypt_secret(json.dumps({"api_key": "sk-db"}), key1)
+    headers_env = encrypt_secret(json.dumps({"X-Tenant": "t1"}), key1)
+    proxy_env = encrypt_secret("http://proxy.example.com:8080", key1)
+    monkeypatch.setenv("LLM_CREDENTIAL_MASTER_KEY", key1)
+    material = decrypt_provider_material(
+        credentials_encrypted=creds_env,
+        headers_encrypted=headers_env,
+        proxy_encrypted=proxy_env,
+    )
+    assert material == ({"api_key": "sk-db"}, {"X-Tenant": "t1"}, "http://proxy.example.com:8080")
+    monkeypatch.delenv("LLM_CREDENTIAL_MASTER_KEY", raising=False)
+    with pytest.raises(MasterKeyNotConfiguredError):
+        decrypt_provider_material(credentials_encrypted=creds_env)
     assert mask_secret("sk-secret-value-1234") == "****1234"
     assert mask_secret("abc") == "****"
     assert mask_secret("") == ""

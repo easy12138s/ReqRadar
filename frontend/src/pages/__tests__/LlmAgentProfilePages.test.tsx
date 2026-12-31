@@ -105,6 +105,34 @@ describe('LlmProfilesPage', () => {
     });
   });
 
+  it('preserves unedited params, retry fields and budget currencies when editing', async () => {
+    const user = userEvent.setup();
+    const richProfile = {
+      ...profile,
+      params: { temperature: 0.2, top_p: 0.9, capability_policy: 'auto_fallback' },
+      budget: { CNY: 10, USD: 5 },
+      retry_policy: { max_retries: 2, backoff_base_ms: 500, backoff_max_ms: 8000 },
+    };
+    listProfiles.mockResolvedValue({ items: [richProfile], total: 1, limit: 50, offset: 0 });
+    updateProfile.mockResolvedValue({ ...richProfile, name: '改名 Profile' });
+    wrap(<LlmProfilesPage />);
+    await screen.findByText('默认 Profile');
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    const nameInput = screen.getByLabelText(/^名称/);
+    await user.clear(nameInput);
+    await user.type(nameInput, '改名 Profile');
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(updateProfile).toHaveBeenCalled());
+    const [profileId, payload] = updateProfile.mock.calls[0];
+    expect(profileId).toBe('pf-1');
+    expect(payload).toMatchObject({
+      name: '改名 Profile',
+      params: { temperature: 0.2, top_p: 0.9, capability_policy: 'auto_fallback' },
+      budget: { CNY: 10, USD: 5 },
+      retry_policy: { max_retries: 2, backoff_base_ms: 500, backoff_max_ms: 8000 },
+    });
+  });
+
   it('shows version history and rolls back to an older version', async () => {
     const user = userEvent.setup();
     wrap(<LlmProfilesPage />);

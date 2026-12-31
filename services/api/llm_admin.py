@@ -30,17 +30,18 @@ from reqradar.kernel.models import (
     OperationAuditLog,
 )
 from reqradar.llm import agents as agent_service
-from reqradar.llm import records
 from reqradar.llm.contracts import (
     CapabilityDeclaration,
     ExecutionContext,
     LLMError,
     LLMErrorType,
     ModelRequest,
+    merge_usage,
 )
 from reqradar.llm.crypto import (
     CryptoError,
     MasterKeyError,
+    decrypt_provider_material,
     decrypt_secret,
     encrypt_secret,
     mask_last4,
@@ -274,28 +275,14 @@ def _decrypt_provider_row(row: LLMProvider) -> dict[str, Any]:
     credentials: dict[str, Any] = {}
     headers: dict[str, str] = {}
     proxy: str | None = None
-    if row.credentials_encrypted:
-        try:
-            raw = decrypt_secret(row.credentials_encrypted)
-            try:
-                parsed = json.loads(raw)
-                credentials = parsed if isinstance(parsed, dict) else {"api_key": str(parsed)}
-            except json.JSONDecodeError:
-                credentials = {"api_key": raw}
-        except (CryptoError, MasterKeyError) as exc:
-            logger.warning("Provider 凭据解密失败: %s", exc)
-    if row.headers_encrypted:
-        try:
-            parsed = json.loads(decrypt_secret(row.headers_encrypted))
-            if isinstance(parsed, dict):
-                headers = {str(k): str(v) for k, v in parsed.items()}
-        except (CryptoError, MasterKeyError, json.JSONDecodeError) as exc:
-            logger.warning("Provider Header 解密失败: %s", exc)
-    if row.proxy_encrypted:
-        try:
-            proxy = decrypt_secret(row.proxy_encrypted)
-        except (CryptoError, MasterKeyError) as exc:
-            logger.warning("Provider 代理解密失败: %s", exc)
+    try:
+        credentials, headers, proxy = decrypt_provider_material(
+            credentials_encrypted=row.credentials_encrypted,
+            headers_encrypted=row.headers_encrypted,
+            proxy_encrypted=row.proxy_encrypted,
+        )
+    except (CryptoError, MasterKeyError, json.JSONDecodeError) as exc:
+        logger.warning("Provider 凭据解密失败: %s", exc)
     return {
         "id": str(row.id),
         "key": row.key,
@@ -1263,6 +1250,11 @@ def build_llm_admin_router(
         row = await session.get(LLMProvider, _uuid_or_404(provider_id, "Provider"))
         if row is None:
             raise HTTPException(status_code=404, detail="Provider 不存在")
+        if row.delete_state in ("soft_deleted", "purged"):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "PROVIDER_DELETED", "message": "已删除的 Provider 不可修改"}},
+            )
         try:
             if body.api_key is not None:
                 if body.api_key:
@@ -1807,6 +1799,11 @@ def build_llm_admin_router(
                 status_code=400,
                 detail={"error": {"code": "MODEL_REFERENCE_INVALID", "message": str(exc)}},
             )
+        if isinstance(exc, agent_service.ProfileInUseError):
+            return HTTPException(
+                status_code=409,
+                detail={"error": {"code": "PROFILE_IN_USE", "message": str(exc)}},
+            )
         if isinstance(exc, agent_service.VersionNotFoundError):
             return HTTPException(
                 status_code=404,
@@ -2317,70 +2314,123 @@ def build_llm_admin_router(
             start_time=start_time or from_time,
             end_time=end_time or to_time,
         )
-        joined = (
-            await session.execute(
-                select(
-                    LLMCallRecord,
-                    AnalysisRunRecord.project_id,
-                    AnalysisRunRecord.agent_key,
-                )
-                .join(AnalysisRunRecord, LLMCallRecord.run_id == AnalysisRunRecord.run_id)
-                .where(*clauses)
-                .order_by(LLMCallRecord.created_at.asc())
+        def _new_stats() -> dict[str, Any]:
+            return {
+                "call_count": 0,
+                "retry_count": 0,
+                "fallback_count": 0,
+                "usage": {},
+                "buckets": {},
+                "unpriced": 0,
+            }
+
+        def _accumulate(stats: dict[str, Any], row: Any) -> None:
+            stats["call_count"] += 1
+            if row.retry_of_call_id is not None or int(row.attempt_index or 0) > 0:
+                stats["retry_count"] += 1
+            if row.fallback_used:
+                stats["fallback_count"] += 1
+            stats["usage"] = merge_usage(stats["usage"], row.usage or {})
+            if row.total_cost is None or not row.currency:
+                stats["unpriced"] += 1
+                return
+            bucket = stats["buckets"].setdefault(
+                row.currency, {"estimated": 0.0, "provider_reported": 0.0}
             )
-        ).all()
-        calls = [row[0] for row in joined]
-        aggregate = records.aggregate_run_calls(calls)
+            source = "provider_reported" if row.cost_source == "provider_reported" else "estimated"
+            bucket[source] = round(bucket[source] + float(row.total_cost or 0.0), 10)
+
+        def _payload(stats: dict[str, Any]) -> dict[str, Any]:
+            cost_total: dict[str, Any] = {}
+            for currency in sorted(stats["buckets"]):
+                bucket = stats["buckets"][currency]
+                cost_total[currency] = {
+                    "estimated": round(bucket["estimated"], 10),
+                    "provider_reported": round(bucket["provider_reported"], 10),
+                }
+            cost_total["unpriced_call_count"] = stats["unpriced"]
+            return {
+                "call_count": stats["call_count"],
+                "retry_count": stats["retry_count"],
+                "fallback_count": stats["fallback_count"],
+                "usage": stats["usage"],
+                "cost_total": cost_total,
+            }
+
+        stmt = (
+            select(
+                LLMCallRecord.currency,
+                LLMCallRecord.cost_source,
+                LLMCallRecord.total_cost,
+                LLMCallRecord.usage,
+                LLMCallRecord.agent_key,
+                LLMCallRecord.task_type,
+                LLMCallRecord.retry_of_call_id,
+                LLMCallRecord.attempt_index,
+                LLMCallRecord.fallback_used,
+                AnalysisRunRecord.project_id,
+                AnalysisRunRecord.agent_key.label("run_agent_key"),
+            )
+            .join(AnalysisRunRecord, LLMCallRecord.run_id == AnalysisRunRecord.run_id)
+            .where(*clauses)
+        )
+        overall = _new_stats()
+        by_project_stats: dict[str, dict[str, Any]] = {}
+        by_agent_stats: dict[tuple[str, str], dict[str, Any]] = {}
+        stream = await session.stream(stmt)
+        try:
+            async for row in stream:
+                _accumulate(overall, row)
+                project_key = str(row.project_id) if row.project_id else "none"
+                _accumulate(by_project_stats.setdefault(project_key, _new_stats()), row)
+                raw_agent = row.agent_key or row.run_agent_key
+                if raw_agent:
+                    agent_group = ("agent", str(raw_agent))
+                elif row.task_type in ("capability_test", "connection_test"):
+                    agent_group = ("system_test", "")
+                else:
+                    agent_group = ("unattributed", "")
+                _accumulate(by_agent_stats.setdefault(agent_group, _new_stats()), row)
+        finally:
+            await stream.close()
+
+        aggregate = _payload(overall)
         buckets = {
             key: value
-            for key, value in (aggregate.get("cost_total") or {}).items()
+            for key, value in aggregate["cost_total"].items()
             if key != "unpriced_call_count"
         }
-        by_project_groups: dict[str, list[LLMCallRecord]] = {}
-        by_agent_groups: dict[tuple[str, str], list[LLMCallRecord]] = {}
-        for call, run_project_id, run_agent_key in joined:
-            project_key = str(run_project_id) if run_project_id else "none"
-            raw_agent = call.agent_key or run_agent_key
-            if raw_agent:
-                agent_group = ("agent", str(raw_agent))
-            elif call.task_type in ("capability_test", "connection_test"):
-                agent_group = ("system_test", "")
-            else:
-                agent_group = ("unattributed", "")
-            by_project_groups.setdefault(project_key, []).append(call)
-            by_agent_groups.setdefault(agent_group, []).append(call)
         by_project = []
-        for project_key, group_calls in sorted(by_project_groups.items()):
-            agg = records.aggregate_run_calls(group_calls)
+        for project_key, stats in sorted(by_project_stats.items()):
+            payload = _payload(stats)
             by_project.append(
                 {
                     "project_id": None if project_key == "none" else project_key,
-                    "call_count": agg["call_count"],
-                    "usage": agg["usage"],
-                    "cost_total": agg["cost_total"],
+                    "call_count": payload["call_count"],
+                    "usage": payload["usage"],
+                    "cost_total": payload["cost_total"],
                 }
             )
         by_agent = []
-        for (scope, agent_value), group_calls in sorted(by_agent_groups.items()):
-            agg = records.aggregate_run_calls(group_calls)
+        for (scope, agent_value), stats in sorted(by_agent_stats.items()):
+            payload = _payload(stats)
             by_agent.append(
                 {
                     "agent_key": agent_value if scope == "agent" else None,
                     "scope": scope,
-                    "call_count": agg["call_count"],
-                    "usage": agg["usage"],
-                    "cost_total": agg["cost_total"],
+                    "call_count": payload["call_count"],
+                    "usage": payload["usage"],
+                    "cost_total": payload["cost_total"],
                 }
             )
         by_currency = [
             {"currency": currency, **bucket} for currency, bucket in sorted(buckets.items())
         ]
-        unpriced = int((aggregate.get("cost_total") or {}).get("unpriced_call_count", 0))
         return {
             "call_count": aggregate["call_count"],
             "retry_count": aggregate["retry_count"],
             "fallback_count": aggregate["fallback_count"],
-            "unpriced_call_count": unpriced,
+            "unpriced_call_count": overall["unpriced"],
             "usage": aggregate["usage"],
             "cost_total": aggregate["cost_total"],
             "buckets": buckets,

@@ -93,6 +93,39 @@ async def test_profile_model_validation_and_connection_override(runtime_pg):
 
 
 @pytest.mark.asyncio
+async def test_soft_delete_profile_blocked_while_agent_references_it(runtime_pg):
+    factory = runtime_pg["async_factory"]
+    _, primary_id, _, _ = await _seed_models(factory)
+    async with factory() as session:
+        profile = await agent_service.create_profile(
+            session,
+            {"key": "p-ref", "name": "Profile", "primary_model_id": primary_id},
+        )
+        agent = await agent_service.create_agent(
+            session,
+            {
+                "key": "agent-ref",
+                "name": "Agent",
+                "profile_id": str(profile.id),
+                "tools": ["read_file"],
+            },
+        )
+        await session.commit()
+        agent_id, profile_id = str(agent.id), str(profile.id)
+
+    async with factory() as session:
+        with pytest.raises(agent_service.ProfileInUseError):
+            await agent_service.soft_delete_profile(session, profile_id)
+        await session.rollback()
+        await agent_service.soft_delete_agent(session, agent_id)
+        await session.commit()
+    async with factory() as session:
+        deleted = await agent_service.soft_delete_profile(session, profile_id)
+        await session.commit()
+        assert deleted.deleted_at is not None and deleted.enabled is False
+
+
+@pytest.mark.asyncio
 async def test_agent_versioning_rollback_soft_delete_history(runtime_pg):
     factory = runtime_pg["async_factory"]
     _, primary_id, fallback_id, _ = await _seed_models(factory)

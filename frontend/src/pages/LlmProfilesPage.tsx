@@ -38,24 +38,44 @@ const EMPTY_FORM = {
   enabled: true,
 };
 
-function parseRetry(form: typeof EMPTY_FORM): Record<string, unknown> {
-  const retry: Record<string, unknown> = {};
+function parseRetry(
+  form: typeof EMPTY_FORM,
+  existing: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const retry: Record<string, unknown> = { ...existing };
   if (form.max_retries !== '') retry.max_retries = Number(form.max_retries);
+  else delete retry.max_retries;
   if (form.backoff_base_ms !== '') retry.backoff_base_ms = Number(form.backoff_base_ms);
+  else delete retry.backoff_base_ms;
   return retry;
 }
 
-function parseParams(form: typeof EMPTY_FORM): Record<string, unknown> {
-  const params: Record<string, unknown> = {};
+function parseParams(
+  form: typeof EMPTY_FORM,
+  existing: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const params: Record<string, unknown> = { ...existing };
   if (form.temperature !== '') params.temperature = Number(form.temperature);
+  else delete params.temperature;
   if (form.max_output_tokens !== '') params.max_output_tokens = Number(form.max_output_tokens);
+  else delete params.max_output_tokens;
   if (form.thinking.trim()) params.thinking = form.thinking.trim();
+  else delete params.thinking;
   return params;
 }
 
-function parseBudget(form: typeof EMPTY_FORM): Record<string, unknown> {
-  if (!form.budget_limit.trim()) return {};
-  return { [form.budget_currency.trim().toUpperCase()]: Number(form.budget_limit) };
+function parseBudget(
+  form: typeof EMPTY_FORM,
+  existing: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const budget: Record<string, unknown> = { ...existing };
+  const currency = form.budget_currency.trim().toUpperCase();
+  if (!form.budget_limit.trim()) {
+    if (currency) delete budget[currency];
+    return budget;
+  }
+  budget[currency || 'CNY'] = Number(form.budget_limit);
+  return budget;
 }
 
 export default function LlmProfilesPage({ embedded = false }: { embedded?: boolean }) {
@@ -88,10 +108,10 @@ export default function LlmProfilesPage({ embedded = false }: { embedded?: boole
         description: form.description.trim() || null,
         primary_model_id: form.primary_model_id,
         fallback_model_id: form.fallback_model_id || null,
-        params: parseParams(form),
-        budget: parseBudget(form),
+        params: parseParams(form, editing?.params ?? {}),
+        budget: parseBudget(form, editing?.budget ?? {}),
         timeout_ms: form.timeout_ms ? Number(form.timeout_ms) : null,
-        retry_policy: parseRetry(form),
+        retry_policy: parseRetry(form, editing?.retry_policy ?? {}),
         enabled: form.enabled,
       };
       if (editing) return updateLlmProfile(editing.id, payload);

@@ -48,6 +48,10 @@ class ModelReferenceError(ValueError):
     pass
 
 
+class ProfileInUseError(ValueError):
+    pass
+
+
 class VersionNotFoundError(ValueError):
     pass
 
@@ -459,6 +463,17 @@ async def soft_delete_profile(
     row = await session.get(AgentProfile, _uuid_or_none(profile_id))
     if row is None:
         raise AgentNotFoundError("Profile 不存在")
+    active_agents = (
+        await session.execute(
+            select(Agent).where(
+                Agent.profile_id == row.id,
+                Agent.deleted_at.is_(None),
+                Agent.enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    if active_agents:
+        raise ProfileInUseError("Profile 仍被启用的 Agent 引用，请先停用或删除 Agent")
     row.enabled = False
     row.deleted_at = _now()
     row.updated_by = actor

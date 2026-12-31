@@ -159,9 +159,7 @@ async def _open_execution_client(
 
                     agent_row = (
                         await session.execute(
-                            select(Agent).where(
-                                Agent.key == "default", Agent.deleted_at.is_(None)
-                            )
+                            select(Agent).where(Agent.key == "default")
                         )
                     ).scalar_one_or_none()
                     if agent_row is not None and agent_row.profile_id:
@@ -170,6 +168,14 @@ async def _open_execution_client(
                         )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("读取默认 Agent/Profile 失败，回退 LegacyExecutionContext: %s", exc)
+            if agent_row is not None and (
+                agent_row.deleted_at is not None or not agent_row.enabled
+            ):
+                raise LLMError("默认 Agent 不存在、已停用或已删除，无法执行分析")
+            if profile_row is not None and (
+                profile_row.deleted_at is not None or not profile_row.enabled
+            ):
+                raise LLMError("默认 Profile 已停用或已删除，无法执行分析")
             if agent_row is not None:
                 context = ExecutionContext(
                     run_id=run_id,
