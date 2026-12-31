@@ -36,7 +36,9 @@ export default function SessionListPage() {
   const paths = analysisPaths;
   const newPath = projectId ? `${paths.new}?projectId=${projectId}` : paths.new;
   const perm = usePermission(projectId || undefined);
-  const canCreate = perm.isGlobalAdmin || hasAnyProjectWrite(user);
+  const canCreate = projectId
+    ? perm.canWrite
+    : perm.isGlobalAdmin || hasAnyProjectWrite(user);
   const filterParam = searchParams.get('filter') ?? '';
   const statusParam = (searchParams.get('status') ?? '') as SessionStatus | '';
   const qParam = searchParams.get('q') ?? '';
@@ -173,7 +175,7 @@ export default function SessionListPage() {
         actions={
           <>
             {projectSelect}
-            {projectId && (
+            {projectId && perm.canView && (
               <Link to={`/projects/${projectId}/evaluation`}><Button variant="secondary" icon={<ClipboardCheck size={14} />}>评测与验证</Button></Link>
             )}
             {canCreate && (

@@ -113,4 +113,24 @@ describe('SessionListPage analysis center', () => {
     fireEvent.click(screen.getByRole('button', { name: '新建分析' }));
     expect(await screen.findByTestId('location')).toHaveTextContent('/analysis/new?projectId=p1');
   });
+
+  it('hides create entry when filtered project has no write access even if another project is writable', async () => {
+    authUser.current = {
+      ...projectWriter(),
+      project_scope: ['p1', 'p2'],
+      project_roles: { p1: 'viewer', p2: 'dev' },
+    };
+    renderPage('/analysis?projectId=p1');
+    expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /评测与验证/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '新建分析' })).not.toBeInTheDocument();
+  });
+
+  it('hides evaluation and create entries for an inaccessible project filter', async () => {
+    authUser.current = projectWriter();
+    renderPage('/analysis?projectId=p2');
+    expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /评测与验证/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '新建分析' })).not.toBeInTheDocument();
+  });
 });
