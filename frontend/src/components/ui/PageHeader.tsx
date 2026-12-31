@@ -6,6 +6,7 @@ interface PageHeaderProps {
   title: string;
   /** 标题被截断时用于悬停查看完整文本。 */
   titleTooltip?: string;
+  /** 保留属性兼容现有调用；页面标题不再展示副标题说明。 */
   subtitle?: string;
   back?: boolean;
   backTo?: string;
@@ -15,8 +16,8 @@ interface PageHeaderProps {
   level?: 1 | 2;
 }
 
-/** 页面唯一标题契约：标题 20/600、说明 13、可选返回与 1 主 + 0–2 次操作。 */
-export default function PageHeader({ title, titleTooltip, subtitle, back = false, backTo, backLabel = '返回上一页', actions, level = 1 }: PageHeaderProps) {
+/** 页面唯一标题契约：标题 20/600、可选返回与 1 主 + 0–2 次操作。 */
+export default function PageHeader({ title, titleTooltip, back = false, backTo, backLabel = '返回上一页', actions, level = 1 }: PageHeaderProps) {
   const HeadingTag = level === 2 ? 'h2' : 'h1';
   const navigate = useNavigate();
   return (
@@ -34,7 +35,6 @@ export default function PageHeader({ title, titleTooltip, subtitle, back = false
       )}
       <div className="rr-page-header-main">
         <HeadingTag title={titleTooltip}>{title}</HeadingTag>
-        {subtitle && <p className="rr-page-header-subtitle">{subtitle}</p>}
       </div>
       {actions && <div className="rr-page-header-actions">{actions}</div>}
     </header>
