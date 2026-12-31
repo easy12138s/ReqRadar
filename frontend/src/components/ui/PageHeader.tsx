@@ -16,10 +16,13 @@ interface PageHeaderProps {
   level?: 1 | 2;
 }
 
-/** 页面唯一标题契约：标题 20/600、可选返回与 1 主 + 0–2 次操作。 */
+/** 页面头部：标题仅供无障碍语义，可选返回与 1 主 + 0–2 次操作。 */
 export default function PageHeader({ title, titleTooltip, back = false, backTo, backLabel = '返回上一页', actions, level = 1 }: PageHeaderProps) {
   const HeadingTag = level === 2 ? 'h2' : 'h1';
   const navigate = useNavigate();
+  if (!back && !actions) {
+    return <HeadingTag className="sr-only" title={titleTooltip}>{title}</HeadingTag>;
+  }
   return (
     <header className="rr-page-header">
       {back && (
@@ -34,7 +37,7 @@ export default function PageHeader({ title, titleTooltip, back = false, backTo, 
         </button>
       )}
       <div className="rr-page-header-main">
-        <HeadingTag title={titleTooltip}>{title}</HeadingTag>
+        <HeadingTag className="sr-only" title={titleTooltip}>{title}</HeadingTag>
       </div>
       {actions && <div className="rr-page-header-actions">{actions}</div>}
     </header>
