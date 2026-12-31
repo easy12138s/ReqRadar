@@ -77,7 +77,13 @@ async def resolve_task_agent(
 async def resolve_profile(db: AsyncSession, profile_id: Any) -> dict[str, Any] | None:
     if not profile_id:
         return None
-    row = await db.get(AgentProfile, profile_id)
+    from uuid import UUID
+
+    try:
+        pid = profile_id if isinstance(profile_id, UUID) else UUID(str(profile_id))
+    except (ValueError, TypeError):
+        return None
+    row = await db.get(AgentProfile, pid)
     if row is None or row.deleted_at is not None or not row.enabled:
         return None
     primary = await db.get(LLMModel, row.primary_model_id) if row.primary_model_id else None
@@ -170,3 +176,75 @@ def model_meets_requirements(capabilities: dict[str, Any] | None, requirements: 
     if min_ctx and int(caps.get("context_window") or 0) < int(min_ctx):
         return False, f"context_window<{min_ctx}"
     return True, None
+
+
+async def build_run_snapshot(
+    db: AsyncSession,
+    *,
+    run_type: str,
+    input_snapshot: dict[str, Any] | None = None,
+    task_roles: tuple[str, ...] = ("primary_analysis", "report_generation", "review_quality"),
+    server_budget_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 Run 多角色快照（Agent key/version、model_role、Profile 版本、模板、prompt hash、assembler 版本、预算）。"""
+    import hashlib
+
+    from reqradar.cognitive_rt.artifacts import template_registry
+    from reqradar.cognitive_rt.harness.budgets import resolve_budget
+    from reqradar.cognitive_rt.harness.tools import manifest_for_tools, resolve_effective_tools
+    from reqradar.cognitive_rt.prompts.assembler import ASSEMBLER_VERSION, build_system_prefix
+
+    template = template_registry.resolve_template_for_run(run_type, input_snapshot)
+    agents: dict[str, Any] = {}
+    effective_tools: list[str] = []
+    primary_run_params: dict[str, Any] = {}
+    for task_role in task_roles:
+        resolved = await resolve_role_config(db, task_role)
+        if resolved is None:
+            continue
+        agent = dict(resolved["agent"])
+        tools = []
+        try:
+            tools = resolve_effective_tools(
+                task_role=task_role, run_type=run_type,
+                agent_tools=agent.get("tools") or [], strict_primary=(task_role == "primary_analysis"),
+            )
+        except Exception:  # noqa: BLE001
+            tools = []
+        try:
+            system = build_system_prefix(
+                task_role=task_role, agent_config=agent, effective_tools=tools,
+                tool_manifest=manifest_for_tools(tools), template=template,
+                assembler_version=ASSEMBLER_VERSION,
+            )
+            prompt_hash = hashlib.sha256(system.encode("utf-8")).hexdigest()
+        except Exception:  # noqa: BLE001
+            prompt_hash = None
+        if task_role == "primary_analysis":
+            effective_tools = list(tools)
+            primary_run_params = dict(agent.get("run_params") or {})
+        agents[task_role] = {
+            "task_role": task_role,
+            "agent_key": resolved.get("agent_key"),
+            "agent_version": resolved.get("agent_version"),
+            "model_role": resolved.get("model_role"),
+            "model_role_fallback_from": resolved.get("model_role_fallback_from"),
+            "profile_id": resolved.get("profile_id"),
+            "profile_version": resolved.get("profile_version"),
+            "system_prompt": agent.get("system_prompt"),
+            "system_prompt_hash": prompt_hash,
+            "tools": agent.get("tools") or [],
+            "effective_tools": tools,
+            "run_params": dict(agent.get("run_params") or {}),
+        }
+    return {
+        "schema_version": "v1",
+        "run_type": run_type,
+        "assembler_version": ASSEMBLER_VERSION,
+        "template": template,
+        "template_key": template["template_key"],
+        "template_version": template["template_version"],
+        "agents": agents,
+        "effective_tools": effective_tools,
+        "budget": resolve_budget(run_type, run_params=primary_run_params, server_override=server_budget_override),
+    }

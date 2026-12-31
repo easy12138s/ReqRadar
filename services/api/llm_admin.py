@@ -179,6 +179,7 @@ class AgentCreate(BaseModel):
     key: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     role: str | None = Field(default=None, max_length=64)
+    model_role: str | None = Field(default=None, max_length=32)
     system_prompt: str = ""
     profile_id: str | None = None
     context_config: dict[str, Any] = Field(default_factory=dict)
@@ -195,6 +196,7 @@ class AgentUpdate(BaseModel):
     key: str | None = None
     name: str | None = Field(default=None, max_length=200)
     role: str | None = Field(default=None, max_length=64)
+    model_role: str | None = Field(default=None, max_length=32)
     system_prompt: str | None = None
     profile_id: str | None = None
     context_config: dict[str, Any] | None = None
@@ -1813,7 +1815,110 @@ def build_llm_admin_router(
             return HTTPException(status_code=404, detail={"error": {"code": "NOT_FOUND", "message": str(exc)}})
         return HTTPException(status_code=400, detail={"error": {"code": "INVALID_REQUEST", "message": str(exc)}})
 
-    async def _preview_agent(session: AsyncSession, agent_row: Agent) -> dict[str, Any]:
+    def _mask_sensitive(value: Any) -> Any:
+        sensitive = ("api_key", "secret", "password", "token", "authorization", "credential", "headers")
+        if isinstance(value, dict):
+            return {
+                str(k): ("***" if any(s in str(k).lower() for s in sensitive) else _mask_sensitive(v))
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_mask_sensitive(v) for v in value]
+        if isinstance(value, str):
+            import re
+
+            return re.sub(r"(sk-|tp-)[A-Za-z0-9_\-]+", "***", value)
+        return value
+
+    async def _preview_agent(
+        session: AsyncSession,
+        agent_row: Agent,
+        *,
+        mode: str = "config",
+        source: str = "sample",
+        session_id: str | None = None,
+        pasted_text: str | None = None,
+        run_type: str = "FULL_ANALYSIS",
+    ) -> dict[str, Any]:
+        if mode == "assembled":
+            from reqradar.cognitive_rt.artifacts import template_registry
+            from reqradar.cognitive_rt.harness.budgets import resolve_budget
+            from reqradar.cognitive_rt.harness.tools import manifest_for_tools, resolve_effective_tools
+            from reqradar.cognitive_rt.prompts.assembler import PromptAssembler
+
+            task_role = agent_row.role or "primary_analysis"
+            try:
+                effective_tools = resolve_effective_tools(
+                    task_role=task_role, run_type=run_type,
+                    agent_tools=list(agent_row.tools or []), strict_primary=False,
+                )
+            except Exception:  # noqa: BLE001
+                effective_tools = []
+            dynamic_context: dict[str, Any]
+            if source == "session" and session_id:
+                from reqradar.kernel.models import CognitiveSession
+
+                try:
+                    sid = UUID(str(session_id))
+                except (ValueError, TypeError) as exc:
+                    raise HTTPException(status_code=400, detail={"error": {"code": "INVALID_SESSION", "message": "session_id 非法"}}) from exc
+                srow = await session.get(CognitiveSession, sid)
+                if srow is None:
+                    raise HTTPException(status_code=404, detail={"error": {"code": "NOT_FOUND", "message": "Session 不存在"}})
+                snap = dict((srow.config or {}).get("input_snapshot") or {})
+                dynamic_context = {
+                    "source": "session",
+                    "session_id": str(srow.session_id),
+                    "session_status": srow.status,
+                    "run_type": run_type,
+                    "input_snapshot": _mask_sensitive(snap),
+                }
+            elif source == "paste":
+                dynamic_context = {
+                    "source": "paste",
+                    "run_type": run_type,
+                    "external_context": {"pasted_requirement": _mask_sensitive(str(pasted_text or "")[:4000])},
+                }
+            else:
+                dynamic_context = {
+                    "source": "sample",
+                    "run_type": run_type,
+                    "sample_context": _mask_sensitive({
+                        "requirement_text": "示例需求（脱敏沙盒）",
+                        "analysis_focus": "示例分析重点",
+                        "api_key": "sk-sample-secret",
+                    }),
+                }
+            template = template_registry.resolve_template_for_run(run_type, {})
+            assembled = PromptAssembler().assemble(
+                task_role=task_role,
+                agent_config={
+                    "system_prompt": agent_row.system_prompt,
+                    "context_config": dict(agent_row.context_config or {}),
+                    "tools": list(agent_row.tools or []),
+                },
+                effective_tools=effective_tools,
+                tool_manifest=manifest_for_tools(effective_tools),
+                template=template,
+                dynamic_context=dynamic_context,
+                token_budget=int(resolve_budget(run_type, run_params=agent_row.run_params or {}).get("token_budget", 8000)),
+            )
+            return {
+                "mode": "assembled",
+                "source": source,
+                "task_role": task_role,
+                "model_role": agent_row.model_role,
+                "system": assembled.system,
+                "messages": assembled.messages,
+                "prompt_hash": assembled.prompt_hash,
+                "assembler_version": assembled.assembler_version,
+                "token_estimate": assembled.token_estimate,
+                "effective_tools": assembled.effective_tools,
+                "effective_budget": resolve_budget(run_type, run_params=agent_row.run_params or {}),
+                "template": {"template_key": template["template_key"], "template_version": template["template_version"]},
+                "redacted": True,
+                "side_effects": False,
+            }
         profile_row = (
             await session.get(AgentProfile, agent_row.profile_id)
             if agent_row.profile_id
@@ -1867,8 +1972,12 @@ def build_llm_admin_router(
             if effective.get("system_prompt") is not None:
                 effective["system_prompt"] = "[agent]"
             return {
+                "mode": "config",
+                "mode_label": "配置解析预览",
                 "effective_params": effective,
                 "tools": resolved.tools,
+                "model_role": agent_row.model_role,
+                "task_role": agent_row.role,
                 "config_resolution_trace": resolved.config_resolution_trace,
             }
         except InvalidOverrideError as exc:
@@ -2161,11 +2270,19 @@ def build_llm_admin_router(
         agent_id: str,
         session: AsyncSession = DBSession,
         user: dict = AdminUser,
+        mode: str = Query(default="config", pattern="^(config|assembled)$"),
+        source: str = Query(default="sample", pattern="^(sample|session|paste)$"),
+        session_id: str | None = Query(default=None),
+        pasted_text: str | None = Query(default=None),
+        run_type: str = Query(default="FULL_ANALYSIS"),
     ) -> dict[str, Any]:
         row = await session.get(Agent, _uuid_or_404(agent_id, "Agent"))
         if row is None:
             raise HTTPException(status_code=404, detail={"error": {"code": "NOT_FOUND", "message": "Agent 不存在"}})
-        return await _preview_agent(session, row)
+        return await _preview_agent(
+            session, row, mode=mode, source=source, session_id=session_id,
+            pasted_text=pasted_text, run_type=run_type,
+        )
 
     # ── P4 观测查询 / 成本聚合 / CSV 导出 ─────────────────────────────
 

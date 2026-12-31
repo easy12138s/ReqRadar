@@ -271,7 +271,10 @@ def build_analysis_router(
 
     @router.post("/api/v2/analysis/sessions/{session_id}/runs", status_code=201)
     async def create_run(session_id: str, request: Request, user: dict = CurrentUser):
-        body = await request.json()
+        raw_body = await request.json()
+        # 用户/LLM 不得放大预算或注入服务端 profile 快照
+        allowed_keys = {"run_type", "conversation_id", "triggered_by_message_id"}
+        body = {k: v for k, v in (raw_body or {}).items() if k in allowed_keys}
         project_id = await _session_project(user, session_id, write=True)
         idem = request.headers.get("Idempotency-Key")
         headers = _headers(

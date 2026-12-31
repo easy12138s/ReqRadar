@@ -11,7 +11,17 @@ from typing import Any
 
 class TaskType(StrEnum):
     REQUIREMENT_ANALYSIS = "requirement_analysis"
+    PRIMARY_ANALYSIS = "primary_analysis"
     REPORT_GENERATION = "report_generation"
+    CONVERSATION_INTENT = "conversation_intent"
+    CONVERSATION_REPLY = "conversation_reply"
+    REPORT_REVIEW = "report_review"
+    REVIEW_QUALITY = "review_quality"
+    WIKI_ORGANIZE = "wiki_organize"
+    KNOWLEDGE_CANDIDATE_DETECTION = "knowledge_candidate_detection"
+    AUXILIARY_RETRIEVAL = "auxiliary_retrieval"
+    AUXILIARY_SUMMARY = "auxiliary_summary"
+    AUXILIARY_WIKI = "auxiliary_wiki"
     CAPABILITY_TEST = "capability_test"
     CONNECTION_TEST = "connection_test"
 

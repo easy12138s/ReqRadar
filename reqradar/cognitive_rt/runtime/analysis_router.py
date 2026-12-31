@@ -310,7 +310,15 @@ async def create_run_v13(session_id: str, body: CreateRunRequest, request: Reque
             sess = await session_service.get_session_row(db, session_id)
             principal.ensure_project(sess.project_id, write=True)
             frozen = dict(body.profile_snapshot or {})
-            if not frozen.get("template"):
+            if not frozen:
+                from reqradar.llm import roles as llm_roles
+
+                frozen = await llm_roles.build_run_snapshot(
+                    db, run_type=body.run_type,
+                    input_snapshot=dict((sess.config or {}).get("input_snapshot") or {}),
+                    server_budget_override=body.budget_override,
+                )
+            elif not frozen.get("template"):
                 frozen["template"] = template_registry.resolve_template_for_run(
                     body.run_type, dict((sess.config or {}).get("input_snapshot") or {})
                 )

@@ -30,6 +30,7 @@ const EMPTY_FORM = {
   key: '',
   name: '',
   role: '',
+  model_role: '',
   system_prompt: '',
   profile_id: '',
   tools: [] as string[],
@@ -85,6 +86,7 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
       const payload: Record<string, unknown> = {
         name: form.name.trim(),
         role: form.role.trim() || null,
+        model_role: form.model_role.trim() || null,
         system_prompt: form.system_prompt,
         profile_id: form.profile_id || null,
         tools: form.tools,
@@ -113,9 +115,9 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
     onError: (err) => message.error(extractErrorMessage(err, '回滚 Agent 失败')),
   });
   const previewMutation = useMutation({
-    mutationFn: (id: string) => previewLlmAgent(id),
-    onSuccess: (data, id) => { setPreview(data); setPreviewTarget(id); },
-    onError: (err) => message.error(extractErrorMessage(err, '加载生效配置失败')),
+    mutationFn: ({ id, mode }: { id: string; mode: 'config' | 'assembled' }) => previewLlmAgent(id, { mode, source: 'sample' }),
+    onSuccess: (data, variables) => { setPreview(data); setPreviewTarget(variables.id); },
+    onError: (err) => message.error(extractErrorMessage(err, '加载预览失败')),
   });
 
   const openCreate = () => {
@@ -130,6 +132,7 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
       key: row.key,
       name: row.name,
       role: row.role ?? '',
+      model_role: row.model_role ?? '',
       system_prompt: row.system_prompt ?? '',
       profile_id: row.profile_id ?? '',
       tools: [...(row.tools ?? [])],
@@ -192,7 +195,8 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
                   <span className="rr-muted">Profile：{profileName(row.profile_id)}</span>
                   <span className="rr-muted">工具：{(row.tools ?? []).length === 0 ? '无（禁止调用工具）' : row.tools.join(', ')}</span>
                   <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <Button size="sm" variant="secondary" loading={previewMutation.isPending && previewMutation.variables === row.id} onClick={() => previewMutation.mutate(row.id)}>预览生效配置</Button>
+                    <Button size="sm" variant="secondary" loading={previewMutation.isPending && previewMutation.variables?.id === row.id} onClick={() => previewMutation.mutate({ id: row.id, mode: 'config' })}>预览生效配置</Button>
+                    <Button size="sm" variant="secondary" loading={previewMutation.isPending && previewMutation.variables?.id === row.id} onClick={() => previewMutation.mutate({ id: row.id, mode: 'assembled' })}>装配预览</Button>
                     <Button size="sm" variant="secondary" onClick={() => setHistoryId(row.id)}>版本历史</Button>
                     <Button size="sm" variant="secondary" onClick={() => openEdit(row)}>编辑</Button>
                     <Button size="sm" variant="danger" onClick={() => setDeleteTarget(row)}>删除</Button>
@@ -218,7 +222,13 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
               <input id="agent-name" className="knowledge-input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
             </FormField>
             <FormField label="角色" htmlFor="agent-role">
-              <input id="agent-role" className="knowledge-input" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} placeholder="requirement_analysis" />
+              <input id="agent-role" className="knowledge-input" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} placeholder="primary_analysis" />
+            </FormField>
+            <FormField label="模型角色" htmlFor="agent-model-role">
+              <select id="agent-model-role" className="knowledge-select" value={form.model_role} onChange={(e) => setForm({ ...form, model_role: e.target.value })}>
+                <option value="">自动（按任务角色）</option>
+                {['primary', 'auxiliary', 'report', 'conversation', 'review'].map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
             </FormField>
             <FormField label="Profile" htmlFor="agent-profile">
               <select id="agent-profile" className="knowledge-select" value={form.profile_id} onChange={(e) => setForm({ ...form, profile_id: e.target.value })}>
@@ -298,9 +308,19 @@ export default function LlmAgentsPage({ embedded = false }: { embedded?: boolean
       {preview && (
         <div className="rr-panel rr-panel--lg" style={{ marginTop: 16 }} role="region" aria-label="Agent 生效配置预览">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <h3 className="rr-card-title">生效配置预览 {previewTarget ? `· ${previewTarget.slice(0, 8)}` : ''}</h3>
+            <h3 className="rr-card-title">{preview.mode === 'assembled' ? '最终装配预览' : '生效配置预览'} {previewTarget ? `· ${previewTarget.slice(0, 8)}` : ''}</h3>
             <Button size="sm" variant="secondary" onClick={() => setPreview(null)}>关闭</Button>
           </div>
+          {preview.mode === 'assembled' && (
+            <div style={{ marginBottom: 8, display: 'flex', gap: 12, flexWrap: 'wrap' }} className="rr-muted">
+              <span>任务角色：{preview.task_role}</span>
+              <span>模型角色：{preview.model_role ?? '—'}</span>
+              <span>Token 估算：{preview.token_estimate}</span>
+              <span>Prompt Hash：{String(preview.prompt_hash ?? '').slice(0, 16)}</span>
+              <span>生效预算：{JSON.stringify(preview.effective_budget ?? {})}</span>
+              <span>模板：{preview.template?.template_key} / {preview.template?.template_version}</span>
+            </div>
+          )}
           <pre className="rr-code-block" style={{ whiteSpace: 'pre-wrap', maxHeight: 360, overflow: 'auto' }}>{JSON.stringify(preview, null, 2)}</pre>
         </div>
       )}

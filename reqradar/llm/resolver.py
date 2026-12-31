@@ -160,12 +160,52 @@ _PROFILE_METADATA_KEYS = {
 }
 
 
+_RUN_PARAMS_BUDGET_KEYS = frozenset(
+    {
+        "max_rounds",
+        "max_tool_calls",
+        "max_no_progress_rounds",
+        "max_consecutive_failures",
+        "max_sub_run_depth",
+        "max_duration_seconds",
+        "token_budget",
+    }
+)
+
+
+def _validate_run_params(run_params: dict[str, Any]) -> None:
+    direct: dict[str, Any] = {}
+    for key, value in run_params.items():
+        if key in ("default", "by_run_type"):
+            continue
+        direct[key] = value
+    if direct:
+        _check_fields("agent", direct)
+    if "default" in run_params:
+        default_params = run_params.get("default") or {}
+        if not isinstance(default_params, dict):
+            raise InvalidOverrideError("default", "agent", "run_params.default 必须为对象")
+        budget_only = {k: v for k, v in default_params.items() if k not in _RUN_PARAMS_BUDGET_KEYS}
+        if budget_only:
+            _check_fields("agent", budget_only)
+    if "by_run_type" in run_params:
+        by_type = run_params.get("by_run_type") or {}
+        if not isinstance(by_type, dict):
+            raise InvalidOverrideError("by_run_type", "agent", "run_params.by_run_type 必须为对象")
+        for run_type, values in by_type.items():
+            if not isinstance(values, dict):
+                raise InvalidOverrideError("by_run_type", "agent", f"by_run_type.{run_type} 必须为对象")
+            other = {k: v for k, v in values.items() if k not in _RUN_PARAMS_BUDGET_KEYS}
+            if other:
+                _check_fields("agent", other)
+
+
 def validate_agent_payload(data: dict[str, Any]) -> None:
-    """校验 Agent 顶层与 run_params 无越权字段。"""
+    """校验 Agent 顶层与 run_params 无越权字段（支持 default/by_run_type 预算覆盖）。"""
     fields = {k: v for k, v in data.items() if k not in _AGENT_METADATA_KEYS}
     _check_fields("agent", fields)
     if isinstance(data.get("run_params"), dict):
-        _check_fields("agent", data["run_params"])
+        _validate_run_params(data["run_params"])
 
 
 def validate_profile_payload(data: dict[str, Any]) -> None:
@@ -270,6 +310,8 @@ def resolve_config(
     if agent_data.get("context_config") is not None:
         agent_layer["context"] = agent_data["context_config"]
     for key, value in (agent_data.get("run_params") or {}).items():
+        if key in ("default", "by_run_type"):
+            continue
         agent_layer[_normalize_key(key)] = value
     agent_layer = _check_fields("agent", agent_layer)
 

@@ -131,6 +131,7 @@ docs/*
 !docs/assets/
 !docs/analysis-refactor-p0-design.md
 !docs/analysis-refactor-acceptance.md
+!docs/llm-execution-platform-implementation.md
 
 # 临时测试/调试文件
 /test_req.md

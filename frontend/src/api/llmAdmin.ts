@@ -181,6 +181,7 @@ export interface LlmAgentRecord {
   key: string;
   name: string;
   role: string | null;
+  model_role?: string | null;
   system_prompt: string;
   profile_id: string | null;
   context_config: Record<string, unknown>;
@@ -208,9 +209,23 @@ export interface LlmConfigVersionRecord {
 }
 
 export interface LlmAgentPreview {
-  effective_params: Record<string, unknown>;
-  tools: string[];
-  config_resolution_trace: Record<string, unknown>;
+  mode?: 'config' | 'assembled';
+  effective_params?: Record<string, unknown>;
+  tools?: string[];
+  config_resolution_trace?: Record<string, unknown>;
+  model_role?: string | null;
+  task_role?: string | null;
+  system?: string;
+  messages?: Array<{ role: string; content: string }>;
+  prompt_hash?: string;
+  assembler_version?: string;
+  token_estimate?: number;
+  effective_tools?: string[];
+  effective_budget?: Record<string, number>;
+  template?: { template_key: string; template_version: string };
+  redacted?: boolean;
+  side_effects?: boolean;
+  source?: string;
 }
 
 export async function listLlmTools(): Promise<{ items: LlmToolMetadata[]; total: number }> {
@@ -278,8 +293,11 @@ export async function rollbackLlmAgent(id: string, version: number): Promise<Llm
   return data;
 }
 
-export async function previewLlmAgent(id: string): Promise<LlmAgentPreview> {
-  const { data } = await client.get(`/llm/agents/${id}/preview`);
+export async function previewLlmAgent(
+  id: string,
+  params?: { mode?: 'config' | 'assembled'; source?: 'sample' | 'session' | 'paste'; session_id?: string; pasted_text?: string; run_type?: string },
+): Promise<LlmAgentPreview> {
+  const { data } = await client.get(`/llm/agents/${id}/preview`, { params });
   return data;
 }
 

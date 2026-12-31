@@ -592,6 +592,75 @@ def test_agent_profile_api_permissions_crud_versions_and_preview(api_env):
     assert by_key["total"] == 3
 
 
+def test_preview_assembled_modes_no_side_effects_and_redaction(api_env):
+    client = api_env["client"]
+    app = api_env["app"]
+    from services.api.app import get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: ADMIN_USER
+    provider_id = client.post(
+        "/api/v2/llm/providers",
+        json={"key": "p-prev", "name": "P", "base_url": "https://api.openai.com/v1", "api_key": "sk-prev-secret"},
+    ).json()["id"]
+    model_id = client.post(
+        "/api/v2/llm/models",
+        json={"key": "m-prev", "provider_id": provider_id, "name": "M", "model_id": "model-prev", "capabilities": {"supports_tool_calling": True}},
+    ).json()["id"]
+    profile_id = client.post(
+        "/api/v2/llm/profiles",
+        json={"key": "p-prev-prof", "name": "Prof", "primary_model_id": model_id},
+    ).json()["id"]
+    agent = client.post(
+        "/api/v2/llm/agents",
+        json={
+            "key": "a-prev", "name": "Agent", "role": "primary_analysis",
+            "system_prompt": "分析提示词", "profile_id": profile_id,
+            "tools": ["read_file", "search_code"],
+            "context_config": {"response_language": "zh-CN", "prompt_snippets": ["evidence_first"]},
+            "run_params": {"default": {"max_rounds": 20}},
+        },
+    ).json()
+    agent_id = agent["id"]
+
+    # 配置解析预览保留且区分
+    cfg_resp = client.get(f"/api/v2/llm/agents/{agent_id}/preview")
+    assert cfg_resp.status_code == 200, cfg_resp.text
+    cfg = cfg_resp.json()
+    assert cfg["mode"] == "config" and cfg["effective_params"]["model_id"] == "model-prev"
+
+    # 脱敏样例沙盒
+    before_agents = len(client.get("/api/v2/llm/agents").json()["items"])
+    assembled = client.get(f"/api/v2/llm/agents/{agent_id}/preview?mode=assembled&source=sample")
+    assert assembled.status_code == 200, assembled.text
+    body = assembled.json()
+    assert body["mode"] == "assembled" and body["source"] == "sample"
+    assert body["system"].startswith("你是 ReqRadar")
+    assert "分析提示词" in body["system"] and "read_file" in body["system"]
+    assert "搜索" not in body["system"] or "read_file" in body["system"]
+    assert body["messages"][0]["role"] == "system"
+    assert "sk-sample-secret" not in assembled.text and "***" in body["messages"][-1]["content"]
+    assert body["prompt_hash"] and body["token_estimate"] > 0
+    assert body["effective_budget"]["max_rounds"] == 20
+    assert body["effective_tools"] == ["read_file", "search_code"]
+    assert body["assembler_version"] == "a1" and body["redacted"] is True and body["side_effects"] is False
+
+    # 粘贴文本沙盒
+    pasted = client.get(
+        f"/api/v2/llm/agents/{agent_id}/preview",
+        params={"mode": "assembled", "source": "paste", "pasted_text": "粘贴需求内容 sk-paste-secret"},
+    ).json()
+    assert "粘贴需求内容" in pasted["messages"][-1]["content"]
+    assert "sk-paste-secret" not in pasted["messages"][-1]["content"]
+
+    # 只读 Session 快照（不存在返回 404；不产生写入）
+    missing = client.get(
+        f"/api/v2/llm/agents/{agent_id}/preview",
+        params={"mode": "assembled", "source": "session", "session_id": str(uuid.uuid4())},
+    )
+    assert missing.status_code == 404
+    assert len(client.get("/api/v2/llm/agents").json()["items"]) == before_agents
+
+
 def test_default_seed_idempotent_via_env_seed_api(api_env):
     import asyncio
 
