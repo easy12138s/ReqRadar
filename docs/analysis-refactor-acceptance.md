@@ -26,7 +26,7 @@
 - `8949741` feat(analysis): add POST+SSE messaging, message schema and notification WS
 - `3b408d7` feat(analysis): rebuild workspace UI, read-only view, SSE client and routes
 - `b453ddc` test(analysis): add P8 vertical integration, model matrix script and acceptance report
-- 本轮补充提交：`refactor(analysis): finish legacy cleanup, MCP v1.3 migration and prompt harness wiring`（详见 `git log`）
+- `6564892` refactor(analysis): finish legacy cleanup, MCP v1.3 migration and prompt harness wiring
 
 ## 3. 阶段验证命令与结果
 
