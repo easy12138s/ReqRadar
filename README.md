@@ -204,7 +204,7 @@ ReqRadar 采用模块化架构，围绕数据接入、项目认知、变更分�
 - 多源项目数据接入（Git 仓库、本地目录、压缩包与文档资料）
 - 四层认知资产模型（L0 原始上下文、L1 结构化事实、L2 分析记录、L3 持久化知识）
 - 混合检索与关系图谱（向量检索、全文检索与实体关系图谱）
-- 可追溯分析运行时（Session 状态机、Context Pipeline、Event Stream、Checkpoint 与 Evidence）
+- 可追溯分析运行时 v1.3（Session 8 状态、Conversation/Run/ArtifactRevision/Quality Gate/Finalization、POST+SSE 会话流与全局通知 WS、Session/Project Wiki、五模型角色与 PromptAssembler）
 - 项目级 MCP 访问（绑定项目的 Access Key、工具权限、审批与调用审计）
 
 技术栈：React 19 + Ant Design 6 + Vite 8、FastAPI、PostgreSQL 17 + Redis、Docker Compose。
