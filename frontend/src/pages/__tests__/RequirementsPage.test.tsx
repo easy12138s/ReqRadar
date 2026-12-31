@@ -18,8 +18,10 @@ const apiMocks = vi.hoisted(() => ({
   publishRequirement: vi.fn(),
   previewRequirementArchive: vi.fn(),
   importRequirementArchive: vi.fn(),
+  getPortfolio: vi.fn(),
 }));
 vi.mock('@/api/projects', () => apiMocks);
+vi.mock('@/api/cognition', () => ({ getPortfolio: (...args: unknown[]) => apiMocks.getPortfolio(...args) }));
 
 import RequirementsPage from '@/pages/RequirementsPage';
 
@@ -71,8 +73,15 @@ describe('RequirementsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     authUser.current = adminUser();
-    apiMocks.listProjects.mockResolvedValue({ items: [{ id: 'p1', name: '测试项目' }] });
+    apiMocks.listProjects.mockResolvedValue({ items: [{ id: 'p1', name: '测试项目' }], stats: { p1: { session_count: 0, knowledge_count: 3, release_count: 2 } } });
     apiMocks.listProjectRequirements.mockResolvedValue({ items: [docSummary], total: 1 });
+    apiMocks.getPortfolio.mockResolvedValue({
+      items: [
+        { id: 'p1', name: '测试项目', requirement_count: 5 },
+        { id: 'p2', name: '另一项目', requirement_count: 0 },
+      ],
+      total: 2,
+    });
     apiMocks.getProjectRequirement.mockResolvedValue({
       ...docSummary,
       releases: [
@@ -123,15 +132,22 @@ describe('RequirementsPage', () => {
     });
   });
 
-  it('requires manual project selection', async () => {
+  it('shows cross-project requirement stats before a project is selected', async () => {
     renderPage('/requirements');
-    expect(await screen.findByText(/请先在页面顶部选择项目/)).toBeInTheDocument();
+    expect(await screen.findByText(/请选择项目查看需求/)).toBeInTheDocument();
+    expect(await screen.findByText(/全部项目需求节点/)).toHaveTextContent('5');
+    expect(screen.getByText(/已发布版本/)).toHaveTextContent('2');
+    expect(screen.getByText(/覆盖项目/)).toHaveTextContent('1/2');
     expect(apiMocks.listProjectRequirements).not.toHaveBeenCalled();
   });
 
-  it('lists project requirements with sync status and archive import entry', async () => {
+  it('lists project requirements with stats, sync status and archive import entry', async () => {
     renderPage('/requirements?projectId=p1');
     expect(await screen.findByText('医保结算需求')).toBeInTheDocument();
+    const stats = screen.getByText((_, element) => element?.tagName === 'SPAN' && (element.textContent ?? '').includes('条需求'));
+    expect(stats).toHaveTextContent('共 1 条需求');
+    expect(stats).toHaveTextContent('已发布 1');
+    expect(stats).toHaveTextContent('已同步 1');
     expect(screen.getByText('已同步')).toBeInTheDocument();
     expect(screen.getByText('需求归档导入')).toBeInTheDocument();
   });

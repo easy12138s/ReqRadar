@@ -17,6 +17,7 @@ import {
   type RequirementDocumentDetail,
   type RequirementDocumentSummary,
 } from '@/api/projects';
+import { getPortfolio } from '@/api/cognition';
 import { usePermission } from '@/hooks/usePermission';
 import { extractErrorMessage } from '@/utils/errors';
 import { formatDateTime } from '@/utils/format';
@@ -73,6 +74,12 @@ export default function RequirementsPage() {
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ limit: 100 }), retry: false });
   const projects = useMemo(() => projectsQuery.data?.items ?? [], [projectsQuery.data]);
+  const portfolioQuery = useQuery({
+    queryKey: ['projects-portfolio', 'requirements'],
+    queryFn: () => getPortfolio({ limit: 200, offset: 0 }),
+    enabled: !projectId,
+    retry: false,
+  });
   const requirementsQuery = useQuery({
     queryKey: ['project-requirements', projectId],
     queryFn: () => listProjectRequirements(projectId),
@@ -246,14 +253,34 @@ export default function RequirementsPage() {
   );
 
   if (!projectId) {
+    const portfolioItems = portfolioQuery.data?.items ?? [];
+    const totalRequirementNodes = portfolioItems.reduce((sum, item) => sum + Number(item.requirement_count ?? 0), 0);
+    const projectsWithRequirements = portfolioItems.filter((item) => Number(item.requirement_count ?? 0) > 0).length;
+    const totalProjects = portfolioQuery.data?.total ?? portfolioItems.length;
+    const totalReleases = Object.values(projectsQuery.data?.stats ?? {}).reduce(
+      (sum, stats) => sum + Number(stats.release_count ?? 0),
+      0,
+    );
+    const statsLoading = portfolioQuery.isLoading || projectsQuery.isLoading;
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="需求库" subtitle="跨项目维护需求草稿、发布版本并同步 Requirement 知识节点。" actions={projectSelect} />
+        <div className="rr-panel" style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '12px 16px' }}>
+          <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
+            全部项目需求节点 <strong>{statsLoading ? '—' : totalRequirementNodes}</strong>
+            <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
+            已发布版本 <strong>{statsLoading ? '—' : totalReleases}</strong>
+            <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
+            覆盖项目 <strong>{statsLoading ? '—' : `${projectsWithRequirements}/${totalProjects}`}</strong>
+          </span>
+          <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {projectSelect}
+          </span>
+        </div>
         <div className="rr-panel">
           <EmptyState
             icon={<FileText size={22} />}
-            title="请选择项目"
-            description="需求、版本和发布操作均按项目隔离，请先在页面顶部选择项目。"
+            title="请选择项目查看需求"
+            description="未选择项目时展示所有项目的需求节点统计；可在上方筛选项目，查看和管理需求草稿与发布版本。"
           />
         </div>
       </div>
@@ -362,6 +389,11 @@ export default function RequirementsPage() {
   }
 
   const items = requirementsQuery.data?.items ?? [];
+  const totalRequirements = requirementsQuery.data?.total ?? items.length;
+  const publishedCount = items.filter((item) => item.latest_release_id != null).length;
+  const draftCount = items.length - publishedCount;
+  const syncedCount = items.filter((item) => item.latest_release_id != null && item.latest_sync_status === 'synced').length;
+  const statsLoading = requirementsQuery.isLoading;
   const columns: ColumnsType<RequirementDocumentSummary> = [
     {
       title: '需求标题',
@@ -418,16 +450,21 @@ export default function RequirementsPage() {
 
   return (
     <div className="rr-page rr-page--workspace">
-      <PageHeader
-        title="需求库"
-        subtitle="跨项目维护需求草稿、发布版本并同步 Requirement 知识节点，不依赖分析会话。"
-        actions={
-          <>
-            {projectSelect}
-            {perm.canWrite && <Button variant="primary" icon={<Plus size={14} />} onClick={() => { setNewError(''); setNewOpen(true); }}>新建需求</Button>}
-          </>
-        }
-      />
+      <div className="rr-panel" style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '12px 16px' }}>
+        <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
+          共 <strong>{statsLoading ? '—' : totalRequirements}</strong> 条需求
+          <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
+          已发布 <strong>{statsLoading ? '—' : publishedCount}</strong>
+          <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
+          草稿 <strong>{statsLoading ? '—' : draftCount}</strong>
+          <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
+          已同步 <strong>{statsLoading ? '—' : syncedCount}</strong>
+        </span>
+        <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {projectSelect}
+          {perm.canWrite && <Button variant="primary" icon={<Plus size={14} />} onClick={() => { setNewError(''); setNewOpen(true); }}>新建需求</Button>}
+        </span>
+      </div>
 
       <div className="rr-panel rr-panel--flush">
         {requirementsQuery.isLoading ? <div style={{ padding: 16 }}><Skeleton rows={5} /></div> : requirementsQuery.isError ? (

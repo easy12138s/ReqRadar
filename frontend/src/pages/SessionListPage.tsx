@@ -14,7 +14,6 @@ import { usePermission } from '@/hooks/usePermission';
 import { useAuth } from '@/context/AuthContext';
 import { hasAnyProjectWrite } from '@/utils/projectCapabilities';
 import { analysisPaths } from '@/utils/analysisContext';
-import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
@@ -169,25 +168,9 @@ export default function SessionListPage() {
 
   return (
     <div className="rr-page rr-page--workspace">
-      <PageHeader
-        title="分析中心"
-        subtitle="跨项目查看与分析变更任务；可按项目筛选，点击详情保持全局分析上下文。"
-        actions={
-          <>
-            {projectSelect}
-            {projectId && perm.canView && (
-              <Link to={`/projects/${projectId}/evaluation`}><Button variant="secondary" icon={<ClipboardCheck size={14} />}>评测与验证</Button></Link>
-            )}
-            {canCreate && (
-              <Button variant="primary" icon={<Plus size={14} />} onClick={() => navigate(newPath)}>新建分析</Button>
-            )}
-          </>
-        }
-      />
-
       <div className="rr-filter-bar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 420 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', width: '100%' }}>
+              <div style={{ position: 'relative', flex: '1 1 240px', maxWidth: 420 }}>
                 <Search size={15} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)', pointerEvents: 'none' }} />
                 <input
                   type="search"
@@ -217,7 +200,16 @@ export default function SessionListPage() {
               {(statusFilter || filterParam || qParam) && (
                 <Button variant="secondary" size="sm" icon={<RefreshCw size={13} />} onClick={() => { setSearchInput(''); setStatusFilter(''); const next = new URLSearchParams(searchParams); ['q', 'status', 'filter', 'page'].forEach((k) => next.delete(k)); setSearchParams(next, { replace: true }); }}>清除筛选</Button>
               )}
-              <span className="rr-muted" style={{ marginLeft: 'auto' }}>共 {filteredSessions.length} 条</span>
+              <span className="rr-muted">共 {filteredSessions.length} 条</span>
+              <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {projectSelect}
+                {projectId && perm.canView && (
+                  <Link to={`/projects/${projectId}/evaluation`}><Button variant="secondary" icon={<ClipboardCheck size={14} />}>评测与验证</Button></Link>
+                )}
+                {canCreate && (
+                  <Button variant="primary" icon={<Plus size={14} />} onClick={() => navigate(newPath)}>新建分析</Button>
+                )}
+              </div>
             </div>
           </div>
 

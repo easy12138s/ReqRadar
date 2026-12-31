@@ -4,7 +4,6 @@ import { Dropdown, message } from 'antd';
 import { BookOpen, FolderKanban, MoreHorizontal, Plus, Settings, Sparkles } from 'lucide-react';
 import { getPortfolio } from '@/api/cognition';
 import type { PortfolioItem } from '@/api/cognition';
-import PageHeader from '@/components/ui/PageHeader';
 import Button from '@/components/ui/Button';
 import StatusBadge from '@/components/ui/StatusBadge';
 import EmptyState from '@/components/ui/EmptyState';
@@ -57,12 +56,6 @@ export default function ProjectsPage() {
 
   return (
     <div className="rr-page rr-page--workspace">
-      <PageHeader
-        title="项目"
-        subtitle="发现项目、判断认知状态，并进入项目工作空间。"
-        actions={canCreate ? <Link to="/projects/new"><Button variant="primary" icon={<Plus size={14} />}>新建项目</Button></Link> : undefined}
-      />
-
       {isLoading ? (
         <Skeleton variant="cards" rows={4} />
       ) : isError ? (
@@ -88,6 +81,7 @@ export default function ProjectsPage() {
             <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
               维度状态：<span style={{ color: 'var(--state-success)' }}>就绪</span> / <span style={{ color: 'var(--state-warning)' }}>部分就绪</span> / <span style={{ color: 'var(--color-text-tertiary)' }}>空</span> / <span style={{ color: 'var(--state-error)' }}>冲突</span>
             </span>
+            {canCreate && <Link to="/projects/new"><Button variant="primary" icon={<Plus size={14} />}>新建项目</Button></Link>}
           </div>
 
           {filtered.length === 0 ? (

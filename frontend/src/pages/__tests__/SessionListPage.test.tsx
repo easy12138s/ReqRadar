@@ -90,7 +90,6 @@ describe('SessionListPage analysis center', () => {
   it('lists accessible sessions across projects with project filter and no evaluation entry', async () => {
     renderPage('/analysis');
     expect(await screen.findByText('分析需求摘要')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '分析中心' })).toBeInTheDocument();
     expect(apiMocks.listSessions).toHaveBeenCalledWith({ limit: 100, project_id: undefined });
     expect(screen.getByLabelText('选择项目')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /评测与验证/ })).not.toBeInTheDocument();
