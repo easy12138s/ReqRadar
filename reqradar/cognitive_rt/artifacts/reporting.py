@@ -57,6 +57,18 @@ def build_markdown_from_result(
             else:
                 lines.append(f"- {item}")
     lines.append("")
+    lines.append("## 影响范围")
+    impact = result.get("impact_scope") or {}
+    if isinstance(impact, dict):
+        for mod in impact.get("modules") or []:
+            lines.append(f"- {mod}")
+    for mod in impact if isinstance(impact, list) else []:
+        lines.append(f"- {mod}")
+    lines.append("")
+    lines.append("## 证据")
+    for eid in sorted(set(str(e) for e in evidence_ids)):
+        lines.append(f"- {{{{evidence:{eid}}}}}")
+    lines.append("")
     lines.append("## 风险")
     for item in result.get("risks") or []:
         if isinstance(item, dict):

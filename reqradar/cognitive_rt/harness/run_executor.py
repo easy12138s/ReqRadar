@@ -279,32 +279,41 @@ class RunExecutor:
                         return await self._finish(db_factory=self._db_factory, run_id=run_uuid, status="PARTIAL", reason="MAX_CONSECUTIVE_FAILURES_REACHED", session_row_id=session_row.session_id)
                     continue
 
-                # primary 结构化结论 → run_result（不可变），再由 report 角色生成 Revision
+                # primary 结构化结论 → run_result（不可变）先落库；report 失败不丢 run_result、不伪造 Revision
                 async with self._db_factory() as db:
                     run_result = await run_service.save_run_result(db, run_uuid, result)
                     run_row = await run_service.get_run_row(db, run_uuid)
                     run_row.rounds_used = rounds
                     run_row.tool_calls_used = tool_calls_used
                     run_row.budget = budget
-                    await db.flush()
-                    session_row = await session_service.get_session_row(db, session_row.session_id)
-                    artifact_ids = await self._map_artifacts(
-                        db,
-                        session_row=session_row,
-                        run_id=run_uuid,
-                        run_type=run_type,
-                        result=result,
-                        run_result=run_result,
-                        template=frozen.get("template") or {},
-                        created_by=self._worker_id,
-                    )
-                    run_row.result_artifact_ids = artifact_ids
                     await run_service.save_checkpoint(
                         db, run_uuid, stage="result_saved",
                         state={"rounds": rounds, "tool_calls": tool_calls_used, "run_result_id": run_result["id"]},
                         frozen_versions=frozen,
                     )
                     await db.commit()
+                try:
+                    async with self._db_factory() as db:
+                        session_row = await session_service.get_session_row(db, session_row.session_id)
+                        artifact_ids = await self._map_artifacts(
+                            db,
+                            session_row=session_row,
+                            run_id=run_uuid,
+                            run_type=run_type,
+                            result=result,
+                            run_result=run_result,
+                            template=frozen.get("template") or {},
+                            created_by=self._worker_id,
+                        )
+                        run_row = await run_service.get_run_row(db, run_uuid)
+                        run_row.result_artifact_ids = artifact_ids
+                        await db.commit()
+                except Exception as report_exc:  # noqa: BLE001
+                    return await self._finish(
+                        db_factory=self._db_factory, run_id=run_uuid, status="FAILED",
+                        reason="REPORT_GENERATION_FAILED", session_row_id=session_row.session_id,
+                        error_code="REPORT_GENERATION_FAILED", error_message=str(report_exc)[:1000],
+                    )
                 return await self._finish(
                     db_factory=self._db_factory, run_id=run_uuid, status="SUCCESS",
                     reason=None, session_row_id=session_row.session_id,

@@ -40,6 +40,7 @@ class GenerateRequest(BaseModel):
     template_id: str | None = Field(default=None, description="模板 ID，null 使用默认模板")
     output_format: str = Field(default="markdown", description="输出格式（markdown/html/json）")
     triggered_by: str | None = Field(default=None, description="触发人/调用方标识")
+    revision_id: str | None = Field(default=None, description="已冻结 ArtifactRevision ID")
 
 
 class GenerateResponse(BaseModel):
@@ -86,6 +87,7 @@ class ReportTask:
     output_format: str = "markdown"
     template_id: str | None = None
     triggered_by: str | None = None
+    revision_id: str | None = None
     output_uri: str | None = None
     content: str = ""
     size_bytes: int = 0
@@ -164,6 +166,7 @@ class TaskStore:
         output_format: str = "markdown",
         template_id: str | None = None,
         triggered_by: str | None = None,
+        revision_id: str | None = None,
     ) -> ReportTask:
         task = ReportTask(
             task_id=str(uuid4()),
@@ -171,6 +174,7 @@ class TaskStore:
             output_format=output_format,
             template_id=template_id,
             triggered_by=triggered_by,
+            revision_id=revision_id,
         )
         self._cache_task(task)
 
@@ -365,7 +369,7 @@ class TaskStore:
 
 
 class ReportGenerator:
-    """报告生成器 — LLM 驱动的报告生成，模板作为降级方案。"""
+    """无状态渲染器 — 仅读取已冻结 ArtifactRevision 渲染，不调用 LLM、不做模板兜底。"""
 
     def __init__(
         self,
@@ -376,7 +380,6 @@ class ReportGenerator:
     ) -> None:
         self._template_dir = Path(template_dir) if template_dir else None
         self._templates: dict[str, str] = {}
-        self._llm_client = llm_client
         self._service_url = service_url or os.environ.get(
             "COGNITIVE_RT_URL", "http://localhost:8002"
         )
@@ -392,10 +395,29 @@ class ReportGenerator:
                 try:
                     template_key = f.name.removesuffix(".md.j2")
                     self._templates[template_key] = f.read_text(encoding="utf-8")
-                    logger.info("模板加载: %s", f.name)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     logger.warning("模板加载失败: %s: %s", f.name, e)
         return len(self._templates)
+
+    async def _fetch_revision(self, revision_id: str) -> dict[str, Any]:
+        headers = {"X-Internal-API-Key": self._internal_api_key}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self._service_url}/internal/v2/analysis/revisions/{revision_id}",
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    async def _resolve_latest_revision(self, session_id: str) -> dict[str, Any]:
+        headers = {"X-Internal-API-Key": self._internal_api_key}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self._service_url}/internal/v2/analysis/internal/sessions/{session_id}/frozen-revision",
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json()
 
     async def generate(
         self,
@@ -403,190 +425,24 @@ class ReportGenerator:
         template_id: str | None = None,
         output_format: str = "markdown",
         triggered_by: str | None = None,
+        revision_id: str | None = None,
     ) -> str:
-        try:
-            session_data, events, evidence = await self._fetch_session_data(session_id)
-        except Exception as e:
-            logger.warning("会话数据获取失败，降级到模板: %s", e)
-            return self._generate_from_template(session_id, template_id, output_format)
+        from reqradar.output_svc.report import render_revision
 
-        report_data = session_data.get("report_data") if isinstance(session_data, dict) else None
-        if isinstance(report_data, dict) and report_data:
-            # 分析阶段已保存结构化报告：直接渲染，禁止再次请求 LLM
-            from reqradar.output_svc.report import (
-                _INLINE_FALLBACK_TEMPLATE,
-                ReportRenderer,
-            )
-
-            enriched = dict(report_data)
-            session_timestamp = (
-                session_data.get("finished_at")
-                or session_data.get("started_at")
-                or session_data.get("created_at")
-                or ""
-            )
-            # 分析时间以会话真实时间戳为准，覆盖 LLM 可能输出的“未提供时间”占位文本
-            enriched["timestamp"] = (
-                str(session_timestamp).strip() or datetime.now(UTC).isoformat()
-            )
-            if not str(enriched.get("requirement_path") or "").strip():
-                cfg = session_data.get("config") if isinstance(session_data.get("config"), dict) else {}
-                requirement_text = str(
-                    session_data.get("requirement_text") or cfg.get("requirement_text") or ""
-                ).strip()
-                enriched["requirement_path"] = (
-                    requirement_text[:100] if requirement_text else "用户需求描述"
-                )
-            renderer = ReportRenderer(render_template_str=_INLINE_FALLBACK_TEMPLATE)
-            return renderer.render_from_data(enriched)
-
-        if self._llm_client and session_data:
-            try:
-                return await self._generate_with_llm(
-                    session_id,
-                    session_data,
-                    events,
-                    evidence,
-                    output_format,
-                    triggered_by=triggered_by,
-                )
-            except Exception as e:
-                logger.warning("LLM 报告生成失败，降级到模板: %s", e)
-
-        return self._generate_from_template(session_id, template_id, output_format)
-
-    async def _fetch_session_data(
-        self, session_id: str
-    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-        headers = {"X-Internal-API-Key": self._internal_api_key}
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            session_resp = await client.get(
-                f"{self._service_url}/internal/v2/sessions/{session_id}",
-                headers=headers,
-            )
-            session_resp.raise_for_status()
-            session_data = session_resp.json()
-
-            events_resp = await client.get(
-                f"{self._service_url}/internal/v2/sessions/{session_id}/events",
-                headers=headers,
-                params={"limit": 200},
-            )
-            events_data = events_resp.json() if events_resp.status_code == 200 else {}
-            events = events_data.get("events", []) if isinstance(events_data, dict) else events_data
-
-            evidence_resp = await client.get(
-                f"{self._service_url}/internal/v2/sessions/{session_id}/evidence",
-                headers=headers,
-            )
-            evidence_data = evidence_resp.json() if evidence_resp.status_code == 200 else {}
-            evidence = (
-                evidence_data.get("items", []) if isinstance(evidence_data, dict) else evidence_data
-            )
-
-        return session_data, events, evidence
-
-    async def _generate_with_llm(
-        self,
-        session_id: str,
-        session_data: dict[str, Any],
-        events: list[dict[str, Any]],
-        evidence: list[dict[str, Any]],
-        output_format: str,
-        *,
-        triggered_by: str | None = None,
-    ) -> str:
-        prompt = self._build_report_prompt(
-            session_id, session_data, events, evidence, output_format
+        if revision_id:
+            revision = await self._fetch_revision(revision_id)
+        else:
+            revision = await self._resolve_latest_revision(session_id)
+        if not revision:
+            raise ValueError("没有可渲染的已冻结 ArtifactRevision，拒绝模板伪造报告")
+        if revision.get("frozen_at") is None and revision.get("artifact_status") != "FROZEN":
+            raise ValueError("ArtifactRevision 尚未冻结，拒绝渲染")
+        return render_revision(
+            revision.get("content") or "",
+            output_format=output_format,
+            template_id=template_id or revision.get("template_key"),
+            metadata={"revision_id": revision.get("id"), "session_id": session_id, "triggered_by": triggered_by},
         )
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    "你是一名资深需求分析专家。根据提供的会话数据、事件和证据，"
-                    "生成一份结构清晰、内容详实的 Markdown 分析报告。"
-                    "报告应包含：摘要、关键发现、风险评估、建议措施。"
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ]
-        max_tokens = int(os.environ.get("LLM_REPORT_MAX_TOKENS", "8192"))
-        actor = triggered_by or session_data.get("user_id")
-        result = await self._llm_client.complete(
-            messages,
-            session_id=session_id,
-            project_id=session_data.get("project_id"),
-            triggered_by=str(actor) if actor else None,
-            temperature=0.3,
-            max_tokens=max_tokens,
-        )
-        if not result:
-            raise ValueError("LLM 返回空内容")
-        return result
-
-    def _build_report_prompt(
-        self,
-        session_id: str,
-        session_data: dict[str, Any],
-        events: list[dict[str, Any]],
-        evidence: list[dict[str, Any]],
-        output_format: str,
-    ) -> str:
-        sections: list[str] = [
-            f"## 会话信息\n- Session ID: {session_id}",
-            f"- 状态: {session_data.get('status', 'unknown')}",
-            f"- 创建时间: {session_data.get('created_at', 'N/A')}",
-        ]
-
-        if events:
-            event_lines = []
-            for e in events[:50]:
-                etype = e.get("event_type", e.get("type", "?"))
-                payload = e.get("payload", {})
-                seq = e.get("sequence", "?")
-                detail = payload.get("summary", payload.get("detail", payload.get("step", "")))
-                event_lines.append(f"- [{seq}] {etype}: {detail}")
-            sections.append("## 事件记录\n" + "\n".join(event_lines))
-
-        if evidence:
-            evidence_lines = []
-            for ev in evidence[:30]:
-                etype = ev.get("evidence_type", ev.get("source", "?"))
-                content = ev.get("content", "")
-                preview = content[:200] if isinstance(content, str) else str(content)[:200]
-                evidence_lines.append(f"- [{etype}] {preview}")
-            sections.append("## 证据列表\n" + "\n".join(evidence_lines))
-
-        sections.append(
-            f"## 输出要求\n- 格式: {output_format}\n- 语言: 中文\n- 请生成完整的分析报告。"
-        )
-        return "\n\n".join(sections)
-
-    def _generate_from_template(
-        self,
-        session_id: str,
-        template_id: str | None = None,
-        output_format: str = "markdown",
-    ) -> str:
-        template_content = self._templates.get(template_id or "default", "")
-        if not template_content:
-            template_content = self._get_default_template(session_id, output_format)
-
-        try:
-            from jinja2 import Template
-
-            tmpl = Template(template_content)
-            return tmpl.render(
-                session_id=session_id,
-                timestamp=datetime.now(UTC).isoformat(),
-                format=output_format,
-            )
-        except Exception as e:
-            logger.warning("模板渲染失败: %s", e)
-            return template_content
-
-    def _get_default_template(self, session_id: str, output_format: str) -> str:
-        return f"# 报告\n\n会话 {session_id} 的 {output_format} 报告内容"
 
 
 # ---------------------------------------------------------------------------
@@ -604,66 +460,16 @@ async def lifespan(app: FastAPI):
     global _report_generator, _start_time
     _start_time = time.time()
     _task_store.clear()
-
-    # 初始化同步 DB 会话工厂（与 integration/index 服务一致的模式）
     database_url = os.environ.get("DATABASE_URL", "sqlite:///./reqradar_dev.db")
     sync_url = database_url.replace("+asyncpg", "").replace("+aiosqlite", "")
     sync_db_session_factory = sessionmaker(create_engine(sync_url))
     _task_store.set_session_factory(sync_db_session_factory)
-
-    async_url = database_url
-    if async_url.startswith("sqlite:///"):
-        async_url = async_url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
-    elif async_url.startswith("postgresql://"):
-        async_url = async_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    from reqradar.kernel.database import create_engine as create_async_engine
-    from reqradar.kernel.database import create_session_factory as create_async_session_factory
-
-    async_engine = create_async_engine(async_url)
-    async_db_session_factory = create_async_session_factory(async_engine)
-    app.state.async_engine = async_engine
-    app.state.async_db_session_factory = async_db_session_factory
-    try:
-        from reqradar.llm.env_seed import seed_default_llm_config_sync
-
-        seed_default_llm_config_sync(sync_db_session_factory)
-    except Exception as exc:  # noqa: BLE001 - 初始化失败不阻断服务启动
-        logger.warning("默认 LLM 配置幂等初始化失败: %s", exc)
-    try:
-        from reqradar.llm import records as llm_records
-
-        threshold = int(os.environ.get("LLM_RUN_STALE_SECONDS", "3600"))
-        async with async_db_session_factory() as recovery_session:
-            recovered_sessions = await llm_records.recover_stale_running_runs(
-                recovery_session, threshold_seconds=threshold, commit=True
-            )
-            if recovered_sessions:
-                logger.warning(
-                    "启动恢复：output-service 标记超时 running run 失败，关联会话 %s 由 cognitive-rt 统一处理",
-                    recovered_sessions,
-                )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("output-service 启动崩溃恢复扫描失败: %s", exc)
-
-    # 从 PG 加载最近 7 天的历史任务到内存缓存
-    await _task_store.load_from_pg()
-
-    from reqradar.kernel.runtime_settings import read_llm_settings
-    from services.output.llm_client import RuntimeReportLLMClient
-
-    llm_client = RuntimeReportLLMClient(async_session_factory=async_db_session_factory)
-    llm_client.apply_runtime_settings(read_llm_settings(sync_db_session_factory))
-    app.state.llm_client = llm_client
     app.state.sync_db_session_factory = sync_db_session_factory
-    _report_generator = ReportGenerator(
-        template_dir=Path(__file__).parent / "templates",
-        llm_client=llm_client,
-    )
-    logger.info("Output Service 启动")
+    await _task_store.load_from_pg()
+    _report_generator = ReportGenerator(template_dir=Path(__file__).parent / "templates")
     _report_generator.load_templates()
+    logger.info("Output Service 启动（无状态渲染/导出）")
     yield
-    await llm_client.close()
-    await async_engine.dispose()
     _task_store.clear()
     logger.info("Output Service 关闭")
 
@@ -703,6 +509,7 @@ async def _run_generation(task: ReportTask) -> None:
             task.template_id,
             task.output_format,
             triggered_by=task.triggered_by,
+            revision_id=getattr(task, "revision_id", None),
         )
         task.content = content
         task.size_bytes = len(content.encode("utf-8"))
@@ -718,29 +525,9 @@ async def _run_generation(task: ReportTask) -> None:
 
 
 @app.post("/internal/v2/runtime/llm-config")
-async def reload_runtime_llm_config(request: Request):
-    """刷新默认 Provider/Model 凭据与 system_configs 配置（新调用生效，旧快照不变）。"""
-    from reqradar.kernel.runtime_settings import read_llm_settings
-    from reqradar.llm.env_seed import seed_default_llm_config_sync
-
-    llm_client = getattr(request.app.state, "llm_client", None)
-    if llm_client is None:
-        raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE"}})
-    sync_factory = getattr(request.app.state, "sync_db_session_factory", None)
-    if sync_factory is not None:
-        try:
-            seed_default_llm_config_sync(sync_factory)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("刷新默认 LLM 配置失败: %s", exc)
-    stored = read_llm_settings(sync_factory)
-    llm_client.apply_runtime_settings(stored)
-    return {
-        "reloaded": True,
-        "model": llm_client._model,
-        "base_url": llm_client._base_url,
-        "reasoning_effort": llm_client._reasoning_effort,
-        "max_tokens": llm_client._default_max_tokens,
-    }
+async def reload_runtime_llm_config():
+    """output-service 不再持有 LLM 配置（无状态渲染/导出）。"""
+    return {"reloaded": False, "deprecated": True, "llm_enabled": False}
 
 
 @app.get("/health")
@@ -748,11 +535,44 @@ async def health():
     return {"status": "ok", "service": "output", "uptime_seconds": int(time.time() - _start_time)}
 
 
+class RenderRequest(BaseModel):
+    revision_id: str | None = None
+    session_id: str | None = None
+    content: str | None = None
+    output_format: str = "markdown"
+    template_id: str | None = None
+
+
+@app.post("/internal/v2/render")
+async def render_stateless(req: RenderRequest):
+    """无状态渲染入口：直接渲染给定已冻结 Revision 内容或 revision_id。"""
+    from reqradar.output_svc.report import render_revision
+
+    content = req.content
+    if content is None:
+        if req.revision_id and _report_generator is not None:
+            revision = await _report_generator._fetch_revision(req.revision_id)
+            content = revision.get("content") or ""
+        elif req.session_id and _report_generator is not None:
+            revision = await _report_generator._resolve_latest_revision(req.session_id)
+            content = revision.get("content") or ""
+        else:
+            raise HTTPException(status_code=422, detail={"error": {"code": "REVISION_REQUIRED", "message": "需要 revision_id/session_id/content"}})
+    rendered = render_revision(content, output_format=req.output_format, template_id=req.template_id)
+    return {
+        "content": rendered,
+        "format": req.output_format,
+        "size_bytes": len(rendered.encode("utf-8")),
+        "llm_calls": 0,
+    }
+
+
 @app.post("/internal/v2/reports/generate", status_code=202)
 async def generate_report(req: GenerateRequest, background_tasks: BackgroundTasks):
     """请求生成报告（I-01 §4.1）— 异步，返回 task_id。"""
     task = _task_store.create(
-        req.session_id, req.output_format, req.template_id, triggered_by=req.triggered_by
+        req.session_id, req.output_format, req.template_id,
+        triggered_by=req.triggered_by, revision_id=req.revision_id,
     )
     background_tasks.add_task(_run_generation, task)
 

@@ -267,7 +267,9 @@ async def create_quality_check(
         "revision_id": str(row.revision_id),
         "layer": row.layer,
         "status": row.status,
-        "findings": row.findings,
+        "findings": list(row.findings or []),
+        "input_snapshot": dict(row.input_snapshot or {}),
+        "output_snapshot": dict(row.output_snapshot or {}),
         "model_meta": row.model_meta,
         "created_at": _iso(row.created_at),
     }

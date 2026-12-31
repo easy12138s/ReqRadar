@@ -1,9 +1,7 @@
-"""output_svc — 输出服务，报告渲染与版本管理。"""
+"""output_svc — 无状态报告渲染与导出。"""
 
 from __future__ import annotations
 
-from reqradar.output_svc.report import ReportRenderer
+from reqradar.output_svc.report import render_markdown_to_html, render_revision
 
-__all__ = [
-    "ReportRenderer",
-]
+__all__ = ["render_markdown_to_html", "render_revision"]
