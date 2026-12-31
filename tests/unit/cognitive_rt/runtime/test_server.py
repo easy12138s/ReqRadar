@@ -671,9 +671,9 @@ class TestCompletedSessionReads:
 
             dimensions_resp = await client.get(f"/internal/v2/sessions/{session_id}/dimensions")
             assert dimensions_resp.status_code == 200
-            dimensions = dimensions_resp.json()["dimensions"]
-            assert len(dimensions) == 7
-            assert set(dimensions.values()) == {"sufficient"}
+            # v1.3: 七维度已废弃，兼容端点返回空集合
+            assert dimensions_resp.json()["dimensions"] == {}
+            assert dimensions_resp.json().get("dimension_evidence") == {}
 
             # 分析完成只产出报告/知识候选，不发布需求版本或 Requirement 节点
             import uuid

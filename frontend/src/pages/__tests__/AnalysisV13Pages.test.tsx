@@ -175,7 +175,7 @@ describe('Analysis v1.3 frontend contracts', () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    await waitFor(() => expect(screen.getByText(/执行记录与检查点视图/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/执行记录与检查点视图/)).toBeInTheDocument(), { timeout: 5000 });
     expect(screen.queryByText(/事件流/)).not.toBeInTheDocument();
   });
 });

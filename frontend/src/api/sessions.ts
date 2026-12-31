@@ -1,8 +1,7 @@
-import client from './client';
-import type { SessionResponse, CreateSessionRequest, StartSessionRequest, EventRecord } from '@/types';
+import type { SessionResponse, CreateSessionRequest, StartSessionRequest } from '@/types';
 import { cancelAnalysisSession, createAnalysisSession, getAnalysisSession, listAnalysisSessions } from './analysis';
 
-/** v1.3 兼容层：旧 sessions API 包装到分析 v1.3 端点（不再调用旧运行时会话接口）。 */
+/** 旧页面（Dashboard/分析列表/面包屑）到 v1.3 分析 API 的薄适配层。 */
 
 function toLegacy(session: Record<string, unknown>): SessionResponse {
   const snapshot = (session.input_snapshot ?? ((session.config as Record<string, unknown> | undefined)?.input_snapshot ?? {})) as Record<string, unknown>;
@@ -65,13 +64,4 @@ export async function cancelSession(sessionId: string): Promise<SessionResponse>
 export async function listSessions(params?: { project_id?: string; status?: string; limit?: number }): Promise<{ sessions: SessionResponse[] }> {
   const data = await listAnalysisSessions(params);
   return { sessions: (data.sessions ?? []).map((s) => toLegacy(s as unknown as Record<string, unknown>)) };
-}
-
-export async function getSessionEvents(sessionId: string, limit = 100): Promise<{ events: EventRecord[]; total: number }> {
-  const { data } = await client.get<{ events: EventRecord[]; total: number }>(`/sessions/${sessionId}/events`, { params: { limit } });
-  return data;
-}
-
-export async function getDimensions(_sessionId: string): Promise<{ session_id: string; dimensions: Record<string, unknown>; dimension_evidence?: Record<string, number> }> {
-  return { session_id: _sessionId, dimensions: {}, dimension_evidence: {} };
 }

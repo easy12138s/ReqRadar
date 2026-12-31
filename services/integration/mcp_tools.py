@@ -5461,25 +5461,27 @@ def register_tools(
         try:
             key, effective, principal = _access(tool_name, project_id)
             limit_value = clamp_limit(limit, default=20, maximum=100)
-            result = await service_client.get_sessions(effective, status=status, limit=limit_value)
+            result = await service_client.get_sessions(
+                effective, status=status, limit=limit_value, principal=principal
+            )
             sessions = result.get("sessions", [])
             items = []
             for session in sessions[:limit_value]:
                 if not isinstance(session, dict):
                     continue
-                report = session.get("report_data")
+                snapshot = session.get("input_snapshot") or (session.get("config") or {}).get("input_snapshot") or {}
                 items.append(
                     {
                         "session_id": session.get("session_id"),
                         "project_id": session.get("project_id"),
                         "status": session.get("status"),
+                        "title": session.get("title"),
                         "created_at": session.get("created_at"),
-                        "started_at": session.get("started_at"),
-                        "finished_at": session.get("finished_at"),
-                        "total_reasoning_steps": session.get("total_reasoning_steps", 0),
-                        "total_tool_calls": session.get("total_tool_calls", 0),
-                        "requirement_text": str(session.get("requirement_text") or "")[:200],
-                        "has_report": bool(report),
+                        "updated_at": session.get("updated_at"),
+                        "requirement_text": str(snapshot.get("requirement_text") or "")[:200],
+                        "has_report": bool(session.get("artifacts") or session.get("has_report")),
+                        "finalization_started_at": session.get("finalization_started_at"),
+                        "completed_at": session.get("completed_at"),
                     }
                 )
             payload: dict[str, Any] = {
@@ -5523,9 +5525,11 @@ def register_tools(
         key = None
         effective = ""
         try:
-            key, effective, _principal = _access(tool_name, None)
+            key, effective, principal = _access(tool_name, None)
             level = normalize_detail_level(detail_level)
-            result = await service_client.get_session_detail(session_id)
+            result = await service_client.get_session_detail(
+                session_id, project_id=effective, principal=principal
+            )
             if not isinstance(result, dict) or not result.get("project_id"):
                 raise MCPIdentityError(
                     "SESSION_NOT_FOUND",
@@ -5538,31 +5542,37 @@ def register_tools(
                     "Session 不属于当前 Key 绑定项目",
                     status_code=403,
                 )
-            report = result.get("report_data")
+            snapshot = result.get("input_snapshot") or (result.get("config") or {}).get("input_snapshot") or {}
+            artifacts = result.get("artifacts") or []
+            runs = result.get("runs") or []
+            finalization = result.get("finalization")
             payload: dict[str, Any] = {
                 "session_id": result.get("session_id", session_id),
                 "project_id": result.get("project_id"),
                 "status": result.get("status"),
+                "title": result.get("title"),
                 "created_at": result.get("created_at"),
+                "updated_at": result.get("updated_at"),
                 "started_at": result.get("started_at"),
                 "finished_at": result.get("finished_at"),
-                "total_reasoning_steps": result.get("total_reasoning_steps", 0),
-                "total_tool_calls": result.get("total_tool_calls", 0),
-                "last_checkpoint_version": result.get("last_checkpoint_version", 0),
-                "requirement_text": str(result.get("requirement_text") or "")[:1000],
-                "has_report": bool(report),
+                "completed_at": result.get("completed_at"),
+                "requirement_text": str(snapshot.get("requirement_text") or "")[:1000],
+                "has_report": any(
+                    isinstance(a, dict) and a.get("artifact_type") == "REPORT" for a in artifacts
+                )
+                or bool(artifacts),
                 "error_message": result.get("error_message"),
+                "finalization_status": (finalization or {}).get("status") if isinstance(finalization, dict) else None,
+                "artifact_count": len(artifacts),
+                "run_count": len(runs),
                 "detail_level": level,
             }
             if level in {"standard", "full"}:
-                if isinstance(report, dict):
-                    payload["report_summary"] = {
-                        "keys": sorted(report.keys())[:20],
-                    }
-                payload["config"] = result.get("config") or {}
+                payload["artifacts"] = artifacts
+                payload["runs"] = runs
+                payload["finalization"] = finalization
+                payload["input_snapshot"] = snapshot
             if level == "full":
-                if isinstance(report, dict):
-                    payload["report_data"] = report
                 payload["raw"] = result
             payload = enforce_budget(payload)
             return _success(
@@ -5586,8 +5596,12 @@ def register_tools(
                 project_id=effective or (key.project_id if key else ""),
             )
 
-    async def _assert_session_owned(service_client: Any, key: Any, session_id: str) -> None:
-        detail = await service_client.get_session_detail(session_id)
+    async def _assert_session_owned(
+        service_client: Any, key: Any, session_id: str, principal: Any = None
+    ) -> None:
+        detail = await service_client.get_session_detail(
+            session_id, project_id=str(key.project_id), principal=principal
+        )
         if not isinstance(detail, dict) or not detail.get("project_id"):
             raise MCPIdentityError(
                 "SESSION_NOT_FOUND", "分析 Session 不存在", status_code=404
@@ -5620,22 +5634,25 @@ def register_tools(
         key = None
         effective = ""
         try:
-            key, effective, _principal = _access(tool_name, None)
+            key, effective, principal = _access(tool_name, None)
             level = normalize_detail_level(detail_level)
             page_limit = clamp_limit(limit, default=20, maximum=100)
             page_offset = max(0, int(offset or 0))
-            await _assert_session_owned(service_client, key, session_id)
+            await _assert_session_owned(service_client, key, session_id, principal)
             result = await service_client.get_evidence(
                 session_id,
                 evidence_type=evidence_type,
                 limit=page_limit,
                 offset=page_offset,
+                project_id=effective,
+                principal=principal,
             )
             page_items = [i for i in (result.get("items") or []) if isinstance(i, dict)]
             items = []
             for item in page_items:
                 evidence = {
-                    "id": item.get("id"),
+                    "evidence_id": item.get("evidence_id") or item.get("id"),
+                    "id": item.get("id") or item.get("evidence_id"),
                     "type": item.get("type") or item.get("evidence_type"),
                     "status": item.get("status"),
                     "confidence": item.get("confidence") or item.get("confidence_score"),
@@ -5691,29 +5708,52 @@ def register_tools(
         key = None
         effective = ""
         try:
-            key, effective, _principal = _access(tool_name, None)
+            key, effective, principal = _access(tool_name, None)
             level = normalize_detail_level(detail_level)
-            await _assert_session_owned(service_client, key, session_id)
-            result = await service_client.get_latest_report(session_id)
+            await _assert_session_owned(service_client, key, session_id, principal)
+            artifacts_result = await service_client.list_session_artifacts(
+                session_id, project_id=effective, principal=principal
+            )
+            artifacts = artifacts_result.get("artifacts") or []
+            report_artifact = next(
+                (
+                    a
+                    for a in artifacts
+                    if isinstance(a, dict)
+                    and str(a.get("artifact_type") or "").upper() == "REPORT"
+                ),
+                None,
+            )
+            if not report_artifact or not report_artifact.get("current_revision_id"):
+                raise MCPIdentityError(
+                    "REPORT_NOT_FOUND",
+                    "分析 Session 尚未生成 REPORT 产物",
+                    status_code=404,
+                )
+            revision = await service_client.get_artifact_revision(
+                str(report_artifact["current_revision_id"]),
+                project_id=effective,
+                principal=principal,
+            )
             payload: dict[str, Any] = {
                 "session_id": session_id,
-                "task_id": result.get("task_id"),
-                "output_uri": result.get("output_uri"),
-                "format": result.get("format"),
-                "size_bytes": result.get("size_bytes"),
-                "generated_at": result.get("generated_at"),
-                "has_report": bool(result.get("output_uri") or result.get("task_id")),
+                "artifact_id": report_artifact.get("id"),
+                "revision_id": revision.get("id") or report_artifact.get("current_revision_id"),
+                "revision_no": revision.get("revision_no"),
+                "template_key": revision.get("template_key"),
+                "template_version": revision.get("template_version"),
+                "validation_status": revision.get("validation_status"),
+                "quality_status": revision.get("quality_status"),
+                "frozen_at": revision.get("frozen_at"),
+                "created_at": revision.get("created_at"),
+                "has_report": True,
                 "detail_level": level,
             }
-            if (
-                level == "full"
-                and result.get("task_id")
-                and hasattr(service_client, "get_report_content")
-            ):
-                content_result = await service_client.get_report_content(str(result["task_id"]))
-                payload["content"] = str(content_result.get("content") or "")
-            elif level == "standard" and result.get("content"):
-                payload["content_preview"] = str(result.get("content") or "")[:1200]
+            content = str(revision.get("content") or "")
+            if level == "full":
+                payload["content"] = content
+            elif level == "standard" and content:
+                payload["content_preview"] = content[:1200]
             payload = enforce_budget(payload)
             return _success(
                 audit_log,

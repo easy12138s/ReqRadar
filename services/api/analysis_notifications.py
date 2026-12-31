@@ -83,6 +83,19 @@ def build_notification_router(*, current_user_dep) -> APIRouter:
     async def read_notification_alias(notification_id: str, user: dict = CurrentUser):
         return await read_notification(notification_id, user)
 
+    @router.websocket("/api/v2/sessions/{session_id}/ws")
+    async def legacy_session_ws(websocket: WebSocket, session_id: str):
+        """v1.3 下线旧会话事件 WS：仅返回明确下线语义，不再订阅 Redis/事件流。"""
+        token = websocket.query_params.get("token")
+        expected = os.environ.get("JWT_SECRET", "")
+        if expected and not token:
+            await websocket.close(code=4003, reason="缺少认证 token")
+            return
+        await websocket.close(
+            code=4410,
+            reason="会话 WS 事件流已下线，请使用 /api/v2/sessions/{id}/conversation/stream 与 /api/v2/ws/notifications",
+        )
+
     @router.websocket("/api/v2/ws/notifications")
     async def notifications_ws(websocket: WebSocket):
         """全局通知 WS：客户端可发送 ping/订阅；服务端推送后端通知快照。"""

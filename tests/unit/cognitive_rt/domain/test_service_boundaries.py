@@ -78,3 +78,58 @@ def test_cleanup_script_is_idempotent_and_preserves_new_tables(tmp_path):
     assert con.execute("select count(*) from run").fetchone()[0] == 1
     assert con.execute("select count(*) from artifact").fetchone()[0] == 1
     con.close()
+
+
+def test_cleanup_script_preserves_v13_sessions_with_conversation(tmp_path):
+    db = tmp_path / "v13.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        """
+        CREATE TABLE cognitive_sessions (session_id TEXT PRIMARY KEY, status TEXT);
+        CREATE TABLE conversation (id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE events (event_id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE checkpoints (checkpoint_id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE dimension_results (id TEXT PRIMARY KEY);
+        CREATE TABLE evidence_records (id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE runtime_wikis (id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE runtime_wiki_entries (id TEXT PRIMARY KEY, wiki_id TEXT);
+        CREATE TABLE runtime_wiki_revisions (id TEXT PRIMARY KEY, wiki_id TEXT);
+        CREATE TABLE output_tasks (task_id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE run (id TEXT PRIMARY KEY, session_id TEXT);
+        CREATE TABLE artifact (id TEXT PRIMARY KEY);
+        INSERT INTO cognitive_sessions VALUES ('old','COMPLETED'),('new','ACTIVE');
+        INSERT INTO conversation VALUES ('c1','new');
+        INSERT INTO events VALUES ('e1','old');
+        INSERT INTO evidence_records VALUES ('ev-old','old'),('ev-new','new');
+        INSERT INTO runtime_wikis VALUES ('w-old','old'),('w-new','new');
+        INSERT INTO runtime_wiki_entries VALUES ('we-old','w-old'),('we-new','w-new');
+        INSERT INTO runtime_wiki_revisions VALUES ('wr-old','w-old'),('wr-new','w-new');
+        INSERT INTO output_tasks VALUES ('t-old','old'),('t-new','new');
+        INSERT INTO run VALUES ('r1','new');
+        INSERT INTO artifact VALUES ('a1');
+        """
+    )
+    con.commit()
+    con.close()
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "cleanup_legacy_analysis.py"),
+        "--database-url",
+        f"sqlite:///{db}",
+        "--execute",
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    result = json.loads(out.stdout)
+    assert result["legacy_sessions"] == 1
+    con = sqlite3.connect(db)
+    assert con.execute("select session_id from cognitive_sessions").fetchall() == [("new",)]
+    assert con.execute("select id from evidence_records").fetchall() == [("ev-new",)]
+    assert con.execute("select id from runtime_wikis").fetchall() == [("w-new",)]
+    assert con.execute("select id from runtime_wiki_entries").fetchall() == [("we-new",)]
+    assert con.execute("select id from runtime_wiki_revisions").fetchall() == [("wr-new",)]
+    assert con.execute("select task_id from output_tasks").fetchall() == [("t-new",)]
+    assert con.execute("select count(*) from run").fetchone()[0] == 1
+    assert con.execute("select count(*) from artifact").fetchone()[0] == 1
+    assert con.execute("select count(*) from events").fetchone()[0] == 0
+    assert con.execute("select count(*) from dimension_results").fetchone()[0] == 0
+    con.close()

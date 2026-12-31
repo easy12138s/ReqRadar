@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from reqradar.cognitive_rt.artifacts import service as artifact_service
 from reqradar.cognitive_rt.artifacts import quality as quality_service
@@ -35,6 +35,7 @@ from reqradar.cognitive_rt.domain.models import (
     Notification,
     Run,
 )
+from reqradar.kernel.models import EvidenceRecord
 
 router = APIRouter(prefix="/internal/v2/analysis", tags=["analysis-v13"])
 
@@ -362,6 +363,116 @@ async def list_runs_v13(session_id: str, request: Request):
             return {"runs": [run_service.run_to_dict(r) for r in rows]}
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
+
+
+@router.get("/sessions/{session_id}/evidence")
+async def list_evidence_v13(
+    session_id: str,
+    request: Request,
+    evidence_type: str | None = Query(default=None, alias="type"),
+    status: str | None = Query(default=None),
+    min_confidence: float | None = Query(default=None),
+    context_kind: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    principal = _principal(request, write=False)
+    factory = _session_factory(request)
+    async with factory() as db:
+        try:
+            sess = await session_service.get_session_row(db, session_id)
+            principal.ensure_project(sess.project_id, write=False)
+            stmt = select(EvidenceRecord).where(EvidenceRecord.session_id == sess.session_id)
+            count_stmt = select(func.count()).select_from(EvidenceRecord).where(
+                EvidenceRecord.session_id == sess.session_id
+            )
+            filters = []
+            if evidence_type:
+                filters.append(EvidenceRecord.type == evidence_type)
+            if status:
+                filters.append(EvidenceRecord.status == status)
+            if min_confidence is not None:
+                filters.append(EvidenceRecord.confidence_score >= float(min_confidence))
+            if context_kind:
+                filters.append(EvidenceRecord.source_context_kind == context_kind)
+            for condition in filters:
+                stmt = stmt.where(condition)
+                count_stmt = count_stmt.where(condition)
+            total = int((await db.execute(count_stmt)).scalar_one() or 0)
+            rows = (
+                await db.execute(
+                    stmt.order_by(EvidenceRecord.created_at.asc()).offset(offset).limit(limit)
+                )
+            ).scalars().all()
+            return {
+                "items": [
+                    {
+                        "evidence_id": str(row.id),
+                        "id": str(row.id),
+                        "session_id": str(row.session_id),
+                        "evidence_type": row.type,
+                        "type": row.type,
+                        "status": row.status,
+                        "content": row.content,
+                        "source_uri": row.source_uri,
+                        "source": row.source_uri,
+                        "confidence_score": row.confidence_score,
+                        "confidence_level": row.confidence_level,
+                        "confidence": row.confidence_level,
+                        "verified_by": row.verified_by,
+                        "created_at": row.created_at.isoformat() if row.created_at else None,
+                    }
+                    for row in rows
+                ],
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
+
+@router.get("/lookup/sessions/{session_id}")
+async def lookup_session_project_v13(session_id: str, request: Request):
+    factory = _session_factory(request)
+    async with factory() as db:
+        try:
+            sess = await session_service.get_session_row(db, session_id)
+            return {"session_id": str(sess.session_id), "project_id": str(sess.project_id) if sess.project_id else None}
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
+
+@router.get("/lookup/artifacts/{artifact_id}")
+async def lookup_artifact_project_v13(artifact_id: str, request: Request):
+    factory = _session_factory(request)
+    async with factory() as db:
+        art = await db.get(Artifact, session_row_uuid(artifact_id))
+        if art is None:
+            raise HTTPException(status_code=404, detail={"error": {"code": "ARTIFACT_NOT_FOUND", "message": "Artifact 不存在"}})
+        sess = await session_service.get_session_row(db, art.session_id)
+        return {
+            "artifact_id": str(art.id),
+            "session_id": str(art.session_id),
+            "project_id": str(sess.project_id) if sess.project_id else None,
+        }
+
+
+@router.get("/lookup/revisions/{revision_id}")
+async def lookup_revision_project_v13(revision_id: str, request: Request):
+    factory = _session_factory(request)
+    async with factory() as db:
+        rev = await db.get(ArtifactRevision, session_row_uuid(revision_id))
+        if rev is None:
+            raise HTTPException(status_code=404, detail={"error": {"code": "REVISION_NOT_FOUND", "message": "Revision 不存在"}})
+        art = await db.get(Artifact, rev.artifact_id)
+        sess = await session_service.get_session_row(db, art.session_id) if art else None
+        return {
+            "revision_id": str(rev.id),
+            "artifact_id": str(rev.artifact_id),
+            "session_id": str(art.session_id) if art else None,
+            "project_id": str(sess.project_id) if sess and sess.project_id else None,
+        }
 
 
 @router.get("/sessions/{session_id}/inputs")

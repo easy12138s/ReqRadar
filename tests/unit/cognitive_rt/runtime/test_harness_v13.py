@@ -347,6 +347,52 @@ def test_intent_strict_json_schema():
             parse_intent_response(bad)
 
 
+async def test_legacy_runner_harness_entry_four_run_types_and_prompt_assembler(monkeypatch):
+    from reqradar.cognitive_rt.cognition import runner as runner_module
+    from reqradar.cognitive_rt.cognition.runner import HarnessRunContext, run_harness
+    from reqradar.cognitive_rt.cognition.tools.registry import ToolRegistry
+    from reqradar.cognitive_rt.cognition.tools.base import BaseTool, ToolResult
+
+    class T(BaseTool):
+        name = "read_file"
+        description = "read"
+        required_permissions = []
+
+        async def execute(self, **kwargs) -> ToolResult:
+            return ToolResult(success=True, data="ok")
+
+    calls = []
+
+    async def fake_react(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "run_type": kwargs["config"]["run_type"]}
+
+    monkeypatch.setattr(runner_module, "run_react_analysis", fake_react)
+    registry = ToolRegistry(user_permissions={"read:code"})
+    registry.register(T())
+    for rt in ("FULL_ANALYSIS", "INCREMENTAL_EXPLORATION", "LOCAL_VALIDATION", "PLAN_GENERATION"):
+        agent = object.__new__(__import__("reqradar.cognitive_rt.cognition.analysis_agent", fromlist=["AnalysisAgent"]).AnalysisAgent)
+        # 最小属性（run_harness 仅设置 Harness 字段并转交 run_react_analysis）
+        agent.max_steps = 0
+        agent.token_budget = 0
+        ctx = HarnessRunContext(
+            session_id="s1", run_id="r1", run_type=rt, requirement_text="需求",
+            agent_config={"system_prompt": "分析提示词", "tools": ["read_file", "write_runtime_wiki"]},
+            template={"template_key": "REQUIREMENT_ANALYSIS", "template_version": "v1"},
+            effective_tools=["read_file", "write_runtime_wiki"],
+        )
+        result = await run_harness(ctx, agent=agent, llm_client=None, tool_registry=registry)
+        assert result["run_type"] == rt
+        assert agent.run_type == rt
+        assert agent.task_agent_config["system_prompt"] == "分析提示词"
+        assert hasattr(agent, "prompt_assembler")
+        if rt == "LOCAL_VALIDATION":
+            assert "write_runtime_wiki" not in agent.effective_tools
+        else:
+            assert "write_runtime_wiki" in agent.effective_tools
+    assert len(calls) == 4
+
+
 async def test_conversation_low_confidence_no_writes_and_valid_intent_creates_run(runtime_pg, seed_project):
     project_id, s = await _make_session(runtime_pg, seed_project)
     factory = runtime_pg["async_factory"]

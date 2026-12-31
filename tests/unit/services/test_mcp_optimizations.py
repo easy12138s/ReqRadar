@@ -1726,14 +1726,14 @@ async def test_session_not_found_semantics_in_client_and_tools():
         with pytest.raises(ServiceClientError) as evidence_err:
             await client.get_evidence("missing")
         assert evidence_err.value.code == "SESSION_NOT_FOUND"
-        with pytest.raises(ServiceClientError) as report_err:
-            await client.get_latest_report("missing")
-        assert report_err.value.code == "SESSION_NOT_FOUND"
+        with pytest.raises(ServiceClientError) as artifacts_err:
+            await client.list_session_artifacts("missing")
+        assert artifacts_err.value.code == "SESSION_NOT_FOUND"
     finally:
         await client.close()
 
     class MissingSessionClient(FakeServiceClient):
-        async def get_session_detail(self, session_id):
+        async def get_session_detail(self, session_id, project_id=None, *, principal=None):
             raise ServiceClientError("SESSION_NOT_FOUND", "missing", status_code=404)
 
     tools, _, _ = _register(MissingSessionClient())
@@ -1747,6 +1747,54 @@ async def test_session_not_found_semantics_in_client_and_tools():
     for result in (detail, evidence, report):
         assert result["error"]["code"] == "SESSION_NOT_FOUND"
         assert "list_sessions" in result["error"]["hint"]
+
+
+@pytest.mark.asyncio
+async def test_analysis_client_uses_v13_paths_and_signed_principal():
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    from reqradar.infrastructure.knowledge import build_user_principal
+
+    project_id = "11111111-1111-1111-1111-111111111111"
+    principal = build_user_principal(
+        actor_id="u-mcp-1",
+        project_id=project_id,
+        role="dev",
+        request_id="req-mcp-1",
+    )
+    client = ServiceClient()
+    client._cognitive_rt_url = "http://cognitive.test"
+    client._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        headers={"X-Internal-API-Key": client._internal_key},
+    )
+    try:
+        await client.get_sessions(project_id, principal=principal)
+        await client.get_session_detail("s-1", project_id=project_id, principal=principal)
+        await client.get_evidence("s-1", project_id=project_id, principal=principal)
+        await client.list_session_artifacts("s-1", project_id=project_id, principal=principal)
+        await client.get_artifact_revision("r-1", project_id=project_id, principal=principal)
+    finally:
+        await client.close()
+
+    paths = [r.url.path for r in captured]
+    assert paths == [
+        "/internal/v2/analysis/sessions",
+        "/internal/v2/analysis/sessions/s-1",
+        "/internal/v2/analysis/sessions/s-1/evidence",
+        "/internal/v2/analysis/sessions/s-1/artifacts",
+        "/internal/v2/analysis/revisions/r-1",
+    ]
+    assert all("/reports/" not in p for p in paths)
+    for request in captured:
+        assert request.headers.get("X-Principal-User-Id") == "u-mcp-1"
+        assert request.headers.get("X-Principal-Project-Id") == project_id
+        assert request.headers.get("X-Principal-Roles") == "dev"
+        assert request.headers.get("X-Principal-Signature")
 
 
 def test_enforce_budget_preserves_identifier_and_path_fields():

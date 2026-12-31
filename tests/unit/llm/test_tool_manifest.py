@@ -20,8 +20,8 @@ def test_manifest_contains_internal_tools_and_not_mcp_only():
     manifest = load_tool_manifest()
     built = build_tool_manifest()
     assert sorted(manifest.keys()) == sorted(item["name"] for item in built)
-    assert {"read_file", "search_code", "read_runtime_wiki", "promote_wiki_entry"} <= set(names)
-    assert len(names) == 13
+    assert {"read_file", "search_code", "read_runtime_wiki", "promote_wiki_entry", "search_project_wiki"} <= set(names)
+    assert len(names) == 14
     for item in built:
         assert {"name", "description", "parameters_schema", "required_permissions"} <= set(item)
         assert isinstance(item["required_permissions"], list)

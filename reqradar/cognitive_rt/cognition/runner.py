@@ -10,6 +10,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -33,10 +34,10 @@ from reqradar.cognitive_rt.cognition.llm_utils import (
 )
 from reqradar.cognitive_rt.cognition.prompts.analysis_phase import (
     STEP_OUTPUT_FORMAT_NOTE,
-    build_dynamic_system_prompt,
     build_step_user_prompt,
     build_termination_prompt,
 )
+from reqradar.cognitive_rt.prompts.assembler import PromptAssembler
 from reqradar.cognitive_rt.cognition.prompts.report_phase import build_report_generation_prompt
 from reqradar.cognitive_rt.cognition.schemas import REPORT_DATA_SCHEMA, STEP_OUTPUT_SCHEMA
 from reqradar.cognitive_rt.cognition.tool_call_tracker import ToolCallTracker
@@ -465,17 +466,7 @@ def _safe_truncate_history(
 
 
 def update_agent_from_step_result(agent: AnalysisAgent, step_data: dict) -> None:
-    dimension_status = step_data.get("dimension_status")
-    if isinstance(dimension_status, dict):
-        for dim, new_status in dimension_status.items():
-            status = str(new_status).strip().lower()
-            if status == "sufficient":
-                agent.dimension_tracker.mark_sufficient(dim)
-            elif status == "in_progress":
-                agent.dimension_tracker.mark_in_progress(dim)
-            elif status == "insufficient":
-                agent.dimension_tracker.mark_insufficient(dim)
-
+    """v1.3: 不再根据七维度充分性驱动状态机；仅记录证据与待办。"""
     for finding in step_data.get("key_findings", []):
         agent.record_evidence(
             type="analysis",
@@ -511,7 +502,6 @@ def update_agent_from_tool_result(agent: AnalysisAgent, data: dict) -> None:
                     confidence=m.get("relevance", "low"),
                     dimensions=["impact", "change"],
                 )
-                agent.dimension_tracker.mark_in_progress("impact")
 
     if data.get("risks"):
         for r in data.get("risks", []):
@@ -524,7 +514,6 @@ def update_agent_from_tool_result(agent: AnalysisAgent, data: dict) -> None:
                     confidence=confidence_map.get(r.get("severity", ""), "medium"),
                     dimensions=["risk"],
                 )
-                agent.dimension_tracker.mark_in_progress("risk")
 
 
 async def generate_report(
@@ -539,7 +528,7 @@ async def generate_report(
     report_prompt = build_report_generation_prompt(
         requirement_text=agent.requirement_text,
         evidence_text=evidence_text,
-        dimension_status=agent.dimension_tracker.status_summary(),
+        dimension_status={},
         template_sections=section_descriptions,
     )
 
@@ -689,30 +678,6 @@ def _publish_new_evidence(
             )
     except Exception as e:
         logger.warning("EVIDENCE_ADDED 事件发布失败: %s", e)
-
-
-def _publish_dimension_changed(event_publisher, session_id: str, agent) -> None:
-    """发布 DIMENSION_CHANGED 事件，失败不阻塞主流程。
-
-    Args:
-        event_publisher: 事件发布器，为 None 时跳过
-        session_id: 会话 ID
-        agent: Agent 实例，用于读取当前维度状态
-    """
-    if event_publisher is None or not session_id:
-        return
-    try:
-        from reqradar.kernel.enums import EventLevel, EventType
-
-        event_publisher.publish(
-            session_id=session_id,
-            event_type=EventType.DIMENSION_CHANGED,
-            event_level=EventLevel.COGNITIVE,
-            producer="analysis_runner",
-            payload=agent.dimension_tracker.status_summary(),
-        )
-    except Exception as e:
-        logger.warning("DIMENSION_CHANGED 事件发布失败: %s", e)
 
 
 async def _await_with_heartbeat(
@@ -929,7 +894,7 @@ async def _execute_tool_calls(
             update_agent_from_tool_result(agent, tool_data)
             agent_updated = True
 
-        # 工具结果更新 Agent 后，补发 EVIDENCE_ADDED 和 DIMENSION_CHANGED 事件
+        # 工具结果更新 Agent 后补发 EVIDENCE_ADDED 事件（v1.3 不再发布七维度事件）
         if agent_updated:
             _publish_new_evidence(
                 event_publisher,
@@ -939,7 +904,6 @@ async def _execute_tool_calls(
                 agent.step_count,
                 tc_name,
             )
-            _publish_dimension_changed(event_publisher, session_id or "", agent)
 
         if session is not None:
             session.tool_call(tracker.call_count, tc_name, tc_args, len(result_text))
@@ -953,6 +917,69 @@ async def _execute_tool_calls(
             )
 
     return tool_results
+
+
+@dataclass
+class HarnessRunContext:
+    """v1.3 Harness 入口上下文（四类 Run 策略共用）。"""
+
+    session_id: str
+    run_id: str
+    run_type: str
+    requirement_text: str = ""
+    project_id: str = "default"
+    user_id: str = "system"
+    config: dict = field(default_factory=dict)
+    agent_config: dict | None = None
+    template: dict | None = None
+    effective_tools: list[str] | None = None
+    assembler_version: str = "a1"
+    agent_snapshot: dict = field(default_factory=dict)
+
+
+async def run_harness(
+    context: HarnessRunContext,
+    *,
+    agent: AnalysisAgent,
+    llm_client,
+    tool_registry: ToolRegistry,
+    **kwargs,
+) -> dict:
+    """Harness 统一入口：按 Run 类型应用策略并复用 ReAct/ContextPipeline/ToolRegistry/事件发布。"""
+    from reqradar.cognitive_rt.harness.budgets import resolve_budget
+    from reqradar.cognitive_rt.harness.tools import resolve_effective_tools
+
+    if context.run_type not in ("FULL_ANALYSIS", "INCREMENTAL_EXPLORATION", "LOCAL_VALIDATION", "PLAN_GENERATION"):
+        raise ValueError(f"未知 Run 类型: {context.run_type}")
+    agent.run_type = context.run_type
+    agent.prompt_assembler = PromptAssembler()
+    agent.task_agent_config = dict(context.agent_config or {"system_prompt": ""})
+    agent.template_frozen = context.template
+    agent.assembler_version = context.assembler_version
+    budget = resolve_budget(context.run_type)
+    agent.token_budget = int(budget.get("max_rounds", 30)) * 1000
+    if getattr(agent, "max_steps", None) in (None, 0, 30):
+        agent.max_steps = int(budget["max_rounds"])
+    effective = context.effective_tools
+    if effective is None:
+        effective = list(tool_registry.list_names())
+    effective = resolve_effective_tools(
+        task_role="primary_analysis",
+        run_type=context.run_type,
+        agent_tools=list(effective),
+        strict_primary=False,
+    )
+    agent.effective_tools = effective
+    tool_registry.set_allowed_tools(effective)
+    return await run_react_analysis(
+        agent=agent,
+        llm_client=llm_client,
+        tool_registry=tool_registry,
+        config={**dict(context.config or {}), "run_type": context.run_type},
+        requirement_text=context.requirement_text,
+        session_id=context.session_id,
+        **kwargs,
+    )
 
 
 async def run_react_analysis(
@@ -1029,13 +1056,12 @@ async def run_react_analysis(
                 emitted_evidence_ids,
                 agent.step_count,
             )
-            _publish_dimension_changed(event_publisher, effective_session_id, agent)
 
         async def _finish_step_round(tokens_used: int) -> None:
             """步骤收尾：无论本步是工具调用还是最终回答，都发布 STEP_COMPLETED 并按间隔创建检查点。"""
             session.round_end(agent.step_count, tokens_used)
             if progress_callback is not None:
-                await progress_callback(agent.step_count, agent.dimension_tracker.status_summary())
+                await progress_callback(agent.step_count, {})
 
             if event_publisher is None:
                 return
@@ -1063,7 +1089,7 @@ async def run_react_analysis(
                         current_step=agent.step_count,
                         total_steps=agent.max_steps,
                         evidence_count=len(agent.evidence_collector.evidences),
-                        dimension_status=agent.dimension_tracker.status_summary(),
+                        dimension_status={},
                     )
                     hot_state = {}
                     if hasattr(agent, "get_context_snapshot"):
@@ -1098,6 +1124,7 @@ async def run_react_analysis(
                 except Exception as cp_err:
                     logger.warning("Checkpoint 创建失败: %s", cp_err)
 
+        pipeline_degraded = False
         agent.state = AgentState.ANALYZING
         session.phase("analyze")
 
@@ -1127,11 +1154,9 @@ async def run_react_analysis(
                         "type": "dimension_progress",
                         "task_id": task_id,
                         "step": agent.step_count,
-                        "dimensions": agent.dimension_tracker.status_summary(),
+                        "dimensions": {},
                     },
                 )
-
-            ds = agent.dimension_tracker.status_summary()
 
             # 尝试使用 Context Pipeline 获取增强上下文
             # 缓存机制：每 3 步重新执行一次 Pipeline，避免重复计算
@@ -1169,6 +1194,7 @@ async def run_react_analysis(
                         )
                     except Exception as e:
                         logger.warning("Context Pipeline 执行失败, 回退到 f-string: %s", e)
+                        pipeline_degraded = True
                         # 使用缓存（如果有）
                         if hasattr(agent, "_pipeline_cache") and agent._pipeline_cache:
                             pipeline_context = agent._pipeline_cache["context"]
@@ -1181,16 +1207,42 @@ async def run_react_analysis(
                         agent._pipeline_cache["step"],
                     )
 
-            system_prompt = build_dynamic_system_prompt(
-                dimension_status=ds,
-                project_memory=agent.project_memory_text,
-                user_memory=agent.user_memory_text,
-                historical_context=agent.historical_context,
-                template_sections=section_descriptions,
-                pending_actions=agent._pending_actions,
-                pipeline_context=pipeline_context,
-                project_documents=getattr(agent, "project_documents_text", ""),
+            # v1.3: 使用 PromptAssembler 装配稳定 system 前缀；动态/外部正文仅进入 user/context
+            from reqradar.cognitive_rt.harness.tools import manifest_for_tools
+
+            assembler = getattr(agent, "prompt_assembler", None) or PromptAssembler()
+            agent_config = getattr(agent, "task_agent_config", None) or {"system_prompt": ""}
+            effective_tools = getattr(agent, "effective_tools", None)
+            if effective_tools is None:
+                effective_tools = tool_registry.list_names()
+            frozen_template = getattr(agent, "template_frozen", None)
+            assembled = assembler.assemble(
+                task_role="primary_analysis",
+                agent_config=agent_config,
+                effective_tools=list(effective_tools),
+                tool_manifest=manifest_for_tools(list(effective_tools)),
+                template=frozen_template,
+                dynamic_context={
+                    "session_id": effective_session_id,
+                    "run_type": getattr(agent, "run_type", "FULL_ANALYSIS"),
+                    "round": agent.step_count,
+                    "max_steps": agent.max_steps,
+                    "requirement_text": agent.requirement_text,
+                    "project_memory": agent.project_memory_text,
+                    "user_memory": agent.user_memory_text,
+                    "historical_context": agent.historical_context,
+                    "project_documents": getattr(agent, "project_documents_text", ""),
+                    "pending_actions": agent._pending_actions,
+                    "template_sections": section_descriptions or [],
+                    "pipeline_context": pipeline_context,
+                    "evidence_count": len(agent.evidence_collector.evidences),
+                },
+                context_pipeline_result={"context": pipeline_context} if pipeline_context else {},
+                pipeline_degraded=bool(pipeline_degraded),
+                token_budget=int(getattr(agent, "token_budget", 8000)),
+                assembler_version=str(getattr(agent, "assembler_version", "a1")),
             )
+            system_prompt = assembled.system
             if tool_schemas:
                 # 工具调用路径不会走 complete_structured 的 schema 注入，需显式约定 JSON 输出格式
                 system_prompt += "\n" + STEP_OUTPUT_FORMAT_NOTE
@@ -1199,14 +1251,14 @@ async def run_react_analysis(
                 requirement_text=agent.requirement_text,
                 step_count=agent.step_count,
                 max_steps=agent.max_steps,
-                weak_dimensions=agent.get_weak_dimensions_text(),
+                weak_dimensions="",
                 evidence_count=len(agent.evidence_collector.evidences),
                 depth=agent.depth,
             )
-
+            context_message = assembled.messages[-1]["content"]
             messages = [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_prompt + "\n\n" + context_message},
             ]
             if conversation_history:
                 recent = _safe_truncate_history(conversation_history, execution_client, max_tokens=6000)
@@ -1365,15 +1417,22 @@ async def run_react_analysis(
         agent.state = AgentState.GENERATING
         session.phase("report")
 
-        ds = agent.dimension_tracker.status_summary()
-        final_system_prompt = build_dynamic_system_prompt(
-            dimension_status=ds,
-            project_memory=agent.project_memory_text,
-            user_memory=agent.user_memory_text,
-            historical_context=agent.historical_context,
-            template_sections=section_descriptions,
-            project_documents=getattr(agent, "project_documents_text", ""),
+        report_assembled = (getattr(agent, "prompt_assembler", None) or PromptAssembler()).assemble(
+            task_role="report_generation",
+            agent_config={"system_prompt": (getattr(agent, "task_agent_config", None) or {}).get("system_prompt", "")},
+            effective_tools=[],
+            template=getattr(agent, "template_frozen", None),
+            dynamic_context={
+                "run_type": getattr(agent, "run_type", "FULL_ANALYSIS"),
+                "project_memory": agent.project_memory_text,
+                "user_memory": agent.user_memory_text,
+                "historical_context": agent.historical_context,
+                "project_documents": getattr(agent, "project_documents_text", ""),
+                "template_sections": section_descriptions or [],
+                "step_count": agent.step_count,
+            },
         )
+        final_system_prompt = report_assembled.system
         report_data = await _await_with_heartbeat(
             generate_report(agent, execution_client, final_system_prompt, section_descriptions),
             event_publisher=event_publisher,

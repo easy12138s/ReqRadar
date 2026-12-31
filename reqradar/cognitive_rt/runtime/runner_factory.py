@@ -23,6 +23,11 @@ def create_runner_components(
     wiki_service: object | None = None,
     knowledge_client: object | None = None,
     project_documents: list[dict] | None = None,
+    task_agent_config: dict | None = None,
+    template: dict | None = None,
+    effective_tools: list[str] | None = None,
+    assembler_version: str = "a1",
+    run_type: str = "FULL_ANALYSIS",
 ) -> tuple[AnalysisAgent, LiteLLMClient | None, ToolRegistry]:
     """创建 Runner 运行所需的三个核心组件。
 
@@ -47,13 +52,31 @@ def create_runner_components(
     else:
         client = None
 
-    # 创建 AnalysisAgent
+    # 创建 AnalysisAgent（v1.3: 接入 PromptAssembler / 冻结任务 Agent 配置与模板版本）
+    from reqradar.cognitive_rt.prompts.assembler import PromptAssembler
+
     agent = AnalysisAgent(
         requirement_text=requirement_text,
         project_id=project_id,
         user_id=user_id,
         depth=depth,
     )
+    agent.prompt_assembler = PromptAssembler()
+    agent.task_agent_config = dict(
+        task_agent_config
+        or config.get("task_agent_config")
+        or config.get("primary_agent_config")
+        or {"system_prompt": str(config.get("system_prompt") or "")}
+    )
+    agent.template_frozen = template or config.get("template")
+    agent.effective_tools = (
+        list(effective_tools)
+        if effective_tools is not None
+        else (list(config["effective_tools"]) if isinstance(config.get("effective_tools"), list) else None)
+    )
+    agent.assembler_version = str(config.get("assembler_version") or assembler_version)
+    agent.run_type = str(config.get("run_type") or run_type)
+    agent.token_budget = int(config.get("token_budget") or 8000)
 
     # 当前内置工具均为只读工具，显式授予其所需权限；
     # ToolRegistry 自身默认权限要求保持不变。
@@ -76,6 +99,8 @@ def create_runner_components(
         knowledge_client=knowledge_client,
         project_documents=project_documents,
     )
+    if agent.effective_tools is not None:
+        registry.set_allowed_tools(agent.effective_tools)
 
     logger.info(
         "Runner 组件创建完成: session_id=%s, tools=%d, depth=%s, repo_path=%s",

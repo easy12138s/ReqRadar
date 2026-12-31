@@ -74,6 +74,29 @@ def test_main_migration_upgrade_and_downgrade(tmp_path):
     engine.dispose()
 
 
+def test_p24_drops_deprecated_dimension_results_with_downgrade(tmp_path):
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'p24.db'}")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE cognitive_sessions (session_id VARCHAR(36) PRIMARY KEY)"))
+        conn.execute(
+            sa.text(
+                "CREATE TABLE dimension_results (id VARCHAR(36) PRIMARY KEY, "
+                "session_id VARCHAR(36) NOT NULL, dimension_id VARCHAR(32) NOT NULL)"
+            )
+        )
+    with engine.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            _load("alembic/versions/V2_P24_drop_dimension_results.py").upgrade()
+    assert "dimension_results" not in set(sa.inspect(engine).get_table_names())
+    with engine.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            _load("alembic/versions/V2_P24_drop_dimension_results.py").downgrade()
+    assert "dimension_results" in set(sa.inspect(engine).get_table_names())
+    engine.dispose()
+
+
 def test_knowledge_migration_declares_expected_revision_and_tables():
     module = _load("services/knowledge/alembic/versions/m2a3b4c5d6e7_analysis_wiki_nomination.py")
     assert module.revision == "m2a3b4c5d6e7"

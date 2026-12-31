@@ -814,7 +814,7 @@ class SessionService:
         """从指定检查点恢复会话状态（真正生效：回写状态机、PG 与维度）。"""
         from sqlalchemy import select
 
-        from reqradar.kernel.models import CognitiveSession, DimensionResult
+        from reqradar.kernel.models import CognitiveSession
 
         row = await self._get_checkpoint_row(session_id, version)
         if row is None:
@@ -930,50 +930,7 @@ class SessionService:
                 db_row.status_history = sm.state.status_history
                 db_row.updated_at = now
 
-                # 同步维度结果表，使恢复后的维度面板立即反映检查点状态
-                dim_map = snapshot.get("dimension_status") or {}
-                existing_dims = {
-                    d.dimension_id: d
-                    for d in (
-                        await db_session.execute(
-                            select(DimensionResult).where(
-                                DimensionResult.session_id == session_uuid
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                }
-                for dim_id, val in dim_map.items():
-                    if isinstance(val, dict):
-                        status = str(val.get("status", "pending"))
-                        ev_ids = val.get("evidence_ids") or []
-                        draft = str(val.get("draft_content") or "")
-                    else:
-                        status = str(val)
-                        ev_ids = []
-                        draft = ""
-                    dim_row = existing_dims.get(dim_id)
-                    if dim_row is None:
-                        db_session.add(
-                            DimensionResult(
-                                session_id=session_uuid,
-                                dimension_id=dim_id,
-                                status=status,
-                                evidence_count=len(ev_ids),
-                                summary=draft,
-                                detail={"evidence_ids": list(ev_ids)},
-                                evaluated_at=now,
-                                updated_at=now,
-                            )
-                        )
-                    else:
-                        dim_row.status = status
-                        dim_row.evidence_count = len(ev_ids)
-                        dim_row.summary = draft
-                        dim_row.detail = {"evidence_ids": list(ev_ids)}
-                        dim_row.evaluated_at = now
-                        dim_row.updated_at = now
+                # v1.3: 七维度 DimensionResult 已废弃，不再读写
                 await db_session.commit()
 
         self._publisher.publish(
@@ -1130,75 +1087,16 @@ class SessionService:
         }
 
     async def get_dimensions(self, session_id: str) -> dict:
-        """获取 Session 的维度状态。
-
-        运行中读取最新 DIMENSION_CHANGED 事件；内存无数据时回查 PG。
-        """
-        sm = await self._get(session_id)
-        events = self._publisher.get_events(session_id)
-        for evt in reversed(events):
-            payload = evt.payload or {}
-            if "dimension_status" in payload:
-                return payload["dimension_status"]
-            if evt.event_type == "DIMENSION_CHANGED":
-                return payload
-
-        if self._db_session_factory:
-            try:
-                dimensions = await self._query_dimensions_from_pg(session_id)
-                if dimensions:
-                    return dimensions
-            except Exception as e:
-                logger.warning("PG 维度查询失败: %s", e, exc_info=True)
-
-        if sm.state.last_checkpoint_version > 0:
-            return {"status": "available", "version": sm.state.last_checkpoint_version}
-        return {"status": "no_data"}
-
-    async def get_dimension_evidence_counts(self, session_id: str) -> dict[str, int]:
-        """获取各维度当前的证据计数：运行中读活跃 Agent，结束后回查 PG。"""
-        active_agent = self._active_agents.get(session_id)
-        if active_agent is not None:
-            tracker = getattr(active_agent, "dimension_tracker", None)
-            dim_states = getattr(tracker, "dimensions", None)
-            if isinstance(dim_states, dict) and dim_states:
-                return {
-                    dim_id: len(getattr(state, "evidence_ids", None) or [])
-                    for dim_id, state in dim_states.items()
-                }
-
-        if self._db_session_factory:
-            from sqlalchemy import select
-
-            from reqradar.kernel.models import DimensionResult
-
-            session_uuid = _safe_uuid(session_id)
-            if session_uuid is not None:
-                try:
-                    statement = select(DimensionResult).where(
-                        DimensionResult.session_id == session_uuid
-                    )
-                    async with self._db_session_factory() as db_session:
-                        rows = (await db_session.execute(statement)).scalars().all()
-                    return {row.dimension_id: int(row.evidence_count or 0) for row in rows}
-                except Exception as e:
-                    logger.warning("PG 维度证据计数查询失败: %s", e, exc_info=True)
-
+        """v1.3: 七维度已废弃；保留兼容端点返回空集合。"""
+        await self._get(session_id)
         return {}
 
-    async def _query_dimensions_from_pg(self, session_id: str) -> dict:
-        """从 PG 读取七维状态。"""
-        from sqlalchemy import select
 
-        from reqradar.kernel.models import DimensionResult
+    async def get_dimension_evidence_counts(self, session_id: str) -> dict[str, int]:
+        """v1.3: 七维度已废弃；保留兼容端点返回空集合。"""
+        return {}
 
-        session_uuid = _safe_uuid(session_id)
-        if session_uuid is None:
-            return {}
-        statement = select(DimensionResult).where(DimensionResult.session_id == session_uuid)
-        async with self._db_session_factory() as db_session:
-            rows = (await db_session.execute(statement)).scalars().all()
-        return {row.dimension_id: row.status for row in rows}
+
 
     async def _run_analysis(
         self,
@@ -1301,12 +1199,11 @@ class SessionService:
                 logger.debug("失败路径 drain 异常: %s", e)
 
     async def _finalize_completed_session(self, session_id: str, agent, report_data: dict) -> bool:
-        """在单一事务中完成 Session、证据与七维状态的持久化。
+        """在单一事务中完成 Session 与证据的持久化（v1.3 不再写七维度）。
 
         完成字段使用带终态条件的单次 UPDATE；只有命中 1 行才继续写入证据和
         维度，否则整体回滚。Evidence 使用 uuid5(session_id:ev_id) 主键做
-        select-then-insert/update，Dimension 按 (session_id, dimension_id)
-        做 select-then-insert/update。
+        select-then-insert/update。
         """
         from sqlalchemy import select
 
@@ -1399,15 +1296,6 @@ class SessionService:
                 }
             )
 
-        dimensions: dict[str, dict] = {}
-        for dimension_id, dimension_state in agent.dimension_tracker.dimensions.items():
-            dimensions[dimension_id] = {
-                "status": dimension_state.status.value,
-                "evidence_count": len(dimension_state.evidence_ids),
-                "summary": str(dimension_state.draft_content or ""),
-                "evidence_ids": list(dimension_state.evidence_ids),
-            }
-
         prepared = {
             "session_uuid": session_uuid,
             "session_id": session_id,
@@ -1424,7 +1312,6 @@ class SessionService:
             "finished_at": now,
             "updated_at": now,
             "evidence_items": evidence_items,
-            "dimensions": dimensions,
             "knowledge_candidates": list(
                 getattr(agent, "_pending_knowledge_candidates", None) or []
             ),
@@ -1459,7 +1346,6 @@ class SessionService:
         from reqradar.kernel.enums import EvidenceStatus
         from reqradar.kernel.models import (
             CognitiveSession,
-            DimensionResult,
             EvidenceRecord,
             RuntimeWiki,
         )
@@ -1514,26 +1400,6 @@ class SessionService:
                 record.detail = item["detail"]
                 record.dimension_refs = item["dimension_refs"]
                 record.verified_by = ""
-                record.updated_at = prepared["updated_at"]
-
-            existing_dimension_result = await db_session.execute(
-                select(DimensionResult).where(DimensionResult.session_id == session_uuid)
-            )
-            existing_dimensions = {
-                record.dimension_id: record for record in existing_dimension_result.scalars().all()
-            }
-
-            for dimension_id, dimension in prepared["dimensions"].items():
-                record = existing_dimensions.get(dimension_id)
-                if record is None:
-                    record = DimensionResult(session_id=session_uuid, dimension_id=dimension_id)
-                    db_session.add(record)
-                    existing_dimensions[dimension_id] = record
-                record.status = dimension["status"]
-                record.evidence_count = dimension["evidence_count"]
-                record.summary = dimension["summary"]
-                record.detail = {"evidence_ids": dimension["evidence_ids"]}
-                record.evaluated_at = prepared["updated_at"]
                 record.updated_at = prepared["updated_at"]
 
             # v1.3: 知识候选检测由 Finalization 阶段执行，旧 outbox 提取已下线

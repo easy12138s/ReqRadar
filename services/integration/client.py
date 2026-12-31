@@ -112,26 +112,74 @@ class ServiceClient:
             )
         return data if isinstance(data, dict) else {}
 
-    # ── Cognitive-RT ──────────────────────────────────
+    # ── Cognitive-RT (v1.3 领域 API + 签名 principal) ──────
+    def _analysis_headers(
+        self,
+        principal: PrincipalContext | None,
+        project_id: str | None,
+        *,
+        method: str = "GET",
+        path: str = "/",
+        idempotency_key: str | None = None,
+    ) -> dict[str, str]:
+        from uuid import uuid4
+
+        from reqradar.cognitive_rt.domain.principal import sign_principal
+
+        effective_project = str(project_id or "")
+        if not effective_project and principal is not None and principal.project_scope:
+            effective_project = str(next(iter(principal.project_scope)))
+        actor_id = str(getattr(principal, "actor_id", "system:mcp") or "system:mcp")
+        role = str(getattr(principal, "role", "service") or "service") if principal is not None else "service"
+        if getattr(principal, "effective_read_only", False) or getattr(principal, "read_only", False):
+            role = "viewer"
+        is_admin = role == "admin"
+        headers = sign_principal(
+            user_id=actor_id,
+            project_id=effective_project or "system",
+            roles=["admin"] if is_admin else [role],
+            request_id=str(getattr(principal, "request_id", "") or uuid4()),
+            idempotency_key=idempotency_key,
+            method=method,
+            path=path,
+            is_admin=is_admin,
+        )
+        headers.update(self._trace_headers())
+        headers["X-Internal-API-Key"] = self._internal_key
+        return headers
+
     async def get_sessions(
-        self, project_id: str, status: str | None = None, limit: int = 20
+        self,
+        project_id: str,
+        status: str | None = None,
+        limit: int = 20,
+        *,
+        principal: PrincipalContext | None = None,
     ) -> dict:
         client = await self._get_client()
         params: dict = {"project_id": project_id, "limit": limit}
         if status:
             params["status"] = status
+        path = "/internal/v2/analysis/sessions"
         resp = await client.get(
-            f"{self._cognitive_rt_url}/internal/v2/sessions",
+            f"{self._cognitive_rt_url}{path}",
             params=params,
-            headers=self._trace_headers(),
+            headers=self._analysis_headers(principal, project_id, path=path),
         )
         return self._json_or_error(resp)
 
-    async def get_session_detail(self, session_id: str) -> dict:
+    async def get_session_detail(
+        self,
+        session_id: str,
+        project_id: str | None = None,
+        *,
+        principal: PrincipalContext | None = None,
+    ) -> dict:
         client = await self._get_client()
+        path = f"/internal/v2/analysis/sessions/{session_id}"
         resp = await client.get(
-            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}",
-            headers=self._trace_headers(),
+            f"{self._cognitive_rt_url}{path}",
+            headers=self._analysis_headers(principal, project_id, path=path),
         )
         return self._json_or_error(resp)
 
@@ -141,6 +189,9 @@ class ServiceClient:
         evidence_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        project_id: str | None = None,
+        principal: PrincipalContext | None = None,
     ) -> dict:
         client = await self._get_client()
         params: dict = {"limit": limit}
@@ -148,10 +199,41 @@ class ServiceClient:
             params["offset"] = offset
         if evidence_type:
             params["type"] = evidence_type
+        path = f"/internal/v2/analysis/sessions/{session_id}/evidence"
         resp = await client.get(
-            f"{self._cognitive_rt_url}/internal/v2/sessions/{session_id}/evidence",
+            f"{self._cognitive_rt_url}{path}",
             params=params,
-            headers=self._trace_headers(),
+            headers=self._analysis_headers(principal, project_id, path=path),
+        )
+        return self._json_or_error(resp)
+
+    async def list_session_artifacts(
+        self,
+        session_id: str,
+        project_id: str | None = None,
+        *,
+        principal: PrincipalContext | None = None,
+    ) -> dict:
+        client = await self._get_client()
+        path = f"/internal/v2/analysis/sessions/{session_id}/artifacts"
+        resp = await client.get(
+            f"{self._cognitive_rt_url}{path}",
+            headers=self._analysis_headers(principal, project_id, path=path),
+        )
+        return self._json_or_error(resp)
+
+    async def get_artifact_revision(
+        self,
+        revision_id: str,
+        project_id: str | None = None,
+        *,
+        principal: PrincipalContext | None = None,
+    ) -> dict:
+        client = await self._get_client()
+        path = f"/internal/v2/analysis/revisions/{revision_id}"
+        resp = await client.get(
+            f"{self._cognitive_rt_url}{path}",
+            headers=self._analysis_headers(principal, project_id, path=path),
         )
         return self._json_or_error(resp)
 
@@ -363,19 +445,4 @@ class ServiceClient:
             principal, project_id, operation_id
         )
 
-    # ── Output Service ────────────────────────────────
-    async def get_latest_report(self, session_id: str) -> dict:
-        client = await self._get_client()
-        resp = await client.get(
-            f"{self._output_url}/internal/v2/reports/{session_id}/latest",
-            headers=self._trace_headers(),
-        )
-        return self._json_or_error(resp)
-
-    async def get_report_content(self, task_id: str) -> dict:
-        client = await self._get_client()
-        resp = await client.get(
-            f"{self._output_url}/internal/v2/reports/{task_id}/content",
-            headers=self._trace_headers(),
-        )
-        return self._json_or_error(resp)
+    # Output Service 旧报告任务契约已下线；报告读取统一走 Artifact/Revision 领域 API。

@@ -726,7 +726,17 @@ class TestAuthMiddleware:
         app.dependency_overrides[get_current_user] = lambda: VALID_USER
         mock_client.verify_token.return_value = {"valid": True, "user": VALID_USER}
 
-    def test_valid_token_passes(self, client: TestClient):
+    def test_valid_token_passes(self, client: TestClient, monkeypatch):
+        from services.api import analysis_proxy
+
+        async def fake_lookup(kind, rid):
+            return {"project_id": "p-001", "session_id": rid}
+
+        async def fake_call(method, path, **kwargs):
+            return 200, {"session_id": "s-001", "project_id": "p-001", "status": "ACTIVE"}
+
+        monkeypatch.setattr(analysis_proxy, "_lookup", fake_lookup)
+        monkeypatch.setattr(analysis_proxy, "_call", fake_call)
         resp = client.get("/api/v2/sessions/s-001", headers=AUTH_HEADER)
         assert resp.status_code == 200
 
@@ -755,280 +765,121 @@ class TestAuthMiddleware:
 
 
 class TestSessionRoutes:
-    def test_create_session(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions",
-            json={"project_id": "p-001"},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert body["status"] == "READY"
-        mock_client.create_session.assert_called_once()
+    def test_valid_v13_session_reads_proxy_with_project_auth(self, client: TestClient, monkeypatch):
+        from services.api import analysis_proxy
 
-    def test_create_session_forwards_requirement_depth_and_user(
-        self, mock_client: AsyncMock, client: TestClient
-    ):
-        requirement = "实现邮箱登录并限制连续失败次数"
-        resp = client.post(
-            "/api/v2/sessions",
-            json={
+        async def fake_lookup(kind, rid):
+            assert kind == "sessions"
+            return {"project_id": "p-001", "session_id": rid}
+
+        async def fake_call(method, path, **kwargs):
+            assert method == "GET"
+            assert kwargs["internal_path"] == "/internal/v2/analysis/sessions/s-001"
+            return 200, {
+                "session_id": "s-001",
                 "project_id": "p-001",
-                "requirement_text": requirement,
-                "config": {"depth": "quick"},
-            },
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 201
-        args = mock_client.create_session.call_args.args
-        assert args[0] == "p-001"
-        assert args[1] == requirement
-        assert args[2] == {"depth": "quick"}
-        assert args[3] == VALID_USER["user_id"]
+                "status": "ACTIVE",
+                "input_snapshot": {"requirement_text": "需求"},
+            }
 
-    def test_start_session_forwards_optional_overrides(
-        self, mock_client: AsyncMock, client: TestClient
-    ):
-        override_text = "覆盖后的需求文本"
-        resp = client.post(
-            "/api/v2/sessions/s-001/start",
-            json={"requirement_text": override_text, "config": {"depth": "deep"}},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        args = mock_client.start_session.call_args.args
-        assert args[0] == "s-001"
-        assert args[1] is None
-        assert args[2] == override_text
-        assert args[3] == {"depth": "deep"}
-
-        mock_client.start_session.reset_mock()
-        resp = client.post(
-            "/api/v2/sessions/s-001/start",
-            json={},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        args = mock_client.start_session.call_args.args
-        assert args[2] is None
-        assert args[3] is None
-
-    def test_list_sessions_forwards_project_id(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions?project_id=p-001&status=COMPLETED&limit=10",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        assert resp.json() == {"sessions": []}
-        kwargs = mock_client.list_sessions.call_args.kwargs
-        assert kwargs["project_id"] == "p-001"
-        assert kwargs["status"] == "COMPLETED"
-        assert kwargs["limit"] == 10
-        assert kwargs["jwt"] == VALID_TOKEN
-
-    def test_get_session(self, mock_client: AsyncMock, client: TestClient):
+        monkeypatch.setattr(analysis_proxy, "_lookup", fake_lookup)
+        monkeypatch.setattr(analysis_proxy, "_call", fake_call)
         resp = client.get("/api/v2/sessions/s-001", headers=AUTH_HEADER)
         assert resp.status_code == 200
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert body["status"] == "RUNNING"
-        mock_client.get_session.assert_called_once()
-        args = mock_client.get_session.call_args[0]
-        assert args[0] == "s-001"
+        assert resp.json()["status"] == "ACTIVE"
 
-    def test_start_session(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions/s-001/start",
-            json={},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "RUNNING"
-        mock_client.start_session.assert_called_once()
-        args = mock_client.start_session.call_args[0]
-        assert args[0] == "s-001"
-        assert args[1] is None
+    def test_v13_list_sessions_forwards_project_filter(self, client: TestClient, monkeypatch):
+        from services.api import analysis_proxy
 
-    def test_cancel_session(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions/s-001/cancel",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 202
-        assert resp.json()["status"] == "CANCELLING"
-        mock_client.cancel_session.assert_called_once()
+        calls = []
 
-    def test_create_checkpoint(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions/s-001/checkpoint",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["checkpoint_id"] == "cp-001"
-        assert body["version"] == 4
-        mock_client.create_checkpoint.assert_called_once()
+        async def fake_call(method, path, **kwargs):
+            calls.append((method, kwargs["internal_path"], kwargs.get("params")))
+            return 200, {"sessions": [{"session_id": "s-001", "project_id": "p-001"}]}
 
-    def test_get_events(self, mock_client: AsyncMock, client: TestClient):
+        monkeypatch.setattr(analysis_proxy, "_call", fake_call)
         resp = client.get(
-            "/api/v2/sessions/s-001/events?limit=50",
+            "/api/v2/sessions?project_id=p-001&status=ACTIVE&limit=10",
             headers=AUTH_HEADER,
         )
         assert resp.status_code == 200
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert len(body["events"]) == 1
-        mock_client.get_events.assert_called_once()
-        args = mock_client.get_events.call_args[0]
-        assert args[0] == "s-001"
-        assert args[1]["limit"] == 50
+        assert resp.json()["sessions"][0]["session_id"] == "s-001"
+        assert calls and calls[0][1] == "/internal/v2/analysis/sessions"
+        assert calls[0][2] == {"project_id": "p-001", "status": "ACTIVE", "limit": 10}
 
-    def test_websocket_denies_unauthorized_session(self, client: TestClient):
+    def test_v13_cancel_and_finalize_proxy_with_idempotency(self, client: TestClient, monkeypatch):
+        from services.api import analysis_proxy
+
+        seen = []
+
+        async def fake_session_project(user, session_id, *, write=False):
+            assert write is True
+            return "p-001"
+
+        async def fake_call(method, path, **kwargs):
+            seen.append((method, kwargs["internal_path"], kwargs.get("idempotency_key")))
+            return 200, {"session_id": "s-001", "status": "FINALIZING"}
+
+        monkeypatch.setattr(analysis_proxy, "_session_project", fake_session_project)
+        monkeypatch.setattr(analysis_proxy, "_call", fake_call)
+        cancel = client.post("/api/v2/sessions/s-001/cancel", headers=AUTH_HEADER)
+        assert cancel.status_code == 200
+        fin = client.post(
+            "/api/v2/sessions/s-001/finalize",
+            json={},
+            headers={**AUTH_HEADER, "Idempotency-Key": "fin-1"},
+        )
+        assert fin.status_code == 200
+        assert seen[0][1] == "/internal/v2/analysis/sessions/s-001/cancel"
+        assert seen[1][1] == "/internal/v2/analysis/sessions/s-001/finalize"
+        assert seen[1][2] == "fin-1"
+
+    def test_legacy_session_routes_are_removed(self, client: TestClient):
+        assert client.post("/api/v2/sessions/s-001/start", json={}, headers=AUTH_HEADER).status_code == 404
+        assert client.post("/api/v2/sessions/s-001/checkpoint", headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/sessions/s-001/events", headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/sessions/s-001/dimensions", headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/sessions/s-001/checkpoints", headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/sessions/s-001/wiki", headers=AUTH_HEADER).status_code == 404
+
+    def test_legacy_session_ws_returns_offline_semantics(self, client: TestClient):
         from starlette.websockets import WebSocketDisconnect
 
         with (
-            patch(
-                "reqradar.infrastructure.auth.decode_jwt_token",
-                return_value={"sub": "u-001", "username": "tester"},
-            ),
             pytest.raises(WebSocketDisconnect) as exc_info,
             client.websocket_connect("/api/v2/sessions/s-001/ws?token=%s" % VALID_TOKEN) as ws,
         ):
             ws.receive_json()
-        assert exc_info.value.code == 4403
+        assert exc_info.value.code == 4410
 
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ---------------------------------------------------------------------------
 # TestEvidenceRoutes
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ---------------------------------------------------------------------------
 
 
 class TestEvidenceRoutes:
-    def test_get_evidence(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/evidence",
-            headers=AUTH_HEADER,
-        )
+    def test_get_evidence_uses_v13_endpoint(self, client: TestClient, monkeypatch):
+        from services.api import analysis_proxy
+
+        async def fake_session_project(user, session_id, *, write=False):
+            return "p-001"
+
+        async def fake_call(method, path, **kwargs):
+            assert kwargs["internal_path"] == "/internal/v2/analysis/sessions/s-001/evidence"
+            return 200, {"items": [{"evidence_id": "ev-abc", "content": "证据"}], "total": 1}
+
+        monkeypatch.setattr(analysis_proxy, "_session_project", fake_session_project)
+        monkeypatch.setattr(analysis_proxy, "_call", fake_call)
+        resp = client.get("/api/v2/sessions/s-001/evidence", headers=AUTH_HEADER)
         assert resp.status_code == 200
         body = resp.json()
         assert body["total"] == 1
-        assert body["items"][0]["id"] == "ev-abc"
-        mock_client.get_evidence.assert_called_once()
+        assert body["items"][0]["evidence_id"] == "ev-abc"
 
-    def test_get_evidence_detail(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/evidence/ev-abc",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["evidence"]["id"] == "ev-abc"
-        assert body["relations"] == []
-        mock_client.get_evidence_detail.assert_called_once()
-        args = mock_client.get_evidence_detail.call_args[0]
-        assert args[0] == "s-001"
-        assert args[1] == "ev-abc"
-
-    def test_verify_evidence(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions/s-001/evidence/ev-abc/verify",
-            json={"verified_by": "auto"},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["previous_status"] == "discovered"
-        assert body["confidence_delta"] == 0.1
-        mock_client.verify_evidence.assert_called_once()
-        args = mock_client.verify_evidence.call_args[0]
-        assert args[0] == "s-001"
-        assert args[1] == "ev-abc"
-        assert args[2] == "auto"
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TestDimensionRoutes
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestDimensionRoutes:
-    def test_get_dimensions(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/dimensions",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert "completeness" in body["dimensions"]
-        assert body["completed_count"] == 1
-        mock_client.get_dimensions.assert_called_once()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TestCheckpointRoutes
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestCheckpointRoutes:
-    def test_get_checkpoints(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/checkpoints",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert body["total"] == 3
-        mock_client.get_checkpoints.assert_called_once()
-
-    def test_get_checkpoint_version(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/checkpoints/3",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["version"] == 3
-        assert body["checkpoint_id"] == "cp-001"
-        mock_client.get_checkpoint_version.assert_called_once()
-
-    def test_restore_checkpoint(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.post(
-            "/api/v2/sessions/s-001/checkpoints/3/restore",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["status"] == "RUNNING"
-        assert body["restored_from_version"] == 3
-        mock_client.restore_checkpoint.assert_called_once()
-
-    def test_get_session_wiki_readonly(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/wiki",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["revision"] == 2
-        assert body["frozen"] is False
-        mock_client.get_session_wiki.assert_called_once()
-
-    def test_get_session_wiki_revisions(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/wiki/revisions",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        assert resp.json()["revisions"] == []
-        mock_client.get_session_wiki_revisions.assert_called_once()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TestKnowledgeRoutes
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    def test_legacy_evidence_detail_routes_are_removed(self, client: TestClient):
+        assert client.get("/api/v2/sessions/s-001/evidence/ev-abc", headers=AUTH_HEADER).status_code == 404
+        assert client.post("/api/v2/sessions/s-001/evidence/ev-abc/verify", json={"verified_by": "auto"}, headers=AUTH_HEADER).status_code == 404
 
 
 class TestKnowledgeRoutes:
@@ -1286,84 +1137,12 @@ class TestGraphRoutes:
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class TestTraceRoutes:
-    def test_get_trace(self, mock_client: AsyncMock, client: TestClient):
-        resp = client.get(
-            "/api/v2/sessions/s-001/trace",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["session_id"] == "s-001"
-        assert "steps" in body
-        mock_client.get_trace.assert_called_once()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TestReportRoutes
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class TestReportRoutes:
-    def test_generate_report(self, mock_client: AsyncMock, client: TestClient):
-        mock_client.get_session.return_value = {
-            "session_id": "s-001",
-            "project_id": "p-001",
-            "status": "COMPLETED",
-        }
-        resp = client.post(
-            "/api/v2/reports/generate",
-            json={"session_id": "s-001"},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 202
-        body = resp.json()
-        assert body["task_id"] == "t-001"
-        assert body["status"] == "pending"
-        mock_client.generate_report.assert_called_once()
-        args = mock_client.generate_report.call_args[0]
-        assert args[0] == "s-001"
-
-    def test_generate_report_rejects_running_session(
-        self, mock_client: AsyncMock, client: TestClient
-    ):
-        resp = client.post(
-            "/api/v2/reports/generate",
-            json={"session_id": "s-001"},
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 409
-        assert resp.json()["detail"]["error"]["code"] == "SESSION_NOT_TERMINAL"
-        mock_client.generate_report.assert_not_called()
-
-    def test_report_content_proxy(self, mock_client: AsyncMock, admin_client: TestClient):
-        resp = admin_client.get(
-            "/api/v2/reports/t-001/content",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["task_id"] == "t-001"
-        assert "邮箱登录需求分析" in body["content"]
-        mock_client.get_report_content.assert_called_once()
-        args = mock_client.get_report_content.call_args.args
-        assert args[0] == "t-001"
-
-    def test_report_status(self, mock_client: AsyncMock, admin_client: TestClient):
-        resp = admin_client.get(
-            "/api/v2/reports/t-001/status",
-            headers=AUTH_HEADER,
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["task_id"] == "t-001"
-        assert body["status"] == "completed"
-        mock_client.get_report_status.assert_called_once()
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# TestInternalKeyInjection
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+class TestLegacyReportAndTraceRoutesRemoved:
+    def test_legacy_trace_and_report_routes_are_removed(self, client: TestClient):
+        assert client.get("/api/v2/sessions/s-001/trace", headers=AUTH_HEADER).status_code == 404
+        assert client.post("/api/v2/reports/generate", json={"session_id": "s-001"}, headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/reports/t-001/status", headers=AUTH_HEADER).status_code == 404
+        assert client.get("/api/v2/reports/t-001/content", headers=AUTH_HEADER).status_code == 404
 
 
 class TestInternalKeyInjection:
@@ -1381,12 +1160,10 @@ class TestInternalKeyInjection:
 
         app.dependency_overrides[get_current_user] = lambda: VALID_USER
 
-    def test_jwt_forwarded_to_downstream(self, mock_client: AsyncMock, client: TestClient):
-        client.get("/api/v2/sessions/s-001", headers=AUTH_HEADER)
-        mock_client.get_session.assert_called_once()
-        args = mock_client.get_session.call_args[0]
-        assert len(args) >= 2
-        assert args[1] == VALID_TOKEN
+    def test_legacy_analysis_routes_not_proxied_to_old_service_client(self, mock_client: AsyncMock, client: TestClient):
+        client.get("/api/v2/sessions/s-001/trace", headers=AUTH_HEADER)
+        mock_client.get_trace.assert_not_called()
+        mock_client.get_session.assert_not_called()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

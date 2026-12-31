@@ -58,7 +58,17 @@ def test_context_roundtrip_and_legacy():
     assert legacy.metadata["legacy"] is True
     assert {t.value for t in TaskType} == {
         "requirement_analysis",
+        "primary_analysis",
         "report_generation",
+        "conversation_intent",
+        "conversation_reply",
+        "report_review",
+        "review_quality",
+        "wiki_organize",
+        "knowledge_candidate_detection",
+        "auxiliary_retrieval",
+        "auxiliary_summary",
+        "auxiliary_wiki",
         "capability_test",
         "connection_test",
     }

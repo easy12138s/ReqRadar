@@ -9,7 +9,7 @@ V1 搬迁表（19 张）：
 
 V2 新增核心表（14 张）：
   Batch 3: cognitive_sessions, events, checkpoints,
-           evidence_records, evidence_relations, dimension_results
+           evidence_records, evidence_relations
   Batch 2: raw_context, chunks, code_modules, git_commits,
            req_code_links, l3_knowledge, output_tasks
 """
@@ -38,7 +38,6 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from reqradar.kernel.database import Base
 from reqradar.kernel.enums import (
     ChangeStatus,
-    DimensionStatus,
     EvidenceStatus,
     ReleaseStatus,
     SessionStatus,
@@ -1043,9 +1042,6 @@ class CognitiveSession(Base):
     evidence_records: Mapped[list[EvidenceRecord]] = relationship(
         back_populates="session", cascade="all, delete-orphan"
     )
-    dimension_results: Mapped[list[DimensionResult]] = relationship(
-        back_populates="session", cascade="all, delete-orphan"
-    )
 
 
 class Event(Base):
@@ -1184,38 +1180,6 @@ class EvidenceRelation(Base):
             name="ck_evidence_relation_confidence",
         ),
         CheckConstraint("source_evidence_id != target_evidence_id", name="no_self_relation"),
-    )
-
-
-class DimensionResult(Base):
-    """七维度评估结果表。"""
-
-    __tablename__ = "dimension_results"
-
-    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
-    session_id: Mapped[UUID] = mapped_column(
-        ForeignKey("cognitive_sessions.session_id", ondelete="CASCADE"), nullable=False
-    )
-    dimension_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    status: Mapped[str] = mapped_column(
-        String(20), server_default=DimensionStatus.PENDING.value, nullable=False
-    )
-    risk_level: Mapped[str] = mapped_column(String(20), server_default="none", nullable=False)
-    evidence_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
-    summary: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
-    detail: Mapped[dict] = mapped_column(JSON, server_default="{}", nullable=False)
-    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
-    )
-
-    session: Mapped[CognitiveSession] = relationship(back_populates="dimension_results")
-
-    __table_args__ = (
-        UniqueConstraint("session_id", "dimension_id", name="uq_dimension_session_id"),
     )
 
 

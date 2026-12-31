@@ -587,7 +587,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "list_sessions": ToolSpec(
         name="list_sessions",
         category="runtime",
-        description="列出当前 Key 绑定项目的分析 Session 摘要。",
+        description="列出当前 Key 绑定项目的 v1.3 分析 Session 摘要（签名 principal 转发领域 API）。",
         scopes=("read",),
         input_schema=_schema(
             {
@@ -600,7 +600,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "get_session_detail": ToolSpec(
         name="get_session_detail",
         category="runtime",
-        description="获取分析 Session 详情/状态摘要（校验项目归属）。",
+        description="获取 v1.3 分析 Session 详情/状态摘要（含 Run/Artifact/Finalization，校验项目归属）。",
         scopes=("read",),
         input_schema=_schema(
             {
@@ -613,7 +613,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "get_evidence": ToolSpec(
         name="get_evidence",
         category="runtime",
-        description="分页获取分析 Session 证据列表（校验项目归属）。",
+        description="分页获取分析 Session 证据列表（evidence_id 契约，校验项目归属）。",
         scopes=("read",),
         input_schema=_schema(
             {
@@ -629,7 +629,7 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "read_report": ToolSpec(
         name="read_report",
         category="runtime",
-        description="读取 Session 最新分析报告；默认返回摘要/元信息，full 返回正文。",
+        description="读取 Session 最新 REPORT Artifact 的当前 Revision（Markdown+Frontmatter/质量状态）；默认摘要，full 返回正文。",
         scopes=("read",),
         input_schema=_schema(
             {

@@ -1,4 +1,4 @@
-"""v1.3 兼容提示词构建（已移除七维度充分性标准与静态工具速查）。
+"""v1.3 兼容提示词构建（已移除旧维度充分性标准与静态工具速查）。
 
 v1.3 新路径由 `reqradar/cognitive_rt/prompts/assembler.py::PromptAssembler` 统一装配；
 本模块仅保留旧调用方所需的动态上下文包装与不可信数据边界声明。
@@ -26,7 +26,6 @@ USER_PROMPT_TEMPLATE = """## 需求
 ## 当前进度
 步骤 {step_count}/{max_steps}
 累计证据：{evidence_count} 条
-{weak_dimensions_section}
 """
 
 
@@ -40,7 +39,7 @@ def build_dynamic_system_prompt(
     pipeline_context: str = "",
     project_documents: str = "",
 ) -> str:
-    del dimension_status  # v1.3 不再使用七维度状态提示
+    del dimension_status  # 兼容参数：v1.3 不再使用旧维度状态提示
     prompt = SYSTEM_PROMPT_TEMPLATE
     context_parts: list[str] = []
     if pipeline_context:
@@ -100,13 +99,11 @@ def build_step_user_prompt(
     depth: str = "standard",
 ) -> str:
     del weak_dimensions
-    weak_section = ""
     prompt = USER_PROMPT_TEMPLATE.format(
         requirement_text=requirement_text,
         step_count=step_count,
         max_steps=max_steps,
         evidence_count=evidence_count,
-        weak_dimensions_section=weak_section,
     )
     if depth == "quick":
         prompt = QUICK_MODE_NOTE + "\n" + prompt

@@ -538,27 +538,69 @@ class FakeServiceClient:
             ],
         }
 
-    async def get_session_detail(self, session_id):
-        self.calls.append(("session", session_id))
+    async def get_session_detail(self, session_id, project_id=None, *, principal=None):
+        self.calls.append(("session", session_id, principal))
         if session_id == "s-own":
-            return {"session_id": "s-own", "project_id": PROJECT_A}
-        return {"session_id": session_id, "project_id": PROJECT_B}
+            return {
+                "session_id": "s-own",
+                "project_id": PROJECT_A,
+                "status": "ACTIVE",
+                "title": "v1.3 会话",
+                "input_snapshot": {"requirement_text": "需求正文"},
+                "artifacts": [
+                    {
+                        "id": "a-1",
+                        "artifact_type": "REPORT",
+                        "current_revision_id": "r-1",
+                    }
+                ],
+                "runs": [{"id": "run-1", "status": "SUCCESS"}],
+                "finalization": {"status": "NONE"},
+            }
+        return {"session_id": session_id, "project_id": PROJECT_B, "artifacts": [], "runs": []}
 
-    async def get_latest_report(self, session_id):
-        self.calls.append(("report", session_id))
-        return {"session_id": session_id, "task_id": "t-1", "output_uri": "s3://report"}
+    async def list_session_artifacts(self, session_id, project_id=None, *, principal=None):
+        self.calls.append(("artifacts", session_id, principal))
+        return {
+            "artifacts": [
+                {
+                    "id": "a-1",
+                    "artifact_type": "REPORT",
+                    "status": "ACTIVE",
+                    "current_revision_id": "r-1",
+                }
+            ]
+        }
 
-    async def get_report_content(self, task_id):
-        self.calls.append(("report_content", task_id))
-        return {"task_id": task_id, "content": "# 报告正文"}
+    async def get_artifact_revision(self, revision_id, project_id=None, *, principal=None):
+        self.calls.append(("revision", revision_id, principal))
+        return {
+            "id": revision_id,
+            "revision_no": 2,
+            "content": "---\ntemplate_key: REQUIREMENT_ANALYSIS\n---\n\n# 报告正文",
+            "template_key": "REQUIREMENT_ANALYSIS",
+            "template_version": "v1",
+            "quality_status": "PASS",
+            "validation_status": "VALID",
+        }
 
-    async def get_evidence(self, session_id, evidence_type=None, limit=50, offset=0):
-        self.calls.append(("evidence", session_id, offset))
-        return {"items": [{"id": "ev-1", "content": "证据", "type": "code_evidence"}]}
+    async def get_evidence(self, session_id, evidence_type=None, limit=50, offset=0, *, project_id=None, principal=None):
+        self.calls.append(("evidence", session_id, offset, principal))
+        return {"items": [{"evidence_id": "ev-1", "content": "证据", "evidence_type": "code_evidence"}]}
 
-    async def get_sessions(self, project_id, status=None, limit=20):
-        self.calls.append(("sessions", project_id))
-        return {"sessions": [{"session_id": "s-own", "project_id": project_id}]}
+    async def get_sessions(self, project_id, status=None, limit=20, *, principal=None):
+        self.calls.append(("sessions", project_id, principal))
+        return {
+            "sessions": [
+                {
+                    "session_id": "s-own",
+                    "project_id": project_id,
+                    "status": "ACTIVE",
+                    "title": "v1.3 会话",
+                    "input_snapshot": {"requirement_text": "需求正文"},
+                }
+            ]
+        }
 
     async def verify_knowledge_node(self, principal, node_id, *, note=None):
         self.calls.append(("verify", node_id, note, principal))

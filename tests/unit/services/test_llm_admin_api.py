@@ -900,7 +900,7 @@ def test_observability_query_cost_aggregation_export_and_permissions(api_env):
     assert missing_run.status_code == 404
 
 
-def test_session_execution_trace_endpoint_respects_project_permission(api_env):
+def test_session_execution_trace_endpoint_respects_project_permission(api_env, monkeypatch):
     client = api_env["client"]
     app = api_env["app"]
     import asyncio
@@ -943,10 +943,12 @@ def test_session_execution_trace_endpoint_respects_project_permission(api_env):
             return str(run_id)
 
     run_id = asyncio.run(_seed())
-    api_env["service_client"].get_session.return_value = {
-        "session_id": str(session_id),
-        "project_id": project_id,
-    }
+    from services.api import analysis_proxy
+
+    async def _fake_lookup(kind, rid):
+        return {"session_id": str(rid), "project_id": project_id}
+
+    monkeypatch.setattr(analysis_proxy, "_lookup", _fake_lookup)
     # 普通项目成员（有项目权限）可读只读追踪
     app.dependency_overrides[get_current_user] = lambda: NORMAL_USER
     resp = client.get(f"/api/v2/sessions/{session_id}/runs")

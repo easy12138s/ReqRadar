@@ -6,6 +6,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+# SQLite 测试库不支持 PostgreSQL TSVECTOR 类型；全量测试共享 metadata 时降级为 TEXT。
+try:  # pragma: no cover - 仅测试基础设施兼容
+    from sqlalchemy.dialects.postgresql import TSVECTOR
+    from sqlalchemy.dialects.sqlite.base import SQLiteTypeCompiler
+
+    if not hasattr(SQLiteTypeCompiler, "visit_TSVECTOR"):
+        SQLiteTypeCompiler.visit_TSVECTOR = lambda self, type_, **kw: "TEXT"  # type: ignore[attr-defined]
+except Exception:  # noqa: BLE001
+    pass
+
 REAL_LLM_ENV_VARS = (
     "LLM_API_KEY",
     "LLM_BASE_URL",

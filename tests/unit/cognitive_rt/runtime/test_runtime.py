@@ -1050,14 +1050,10 @@ class TestReactRunner:
         assert llm.step_assessments == 1
         assert agent.step_count == 2
         assert agent.evidence_collector.evidences
-        assert agent.dimension_tracker.status_summary()["understanding"] == "sufficient"
         events = publisher.get_events(session_id)
         assert any(event.event_type == EventType.EVIDENCE_ADDED for event in events)
-        dim_events = [
-            event for event in events if event.event_type == EventType.DIMENSION_CHANGED
-        ]
-        assert dim_events
-        assert dim_events[-1].payload["understanding"] == "sufficient"
+        # v1.3: 七维度硬性状态机已移除，不再发布 DIMENSION_CHANGED 事件
+        assert not [evt for evt in events if evt.event_type == EventType.DIMENSION_CHANGED]
 
     async def test_react_runner_emits_real_tool_evidence_and_checkpoint(
         self, tmp_path, scripted_llm_client
@@ -1125,21 +1121,7 @@ class TestReactRunner:
             for event in evidence_events
         )
 
-        dimension_events = [
-            event for event in events if event.event_type == EventType.DIMENSION_CHANGED
-        ]
-        assert dimension_events
-        final_dimensions = dimension_events[-1].payload
-        assert set(final_dimensions) == {
-            "understanding",
-            "impact",
-            "risk",
-            "change",
-            "decision",
-            "evidence",
-            "verification",
-        }
-        assert all(status == DimensionStatus.SUFFICIENT for status in final_dimensions.values())
+        assert not [evt for evt in events if evt.event_type == EventType.DIMENSION_CHANGED]
 
         latest = manager.get_latest("runner-session-001")
         assert latest is not None
@@ -1295,7 +1277,7 @@ class TestSessionPersistence:
 
         from sqlalchemy import select
 
-        from reqradar.kernel.models import CognitiveSession, DimensionResult, EvidenceRecord
+        from reqradar.kernel.models import CognitiveSession, EvidenceRecord
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
 
         factory = runtime_pg["async_factory"]
@@ -1335,29 +1317,6 @@ class TestSessionPersistence:
                 assert evidence_rows[0].detail["original_evidence_id"] == "ev-001"
                 assert evidence_rows[0].detail["full_content"]
                 assert len(evidence_rows[0].content) <= 200
-
-                dimension_rows = (
-                    (
-                        await db.execute(
-                            select(DimensionResult).where(
-                                DimensionResult.session_id == UUID(session_id)
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                assert len(dimension_rows) == 7
-                assert {row.dimension_id for row in dimension_rows} == {
-                    "understanding",
-                    "impact",
-                    "risk",
-                    "change",
-                    "decision",
-                    "evidence",
-                    "verification",
-                }
-                assert all(row.status == "sufficient" for row in dimension_rows)
 
                 session_row = (
                     await db.execute(
@@ -1861,7 +1820,6 @@ class TestReviewRegressions:
 
         from reqradar.kernel.models import (
             CognitiveSession,
-            DimensionResult,
             EvidenceRecord,
         )
         from tests.mock_llm import DEFAULT_REQUIREMENT_TEXT, EXPECTED_REPORT_DATA
@@ -1918,19 +1876,7 @@ class TestReviewRegressions:
                 .scalars()
                 .all()
             )
-            dimension_rows = (
-                (
-                    await db.execute(
-                        select(DimensionResult).where(
-                            DimensionResult.session_id == UUID(info.session_id)
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
             assert evidence_rows == []
-            assert dimension_rows == []
 
         await service._publisher.drain()
 
