@@ -100,6 +100,7 @@ def agent_snapshot(row: Agent) -> dict[str, Any]:
         "key": row.key,
         "name": row.name,
         "role": row.role,
+        "model_role": row.model_role,
         "system_prompt": row.system_prompt,
         "profile_id": str(row.profile_id) if row.profile_id else None,
         "context_config": dict(row.context_config or {}),
@@ -524,11 +525,16 @@ async def create_agent(
         raise AgentKeyConflictError(key)
     _validate_agent_fields(data)
     profile_id = await _validate_profile_ref(session, data.get("profile_id"))
+    from reqradar.cognitive_rt.domain.enums import TASK_ROLE_MODEL_ROLE, normalize_task_role
+
+    role = normalize_task_role(data.get("role"))
+    model_role = data.get("model_role") or TASK_ROLE_MODEL_ROLE.get(str(role or ""))
     row = Agent(
         id=uuid4(),
         key=key,
         name=str(data.get("name") or key),
-        role=data.get("role"),
+        role=role,
+        model_role=model_role,
         system_prompt=str(data.get("system_prompt") or ""),
         profile_id=profile_id,
         context_config=dict(data.get("context_config") or {}),
@@ -593,7 +599,13 @@ async def update_agent(
     if "name" in data and data["name"] is not None:
         row.name = str(data["name"])
     if "role" in data:
-        row.role = data.get("role")
+        from reqradar.cognitive_rt.domain.enums import TASK_ROLE_MODEL_ROLE, normalize_task_role
+
+        row.role = normalize_task_role(data.get("role"))
+        if not data.get("model_role") and not row.model_role:
+            row.model_role = TASK_ROLE_MODEL_ROLE.get(str(row.role or ""))
+    if "model_role" in data:
+        row.model_role = data.get("model_role")
     if "system_prompt" in data and data["system_prompt"] is not None:
         row.system_prompt = str(data["system_prompt"])
     if "context_config" in data and data["context_config"] is not None:
@@ -663,6 +675,7 @@ async def rollback_agent(
     if snap.get("name") is not None:
         row.name = str(snap["name"])
     row.role = snap.get("role")
+    row.model_role = snap.get("model_role")
     row.system_prompt = str(snap.get("system_prompt") or "")
     row.profile_id = await _validate_profile_ref(session, snap.get("profile_id"))
     row.context_config = dict(snap.get("context_config") or {})

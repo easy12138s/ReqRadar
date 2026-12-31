@@ -668,6 +668,7 @@ class Agent(Base):
     key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    model_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     system_prompt: Mapped[str] = mapped_column(Text, server_default="", nullable=False)
     profile_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("agent_profile.id", ondelete="RESTRICT"), nullable=True
@@ -795,7 +796,10 @@ class AnalysisRunRecord(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "task_type IN ('requirement_analysis', 'report_generation', 'capability_test', 'connection_test')",
+            "task_type IN ('requirement_analysis', 'primary_analysis', 'report_generation', "
+            "'conversation_intent', 'conversation_reply', 'report_review', 'review_quality', "
+            "'wiki_organize', 'knowledge_candidate_detection', 'auxiliary_retrieval', "
+            "'auxiliary_summary', 'auxiliary_wiki', 'capability_test', 'connection_test')",
             name="ck_analysis_run_task_type",
         ),
         Index("ix_analysis_run_project_created", "project_id", "created_at"),
@@ -1007,6 +1011,15 @@ class CognitiveSession(Base):
     last_checkpoint_version: Mapped[int] = mapped_column(
         Integer, server_default="0", nullable=False
     )
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_session_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    source_artifact_revision_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    initial_cognition_version: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(16), server_default="v1", nullable=False)
+    reviewable_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finalization_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     total_reasoning_steps: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     total_tool_calls: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     status_history: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
@@ -1581,6 +1594,14 @@ class RuntimeWikiEntry(Base):
     source_refs: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
     confidence: Mapped[float] = mapped_column(Float, server_default="0.5", nullable=False)
     status: Mapped[str] = mapped_column(String(20), server_default="active", nullable=False)
+    memory_type: Mapped[str] = mapped_column(String(16), server_default="FACT", nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    supersedes: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    conflicts_with: Mapped[list] = mapped_column(JSON, server_default="[]", nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(16), server_default="v1", nullable=False)
+    source_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
     )

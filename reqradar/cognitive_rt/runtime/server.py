@@ -281,6 +281,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+from reqradar.cognitive_rt.runtime import analysis_router  # noqa: E402
+
+app.include_router(analysis_router.router)
+
 
 # ── Internal API Key 中间件 ──────────────────────────────────────────────
 

@@ -17,6 +17,7 @@ import reqradar.knowledge_svc.approval.models  # noqa: F401,E402
 import reqradar.knowledge_svc.audit.models  # noqa: F401,E402
 import reqradar.knowledge_svc.indexing.models  # noqa: F401,E402
 import reqradar.knowledge_svc.knowledge.models  # noqa: F401,E402
+import reqradar.knowledge_svc.wiki.models  # noqa: F401,E402
 from reqradar.knowledge_svc.db.base import Base  # noqa: E402
 
 config = context.config

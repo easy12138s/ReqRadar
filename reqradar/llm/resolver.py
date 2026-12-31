@@ -124,6 +124,7 @@ _AGENT_METADATA_KEYS = {
     "key",
     "name",
     "role",
+    "model_role",
     "profile_id",
     "enabled",
     "deleted_at",

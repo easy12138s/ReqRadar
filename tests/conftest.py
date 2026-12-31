@@ -54,6 +54,7 @@ async def runtime_pg(tmp_path):
     from sqlalchemy.orm import sessionmaker
 
     import reqradar.kernel.models  # noqa: F401 — 注册全部 ORM 表
+    import reqradar.cognitive_rt.domain.models  # noqa: F401 — 注册 v1.3 领域表
     from reqradar.kernel.database import Base, create_engine, create_session_factory
 
     db_path = tmp_path / "runtime.db"

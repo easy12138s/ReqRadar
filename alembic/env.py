@@ -16,6 +16,7 @@ from alembic import context
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reqradar.kernel.models  # noqa: F401 — 确保所有模型被注册
+import reqradar.cognitive_rt.domain.models  # noqa: F401 — v1.3 分析领域表
 from reqradar.kernel.database import Base
 
 config = context.config

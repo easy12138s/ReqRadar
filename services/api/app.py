@@ -6082,3 +6082,9 @@ app.include_router(
         require_admin_fn=_require_admin_user,
     )
 )
+
+from services.api import analysis_notifications, analysis_proxy, analysis_sse  # noqa: E402
+
+app.include_router(analysis_proxy.build_analysis_router(current_user_dep=get_current_user))
+app.include_router(analysis_sse.build_sse_router(current_user_dep=get_current_user))
+app.include_router(analysis_notifications.build_notification_router(current_user_dep=get_current_user))
