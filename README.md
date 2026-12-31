@@ -177,7 +177,7 @@ docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
 ---
 
-## AI Agent 集成
+## AI Agent 接入
 
 ReqRadar 提供 MCP 接口，可以接入支持 MCP 协议的 AI Agent。
 
