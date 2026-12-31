@@ -19,7 +19,6 @@ import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
 import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
-import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
 interface DisplayEvent {
@@ -84,8 +83,7 @@ function normalizeEvent(event: EventRecord | WsEvent): DisplayEvent {
 
 export default function SessionEventsPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
-  const scope = useAnalysisScope();
-  const paths = analysisPaths(scope);
+  const paths = analysisPaths;
   const { token } = useAuth();
   const [typeFilter, setTypeFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState('');

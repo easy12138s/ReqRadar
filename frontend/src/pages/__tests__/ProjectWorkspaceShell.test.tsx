@@ -40,13 +40,14 @@ describe('ProjectWorkspaceShell navigation', () => {
     perm.current = { canManage: true, canWrite: true, canView: true, canReview: true, isGlobalAdmin: false };
   });
 
-  it('renders one project context bar with name, single switcher, four tabs and settings gear', async () => {
+  it('renders one project context bar with name, single switcher, three tabs and settings gear', async () => {
     renderShell();
     expect(await screen.findByRole('heading', { level: 1, name: '医保项目' })).toBeInTheDocument();
     expect(screen.queryByText('项目描述')).not.toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: '项目导航' });
     const labels = Array.from(nav.querySelectorAll('a')).map((a) => a.textContent?.trim());
-    expect(labels).toEqual(['总览', '认知', '变更分析', '数据源']);
+    expect(labels).toEqual(['总览', '认知', '数据源']);
+    expect(screen.queryByText('变更分析')).not.toBeInTheDocument();
     expect(screen.getAllByRole('combobox', { name: '当前项目切换器' })).toHaveLength(1);
     expect(screen.queryByText('知识库')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '项目设置' })).toBeInTheDocument();

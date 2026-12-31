@@ -16,11 +16,11 @@ function LocationDisplay() {
   return <div data-testid="location">{`${location.pathname}${location.search}`}</div>;
 }
 
-function renderDialog(onClose = vi.fn(), admin = true) {
+function renderDialog(onClose = vi.fn(), admin = true, path = '/dashboard') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/dashboard']}>
+      <MemoryRouter initialEntries={[path]}>
         <GlobalSearchDialog open onClose={onClose} admin={admin} />
         <Routes>
           <Route path="*" element={<LocationDisplay />} />
@@ -118,5 +118,27 @@ describe('GlobalSearchDialog', () => {
     expect(await screen.findByText(/未找到与「不存在」匹配的结果/)).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it('removes legacy new analysis and project analysis entries while keeping analysis center and evaluation', async () => {
+    const user = userEvent.setup();
+    renderDialog(vi.fn(), true, '/projects/p-1');
+    await user.click(await screen.findByRole('tab', { name: '页面' }));
+    const input = screen.getByRole('combobox', { name: '全局搜索' });
+
+    await user.type(input, '新建分析');
+    expect(await screen.findByText(/未找到与「新建分析」匹配的结果/)).toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, '变更分析');
+    expect(await screen.findByText(/未找到与「变更分析」匹配的结果/)).toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, '分析中心');
+    expect(await screen.findByRole('option', { name: /分析中心/ })).toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, '评测与验证');
+    expect(await screen.findByRole('option', { name: /评测与验证/ })).toBeInTheDocument();
   });
 });

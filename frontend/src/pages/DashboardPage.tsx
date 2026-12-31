@@ -252,7 +252,7 @@ export default function DashboardPage() {
                 {sessionsQuery.isLoading ? <Skeleton rows={4} /> : sessionsQuery.isError ? (
                   <ErrorState compact title="分析列表加载失败" onRetry={() => void sessionsQuery.refetch()} />
                 ) : filteredSessions.length === 0 ? (
-                  <EmptyState compact icon={<Activity size={20} />} title={sessions.length === 0 ? '还没有分析任务' : `暂无「${SESSION_FILTER_LABELS[filter]}」的分析`} description={canCreate ? '可以切换其他状态查看，或新建一次需求分析。' : '可以切换其他状态查看。'} actions={canCreate ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate('/analysis/new')}>新建分析</Button> : undefined} />
+                  <EmptyState compact icon={<Activity size={20} />} title={sessions.length === 0 ? '还没有分析任务' : `暂无「${SESSION_FILTER_LABELS[filter]}」的分析`} description={canCreate ? '可以切换其他状态查看，或前往分析中心发起新的分析。' : '可以切换其他状态查看。'} actions={canCreate ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate('/analysis')}>前往分析中心</Button> : undefined} />
                 ) : (
                   <div>
                     {visibleSessions.map((session) => {

@@ -20,7 +20,6 @@ import Skeleton from '@/components/ui/Skeleton';
 import JsonViewer from '@/components/ui/JsonViewer';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
 import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
-import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
 const stateKeyLabels: Record<string, string> = {
@@ -34,8 +33,7 @@ const stateKeyLabels: Record<string, string> = {
 
 export default function CheckpointsPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
-  const scope = useAnalysisScope();
-  const paths = analysisPaths(scope);
+  const paths = analysisPaths;
   const queryClient = useQueryClient();
   const [restoreTarget, setRestoreTarget] = useState<CheckpointRecord | null>(null);
   const sessionQuery = useQuery({ queryKey: ['session', sessionId], queryFn: () => getSession(sessionId), enabled: !!sessionId, staleTime: 30_000 });

@@ -1,5 +1,4 @@
 import { NavLink, useLocation } from 'react-router-dom';
-import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
 type SessionView = 'report' | 'process' | 'events' | 'checkpoints';
@@ -13,8 +12,7 @@ const TABS: Array<{ key: SessionView; label: string }> = [
 
 /** 分析详情内部视图导航：报告为默认核心视图，过程/事件流/检查点为高级视图。 */
 export default function SessionViewTabs({ sessionId, active }: { sessionId: string; active: SessionView }) {
-  const scope = useAnalysisScope();
-  const paths = analysisPaths(scope);
+  const paths = analysisPaths;
   const location = useLocation();
   const onReportDetail = location.pathname === paths.detail(sessionId);
 

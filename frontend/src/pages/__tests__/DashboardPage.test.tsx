@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const listSessionsMock = vi.fn();
@@ -30,12 +30,20 @@ vi.mock('@/context/AuthContext', () => ({
 
 import DashboardPage from '@/pages/DashboardPage';
 
+function LocationDisplay() {
+  const location = useLocation();
+  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>;
+}
+
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
-        <DashboardPage />
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <Routes>
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="*" element={<LocationDisplay />} />
+        </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -74,5 +82,13 @@ describe('DashboardPage attention count', () => {
     const card = await screen.findByText('需要关注的认知');
     await waitFor(() => expect(card.closest('button')).toHaveTextContent('8'));
     expect(screen.getByText(/需要关注的认知 · 8/)).toBeInTheDocument();
+  });
+
+  it('guides empty analysis state to analysis center instead of direct new analysis', async () => {
+    renderPage();
+    const action = await screen.findByRole('button', { name: '前往分析中心' }, { timeout: 5000 });
+    expect(screen.queryByRole('button', { name: '新建分析' })).not.toBeInTheDocument();
+    fireEvent.click(action);
+    expect(await screen.findByTestId('location')).toHaveTextContent('/analysis');
   });
 });

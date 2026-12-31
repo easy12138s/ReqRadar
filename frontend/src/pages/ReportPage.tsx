@@ -21,7 +21,6 @@ import DefinitionList from '@/components/ui/DefinitionList';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
 import AnalysisContextBar from '@/components/analysis/AnalysisContextBar';
 import ExecutionTracePanel from '@/components/analysis/ExecutionTracePanel';
-import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 
 function storageKey(sessionId: string) {
@@ -56,9 +55,7 @@ function errorStatus(err: unknown): number | undefined {
 export default function ReportPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
-  const scope = useAnalysisScope();
-  const paths = analysisPaths(scope);
-  const isProjectScope = scope.kind === 'project';
+  const paths = analysisPaths;
   const [taskId, setTaskId] = useState<string | null>(() => (sessionId ? readStoredTaskId(sessionId) : null));
   const [discardedEmbeddedTask, setDiscardedEmbeddedTask] = useState(false);
   const [highlightCode, setHighlightCode] = useState<string | null>(null);
@@ -177,7 +174,7 @@ export default function ReportPage() {
         subtitle={session?.requirement_text ? sanitizeDisplayText(session.requirement_text, 80) : undefined}
         back
         backTo={paths.list}
-        backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'}
+        backLabel="返回分析中心"
         actions={
           <>
             <StatusBadge label={statusCfg?.label ?? '未生成'} tone={statusCfg?.tone ?? 'neutral'} />

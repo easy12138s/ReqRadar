@@ -121,15 +121,6 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
       }
       return [...items, { label: '认知', to: cognitionBase }, { label: COGNITION_SUBPAGE_LABELS[cSub] ?? '认知' }];
     }
-    if (sub === 'analysis') {
-      const aSub = segments[3] ?? '';
-      const analysisBase = `${projectRoot}/analysis`;
-      if (!aSub) return [...items, { label: '变更分析', to: analysisBase }];
-      if (aSub === 'new') return [...items, { label: '变更分析', to: analysisBase }, { label: '新建分析' }];
-      const leaf = segments[4];
-      const leafLabel = leaf === 'process' ? '过程' : leaf === 'events' ? '事件流' : leaf === 'checkpoints' ? '检查点' : '分析报告';
-      return [...items, { label: '变更分析', to: analysisBase }, { label: leafLabel }];
-    }
     if (sub === 'sources') return [...items, { label: '数据源' }];
     if (sub === 'evaluation') return [...items, { label: '评测与验证' }];
     if (sub === 'settings') {

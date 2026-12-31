@@ -10,7 +10,6 @@ import AppBreadcrumb from '@/components/AppBreadcrumb';
 export const PROJECT_NAV_ITEMS = [
   { to: '', label: '总览', title: '项目状态与工作入口', match: (p: string, base: string) => p === base || p === `${base}/` },
   { to: 'cognition', label: '认知', title: '项目画像、结构关系、知识与历史', match: (p: string, base: string) => p.startsWith(`${base}/cognition`) },
-  { to: 'analysis', label: '变更分析', title: '当前项目的变更分析任务', match: (p: string, base: string) => p.startsWith(`${base}/analysis`) },
   { to: 'sources', label: '数据源', title: '代码仓库、上传目录与索引构建', match: (p: string, base: string) => p.startsWith(`${base}/sources`) },
 ];
 
@@ -39,7 +38,7 @@ export function ProjectSwitcher({ projectId }: { projectId: string }) {
         if (next === projectId) return;
         const match = /^\/projects\/[^/]+(\/.*)?$/.exec(location.pathname);
         const rest = match?.[1] ?? '';
-        const allowed = ['/cognition', '/analysis', '/sources', '/evaluation', '/settings/general'];
+        const allowed = ['/cognition', '/sources', '/evaluation', '/settings/general'];
         const targetRest = allowed.some((prefix) => rest.startsWith(prefix)) ? rest : '';
         navigate(`/projects/${next}${targetRest}`);
       }}

@@ -6,10 +6,7 @@ import AuthGuard from '@/components/AuthGuard';
 import ProjectGuard from '@/components/ProjectGuard';
 import AppLayout from '@/components/AppLayout';
 import ErrorBoundary from '@/components/ErrorBoundary';
-import { AnalysisScopeProvider } from '@/context/AnalysisContext';
-import { globalAnalysisScope, projectAnalysisScope } from '@/utils/analysisContext';
 import { withSearchAndHash } from '@/utils/routes';
-import OldSessionRedirect from '@/components/analysis/OldSessionRedirect';
 
 const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
@@ -50,53 +47,6 @@ export function ProjectSettingsIndexRedirect() {
   return <Navigate to={withSearchAndHash(`/projects/${projectId}/settings/${target}`, search, location.hash)} replace />;
 }
 
-function GlobalAnalysisList() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><SessionListPage /></AnalysisScopeProvider>;
-}
-function GlobalAnalysisCreate() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><AnalysisCreatePage /></AnalysisScopeProvider>;
-}
-function GlobalSessionDetail() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><SessionDetailPage /></AnalysisScopeProvider>;
-}
-function GlobalReport() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><ReportPage /></AnalysisScopeProvider>;
-}
-function GlobalEvents() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><SessionEventsPage /></AnalysisScopeProvider>;
-}
-function GlobalCheckpoints() {
-  return <AnalysisScopeProvider scope={globalAnalysisScope()}><CheckpointsPage /></AnalysisScopeProvider>;
-}
-
-function projectScopeOf(projectId: string) {
-  return projectAnalysisScope(projectId);
-}
-function ProjectAnalysisList() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><SessionListPage /></AnalysisScopeProvider>;
-}
-function ProjectAnalysisCreate() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><AnalysisCreatePage /></AnalysisScopeProvider>;
-}
-function ProjectSessionDetail() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><SessionDetailPage /></AnalysisScopeProvider>;
-}
-function ProjectReport() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><ReportPage /></AnalysisScopeProvider>;
-}
-function ProjectEvents() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><SessionEventsPage /></AnalysisScopeProvider>;
-}
-function ProjectCheckpoints() {
-  const { projectId = '' } = useParams<{ projectId: string }>();
-  return <AnalysisScopeProvider scope={projectScopeOf(projectId)}><CheckpointsPage /></AnalysisScopeProvider>;
-}
-
 const PageSpinner = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
     <Spin size="large" />
@@ -119,13 +69,13 @@ export default function App() {
                       <Route path="/" element={<Navigate to="/dashboard" replace />} />
                       <Route path="/dashboard" element={<DashboardPage />} />
                       <Route path="/search" element={<SearchResultsPage />} />
-                      <Route path="/analysis" element={<GlobalAnalysisList />} />
-                      <Route path="/analysis/new" element={<GlobalAnalysisCreate />} />
-                      <Route path="/sessions/:sessionId" element={<OldSessionRedirect><GlobalReport /></OldSessionRedirect>} />
-                      <Route path="/sessions/:sessionId/report" element={<OldSessionRedirect view="report"><GlobalReport /></OldSessionRedirect>} />
-                      <Route path="/sessions/:sessionId/process" element={<OldSessionRedirect view="process"><GlobalSessionDetail /></OldSessionRedirect>} />
-                      <Route path="/sessions/:sessionId/events" element={<OldSessionRedirect view="events"><GlobalEvents /></OldSessionRedirect>} />
-                      <Route path="/sessions/:sessionId/checkpoints" element={<OldSessionRedirect view="checkpoints"><GlobalCheckpoints /></OldSessionRedirect>} />
+                      <Route path="/analysis" element={<SessionListPage />} />
+                      <Route path="/analysis/new" element={<AnalysisCreatePage />} />
+                      <Route path="/sessions/:sessionId" element={<ReportPage />} />
+                      <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
+                      <Route path="/sessions/:sessionId/process" element={<SessionDetailPage />} />
+                      <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
+                      <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
                       <Route path="/requirements" element={<RequirementsPage />} />
                       <Route path="/requirements/:projectId/:documentId" element={<RequirementsPage />} />
 
@@ -148,13 +98,6 @@ export default function App() {
                           <Route path="knowledge" element={<CognitionKnowledgePage />} />
                           <Route path="history" element={<CognitionHistoryPage />} />
                         </Route>
-                        <Route path="analysis" element={<ProjectAnalysisList />} />
-                        <Route path="analysis/new" element={<ProjectAnalysisCreate />} />
-                        <Route path="analysis/:sessionId" element={<ProjectReport />} />
-                        <Route path="analysis/:sessionId/report" element={<ProjectReport />} />
-                        <Route path="analysis/:sessionId/process" element={<ProjectSessionDetail />} />
-                        <Route path="analysis/:sessionId/events" element={<ProjectEvents />} />
-                        <Route path="analysis/:sessionId/checkpoints" element={<ProjectCheckpoints />} />
                         <Route path="sources" element={<ProjectSourcesPage />} />
                         <Route path="evaluation" element={<EvaluationCenterPage />} />
                         <Route path="settings" element={<ProjectSettingsIndexRedirect />} />

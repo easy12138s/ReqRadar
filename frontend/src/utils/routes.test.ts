@@ -27,23 +27,10 @@ describe('buildBreadcrumbItems', () => {
     ]);
   });
 
-  it('builds compact project analysis breadcrumbs without session title duplication', () => {
+  it('does not build legacy project analysis breadcrumbs', () => {
     expect(buildBreadcrumbItems('/projects/p-1/analysis', { projectName: '云 HIS' })).toEqual([
       { label: '项目', to: '/projects' },
       { label: '云 HIS', to: '/projects/p-1' },
-      { label: '变更分析', to: '/projects/p-1/analysis' },
-    ]);
-    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1', { projectName: '云 HIS' })).toEqual([
-      { label: '项目', to: '/projects' },
-      { label: '云 HIS', to: '/projects/p-1' },
-      { label: '变更分析', to: '/projects/p-1/analysis' },
-      { label: '分析报告' },
-    ]);
-    expect(buildBreadcrumbItems('/projects/p-1/analysis/s-1/process', { projectName: '云 HIS' })).toEqual([
-      { label: '项目', to: '/projects' },
-      { label: '云 HIS', to: '/projects/p-1' },
-      { label: '变更分析', to: '/projects/p-1/analysis' },
-      { label: '过程' },
     ]);
   });
 

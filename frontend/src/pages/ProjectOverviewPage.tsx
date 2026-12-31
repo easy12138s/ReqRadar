@@ -1,12 +1,11 @@
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, AlertTriangle, ArrowRight, BookOpen, Database, Plus, ShieldAlert } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, BookOpen, Database, ShieldAlert } from 'lucide-react';
 import { getCognition } from '@/api/cognition';
 import { getKnowledgeOverview } from '@/api/knowledge';
 import { listSessions } from '@/api/sessions';
 import { sessionStatusConfig } from '@/constants/statusMappings';
 import type { SessionStatus } from '@/types';
-import { usePermission } from '@/hooks/usePermission';
 import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
 import { getAuditActionLabel, getKnowledgeTypeLabel } from '@/utils/knowledgeFormat';
 import { dimensionLabels, dimensionToneMap, indexStatusConfig, projectStatusConfig, sourceTypeConfig } from '@/constants/statusMappings';
@@ -20,8 +19,6 @@ import EmptyState from '@/components/ui/EmptyState';
 
 export default function ProjectOverviewPage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
-  const navigate = useNavigate();
-  const perm = usePermission(projectId);
   const cognitionQuery = useQuery({
     queryKey: ['project-cognition', projectId],
     queryFn: () => getCognition(projectId),
@@ -134,13 +131,13 @@ export default function ProjectOverviewPage() {
           {sessionsQuery.isLoading ? <Skeleton rows={4} /> : sessionsQuery.isError ? (
             <ErrorState compact title="最近分析加载失败" onRetry={() => void sessionsQuery.refetch()} />
           ) : recentSessions.length === 0 ? (
-            <EmptyState compact icon={<Activity size={20} />} title="暂无分析会话" description="新建一次需求影响分析，结果会出现在这里。" actions={perm.canWrite ? <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => navigate(`/projects/${projectId}/analysis/new`)}>新建分析</Button> : undefined} />
+            <EmptyState compact icon={<Activity size={20} />} title="暂无分析会话" description="前往分析中心发起新的需求影响分析，结果会出现在这里。" actions={<Link to={`/analysis?projectId=${projectId}`}><Button variant="secondary" size="sm">前往分析中心</Button></Link>} />
           ) : (
             <div>
               {recentSessions.slice(0, 5).map((session) => {
                 const cfg = sessionStatusConfig[session.status as SessionStatus];
                 return (
-                  <Link key={session.session_id} to={`/projects/${projectId}/analysis/${session.session_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
+                  <Link key={session.session_id} to={`/sessions/${session.session_id}`} className="rr-list-row" style={{ textDecoration: 'none', color: 'inherit' }}>
                     <div className="rr-list-row-main">
                       <div className="rr-truncate" style={{ fontWeight: 500, color: 'var(--color-text-primary)' }} title={sanitizeDisplayText(session.requirement_text)}>{sanitizeDisplayText(session.requirement_text, 56) || '未命名会话'}</div>
                       <div style={{ marginTop: 4, display: 'flex', gap: 6, alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>

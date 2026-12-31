@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { AnalysisScopeProvider } from '@/context/AnalysisContext';
-import { projectAnalysisScope } from '@/utils/analysisContext';
 
 const authUser: { current: unknown } = { current: null };
 vi.mock('@/context/AuthContext', () => ({
@@ -205,36 +203,10 @@ describe('AnalysisCreatePage requirement inputs', () => {
     expect(createArg.requirement_text).toContain('第一段内容');
   });
 
-  it('project context binds current project automatically and limits requirement candidates to it', async () => {
-    apiMocks.createRequirementTextDraft.mockResolvedValue({
-      requirement_document_id: 21,
-      document: { id: 21, title: '绑定项目草稿', source_files: [] },
-      markdown_text: '当前项目下的新需求正文',
-      title: '绑定项目草稿',
-    });
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/projects/p1/analysis/new']}>
-          <AnalysisScopeProvider scope={projectAnalysisScope('p1')}>
-            <Routes>
-              <Route path="/projects/:projectId/analysis/new" element={<AnalysisCreatePage />} />
-              <Route path="*" element={<div>detail</div>} />
-            </Routes>
-          </AnalysisScopeProvider>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    expect(await screen.findByText('已绑定当前项目')).toBeInTheDocument();
-    expect(screen.queryByText('请选择项目')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('radio', { name: '直接填写需求正文' }));
-    fireEvent.change(screen.getByLabelText(/新需求标题/), { target: { value: '绑定项目草稿' } });
-    fireEvent.change(screen.getByLabelText(/原始需求正文/), { target: { value: '当前项目下的新需求正文' } });
-    fireEvent.click(screen.getByRole('button', { name: '提交并开始分析' }));
-    await waitFor(() => expect(sessionMocks.createSession).toHaveBeenCalled());
-    expect(apiMocks.listProjectRequirements).toHaveBeenCalledWith('p1');
-    expect(apiMocks.createRequirementTextDraft).toHaveBeenCalledWith('p1', expect.objectContaining({ title: '绑定项目草稿' }));
-    expect(sessionMocks.createSession.mock.calls[0][0].project_id).toBe('p1');
+  it('preselects project from projectId query and loads its requirement candidates', async () => {
+    renderPage('/analysis/new?projectId=p1');
+    await waitFor(() => expect(apiMocks.listProjectRequirements).toHaveBeenCalledWith('p1'));
+    expect(screen.getByRole('button', { name: '返回分析中心' })).toBeInTheDocument();
   });
 
   it('parses uploaded main document and shows preview', async () => {

@@ -20,7 +20,6 @@ import { getProject } from '@/api/projects';
 import { getAllSessionEvidence } from '@/api/evidence';
 import { useSessionWebSocket } from '@/hooks/useSessionWebSocket';
 import { useAuth } from '@/context/AuthContext';
-import { useAnalysisScope } from '@/context/AnalysisContext';
 import { analysisPaths } from '@/utils/analysisContext';
 import { usePermission } from '@/hooks/usePermission';
 import SessionViewTabs from '@/components/analysis/SessionViewTabs';
@@ -139,9 +138,7 @@ function applyDimensionPayload(payload: Record<string, unknown>, prev: Record<st
 export default function SessionDetailPage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
-  const scope = useAnalysisScope();
-  const paths = analysisPaths(scope);
-  const isProjectScope = scope.kind === 'project';
+  const paths = analysisPaths;
   const backToList = paths.list;
   const queryClient = useQueryClient();
   const { token } = useAuth();
@@ -258,23 +255,15 @@ export default function SessionDetailPage() {
   if (sessionQuery.isError) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="分析详情" back backTo={backToList} backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'} />
+        <PageHeader title="分析详情" back backTo={backToList} backLabel="返回分析中心" />
         <div className="rr-panel"><ErrorState title="会话加载失败" description="暂时无法获取该会话，请稍后重试。" onRetry={() => void sessionQuery.refetch()} /></div>
-      </div>
-    );
-  }
-  if (isProjectScope && session && session.project_id && session.project_id !== scope.projectId) {
-    return (
-      <div className="rr-page rr-page--workspace">
-        <PageHeader title="分析详情" back backTo={backToList} backLabel="返回变更分析" />
-        <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不属于当前项目" description="请返回当前项目的变更分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate(backToList)}>返回变更分析</Button>} /></div>
       </div>
     );
   }
   if (!session) {
     return (
       <div className="rr-page rr-page--workspace">
-        <PageHeader title="分析详情" back backTo={backToList} backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'} />
+        <PageHeader title="分析详情" back backTo={backToList} backLabel="返回分析中心" />
         <div className="rr-panel"><EmptyState icon={<FileText size={22} />} title="会话不存在或已删除" description="请检查链接，或返回分析列表重新选择。" actions={<Button variant="secondary" onClick={() => navigate(backToList)}>返回分析列表</Button>} /></div>
       </div>
     );
@@ -307,7 +296,7 @@ export default function SessionDetailPage() {
         subtitle={projectQuery.data?.name ? `所属项目：${projectQuery.data.name}` : undefined}
         back
         backTo={backTo}
-        backLabel={isProjectScope ? '返回变更分析' : '返回分析中心'}
+        backLabel="返回分析中心"
         actions={
           <>
             <StatusBadge label={statusCfg?.label ?? session.status} tone={statusCfg?.tone ?? 'neutral'} dot />
