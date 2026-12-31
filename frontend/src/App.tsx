@@ -12,10 +12,7 @@ const LoginPage = lazy(() => import('@/pages/LoginPage'));
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
 const EvaluationCenterPage = lazy(() => import('@/pages/EvaluationCenterPage'));
 const AnalysisCreatePage = lazy(() => import('@/pages/AnalysisCreatePage'));
-const SessionDetailPage = lazy(() => import('@/pages/SessionDetailPage'));
-const SessionEventsPage = lazy(() => import('@/pages/SessionEventsPage'));
-const ReportPage = lazy(() => import('@/pages/ReportPage'));
-const CheckpointsPage = lazy(() => import('@/pages/CheckpointsPage'));
+const AnalysisSessionPage = lazy(() => import('@/pages/AnalysisSessionPage'));
 const ProjectsPage = lazy(() => import('@/pages/ProjectsPage'));
 const RequirementsPage = lazy(() => import('@/pages/RequirementsPage'));
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'));
@@ -47,6 +44,16 @@ export function ProjectSettingsIndexRedirect() {
   return <Navigate to={withSearchAndHash(`/projects/${projectId}/settings/${target}`, search, location.hash)} replace />;
 }
 
+export function LegacySessionRedirect() {
+  const { sessionId } = useParams<{ sessionId: string }>();
+  const location = useLocation();
+  const isExecution = location.pathname.endsWith('/events') || location.pathname.endsWith('/checkpoints');
+  const search = new URLSearchParams(location.search);
+  search.set('view', isExecution ? 'execution' : 'artifact');
+  if (location.pathname.endsWith('/checkpoints')) search.set('tab', 'checkpoints');
+  return <Navigate to={withSearchAndHash(`/sessions/${sessionId}`, `?${search.toString()}`, location.hash)} replace />;
+}
+
 const PageSpinner = () => (
   <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
     <Spin size="large" />
@@ -71,11 +78,13 @@ export default function App() {
                       <Route path="/search" element={<SearchResultsPage />} />
                       <Route path="/analysis" element={<SessionListPage />} />
                       <Route path="/analysis/new" element={<AnalysisCreatePage />} />
-                      <Route path="/sessions/:sessionId" element={<ReportPage />} />
-                      <Route path="/sessions/:sessionId/report" element={<ReportPage />} />
-                      <Route path="/sessions/:sessionId/process" element={<SessionDetailPage />} />
-                      <Route path="/sessions/:sessionId/events" element={<SessionEventsPage />} />
-                      <Route path="/sessions/:sessionId/checkpoints" element={<CheckpointsPage />} />
+                      <Route path="/analysis/sessions/:sessionId" element={<AnalysisSessionPage />} />
+                      <Route path="/sessions/:sessionId" element={<AnalysisSessionPage />} />
+                      <Route path="/sessions/:sessionId/report" element={<LegacySessionRedirect />} />
+                      <Route path="/sessions/:sessionId/process" element={<LegacySessionRedirect />} />
+                      <Route path="/sessions/:sessionId/events" element={<LegacySessionRedirect />} />
+                      <Route path="/sessions/:sessionId/checkpoints" element={<LegacySessionRedirect />} />
+                      <Route path="/sessions" element={<Navigate to="/analysis" replace />} />
                       <Route path="/requirements" element={<RequirementsPage />} />
                       <Route path="/requirements/:projectId/:documentId" element={<RequirementsPage />} />
 

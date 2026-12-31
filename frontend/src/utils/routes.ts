@@ -133,17 +133,10 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
     const sessionId = segments[1];
     const title = ctx.sessionTitle?.trim() || '会话详情';
     if (!sessionId) return [{ label: '分析中心', to: '/analysis' }];
-    const items: BreadcrumbItem[] = [
-      { label: '分析中心', to: '/analysis' },
-      { label: title, to: `/sessions/${sessionId}` },
-    ];
-    const sub = segments[2];
-    if (!sub) return [{ label: '分析中心', to: '/analysis' }, { label: '分析报告' }];
-    if (sub === 'events') return [...items, { label: '事件流' }];
-    if (sub === 'checkpoints') return [...items, { label: '检查点' }];
-    if (sub === 'report') return [...items, { label: '报告' }];
-    if (sub === 'process') return [...items, { label: '过程' }];
-    return items;
+    return [{ label: '分析中心', to: '/analysis' }, { label: title }];
+  }
+  if (root === 'analysis' && segments[1] === 'sessions' && segments[2]) {
+    return [{ label: '分析中心', to: '/analysis' }, { label: ctx.sessionTitle?.trim() || '分析工作空间' }];
   }
   if (root === 'requirements') {
     if (segments.length === 1) return [{ label: '需求库' }];
@@ -153,6 +146,7 @@ export function buildBreadcrumbItems(pathname: string, ctx: BreadcrumbContext = 
     if (segments[1] === 'new') return [{ label: '分析中心', to: '/analysis' }, { label: '新建分析' }];
     return [{ label: '分析中心' }];
   }
+  // handled sessions/analysis above
   if (root === 'search') return [{ label: '全局搜索' }];
   if (root === 'settings') {
     if (segments.length === 1) return [{ label: '系统设置', to: '/settings/general' }, { label: '基础配置' }];

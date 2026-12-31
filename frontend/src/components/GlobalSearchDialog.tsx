@@ -39,6 +39,7 @@ const GLOBAL_PAGES: PageEntry[] = [
   { label: '新建项目', to: '/projects/new', keywords: '新建项目 create project' },
   { label: '需求库', to: '/requirements', keywords: '需求库 requirements 需求' },
   { label: '分析中心', to: '/analysis', keywords: '分析中心 analysis 分析 会话' },
+  { label: '新建分析', to: '/analysis/new', keywords: '新建分析 创建 analysis create' },
   { label: '系统设置', to: '/settings/general', keywords: '系统设置 settings 基础配置', adminOnly: true },
   { label: '模型配置', to: '/settings/models', keywords: '模型 model provider 供应商 连接 凭据 能力 定价 llm', adminOnly: true },
   { label: 'Agent 配置', to: '/settings/agents', keywords: 'agent 智能体 profile 模型策略 预算 重试 工具白名单 版本', adminOnly: true },

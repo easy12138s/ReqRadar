@@ -39,10 +39,9 @@ describe('buildBreadcrumbItems', () => {
       { label: '分析中心', to: '/analysis' },
       { label: '新建分析' },
     ]);
-    expect(buildBreadcrumbItems('/sessions/s-1/report', { sessionTitle: '退费改造' })).toEqual([
+    expect(buildBreadcrumbItems('/sessions/s-1', { sessionTitle: '退费改造' })).toEqual([
       { label: '分析中心', to: '/analysis' },
-      { label: '退费改造', to: '/sessions/s-1' },
-      { label: '报告' },
+      { label: '退费改造' },
     ]);
     expect(buildBreadcrumbItems('/requirements/p-1/12')).toEqual([
       { label: '需求库', to: '/requirements' },

@@ -127,6 +127,8 @@ export default function AnalysisCreatePage() {
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
   const queriedProjectId = searchParams.get('projectId') ?? '';
+  const sourceSessionId = searchParams.get('sourceSessionId') ?? '';
+  const sourceArtifactRevisionId = searchParams.get('sourceArtifactRevisionId') ?? '';
   const [selectedProjectId, setSelectedProjectId] = useState(queriedProjectId);
   const projectId = selectedProjectId;
   const setProjectId = setSelectedProjectId;
@@ -463,6 +465,8 @@ export default function AnalysisCreatePage() {
         requirement_inputs: requirementInputs,
         analysis_focus: analysisFocus.trim(),
         attachment_warnings: attachmentWarnings,
+        ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
+        ...(sourceArtifactRevisionId ? { source_artifact_revision_id: sourceArtifactRevisionId } : {}),
       };
       const session = await createSession({
         project_id: projectId,
@@ -513,6 +517,13 @@ export default function AnalysisCreatePage() {
         backLabel="返回分析中心"
       />
 
+      {sourceSessionId && (
+        <div className="rr-panel" style={{ padding: 12, marginBottom: 12 }} data-testid="source-session-notice">
+          <strong>来源历史 Session：{sourceSessionId.slice(0, 8)}</strong>
+          {sourceArtifactRevisionId && <span className="rr-muted"> · 引用 Revision：{sourceArtifactRevisionId.slice(0, 8)}</span>}
+          <div className="rr-banner" style={{ marginTop: 6 }}>这是一次新分析，不会修改原分析结果；原 Session 保持只读。</div>
+        </div>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 16, alignItems: 'start' }}>
         <div className="rr-panel rr-panel--lg" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {submitError && <div className="rr-banner error" role="alert"><AlertTriangle size={15} /> {submitError}</div>}

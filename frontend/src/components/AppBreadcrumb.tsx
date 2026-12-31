@@ -11,7 +11,7 @@ export default function AppBreadcrumb({ className = '' }: { className?: string }
   const location = useLocation();
   const projectMatch = /^\/projects\/([^/]+)/.exec(location.pathname);
   const projectId = projectMatch && projectMatch[1] !== 'new' ? projectMatch[1] : null;
-  const sessionMatch = /^\/sessions\/([^/]+)/.exec(location.pathname);
+  const sessionMatch = /^(?:\/sessions\/|\/analysis\/sessions\/)([^/]+)/.exec(location.pathname);
   const sessionId = sessionMatch?.[1] ?? null;
 
   const projectQuery = useQuery({
