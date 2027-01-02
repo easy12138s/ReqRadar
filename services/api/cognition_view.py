@@ -580,6 +580,10 @@ def _activity_from_entry(item: dict[str, Any]) -> dict[str, Any]:
         kind = "index"
     detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
     node_type = detail.get("node_type") or item.get("node_type") or item.get("target_type") or ""
+    node_type_label = {
+        "batch": "知识批次",
+        "submission": "知识提交",
+    }.get(str(node_type).strip().lower(), str(node_type))
     raw_title = str(
         item.get("title")
         or detail.get("title")
@@ -596,7 +600,7 @@ def _activity_from_entry(item: dict[str, Any]) -> dict[str, Any]:
         or uuid_pattern.search(raw_title)
         or raw_title.startswith(("batch", "item-"))
     ):
-        title = f"{node_type} · {action_label}" if node_type else action_label
+        title = f"{node_type_label} · {action_label}" if node_type_label else action_label
     else:
         title = raw_title
     title = uuid_pattern.sub("", title).replace("batch reject", "批量拒绝候选").strip(" ·-")
