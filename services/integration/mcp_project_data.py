@@ -882,11 +882,76 @@ def _legacy_link_item(
     )
 
 
+def _module_language(file_path: str) -> str:
+    """按扩展名归一化语言，避免把前端 TSX 文件当成 Python 模块的依赖方。"""
+    suffix = "." + str(file_path or "").rsplit(".", 1)[-1].lower() if "." in str(file_path or "") else ""
+    return {
+        ".py": "python",
+        ".pyi": "python",
+        ".ts": "javascript",
+        ".tsx": "javascript",
+        ".js": "javascript",
+        ".jsx": "javascript",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
+        ".vue": "vue",
+        ".go": "go",
+        ".java": "java",
+        ".kt": "kotlin",
+        ".rs": "rust",
+        ".rb": "ruby",
+        ".php": "php",
+        ".cs": "csharp",
+        ".c": "c",
+        ".h": "c",
+        ".cpp": "cpp",
+        ".cc": "cpp",
+        ".hpp": "cpp",
+        ".md": "markdown",
+        ".json": "json",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+        ".sql": "sql",
+    }.get(suffix, suffix)
+
+
+def _query_modules_by_paths(
+    session: Any,
+    pid: UUID,
+    paths: list[str],
+    *,
+    limit: int = 1000,
+) -> tuple[list[Any], bool]:
+    clauses = []
+    for path in paths:
+        escaped = _escape_like(path)
+        clauses.append(CodeModule.file_path == path)
+        clauses.append(CodeModule.file_path.startswith(f"{path}/", autoescape=True))
+        clauses.append(CodeModule.file_path.like(f"%/{escaped}", escape="\\"))
+        clauses.append(CodeModule.file_path.like(f"%/{escaped}/%", escape="\\"))
+    rows = (
+        session.execute(
+            select(CodeModule)
+            .where(
+                CodeModule.project_id == pid,
+                CodeModule.is_stale.is_(False),
+                or_(*clauses),
+            )
+            .order_by(CodeModule.file_path.asc(), CodeModule.line_start.asc())
+            .limit(limit + 1)
+        )
+        .scalars()
+        .all()
+    )
+    return rows[:limit], len(rows) > limit
+
+
 def read_code_impact(
     sync_factory: Any,
     project_id: str,
     *,
     file_paths: list[str],
+    reference_paths: list[str] | None = None,
     requirement_identifiers: list[str],
     depth: int = 1,
     limit: int = 50,
@@ -897,6 +962,7 @@ def read_code_impact(
     - 直接代码：变更/引用文件精确匹配的 CodeModule，以及新模型
       RequirementCodeLink（requirement_node_id/requirement_key 非空）匹配的模块；
       置信度分级由链路置信度决定（>=0.85 confirmed，>=0.65 derived，其余 candidate）。
+    - 引用路径（种子模块/知识片段声明的路径）单独以 derived 归类，不冒充变更文件匹配。
     - 旧链路兼容：仅 chunk 词面匹配的 legacy 链不放 direct，单独进入 legacy，
       固定为 candidate，并过滤通用标识符/短数字命中，避免噪声污染影响面。
     - 间接代码：沿 CodeDependency 双向 BFS 扩展，逐层按 frontier 查询。
@@ -912,6 +978,7 @@ def read_code_impact(
         }
     warnings: list[str] = []
     normalized_paths = _normalize_changed_paths(file_paths)
+    normalized_reference_paths = _normalize_changed_paths(reference_paths or [])
     identifiers = [str(v).strip() for v in requirement_identifiers if str(v).strip()]
     module_cache: dict[UUID, CodeModule] = {}
     direct_map: dict[UUID, dict[str, Any]] = {}
@@ -920,37 +987,9 @@ def read_code_impact(
 
     with sync_factory() as session:
         if normalized_paths:
-            path_clauses = []
-            for path in normalized_paths:
-                escaped = _escape_like(path)
-                path_clauses.append(CodeModule.file_path == path)
-                path_clauses.append(
-                    CodeModule.file_path.startswith(f"{path}/", autoescape=True)
-                )
-                path_clauses.append(
-                    CodeModule.file_path.like(f"%/{escaped}", escape="\\")
-                )
-                path_clauses.append(
-                    CodeModule.file_path.like(f"%/{escaped}/%", escape="\\")
-                )
-            path_limit = 1000
-            path_rows = (
-                session.execute(
-                    select(CodeModule)
-                    .where(
-                        CodeModule.project_id == pid,
-                        CodeModule.is_stale.is_(False),
-                        or_(*path_clauses),
-                    )
-                    .order_by(CodeModule.file_path.asc(), CodeModule.line_start.asc())
-                    .limit(path_limit + 1)
-                )
-                .scalars()
-                .all()
-            )
-            if len(path_rows) > path_limit:
-                truncated = True
-            for module in path_rows[:path_limit]:
+            path_rows, path_truncated = _query_modules_by_paths(session, pid, normalized_paths)
+            truncated = truncated or path_truncated
+            for module in path_rows:
                 module_cache[module.id] = module
                 direct_map[module.id] = _module_impact_item(
                     module,
@@ -958,9 +997,40 @@ def read_code_impact(
                     source="code_modules",
                     classification="confirmed",
                     confidence=0.95,
-                    evidence=f"CodeModule.file_path 与变更/引用文件匹配: {module.file_path}",
+                    evidence=f"CodeModule.file_path 与变更文件匹配: {module.file_path}",
                     extra={"changed_file_match": True, "legacy": False},
                 )
+
+        if normalized_reference_paths:
+            reference_rows, ref_truncated = _query_modules_by_paths(
+                session, pid, normalized_reference_paths
+            )
+            truncated = truncated or ref_truncated
+            for module in reference_rows:
+                module_cache.setdefault(module.id, module)
+                item = _module_impact_item(
+                    module,
+                    relation="related_file_path_match",
+                    source="code_modules_reference",
+                    classification="derived",
+                    confidence=0.7,
+                    evidence=f"知识节点/种子模块引用的代码路径: {module.file_path}",
+                    extra={"changed_file_match": False, "legacy": False},
+                )
+                existing = direct_map.get(module.id)
+                rank = {"confirmed": 2, "derived": 1, "candidate": 0}
+                new_rank = rank.get(str(item.get("classification") or "candidate"), 0)
+                old_rank = (
+                    rank.get(str(existing.get("classification") or "candidate"), 0)
+                    if existing is not None
+                    else -1
+                )
+                if (
+                    existing is None
+                    or new_rank > old_rank
+                    or (new_rank == old_rank and item["confidence"] > existing["confidence"])
+                ):
+                    direct_map[module.id] = item
 
         new_links: list[RequirementCodeLink] = []
         if identifiers:
@@ -997,7 +1067,18 @@ def read_code_impact(
                     },
                 )
                 existing = direct_map.get(module.id)
-                if existing is None or item["confidence"] > existing["confidence"]:
+                rank = {"confirmed": 2, "derived": 1, "candidate": 0}
+                new_rank = rank.get(str(item.get("classification") or "candidate"), 0)
+                old_rank = (
+                    rank.get(str(existing.get("classification") or "candidate"), 0)
+                    if existing is not None
+                    else -1
+                )
+                if (
+                    existing is None
+                    or new_rank > old_rank
+                    or (new_rank == old_rank and item["confidence"] > existing["confidence"])
+                ):
                     direct_map[module.id] = item
 
             legacy_rows, legacy_total_count = _query_legacy_requirement_links(
@@ -1077,6 +1158,8 @@ def read_code_impact(
                         current_module = module_cache.get(source_id)
                         if module is None or current_module is None:
                             continue
+                        if _module_language(module.file_path) != _module_language(current_module.file_path):
+                            continue
                         visited.add(target_id)
                         next_level.add(target_id)
                         path_edges = current_paths.get(source_id, [])
@@ -1106,6 +1189,8 @@ def read_code_impact(
                         module = module_cache.get(source_id)
                         current_module = module_cache.get(target_id)
                         if module is None or current_module is None:
+                            continue
+                        if _module_language(module.file_path) != _module_language(current_module.file_path):
                             continue
                         visited.add(source_id)
                         next_level.add(source_id)

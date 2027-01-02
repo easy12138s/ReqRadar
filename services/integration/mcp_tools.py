@@ -732,6 +732,19 @@ def _requirement_identity_base(value: Any) -> str:
     return text
 
 
+def _looks_like_code_path(value: str) -> bool:
+    """过滤自然语言/查询词，避免把非路径输入当成 changed_files 精确匹配。"""
+    text = str(value or "").strip()
+    if not text or len(text) > 500:
+        return False
+    if any(ch.isspace() for ch in text) or "://" in text:
+        return False
+    if "/" in text or "\\" in text:
+        return True
+    head, dot, ext = text.rpartition(".")
+    return bool(dot and head and ext.isalnum() and 1 <= len(ext) <= 8)
+
+
 def _seed_identifiers(node: dict[str, Any]) -> list[str]:
     identifiers: list[str] = []
     props = _as_dict(node.get("properties"))
@@ -3566,11 +3579,21 @@ def register_tools(
             level = normalize_detail_level(detail_level)
             warnings: list[str] = []
             timings: dict[str, int] = {}
-            requested_files = [
+            raw_requested_files = [
                 str(item).strip()
                 for item in [*(files or []), *(changed_files or [])]
                 if str(item).strip()
             ]
+            requested_files = [
+                item for item in raw_requested_files if _looks_like_code_path(item)
+            ]
+            ignored_non_paths = [
+                item for item in raw_requested_files if not _looks_like_code_path(item)
+            ]
+            if ignored_non_paths:
+                warnings.append(
+                    f"ignored_non_path_files: {len(ignored_non_paths)} 项输入不是代码文件路径，已忽略"
+                )
             changed_file_list = list(dict.fromkeys(requested_files))
             try:
                 requested_depth = int(depth or 1)
@@ -3832,7 +3855,10 @@ def register_tools(
             indirect_requirements: list[dict[str, Any]] = []
             related_knowledge: list[dict[str, Any]] = []
             historical_issues: list[dict[str, Any]] = []
-            file_paths: list[str] = [*changed_file_list, *seed_module_paths]
+            explicit_file_paths: list[str] = [*changed_file_list]
+            reference_file_paths: list[str] = [
+                p for p in seed_module_paths if p not in explicit_file_paths
+            ]
             for item in graph_items:
                 item_id = str(item.get("node_id") or item.get("id") or "")
                 if not item_id or item_id in seen_ids:
@@ -3880,8 +3906,8 @@ def register_tools(
                     file_path = str(
                         snippet_props.get("file_path") or snippet_props.get("path") or ""
                     ).strip()
-                    if file_path and file_path not in file_paths:
-                        file_paths.append(file_path)
+                    if file_path and file_path not in explicit_file_paths and file_path not in reference_file_paths:
+                        reference_file_paths.append(file_path)
             filtered_uncertain: list[dict[str, Any]] = []
             for candidate in uncertain:
                 cand_id = str(candidate.get("id") or candidate.get("node_id") or "")
@@ -3905,7 +3931,8 @@ def register_tools(
                     mcp_project_data.read_code_impact,
                     db_session_factory,
                     effective,
-                    file_paths=file_paths,
+                    file_paths=explicit_file_paths,
+                    reference_paths=reference_file_paths,
                     requirement_identifiers=identifiers,
                     depth=depth_value,
                     limit=limit_value,
@@ -4258,7 +4285,9 @@ def register_tools(
                             continue
 
             def _refresh_impact_meta() -> None:
-                payload["summary"] = _summary(payload)
+                payload["summary"] = {
+                    key: int(totals_for_meta.get(key, 0) or 0) for key in section_keys
+                }
                 counts: dict[str, dict[str, int]] = {}
                 payload["section_counts"] = counts
                 omitted_sections_obj: dict[str, int] = {}

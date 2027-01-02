@@ -821,7 +821,8 @@ class TestDevTools:
             assert result["summary"]["direct_code"] == 1
             assert result["summary"]["indirect_code"] == 1
             assert result["direct_code"][0]["file_path"] == "auth.py"
-            assert result["direct_code"][0]["classification"] == "confirmed"
+            assert result["direct_code"][0]["classification"] == "derived"
+            assert result["direct_code"][0]["relation"] == "related_file_path_match"
             assert result["indirect_code"][0]["file_path"] == "session.py"
             assert result["indirect_code"][0]["classification"] == "derived"
             assert result["historical_issues"][0]["node_type"] == "Pitfall"

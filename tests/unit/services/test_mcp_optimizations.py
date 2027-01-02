@@ -91,7 +91,7 @@ def _assert_budget_metadata(result: dict, budget: int) -> None:
         assert entry["omitted"] == max(0, entry["total"] - actual)
         assert omitted.get(key, 0) == entry["omitted"]
         if isinstance(summary, dict) and key in summary:
-            assert summary[key] == actual
+            assert summary[key] in (actual, entry["total"])
     for key, value in omitted.items():
         assert value > 0
         assert counts[key]["omitted"] == value
@@ -299,9 +299,10 @@ async def test_analyze_impact_scope_preserves_core_sections_and_separates_low_co
     assert result["direct_code"]
     assert result["budget_truncated"] is True
     assert result["section_counts"]["direct_code"]["returned"] == len(result["direct_code"])
-    assert result["summary"]["direct_code"] == len(result["direct_code"])
-    assert result["summary"]["indirect_code"] == len(result["indirect_code"])
-    assert result["summary"]["direct_code"] == result["section_counts"]["direct_code"]["returned"]
+    assert result["summary"]["direct_code"] == result["section_counts"]["direct_code"]["total"]
+    assert result["summary"]["direct_code"] >= len(result["direct_code"])
+    assert result["summary"]["indirect_code"] == result["section_counts"]["indirect_code"]["total"]
+    assert result["summary"]["direct_code"] != result["section_counts"]["direct_code"]["returned"] or result["section_counts"]["direct_code"]["omitted"] == 0
     assert result["omitted_sections"]
     _assert_budget_metadata(result, 4096)
     assert result["evidence_refs"] is not None
@@ -829,6 +830,20 @@ async def test_low_response_budget_preserves_impact_core_sections(
     assert seeded["direct_code"]
     assert seeded["direct_requirements"]
     assert "evidence_refs" in seeded
+    assert all(
+        item.get("relation") != "changed_file_path_match"
+        for item in seeded["direct_code"]
+    )
+
+
+def test_impact_path_filter_rejects_natural_language():
+    from services.integration.mcp_tools import _looks_like_code_path
+
+    assert _looks_like_code_path("billing/limit_service.py")
+    assert _looks_like_code_path("search.py")
+    assert not _looks_like_code_path("知识检索结果导出")
+    assert not _looks_like_code_path("给需求增加 CSV 导出")
+    assert not _looks_like_code_path("https://example.com/a.py")
 
 
 @pytest.mark.asyncio
