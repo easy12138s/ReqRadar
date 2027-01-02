@@ -66,6 +66,7 @@ export default function AnalysisReadOnlyView({ session }: { session: AnalysisSes
   const qMeta = qualityStatusMeta(currentSelected?.quality_status);
   const fin = session.finalization;
   const finSucceededCount = (fin?.stages ?? []).filter((s) => s.status === 'SUCCEEDED').length;
+  const hasArtifact = Boolean(artifact && currentSelected);
 
   return (
     <div className="ws-readonly" data-testid="analysis-readonly">
@@ -75,17 +76,26 @@ export default function AnalysisReadOnlyView({ session }: { session: AnalysisSes
         </Link>
         <h1 className="ws-topbar-title" title={title}>{title}</h1>
         <StatusBadge label={lifecycle.label} tone={lifecycle.tone} />
+        {!hasArtifact && <StatusBadge label="无正式产物" tone="warning" size="small" />}
         <span className="ws-tag" style={{ background: '#F4F4F5', color: '#52525B', borderColor: '#E4E4E7' }}>只读归档</span>
         <Link to={`/projects/${session.project_id}`} className="rr-muted" style={{ fontSize: 12 }}>{projectName}</Link>
         <div style={{ marginLeft: 'auto' }}>
-          <Link to={source}><Button variant="primary">基于此报告新建分析</Button></Link>
+          {hasArtifact ? (
+            <Link to={source}><Button variant="primary">基于此报告新建分析</Button></Link>
+          ) : (
+            <Link to={`/analysis/new?projectId=${session.project_id}`}><Button variant="secondary">新建分析</Button></Link>
+          )}
         </div>
       </header>
 
       <div className="ws-readonly-scroll">
         <div style={{ maxWidth: 1440, margin: '0 auto' }}>
-          <div className="rr-muted" style={{ fontSize: 12 }}>
-            {session.status === 'CANCELLED' ? '会话已取消，历史记录仅供查阅。' : `分析结果已冻结，原报告不会因子会话新建分析而修改 · 完成于 ${session.updated_at ? new Date(session.updated_at).toLocaleString('zh-CN') : '—'}`}
+          <div className={hasArtifact ? 'rr-muted' : 'rr-banner warning'} style={{ fontSize: 12 }}>
+            {!hasArtifact
+              ? '该会话未生成 Report / Plan 正式产物，没有可冻结的报告；可查看历史记录或新建分析重新运行。'
+              : session.status === 'CANCELLED'
+                ? '会话已取消，历史记录仅供查阅。'
+                : `分析结果已冻结，原报告不会因子会话新建分析而修改 · 完成于 ${session.updated_at ? new Date(session.updated_at).toLocaleString('zh-CN') : '—'}`}
           </div>
 
           <div className="ws-metric-band" aria-label="Token 与成本用量">
