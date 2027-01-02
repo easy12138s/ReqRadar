@@ -124,12 +124,11 @@ docs/.superpowers/
 .superpowers/
 .worktrees/
 
-# 设计文档（V2 重构已完成使命，核心规则提取至 AGENTS.md）
+# 文档目录只保留公开文档（getting-started / mcp / assets），临时或规划文档一律不入库
 docs/*
 !docs/getting-started.md
 !docs/mcp.md
 !docs/assets/
-!docs/llm-execution-platform-implementation.md
 
 # 临时测试/调试文件
 /test_req.md
