@@ -425,9 +425,24 @@ _PROTECTED_STRING_KEYS = frozenset(
         "qualified_name",
         "source_uri",
         "requirement_key",
+        "related_requirements",
+        "references",
         "repo_revision",
         "git_commit",
         "content_hash",
+        # 枚举/路由等机器可读字段被截断会破坏可解析性，必须保持完整。
+        "node_type",
+        "kind",
+        "route",
+        "status",
+        "freshness",
+        "severity",
+        "module_type",
+        "dep_type",
+        "evidence_type",
+        "relation_type",
+        "entity_type",
+        "provenance_type",
     }
 )
 

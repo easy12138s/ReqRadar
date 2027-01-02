@@ -199,8 +199,8 @@ async def create_run(
             created_at=now,
             updated_at=now,
         )
-        # REQ 场景：REVIEWABLE 发起新 Run 回到 ACTIVE
-        if session_row.status == SS.REVIEWABLE.value:
+        # REQ 场景：REVIEWABLE / NEEDS_ATTENTION 发起新 Run 回到 ACTIVE
+        if session_row.status in (SS.REVIEWABLE.value, SS.NEEDS_ATTENTION.value):
             await transition_session(
                 db, session_row.session_id, SS.ACTIVE.value, reason="发起新 Run", actor=actor
             )

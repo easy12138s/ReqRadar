@@ -234,7 +234,13 @@ export default function ArtifactWorkspace({
           <div className="ws-doc-canvas" style={{ maxWidth: 960 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
               <strong style={{ fontSize: 15 }}>证据库（{evidence.length} 条）</strong>
-              <span className="rr-muted" style={{ fontSize: 12 }}>编号 S1–S{evidence.length} 与报告正文引用一一对应</span>
+              <span className="rr-muted" style={{ fontSize: 12 }}>
+                {evidence.length === 0
+                  ? '暂无可展示的证据'
+                  : artifact
+                    ? `编号 S1–S${evidence.length} 与报告正文引用一一对应`
+                    : `编号 S1–S${evidence.length}（当前会话暂无报告产物）`}
+              </span>
             </div>
             {evidence.length === 0 && <div className="rr-muted">暂无证据记录。发起分析后，检索到的代码与知识证据会归集到这里。</div>}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

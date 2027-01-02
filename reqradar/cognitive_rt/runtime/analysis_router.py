@@ -235,6 +235,15 @@ async def list_sessions_v13(
             rev_map = {str(rv.id): rv for rv in revs}
             for item in items:
                 sid = item["session_id"]
+                snapshot_for_title = dict(
+                    (item.get("config") or {}).get("input_snapshot")
+                    or item.get("input_snapshot")
+                    or {}
+                )
+                item["requirement_text"] = str(snapshot_for_title.get("requirement_text") or "")
+                raw_title = item.get("title")
+                if not str(raw_title or "").strip() or str(raw_title).strip() in ("未命名分析", "未命名会话"):
+                    item["title"] = session_service.default_session_title(snapshot_for_title, raw_title)
                 lr = latest_run_by_sess.get(sid)
                 item["latest_run"] = (
                     {

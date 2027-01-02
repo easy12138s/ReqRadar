@@ -129,6 +129,7 @@ export default function AnalysisCreatePage() {
   const queriedProjectId = searchParams.get('projectId') ?? '';
   const sourceSessionId = searchParams.get('sourceSessionId') ?? '';
   const sourceArtifactRevisionId = searchParams.get('sourceArtifactRevisionId') ?? '';
+  const presetRequirementDocumentId = searchParams.get('requirementDocumentId') ?? '';
   const [selectedProjectId, setSelectedProjectId] = useState(queriedProjectId);
   const projectId = selectedProjectId;
   const setProjectId = setSelectedProjectId;
@@ -216,6 +217,17 @@ export default function AnalysisCreatePage() {
       setErrors((prev) => ({ ...prev, inputs: extractErrorMessage(err, '加载需求版本失败') }));
     }
   };
+
+  const presetRequirementAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!projectId || !presetRequirementDocumentId || presetRequirementAppliedRef.current) return;
+    const docId = Number(presetRequirementDocumentId);
+    if (!Number.isFinite(docId) || docId <= 0) return;
+    const items = requirementsQuery.data?.items ?? [];
+    if (!items.some((item) => item.id === docId && item.latest_release_id)) return;
+    presetRequirementAppliedRef.current = true;
+    void addPublishedRequirement(docId);
+  }, [projectId, presetRequirementDocumentId, requirementsQuery.data, addPublishedRequirement]);
 
   const loadChunks = async (docId: number, releaseId: number) => {
     setPublishedInputs((prev) =>

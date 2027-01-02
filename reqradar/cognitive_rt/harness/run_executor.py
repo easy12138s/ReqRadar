@@ -724,6 +724,15 @@ class RunExecutor:
                     )
                 except StateTransitionError:
                     pass
+            elif status in (RunStatus.PARTIAL.value, RunStatus.FAILED.value) and session_row.status == SS.ACTIVE.value:
+                # 运行失败/部分完成时让会话进入“需要关注”，避免继续被算作进行中。
+                try:
+                    await session_service.transition_session(
+                        db, session_row_id, SS.NEEDS_ATTENTION.value,
+                        reason=f"Run {status}: {reason or '未成功完成'}", actor=self._worker_id,
+                    )
+                except StateTransitionError:
+                    pass
             conv = await conv_service.ensure_conversation_for_session(db, session_row)
             if conv.status == "OPEN":
                 await conv_service.append_message(

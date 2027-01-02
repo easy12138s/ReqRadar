@@ -300,7 +300,7 @@ export default function RequirementsPage() {
           backLabel="返回需求列表"
           actions={
             <>
-              <Button variant="secondary" icon={<Play size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>发起分析</Button>
+              <Button variant="secondary" icon={<Play size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}&requirementDocumentId=${selectedDocId}`)}>发起分析</Button>
               {projectSelect}
             </>
           }
