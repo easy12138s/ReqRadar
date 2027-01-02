@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { message as antdMessage } from 'antd';
 import { Check, Copy, Download, PencilLine, ShieldCheck } from 'lucide-react';
 import type { Artifact, ArtifactRevision } from '@/api/analysis';
 import { getRevisionQuality, overrideQualityWarning } from '@/api/analysis';
@@ -142,15 +143,67 @@ export default function ArtifactWorkspace({
     }, 40);
   };
 
-  const exportMarkdown = () => {
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setExportOpen(false);
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [exportOpen]);
+
+  const exportRevision = (format: 'md' | 'html' | 'json') => {
+    setExportOpen(false);
     if (!selected) return;
-    const blob = new Blob([selected.content], { type: 'text/markdown;charset=utf-8' });
+    const baseName = `${(artifact?.artifact_type ?? 'REPORT').toLowerCase()}-v${selected.revision_no}`;
+    let content = selected.content;
+    let mime = 'text/markdown;charset=utf-8';
+    let ext = 'md';
+    if (format === 'html') {
+      const escaped = selected.content
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      content = `<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<title>${baseName}</title>\n</head>\n<body>\n<pre style="white-space:pre-wrap;word-break:break-word;font-family:inherit">${escaped}</pre>\n</body>\n</html>\n`;
+      mime = 'text/html;charset=utf-8';
+      ext = 'html';
+    } else if (format === 'json') {
+      content = JSON.stringify(
+        {
+          artifact_type: artifact?.artifact_type ?? 'REPORT',
+          revision_no: selected.revision_no,
+          frontmatter: parsed.frontmatter,
+          content: selected.content,
+        },
+        null,
+        2,
+      );
+      mime = 'application/json;charset=utf-8';
+      ext = 'json';
+    }
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${(artifact?.artifact_type ?? 'REPORT').toLowerCase()}-v${selected.revision_no}.md`;
+    a.download = `${baseName}.${ext}`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    antdMessage.success(`已导出 ${baseName}.${ext}`);
   };
 
   const submitOverride = async () => {
@@ -301,7 +354,45 @@ export default function ArtifactWorkspace({
                     {revisions.map((r) => <option key={r.id} value={r.id}>版本 v{r.revision_no} · {qualityStatusMeta(r.quality_status).label}</option>)}
                   </select>
                 )}
-                <Button size="sm" variant="ghost" icon={<Download size={13} />} onClick={exportMarkdown}>导出</Button>
+                <div ref={exportMenuRef} style={{ position: 'relative' }}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<Download size={13} />}
+                    aria-expanded={exportOpen}
+                    onClick={() => setExportOpen((v) => !v)}
+                  >
+                    导出
+                  </Button>
+                  {exportOpen && (
+                    <div
+                      role="menu"
+                      aria-label="选择导出格式"
+                      style={{
+                        position: 'absolute',
+                        right: 0,
+                        top: 32,
+                        width: 168,
+                        background: '#fff',
+                        border: '1px solid var(--color-border)',
+                        borderRadius: 8,
+                        boxShadow: '0 8px 24px rgba(0,0,0,0.10)',
+                        padding: 4,
+                        zIndex: 60,
+                      }}
+                    >
+                      <button type="button" role="menuitem" className="ws-item" style={{ fontSize: 13 }} onClick={() => exportRevision('md')}>
+                        导出 Markdown (.md)
+                      </button>
+                      <button type="button" role="menuitem" className="ws-item" style={{ fontSize: 13 }} onClick={() => exportRevision('html')}>
+                        导出 HTML (.html)
+                      </button>
+                      <button type="button" role="menuitem" className="ws-item" style={{ fontSize: 13 }} onClick={() => exportRevision('json')}>
+                        导出 JSON (.json)
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {canWrite && onEdit && selected && (
                   <Button
                     size="sm"
