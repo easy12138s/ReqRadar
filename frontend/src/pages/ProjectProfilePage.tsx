@@ -308,7 +308,7 @@ export default function ProjectProfilePage({ embedded = false }: { embedded?: bo
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: 10 }}>
                 {(cognitionQuery.data?.sources ?? []).slice(0, 6).map((src) => (
                   <div key={src.source_id} className="rr-panel" style={{ padding: 10, background: 'var(--color-bg)' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}><strong style={{ fontSize: 'var(--text-sm)' }}>{dimensionLabels.data_integration} · {src.kind || '资料源'}</strong><StatusBadge label={src.index_status === 'ready' ? '已就绪' : src.index_status || '未知'} tone={src.index_status === 'ready' ? 'success' : 'neutral'} size="small" /></div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}><strong style={{ fontSize: 'var(--text-sm)' }}>{dimensionLabels.data_integration} · {src.kind || '资料源'}</strong><StatusBadge label={src.index_status === 'ready' ? '索引就绪' : src.index_status || '未知'} tone={src.index_status === 'ready' ? 'success' : 'neutral'} size="small" /></div>
                     <div className="rr-muted" style={{ marginTop: 4 }}>{src.indexed_at ? `最近索引 ${formatDateTime(src.indexed_at)}` : '尚未索引'}</div>
                   </div>
                 ))}

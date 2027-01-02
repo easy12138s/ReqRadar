@@ -143,7 +143,7 @@ export const projectStatusConfig: Record<string, ToneConfig> = {
 };
 
 export const indexStatusConfig: Record<string, ToneConfig> = {
-  ready: { label: '已就绪', tone: 'success' },
+  ready: { label: '索引就绪', tone: 'success' },
   indexing: { label: '索引中', tone: 'accent' },
   partial: { label: '部分就绪', tone: 'warning' },
   stale: { label: '已过期', tone: 'warning' },
