@@ -405,6 +405,10 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         category="write",
         description=(
             "提交开发资产/知识候选（默认进入审批队列）。operation_id 必须幂等；"
+            "单条模式需提供 entity_type/title/content，items 模式每项结构相同。"
+            "常见实体必填属性（properties）：CodeSnippet 需 name/type/responsibility/file_path；"
+            "顶层 file_path 会自动写入 properties.file_path，并自动生成 source.code_ref（line_range 会解析为 line_start/line_end）；"
+            "source.evidence 支持字符串或对象数组，会自动规范化为 {kind, excerpt} 列表。"
             "支持 source 结构化证据链（code_ref/code_refs、doc_ref/doc_refs、evidence），"
             "items 模式下每项也可自带 source；返回 submission_id/batch_id 与 evidence_refs 便于后续查询。"
         ),
@@ -461,8 +465,14 @@ TOOL_SPECS: dict[str, ToolSpec] = {
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "items": {"type": "array", "items": {"type": "object"}},
                 "git_commit": {"type": "string"},
-                "file_path": {"type": "string"},
-                "line_range": {"type": "string"},
+                "file_path": {
+                    "type": "string",
+                    "description": "代码文件路径；会自动补入 properties.file_path 并生成 source.code_ref",
+                },
+                "line_range": {
+                    "type": "string",
+                    "description": "行号范围（如 10-30）；写入自动生成或已有 source.code_ref 的 line_start/line_end",
+                },
                 "branch": {"type": "string"},
                 "requirement_id": {
                     "type": "string",

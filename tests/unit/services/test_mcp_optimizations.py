@@ -1534,6 +1534,37 @@ async def test_propose_knowledge_with_requirement_id_creates_real_edge_candidate
 
 
 @pytest.mark.asyncio
+async def test_propose_knowledge_normalizes_code_snippet_fields_and_string_evidence():
+    client = FakeServiceClient()
+    tools, _, _ = _register(client)
+    tokens = _context()
+    try:
+        result = await tools["propose_knowledge"](
+            operation_id="op-auto-ref-1",
+            entity_type="CodeSnippet",
+            title="导出服务",
+            content="def export_csv(): ...",
+            file_path="billing/export.py",
+            line_range="10-30",
+            source={"evidence": "导出 CSV 使用 UTF-8 BOM"},
+        )
+        payload = client.calls[-1][3][0]["payload"]
+        props = payload["properties"]
+        assert props["file_path"] == "billing/export.py"
+        assert props["name"] == "导出服务"
+        assert props["responsibility"] == "def export_csv(): ..."
+        assert props["type"] == "function"
+        code_ref = payload["source"]["code_ref"]
+        assert code_ref["file_path"] == "billing/export.py"
+        assert code_ref["line_start"] == 10 and code_ref["line_end"] == 30
+        evidence = payload["source"]["evidence"]
+        assert evidence == [{"kind": "note", "excerpt": "导出 CSV 使用 UTF-8 BOM"}]
+        assert any(ref.get("kind") == "code_ref" for ref in result["evidence_refs"])
+    finally:
+        reset_mcp_context(tokens)
+
+
+@pytest.mark.asyncio
 async def test_get_knowledge_batch_full_includes_payload_diff_and_created():
     class BatchClient(FakeServiceClient):
         async def get_knowledge_batch(self, principal, batch_id):

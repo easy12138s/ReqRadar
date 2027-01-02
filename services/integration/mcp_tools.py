@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import logging
+import re
 import time
 from typing import Any
 from uuid import UUID
@@ -4606,7 +4607,22 @@ def register_tools(
                 )
 
             for idx, raw in enumerate(raw_items):
+                entity_type = raw.get("entity_type")
                 item_source = raw.get("source")
+                item_properties = dict(raw.get("properties") or {})
+                item_file_path = raw.get("file_path") or file_path
+                item_line_range = raw.get("line_range") or line_range
+                raw_title = raw.get("title")
+                raw_content = raw.get("content") or ""
+                if item_file_path and not item_properties.get("file_path"):
+                    item_properties["file_path"] = str(item_file_path)
+                if entity_type == "CodeSnippet":
+                    if not item_properties.get("name") and raw_title:
+                        item_properties["name"] = str(raw_title)
+                    if not item_properties.get("responsibility") and raw_content:
+                        item_properties["responsibility"] = str(raw_content)
+                    if not item_properties.get("type"):
+                        item_properties["type"] = "function"
                 merged_source: dict[str, Any] = {}
                 merged_source.update(source_extra)
                 merged_source = _merge_item_source(
@@ -4617,6 +4633,54 @@ def register_tools(
                 merged_source["agent_key_id"] = key.key_id
                 if request_id:
                     merged_source["request_id"] = request_id
+                raw_evidence = merged_source.get("evidence")
+                if isinstance(raw_evidence, str) and raw_evidence.strip():
+                    merged_source["evidence"] = [{"kind": "note", "excerpt": raw_evidence.strip()}]
+                elif isinstance(raw_evidence, list):
+                    normalized_evidence: list[dict[str, Any]] = []
+                    for entry in raw_evidence:
+                        if isinstance(entry, dict):
+                            normalized_evidence.append(entry)
+                        elif str(entry or "").strip():
+                            normalized_evidence.append({"kind": "note", "excerpt": str(entry).strip()})
+                    merged_source["evidence"] = normalized_evidence
+                if isinstance(merged_source.get("code_ref"), dict) and item_line_range:
+                    existing_code_ref = dict(merged_source["code_ref"])
+                    if not existing_code_ref.get("line_start"):
+                        match_ref_range = re.match(
+                            r"^\s*(\d+)\s*[-~:]\s*(\d+)\s*$", str(item_line_range)
+                        )
+                        if match_ref_range:
+                            existing_code_ref["line_start"] = int(match_ref_range.group(1))
+                            existing_code_ref["line_end"] = int(match_ref_range.group(2))
+                    merged_source["code_ref"] = existing_code_ref
+                if (
+                    item_file_path
+                    and merged_source.get("code_ref") is None
+                    and not merged_source.get("code_refs")
+                ):
+                    auto_ref: dict[str, Any] = {"file_path": str(item_file_path)}
+                    commit_value = raw.get("git_commit") or git_commit
+                    if commit_value:
+                        auto_ref["git_commit"] = str(commit_value)
+                    branch_value = raw.get("branch") or branch
+                    if branch_value:
+                        auto_ref["branch"] = str(branch_value)
+                    if item_properties.get("name"):
+                        auto_ref["qualified_name"] = str(item_properties.get("name"))
+                    if item_properties.get("type"):
+                        auto_ref["symbol_kind"] = str(item_properties.get("type"))
+                    if item_line_range:
+                        match_range = re.match(
+                            r"^\s*(\d+)\s*[-~:]\s*(\d+)\s*$", str(item_line_range)
+                        )
+                        if match_range:
+                            auto_ref["line_start"] = int(match_range.group(1))
+                            auto_ref["line_end"] = int(match_range.group(2))
+                    try:
+                        merged_source["code_ref"] = await _validated_code_ref(auto_ref)
+                    except Exception:  # noqa: BLE001 - 未索引路径仍保留原始 code_ref 供审批查看
+                        merged_source["code_ref"] = auto_ref
                 if "code_ref" in merged_source and merged_source.get("code_ref") is not None:
                     merged_source["code_ref"] = await _validated_code_ref(
                         merged_source.get("code_ref")
@@ -4651,7 +4715,7 @@ def register_tools(
                 node_payload: dict[str, Any] = {
                     "title": raw.get("title"),
                     "content": raw.get("content") or "",
-                    "properties": raw.get("properties") or {},
+                    "properties": item_properties,
                     "tags": raw.get("tags") or [],
                     "source": merged_source,
                 }
