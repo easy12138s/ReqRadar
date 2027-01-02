@@ -108,6 +108,7 @@ export default function ProjectModulesPage({ embedded = false }: { embedded?: bo
   }, [keyword]);
   const [formOpen, setFormOpen] = useState(false);
   const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
+  const [codeDetail, setCodeDetail] = useState<CodeModuleItem | null>(null);
   const [editing, setEditing] = useState<KnowledgeEntry | null>(null);
   const [form, setForm] = useState<ModuleFormState>(EMPTY_FORM);
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
@@ -328,11 +329,31 @@ export default function ProjectModulesPage({ embedded = false }: { embedded?: bo
           </div>
         )
       ) : view === 'code' ? (
-        <div className="rr-panel rr-panel--flush">
+        <div className="rr-panel rr-panel--flush" style={{ minWidth: 0, maxWidth: '100%' }}>
           {codeTotal === 0 ? (
             <EmptyState icon={<FileCode2 size={22} />} title={keyword.trim() ? '没有匹配的代码模块' : '暂无代码模块'} description="代码索引完成后会展示类、函数、文件与行号信息。" />
           ) : (
-            <Table<CodeModuleItem> dataSource={codeQuery.data?.items ?? []} columns={codeColumns} rowKey="id" size="small" scroll={{ x: 820 }} pagination={{ current: codePage, pageSize: 20, total: codeTotal, onChange: setCodePage, showSizeChanger: false, showTotal: (t) => `共 ${t} 个代码模块` }} />
+            <div style={{ minWidth: 0, maxWidth: '100%' }}>
+              <Table<CodeModuleItem>
+                dataSource={codeQuery.data?.items ?? []}
+                columns={codeColumns}
+                rowKey="id"
+                size="small"
+                scroll={{ x: 820 }}
+                onRow={(record) => ({
+                  onClick: () => setCodeDetail(record),
+                  onKeyDown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setCodeDetail(record);
+                    }
+                  },
+                  tabIndex: 0,
+                  style: { cursor: 'pointer' },
+                })}
+                pagination={{ current: codePage, pageSize: 20, total: codeTotal, onChange: setCodePage, showSizeChanger: false, showTotal: (t) => `共 ${t} 个代码模块` }}
+              />
+            </div>
           )}
         </div>
       ) : (
@@ -353,6 +374,36 @@ export default function ProjectModulesPage({ embedded = false }: { embedded?: bo
         onClose={() => setPreviewNodeId(null)}
         onSelectNode={(id) => setPreviewNodeId(id)}
       />
+
+      <Modal
+        open={!!codeDetail}
+        title={codeDetail ? `${codeDetail.short_name || codeDetail.qualified_name} · 代码模块详情` : '代码模块详情'}
+        footer={null}
+        onCancel={() => setCodeDetail(null)}
+        width={620}
+      >
+        {codeDetail && (
+          <div className="rr-definition" style={{ gridTemplateColumns: 'max-content minmax(0, 1fr)', rowGap: 8 }}>
+            <dt>符号名</dt><dd>{codeDetail.qualified_name}</dd>
+            <dt>类型</dt><dd><StatusBadge label={codeDetail.module_type} tone="neutral" size="small" /></dd>
+            <dt>文件路径</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{codeDetail.file_path}</dd>
+            <dt>行号</dt><dd className="mono">{codeDetail.line_start}{codeDetail.line_end ? `-${codeDetail.line_end}` : ''}</dd>
+            {codeDetail.signature && (<><dt>签名</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{codeDetail.signature}</dd></>)}
+            <dt>操作</dt><dd>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(`${codeDetail.file_path}:${codeDetail.line_start}`);
+                  message.success('路径与行号已复制');
+                }}
+              >
+                复制路径与行号
+              </Button>
+            </dd>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={formOpen} title={editing ? '编辑业务模块' : '新建业务模块'} okText="提交候选" cancelText="取消" confirmLoading={saveMutation.isPending} onCancel={() => setFormOpen(false)} onOk={submitForm} width={680}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '65vh', overflowY: 'auto', paddingRight: 4 }}>

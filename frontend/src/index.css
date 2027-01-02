@@ -306,7 +306,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .app-content { flex: 1; overflow-y: auto; background: var(--color-bg); outline: none; }
 .app-content.rr-content { padding: 24px; }
 .app-content.rr-project-content { padding: 0; }
-.rr-page { width: 100%; max-width: var(--content-max, 1600px); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.rr-page { width: 100%; max-width: var(--content-max, 1600px); min-width: 0; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
 .rr-page--reading { max-width: 960px; }
 .rr-page--workspace { max-width: 1440px; }
 
@@ -351,7 +351,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   color: var(--color-text-secondary); cursor: pointer; flex-shrink: 0;
 }
 .rr-back-btn:hover { border-color: var(--rr-accent); color: var(--rr-accent); }
-.rr-panel { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 16px; }
+.rr-panel { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 16px; min-width: 0; }
+.rr-panel--flush .ant-table-wrapper,
+.cognition-view .ant-table-wrapper { max-width: 100%; min-width: 0; }
 .rr-panel--lg { padding: 20px; }
 .rr-panel--flush { padding: 0; overflow: hidden; }
 .rr-card { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 16px; transition: border-color var(--transition-fast), box-shadow var(--transition-fast); }
