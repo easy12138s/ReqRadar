@@ -145,9 +145,11 @@ function ItemDiff({ diff }: { diff: NonNullable<NonNullable<PendingKnowledgeBatc
 function ItemCard({
   item,
   onOpenNode,
+  refLabels,
 }: {
   item: NonNullable<PendingKnowledgeBatch['items']>[number];
   onOpenNode?: (nodeId: string) => void;
+  refLabels?: Record<string, string>;
 }) {
   const payload = item.payload ?? {};
   const isEdge = item.item_type === 'edge';
@@ -155,6 +157,13 @@ function ItemCard({
   const content = typeof payload.content === 'string' ? payload.content : '';
   const fromRef = typeof payload.from_ref === 'string' ? payload.from_ref : '';
   const toRef = typeof payload.to_ref === 'string' ? payload.to_ref : '';
+  const resolveRefLabel = (ref: string): string => {
+    if (!ref) return '—';
+    const resolved = refLabels?.[ref];
+    if (resolved) return resolved;
+    if (ref.startsWith('item-')) return ref;
+    return truncateId(ref, 12);
+  };
   const properties = (payload.properties ?? {}) as Record<string, unknown>;
   const propEntries = Object.entries(properties).filter(([, v]) => v !== undefined && v !== null && v !== '');
   const actionColor = item.action === 'create' ? 'var(--state-success)' : item.action === 'update' ? 'var(--state-info)' : 'var(--state-error)';
@@ -213,14 +222,14 @@ function ItemCard({
 
       {isEdge ? (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-xs)' }}>
-          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }}>
-            {truncateId(fromRef, 12)}
+          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }} title={fromRef}>
+            {resolveRefLabel(fromRef)}
           </code>
           <ArrowRight size={13} color="var(--color-text-tertiary)" />
           <span style={{ color: entityColor, fontWeight: 500 }}>{entityLabel}</span>
           <ArrowRight size={13} color="var(--color-text-tertiary)" />
-          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }}>
-            {truncateId(toRef, 12)}
+          <code style={{ background: 'var(--color-bg)', padding: '2px 6px', borderRadius: 4 }} title={toRef}>
+            {resolveRefLabel(toRef)}
           </code>
         </div>
       ) : (
@@ -305,6 +314,20 @@ export default function PendingBatchDetailDrawer({
   });
   const batch = data ? { ...(fallback ?? {}), ...data } : fallback ?? null;
   const items = batch?.items ?? [];
+  const refLabels: Record<string, string> = {};
+  items.forEach((item, idx) => {
+    if (item.item_type !== 'node') return;
+    const payload = item.payload ?? {};
+    const refKey = typeof payload.ref === 'string' && payload.ref ? payload.ref : `item-${idx}`;
+    const label = typeof payload.title === 'string' && payload.title.trim()
+      ? payload.title.trim()
+      : getKnowledgeTypeLabel(item.entity_type);
+    refLabels[refKey] = label;
+  });
+  Object.entries(batch?.targets ?? {}).forEach(([targetId, target]) => {
+    const title = target && typeof target.title === 'string' ? target.title.trim() : '';
+    if (title) refLabels[targetId] = title;
+  });
   const conflictHint = batch?.conflict_hint;
   const conflictConfig = batchTypeConfig[batch?.batch_type ?? ''];
   const conflictCfg = { color: conflictConfig?.color ?? 'var(--color-text-tertiary)', label: conflictConfig?.label ?? getBatchTypeLabel(batch?.batch_type) };
@@ -551,7 +574,7 @@ export default function PendingBatchDetailDrawer({
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {items.map((item) => (
-                  <ItemCard key={item.id} item={item} onOpenNode={onOpenNode} />
+                  <ItemCard key={item.id} item={item} onOpenNode={onOpenNode} refLabels={refLabels} />
                 ))}
               </div>
             )}

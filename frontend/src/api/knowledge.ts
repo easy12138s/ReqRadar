@@ -290,6 +290,7 @@ export interface PendingKnowledgeBatch {
     exact_content_pending?: boolean;
   } | null;
   conflict_hint?: Record<string, unknown> | null;
+  targets?: Record<string, { node_id?: string; type?: string; title?: string; status?: string; version?: number }>;
   items?: Array<{
     id: string;
     seq: number;

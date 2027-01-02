@@ -91,6 +91,30 @@ export default function AnalysisWorkspaceView({ session, initialView = 'artifact
   const [cancelSessionOpen, setCancelSessionOpen] = useState(false);
   const [cancelingSession, setCancelingSession] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMoreOpen(false);
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const handleHide = () => setMoreOpen(false);
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('blur', handleHide);
+    document.addEventListener('visibilitychange', handleHide);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('blur', handleHide);
+      document.removeEventListener('visibilitychange', handleHide);
+    };
+  }, [moreOpen]);
   const [expandedNomId, setExpandedNomId] = useState<string | null>(null);
 
   const [actionModal, setActionModal] = useState<{
@@ -435,8 +459,8 @@ export default function AnalysisWorkspaceView({ session, initialView = 'artifact
             </span>
           )}
           {!readonly && (
-            <div style={{ position: 'relative' }}>
-              <button type="button" className="ws-icon-btn ws-icon-btn--bordered" aria-label="更多会话操作" title="更多操作" onClick={() => setMoreOpen((v) => !v)}>
+            <div ref={moreMenuRef} style={{ position: 'relative' }}>
+              <button type="button" className="ws-icon-btn ws-icon-btn--bordered" aria-label="更多会话操作" title="更多操作" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)}>
                 <MoreHorizontal size={16} />
               </button>
               {moreOpen && (
