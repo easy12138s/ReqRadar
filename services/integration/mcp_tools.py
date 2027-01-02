@@ -217,14 +217,14 @@ def _item_source(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _clip_readable(text: Any, limit: int) -> str:
-    """按可读边界截断文本，避免从单词中间截断；保留完整句子/词组。"""
+    """按可读边界截断文本，避免从单词中间截断；结果长度不超过 limit。"""
     value = str(text or "").strip()
     if limit <= 0 or len(value) <= limit:
         return value
-    window = value[:limit]
+    window = value[: max(0, limit - 1)]
     for sep in ("\n", "。", "；", ";", ".", "，", ",", " "):
         idx = window.rfind(sep)
-        if idx >= max(1, int(limit * 0.6)):
+        if idx >= max(1, int((limit - 1) * 0.6)):
             return window[:idx].rstrip() + "…"
     return window.rstrip() + "…"
 
