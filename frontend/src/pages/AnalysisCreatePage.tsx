@@ -200,6 +200,17 @@ export default function AnalysisCreatePage() {
     try {
       const detail: RequirementDocumentDetail = await getProjectRequirement(projectId, docId);
       const releases = (detail.releases ?? []).filter((rel) => rel.status === 'published');
+      const latestRelease = [...releases].sort((a, b) => Number(b.version ?? 0) - Number(a.version ?? 0))[0];
+      let chunks: RequirementReleaseChunk[] = [];
+      let chunkError = '';
+      if (latestRelease) {
+        try {
+          const res = await getRequirementReleaseChunks(projectId, detail.id, latestRelease.id);
+          chunks = res.chunks;
+        } catch (err) {
+          chunkError = extractErrorMessage(err, '加载内容片段失败');
+        }
+      }
       setPublishedInputs((prev) => [
         ...prev,
         {
@@ -207,10 +218,11 @@ export default function AnalysisCreatePage() {
           title: detail.title || '未命名需求',
           releaseCode: detail.release_code,
           releases,
-          chunks: [],
+          releaseId: latestRelease?.id,
+          chunks,
           selectedPositions: [],
           loadingChunks: false,
-          chunkError: '',
+          chunkError,
         },
       ]);
     } catch (err) {
@@ -250,7 +262,7 @@ export default function AnalysisCreatePage() {
       setPublishedInputs((prev) =>
         prev.map((item) =>
           item.documentId === docId && item.releaseId === releaseId
-            ? { ...item, chunks: [], loadingChunks: false, chunkError: extractErrorMessage(err, '加载 RAG chunk 失败') }
+            ? { ...item, chunks: [], loadingChunks: false, chunkError: extractErrorMessage(err, '加载内容片段失败') }
             : item,
         ),
       );
@@ -365,7 +377,7 @@ export default function AnalysisCreatePage() {
     if (!projectId.trim()) next.project = '请选择要分析的项目';
     if (projectId && !perm.canWrite && !canCreateAny) next.project = '当前项目角色没有新建分析权限';
     if (publishedInputs.length === 0 && !hasNewRequirement) {
-      next.inputs = '请至少选择已发布需求的 chunk 或录入一份新需求';
+      next.inputs = '请至少选择一个已发布需求的内容片段或录入一份新需求';
     }
     for (const input of publishedInputs) {
       if (!input.releaseId) {
@@ -373,7 +385,7 @@ export default function AnalysisCreatePage() {
         break;
       }
       if (input.selectedPositions.length === 0) {
-        next.inputs = `请为需求「${input.title}」至少勾选一个 RAG chunk`;
+        next.inputs = `请为需求「${input.title}」至少选择一个内容片段`;
         break;
       }
     }
@@ -570,7 +582,7 @@ export default function AnalysisCreatePage() {
           </FormField>
 
           <div className="rr-field">
-            <span className="rr-field-label">已发布需求（可多选，版本和 chunk 必须手动选择）</span>
+            <span className="rr-field-label">已发布需求（可多选，默认选中最新发布版本，可切换版本并选择内容片段）</span>
             <select
               className="knowledge-select"
               aria-label="添加已发布需求"
@@ -591,10 +603,10 @@ export default function AnalysisCreatePage() {
             {publishedInputs.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', background: 'var(--rr-accent-bg)', borderRadius: 6, fontSize: 12, color: 'var(--rr-accent)' }}>
-                  <span>已选 {publishedInputs.length} 个需求 / {publishedInputs.reduce((sum, i) => sum + i.selectedPositions.length, 0)} 个 chunk</span>
+                  <span>已选 {publishedInputs.length} 个需求 / {publishedInputs.reduce((sum, i) => sum + i.selectedPositions.length, 0)} 个内容片段</span>
                   {publishedInputs.map((i) => (
                     <span key={i.documentId} className="ws-tag" style={{ padding: '1px 7px' }}>
-                      {i.title.slice(0, 16)}（{i.selectedPositions.length} chunk）
+                      {i.title.slice(0, 16)}（{i.selectedPositions.length} 内容片段）
                     </span>
                   ))}
                 </div>
@@ -629,18 +641,31 @@ export default function AnalysisCreatePage() {
                           <X size={15} />
                         </button>
                       </div>
-                      {input.loadingChunks && <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>正在加载 chunk…</div>}
+                      {input.loadingChunks && <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>正在加载内容片段…</div>}
                       {input.chunkError && <div className="rr-field-error" role="alert" style={{ marginTop: 8 }}>{input.chunkError}</div>}
                       {!input.loadingChunks && input.releaseId && input.chunks.length > 0 && (
                         <div style={{ marginTop: 10 }}>
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', marginBottom: 6 }}>
-                            <input
-                              type="checkbox"
-                              checked={allSelected}
-                              onChange={(e) => toggleAllChunks(input.documentId, e.target.checked)}
-                            />
-                            全选本需求 chunk
-                          </label>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => toggleAllChunks(input.documentId, true)}
+                              disabled={allSelected}
+                            >
+                              全选片段
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => toggleAllChunks(input.documentId, false)}
+                              disabled={input.selectedPositions.length === 0}
+                            >
+                              清空选择
+                            </Button>
+                            <span className="rr-muted" style={{ fontSize: 'var(--text-xs)' }}>
+                              已选 {input.selectedPositions.length} / {input.chunks.length} 个内容片段
+                            </span>
+                          </div>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 260, overflow: 'auto' }}>
                             {input.chunks.map((chunk) => {
                               const checked = input.selectedPositions.includes(chunk.position);
@@ -648,7 +673,7 @@ export default function AnalysisCreatePage() {
                                 <label key={chunk.position} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', padding: '6px 8px', border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-sm)', fontSize: 'var(--text-xs)', cursor: 'pointer' }}>
                                   <input
                                     type="checkbox"
-                                    aria-label={`${input.title} chunk ${chunk.position + 1}`}
+                                    aria-label={`${input.title} 内容片段 ${chunk.position + 1}`}
                                     checked={checked}
                                     onChange={(e) => toggleChunk(input.documentId, chunk.position, e.target.checked)}
                                   />
@@ -663,7 +688,7 @@ export default function AnalysisCreatePage() {
                         </div>
                       )}
                       {input.releaseId && !input.loadingChunks && input.chunks.length === 0 && !input.chunkError && (
-                        <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>该版本暂无 chunk。</div>
+                        <div className="rr-muted" style={{ marginTop: 8, fontSize: 'var(--text-xs)' }}>该版本暂无内容片段。</div>
                       )}
                     </div>
                   );
@@ -729,7 +754,7 @@ export default function AnalysisCreatePage() {
                 {errors.requirement && <div className="rr-field-error" role="alert">{errors.requirement}</div>}
                 {mainFile && (
                   <div className="rr-muted" style={{ marginTop: 6, fontSize: 'var(--text-xs)' }}>
-                    已选择：{mainFile.name}{mainParse ? ` · 解析完成：${mainParse.chunk_count ?? 0} chunks / ${mainParse.section_count ?? 0} 章节 / ${mainParse.assets?.length ?? 0} 张图片` : ' · 解析中…'}
+                    已选择：{mainFile.name}{mainParse ? ` · 解析完成：${mainParse.chunk_count ?? 0} 个内容片段 / ${mainParse.section_count ?? 0} 章节 / ${mainParse.assets?.length ?? 0} 张图片` : ' · 解析中…'}
                   </div>
                 )}
                 {mainParse && (

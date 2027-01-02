@@ -131,7 +131,7 @@ describe('AnalysisCreatePage requirement inputs', () => {
     expect(sessionMocks.createSession).not.toHaveBeenCalled();
   });
 
-  it('requires explicit published version and manually checked chunks, defaulting chunks unchecked', async () => {
+  it('auto-selects latest published version, selects all chunks via button, and uses content-segment wording', async () => {
     apiMocks.listProjectRequirements.mockResolvedValue({
       items: [
         {
@@ -156,6 +156,7 @@ describe('AnalysisCreatePage requirement inputs', () => {
       title: '已发布需求',
       release_code: 'REQ-1',
       releases: [
+        { id: 33, release_code: 'REQ-1', version: 1, title: '已发布需求', content: '旧正文', status: 'published', context_json: {}, published_at: null, created_at: null, updated_at: null },
         { id: 34, release_code: 'REQ-1', version: 2, title: '已发布需求', content: '需求正文', status: 'published', context_json: {}, published_at: null, created_at: null, updated_at: null },
       ],
     });
@@ -176,16 +177,18 @@ describe('AnalysisCreatePage requirement inputs', () => {
     await waitFor(() => expect(screen.getByRole('option', { name: /^已发布需求 ·/ })).toBeInTheDocument());
     fireEvent.change(screen.getByLabelText('添加已发布需求'), { target: { value: '12' } });
     expect(await screen.findByText('已发布需求')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '提交并开始分析' }));
-    expect(await screen.findByText(/请为需求「已发布需求」选择发布版本/)).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText('已发布需求 版本'), { target: { value: '34' } });
-    const chunkOne = await screen.findByLabelText('已发布需求 chunk 1');
+    const versionSelect = screen.getByLabelText('已发布需求 版本') as HTMLSelectElement;
+    expect(versionSelect.value).toBe('34');
+    const chunkOne = await screen.findByLabelText('已发布需求 内容片段 1');
+    const chunkTwo = screen.getByLabelText('已发布需求 内容片段 2');
     expect(chunkOne).not.toBeChecked();
+    expect(chunkTwo).not.toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: '提交并开始分析' }));
-    expect(await screen.findByText(/请为需求「已发布需求」至少勾选一个 RAG chunk/)).toBeInTheDocument();
+    expect(await screen.findByText(/请为需求「已发布需求」至少选择一个内容片段/)).toBeInTheDocument();
 
-    fireEvent.click(chunkOne);
+    fireEvent.click(screen.getByRole('button', { name: '全选片段' }));
+    expect(chunkOne).toBeChecked();
+    expect(chunkTwo).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: '提交并开始分析' }));
     await waitFor(() => expect(sessionMocks.createSession).toHaveBeenCalled());
     const createArg = sessionMocks.createSession.mock.calls[0][0];
@@ -197,10 +200,14 @@ describe('AnalysisCreatePage requirement inputs', () => {
         release_code: 'REQ-1',
         version: 2,
         requirement_key: 'REQ-1:v2',
-        selected_chunks: [expect.objectContaining({ position: 0, content: '第一段内容', chunker_version: 'v2' })],
+        selected_chunks: [
+          expect.objectContaining({ position: 0, content: '第一段内容', chunker_version: 'v2' }),
+          expect.objectContaining({ position: 1, content: '第二段内容', chunker_version: 'v2' }),
+        ],
       }),
     ]);
     expect(createArg.requirement_text).toContain('第一段内容');
+    expect(createArg.requirement_text).toContain('第二段内容');
   });
 
   it('preselects project from projectId query and loads its requirement candidates', async () => {
@@ -228,7 +235,7 @@ describe('AnalysisCreatePage requirement inputs', () => {
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
     const file = new File(['doc'], 'req.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
     fireEvent.change(fileInput, { target: { files: [file] } });
-    expect(await screen.findByText(/解析完成：2 chunks/)).toBeInTheDocument();
+    expect(await screen.findByText(/解析完成：2 个内容片段/)).toBeInTheDocument();
     expect(screen.getAllByText('上传需求').length).toBeGreaterThan(0);
     expect(screen.getByText(/image_ocr_not_configured/)).toBeInTheDocument();
     expect(apiMocks.parseRequirementDocument).toHaveBeenCalledWith('p1', file, expect.objectContaining({ role: 'requirement' }));
