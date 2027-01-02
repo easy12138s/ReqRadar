@@ -254,14 +254,6 @@ class ProjectMemorySource(_KnowledgeSearchSource):
     )
 
 
-class UserMemorySource(_KnowledgeSearchSource):
-    """历史决策/术语知识（原用户记忆中的历史决策走 knowledge-service）。"""
-
-    source_name = "UserMemorySource"
-    context_kind = ContextKind.MEMORY
-    default_node_types = ("Decision", "Glossary")
-
-
 class ArchitectureDocSource(_KnowledgeSearchSource):
     """架构文档/画像/设计意图上下文（knowledge-service）。"""
 
@@ -298,6 +290,7 @@ class GitHistorySource(_KnowledgeSearchSource):
     source_name = "GitHistorySource"
     context_kind = ContextKind.GIT_HISTORY
     default_node_types = ("Incident", "Pitfall", "Decision")
+
 
 
 async def collect_knowledge_group(

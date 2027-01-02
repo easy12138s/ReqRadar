@@ -97,10 +97,6 @@ export const FINALIZATION_STAGE_LABELS: Record<string, string> = {
   SESSION_COMPLETION: '会话完成',
 };
 
-export function finalizationStageLabel(stage: string): string {
-  return FINALIZATION_STAGE_LABELS[stage] ?? stage;
-}
-
 export function artifactStatusLabel(status: string | undefined): string {
   switch (status) {
     case 'FROZEN': return '已冻结';

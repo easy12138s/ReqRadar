@@ -7,13 +7,11 @@ embedding_server 为独立进程，使用同名字符串指标名但不 import �
 """
 
 from prometheus_client import (
-    CONTENT_TYPE_LATEST,
     GC_COLLECTOR,
     PROCESS_COLLECTOR,
     REGISTRY,
     Counter,
     Histogram,
-    generate_latest,
 )
 
 # 注册进程/GC 基础指标（幂等，重复 import 时跳过）
@@ -118,11 +116,3 @@ COGNITION_WATERMARKS_CREATED = Counter(
 )
 
 
-def get_metrics_body() -> bytes:
-    """返回 Prometheus 文本格式的指标输出。"""
-    return generate_latest(REGISTRY)
-
-
-def get_metrics_media_type() -> str:
-    """/metrics 响应 Content-Type。"""
-    return CONTENT_TYPE_LATEST

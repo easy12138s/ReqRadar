@@ -67,15 +67,6 @@ class StartSessionRequest(BaseModel):
     config: dict | None = Field(default=None, description="运行配置覆盖值")
 
 
-class CheckpointRequest(BaseModel):
-    """创建 Checkpoint 请求。"""
-
-    checkpoint_type: str = Field(default="step_complete", description="Checkpoint 类型")
-    current_step: int = Field(default=0, description="当前步骤")
-    evidence_count: int = Field(default=0, description="证据数量")
-    dimension_status: dict | None = Field(default=None, description="维度状态")
-
-
 class WikiEntryRequest(BaseModel):
     """Runtime Wiki 条目 upsert 请求。"""
 
@@ -141,19 +132,6 @@ class LLMChatRequest(BaseModel):
     messages: list[dict] = Field(description="OpenAI 兼容消息列表")
     max_tokens: int = Field(default=512, description="最大输出 token")
     temperature: float = Field(default=0.2, description="采样温度")
-
-
-class EventResponse(BaseModel):
-    """事件信息响应。"""
-
-    event_id: str = Field(description="事件 ID")
-    session_id: str = Field(description="Session ID")
-    sequence: int = Field(description="序号")
-    event_type: str = Field(description="事件类型")
-    event_level: str = Field(description="事件层级")
-    timestamp: str = Field(description="时间戳")
-    producer: str = Field(description="生产者")
-    payload: dict = Field(default_factory=dict, description="负载")
 
 
 @asynccontextmanager
@@ -245,9 +223,18 @@ async def lifespan(app: FastAPI):
     from reqradar.cognitive_rt.finalization import service as finalization_service
     from reqradar.cognitive_rt.finalization.candidates import detect_candidates_from_session
     from reqradar.cognitive_rt.runtime.llm_callbacks import build_task_llm_callback
-    from reqradar.cognitive_rt.runtime.run_tools import build_project_wiki_search, build_tool_executor
+    from reqradar.cognitive_rt.runtime.run_tools import (
+        build_project_wiki_search,
+        build_tool_executor,
+    )
     from reqradar.cognitive_rt.runtime.run_worker import RunWorker
-    from reqradar.kernel.models import AnalysisRunRecord, LLMModel, LLMProvider, RuntimeWiki, RuntimeWikiEntry
+    from reqradar.kernel.models import (
+        AnalysisRunRecord,
+        LLMModel,
+        LLMProvider,
+        RuntimeWiki,
+        RuntimeWikiEntry,
+    )
     from reqradar.llm import roles as v13_llm_roles
 
     v13_llm_call = build_task_llm_callback(app.state.db_session_factory)

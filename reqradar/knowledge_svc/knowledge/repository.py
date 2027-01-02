@@ -343,26 +343,6 @@ async def get_node_ids_with_vectors(
     return set(result.scalars().all())
 
 
-async def find_requirements_by_refs(
-    session: AsyncSession,
-    refs: list[str],
-) -> list[KnowledgeNode]:
-    """批量按 requirement_key 或 properties.external_id 查 Requirement。"""
-    if not refs:
-        return []
-    stmt = select(KnowledgeNode).where(
-        KnowledgeNode.type == "Requirement",
-        KnowledgeNode.status == "approved",
-        KnowledgeNode.is_deleted == False,  # noqa: E712
-        or_(
-            KnowledgeNode.requirement_key.in_(refs),
-            KnowledgeNode.properties["external_id"].astext.in_(refs),
-        ),
-    )
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
-
-
 async def find_requirements_by_ref(
     session: AsyncSession,
     ref: str,
@@ -967,42 +947,6 @@ async def list_project_profiles(
     stmt = stmt.order_by(KnowledgeNode.created_at.desc()).limit(limit).offset(offset)
     result = await session.execute(stmt)
     return list(result.scalars().all())
-
-
-async def list_project_ids_with_profile(
-    session: AsyncSession,
-    *,
-    project_ids: list[uuid.UUID],
-) -> set[uuid.UUID]:
-    """返回「已有 approved ProjectProfile 画像」的项目 ID 集合。
-
-    与 list_project_profiles 的关键区别：按 project_id 去重（每个项目只算一次），
-    不受「同一项目多份画像」影响。建档工具允许同项目存在多份画像，而
-    list_project_profiles 的 LIMIT 是**全局**的（按 created_at 倒序取前 N 行），
-    某项目画像过多时会把其他项目的画像挤出结果集——用后者做「是否已建档」的
-    存在性判定会误判为「尚未建档」。
-    """
-    if not project_ids:
-        return set()
-    stmt = (
-        select(KnowledgeNode.project_id)
-        .where(KnowledgeNode.type == "ProjectProfile")
-        .where(*node_active_approved())
-        .where(KnowledgeNode.project_id.in_(project_ids))
-        .distinct()
-    )
-    result = await session.execute(stmt)
-    return {pid for pid in result.scalars().all() if pid is not None}
-
-
-async def count_nodes_by_status(session: AsyncSession) -> dict[str, int]:
-    """知识节点按状态计数（排除软删除；可视化总览用，只读）。"""
-    result = await session.execute(
-        select(KnowledgeNode.status, func.count())
-        .where(KnowledgeNode.is_deleted == False)  # noqa: E712
-        .group_by(KnowledgeNode.status)
-    )
-    return {status: int(cnt) for status, cnt in result.all()}
 
 
 async def list_embedded_node_ids(

@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -49,27 +49,6 @@ class GenerateResponse(BaseModel):
     task_id: str = Field(description="任务 ID")
     status: str = Field(description="任务状态")
     estimated_duration_ms: int = Field(description="预估耗时（毫秒）")
-
-
-class TaskStatusResponse(BaseModel):
-    """任务状态响应（I-01 §4.2）。"""
-
-    task_id: str = Field(description="任务 ID")
-    status: str = Field(description="任务状态")
-    output_uri: str | None = Field(default=None, description="报告输出 URI")
-    format: str | None = Field(default=None, description="输出格式")
-    size_bytes: int | None = Field(default=None, description="报告大小（字节）")
-    completed_at: str | None = Field(default=None, description="完成时间")
-
-
-class LatestReportResponse(BaseModel):
-    """最新报告响应（I-01 §9.1）。"""
-
-    session_id: str = Field(description="Session ID")
-    output_uri: str | None = Field(default=None, description="报告 URI")
-    format: str | None = Field(default=None, description="输出格式")
-    size_bytes: int | None = Field(default=None, description="大小")
-    generated_at: str | None = Field(default=None, description="生成时间")
 
 
 # ---------------------------------------------------------------------------

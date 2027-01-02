@@ -72,11 +72,6 @@ def parse_master_key(raw: str | None) -> Keyring:
     return Keyring(active="v1", keys={"v1": _decode_key(value)})
 
 
-def get_master_keyring(raw: str | None = None) -> Keyring:
-    """读取并解析主密钥；未配置时抛出明确配置错误。"""
-    return parse_master_key(raw)
-
-
 def encrypt_secret(plaintext: str, raw_key: str | Keyring | None = None) -> dict[str, str]:
     """加密明文为 JSON 信封 ``{alg,kid,nonce,ciphertext}``。"""
     keyring = raw_key if isinstance(raw_key, Keyring) else parse_master_key(raw_key)

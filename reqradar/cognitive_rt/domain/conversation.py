@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from reqradar.cognitive_rt.domain.audit import idempotent, write_audit
 from reqradar.cognitive_rt.domain.enums import ConversationStatus, MessageType
 from reqradar.cognitive_rt.domain.models import Conversation, Message, SessionInput
-from reqradar.cognitive_rt.domain.session import ensure_session_writable, get_session_row
+from reqradar.cognitive_rt.domain.session import ensure_session_writable
 from reqradar.cognitive_rt.domain.state_machines import CONVERSATION_TRANSITIONS, assert_transition
 from reqradar.kernel.models import CognitiveSession
 
@@ -144,16 +144,6 @@ async def transition_conversation(
             row.closed_at = datetime.now(UTC)
         await db.flush()
     return conversation_to_dict(row)
-
-
-async def close_conversation_for_session(db: AsyncSession, session_id: Any) -> dict[str, Any]:
-    conv = await get_conversation_by_session(db, session_id)
-    if conv.status == ConversationStatus.CLOSED.value:
-        return conversation_to_dict(conv)
-    conv.status = ConversationStatus.CLOSED.value
-    conv.closed_at = datetime.now(UTC)
-    await db.flush()
-    return conversation_to_dict(conv)
 
 
 async def append_message(

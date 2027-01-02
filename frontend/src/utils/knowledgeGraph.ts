@@ -67,10 +67,6 @@ export function withEdgeKeys(edges: KnowledgeGraphEdge[]): ExplorerEdge[] {
   }));
 }
 
-export function getEdgeKey(edge: KnowledgeGraphEdge, index = 0): string {
-  return `${edge.source}|${edge.target}|${edge.edge_type}|${index}`;
-}
-
 export function pointInPolygon(point: Point, polygon: Point[]): boolean {
   if (polygon.length < 3) return false;
   let inside = false;
@@ -102,10 +98,6 @@ function mulberry32(seed: number): () => number {
     r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
     return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
 }
 
 function computeBounds(points: Point[], padding = 0): Bounds {
@@ -1180,6 +1172,3 @@ export function shortTopic(topic: string, max = 26): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
-export function clampZoom(value: number, min = 0.2, max = 5): number {
-  return clamp(value, min, max);
-}

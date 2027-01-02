@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Any
 
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,18 +12,9 @@ from reqradar.knowledge_svc.application.principal import (
     AuthorizationPolicy,
     PrincipalContext,
 )
-from reqradar.knowledge_svc.config import Settings, get_settings
 from reqradar.knowledge_svc.embedding.client import EmbeddingClient, get_embedding_client
 from reqradar.knowledge_svc.knowledge.age_store import AGEGraphStore
 from reqradar.knowledge_svc.search.vector import VectorSearcher
-
-
-def get_app_settings() -> Settings:
-    return get_settings()
-
-
-def get_session_factory(request: Request) -> Any:
-    return request.app.state.session_factory
 
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:

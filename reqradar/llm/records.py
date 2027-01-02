@@ -83,11 +83,6 @@ async def write_snapshot(
     return snapshot
 
 
-async def write_run_snapshot(session: AsyncSession, **kwargs: Any) -> ExecutionSnapshot:
-    kwargs["snapshot_type"] = "run"
-    return await write_snapshot(session, **kwargs)
-
-
 async def write_call_snapshot(session: AsyncSession, **kwargs: Any) -> ExecutionSnapshot:
     kwargs["snapshot_type"] = "call"
     return await write_snapshot(session, **kwargs)

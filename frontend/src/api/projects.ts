@@ -44,11 +44,6 @@ export interface ProjectStats {
   release_count: number;
 }
 
-export async function getProjectStats(projectId: string): Promise<ProjectStats> {
-  const { data } = await client.get<ProjectStats>(`/projects/${projectId}/stats`);
-  return data;
-}
-
 export async function createProject(req: CreateProjectRequest): Promise<ProjectResponse> {
   const { data } = await client.post<ProjectResponse>('/projects', req);
   return data;
@@ -211,15 +206,6 @@ export async function createProjectSource(projectId: string, req: ProjectSourceC
   return data;
 }
 
-export async function updateProjectSource(
-  projectId: string,
-  sourceId: string,
-  req: Partial<ProjectSourceCreateRequest>,
-): Promise<ProjectSource> {
-  const { data } = await client.put(`/projects/${projectId}/sources/${sourceId}`, req);
-  return data;
-}
-
 export async function deleteProjectSource(projectId: string, sourceId: string): Promise<void> {
   await client.delete(`/projects/${projectId}/sources/${sourceId}`);
 }
@@ -237,11 +223,6 @@ export async function listCognitionBuildTasks(
   params?: { limit?: number; offset?: number },
 ): Promise<{ items: CognitionBuildTask[]; limit: number; offset: number }> {
   const { data } = await client.get(`/projects/${projectId}/cognition-build/tasks`, { params });
-  return data;
-}
-
-export async function getCognitionBuildTask(projectId: string, taskId: string): Promise<CognitionBuildTask> {
-  const { data } = await client.get(`/projects/${projectId}/cognition-build/tasks/${taskId}`);
   return data;
 }
 

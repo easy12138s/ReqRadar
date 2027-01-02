@@ -1,4 +1,3 @@
-import type { ReactNode } from 'react';
 import PulseDot from '@/components/ui/PulseDot';
 import { getTaskStatusPresentation, type TaskFamily } from '@/utils/taskFeedback';
 
@@ -42,19 +41,3 @@ export default function TaskStatusBadge({
   );
 }
 
-export function TaskStatusInline({
-  family,
-  status,
-  children,
-}: {
-  family: TaskFamily;
-  status: string | null | undefined;
-  children?: ReactNode;
-}) {
-  return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-      <TaskStatusBadge family={family} status={status} />
-      {children}
-    </span>
-  );
-}

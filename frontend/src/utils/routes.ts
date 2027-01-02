@@ -1,6 +1,3 @@
-import { sessionStatusConfig } from '@/constants/statusMappings';
-import type { SessionStatus } from '@/types/session';
-
 export const SETTINGS_SECTIONS = [
   { key: 'general', label: '基础配置', path: '/settings/general' },
   { key: 'models', label: '模型配置', path: '/settings/models', adminOnly: true },
@@ -15,48 +12,6 @@ export const PROJECT_SETTINGS_SECTIONS = [
   { key: 'general', label: '通用', path: 'general' },
   { key: 'danger', label: '危险区', path: 'danger' },
 ] as const;
-
-export function projectStatusLabel(status: string | null | undefined): string {
-  const map: Record<string, string> = {
-    ready: '就绪',
-    creating: '创建中',
-    indexing: '索引中',
-    archived: '已归档',
-    stale: '已过期',
-    error: '异常',
-    failed: '异常',
-  };
-  return status ? map[status] ?? status : '—';
-}
-
-export function sessionStatusLabel(status: string | null | undefined): string {
-  if (!status) return '—';
-  return sessionStatusConfig[status as SessionStatus]?.label ?? status;
-}
-
-export function sourceTypeLabel(type: string | null | undefined): string {
-  const map: Record<string, string> = {
-    git: 'Git 仓库',
-    local: '本地目录',
-    upload: '压缩包上传',
-    document: '文档资料',
-    empty: '暂不接入',
-  };
-  return type ? map[type] ?? type : '—';
-}
-
-export function indexStatusLabel(status: string | null | undefined): string {
-  const map: Record<string, string> = {
-    ready: '已就绪',
-    indexing: '索引中',
-    partial: '部分就绪',
-    stale: '已过期',
-    failed: '索引异常',
-    missing: '未建立',
-    unknown: '未知',
-  };
-  return status ? map[status] ?? status : '—';
-}
 
 export interface BreadcrumbItem {
   label: string;

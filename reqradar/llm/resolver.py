@@ -114,11 +114,6 @@ def _check_fields(layer: str, data: dict[str, Any] | None) -> dict[str, Any]:
     return normalized
 
 
-def validate_layer_fields(layer: str, data: dict[str, Any] | None) -> dict[str, Any]:
-    """保存配置前校验某层字段是否越权（如 Agent 写 base_url）。"""
-    return _check_fields(layer, data)
-
-
 _AGENT_METADATA_KEYS = {
     "id",
     "key",
@@ -433,5 +428,3 @@ def resolve_config(
     )
 
 
-def parse_trace_sources(trace: dict[str, dict[str, Any]]) -> dict[str, str]:
-    return {key: str(val.get("source") or "") for key, val in trace.items()}

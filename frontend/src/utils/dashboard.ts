@@ -1,6 +1,6 @@
 import type { SessionResponse, SessionStatus } from '@/types';
 import { sessionTitleText } from '@/constants/analysisLabels';
-import { formatDuration, humanizeFailureMessage, sanitizeDisplayText } from '@/utils/format';
+import { formatDuration, humanizeFailureMessage } from '@/utils/format';
 
 export type SessionFilterKey = 'all' | 'active' | 'pending' | 'completed' | 'error';
 
@@ -155,19 +155,4 @@ export function getKnowledgeRecentTitle(item: {
   return '未命名知识';
 }
 
-const LEGACY_TOPIC_LABELS: Record<string, string> = {
-  requirement: '需求',
-  constraint: '约束',
-  risk: '风险',
-  decision: '决策',
-  glossary: '术语',
-  module_profile: '模块',
-  incident: '事件',
-  pattern: '模式',
-  solution: '方案',
-  pitfall: '踩坑',
-};
 
-export function formatTopicLabel(topic: string): string {
-  return LEGACY_TOPIC_LABELS[topic] ?? topic;
-}

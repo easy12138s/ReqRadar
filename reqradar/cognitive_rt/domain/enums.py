@@ -94,21 +94,6 @@ class Intent(StrEnum):
     FINALIZE_SESSION = "FINALIZE_SESSION"
 
 
-class MemoryType(StrEnum):
-    FACT = "FACT"
-    DECISION = "DECISION"
-    FINDING = "FINDING"
-    ASSUMPTION = "ASSUMPTION"
-    EXPERIENCE = "EXPERIENCE"
-
-
-class WikiStatus(StrEnum):
-    ACTIVE = "ACTIVE"
-    SUPERSEDED = "SUPERSEDED"
-    CONFLICTED = "CONFLICTED"
-    ARCHIVED = "ARCHIVED"
-
-
 class FinalizationStageName(StrEnum):
     REPORT_VALIDATION = "REPORT_VALIDATION"
     ARTIFACT_FREEZE = "ARTIFACT_FREEZE"

@@ -6,12 +6,11 @@ append-only 语义：本模块仅提供 INSERT（write_audit_log）与 SELECT（
 """
 
 import uuid
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.audit.models import AuditLog
@@ -88,32 +87,6 @@ async def query_audit_logs(
     return list(result.scalars().all())
 
 
-async def get_last_update_times(
-    session: AsyncSession, node_ids: Sequence[uuid.UUID]
-) -> dict[uuid.UUID, datetime]:
-    """批量返回节点最近一次 ``action='update'`` 审计时间。
-
-    仅统计 ``target_type='node'`` 的 update 日志（含 reindex 等所有 update；
-    write/archive/approve 不计入）。无 update 日志的节点不出现在结果中，调用方
-    回退到 ``knowledge_node.created_at``。不 commit。
-    """
-    ids = list(dict.fromkeys(node_ids))
-    if not ids:
-        return {}
-    result = await session.execute(
-        select(AuditLog.target_id, func.max(AuditLog.created_at))
-        .where(
-            AuditLog.target_type == "node",
-            AuditLog.action == "update",
-            AuditLog.target_id.in_(ids),
-        )
-        .group_by(AuditLog.target_id)
-    )
-    return {
-        target_id: last_update for target_id, last_update in result.all() if target_id is not None
-    }
-
-
 @dataclass
 class ActorUsageStats:
     """单个 actor（Access Key）的工具调用使用统计。"""
@@ -123,33 +96,3 @@ class ActorUsageStats:
     last_used_at: datetime | None
 
 
-async def get_actor_usage_stats(session: AsyncSession) -> dict[str, ActorUsageStats]:
-    """按 actor(=key_id 字符串) 全局聚合 tool_call 使用统计。
-
-    无调用记录的 actor 不出现在结果中。错误数按 detail.result_status='error'
-    统计（JSONB 表达式，无索引）；last_used_at 为最近一次 tool_call 时间。
-
-    不 commit。
-    """
-    result = await session.execute(
-        text(
-            """
-            SELECT
-                actor,
-                count(*) AS total_calls,
-                count(*) FILTER (WHERE detail->>'result_status' = 'error') AS error_calls,
-                max(created_at) AS last_used_at
-            FROM audit_log
-            WHERE action = 'tool_call'
-            GROUP BY actor
-            """
-        )
-    )
-    stats: dict[str, ActorUsageStats] = {}
-    for actor, total, errors, last_used in result.all():
-        stats[actor] = ActorUsageStats(
-            total_calls=int(total),
-            error_calls=int(errors),
-            last_used_at=last_used,
-        )
-    return stats

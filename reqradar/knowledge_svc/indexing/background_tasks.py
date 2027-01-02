@@ -17,7 +17,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, exists, func, or_, select, update
+from sqlalchemy import CursorResult, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.config import get_settings
@@ -95,14 +95,6 @@ async def get_task_record(
     async with factory() as session:
         result = await session.execute(select(ReindexTask).where(ReindexTask.id == task_id))
         return result.scalar_one_or_none()
-
-
-async def get_task_status_counts(session: AsyncSession) -> dict[str, int]:
-    """重嵌任务按状态计数（只读）。"""
-    result = await session.execute(
-        select(ReindexTask.status, func.count()).group_by(ReindexTask.status)
-    )
-    return {status: int(cnt) for status, cnt in result.all()}
 
 
 async def find_running_task(

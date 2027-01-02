@@ -76,8 +76,3 @@ class ConflictError(KnowledgeError):
     http_status = 409
 
 
-class ServiceUnavailableError(KnowledgeError):
-    """依赖服务（如 embedding）不可用或健康检查未通过。"""
-
-    code = "SERVICE_UNAVAILABLE"
-    http_status = 503

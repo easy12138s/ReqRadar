@@ -130,11 +130,6 @@ export async function deprecateKnowledge(
 }
 
 /** 获取项目知识画像（knowledge-service ProjectProfile） */
-export async function getKnowledgeProfile(projectId: string): Promise<{ project_id: string; profile: Record<string, unknown> | null }> {
-  const { data } = await client.get(`/projects/${projectId}/knowledge/profile`);
-  return data;
-}
-
 /** 提交项目知识画像候选（审批流） */
 export async function putKnowledgeProfile(
   projectId: string,

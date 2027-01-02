@@ -6,17 +6,8 @@ export function getKnowledgeTypeLabel(type?: string | null): string {
   return knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.label ?? type;
 }
 
-export function getKnowledgeTypeColor(type?: string | null): string {
-  if (!type) return 'var(--color-text-secondary)';
-  return knowledgeTypeConfig[type as keyof typeof knowledgeTypeConfig]?.color ?? 'var(--color-text-secondary)';
-}
-
 export function getEdgeTypeLabel(type: string): string {
   return edgeTypeConfig[type]?.label ?? type;
-}
-
-export function getEdgeTypeColor(type: string): string {
-  return edgeTypeConfig[type]?.color ?? 'var(--color-text-tertiary)';
 }
 
 export function getBatchTypeLabel(type?: string | null): string {
@@ -61,7 +52,3 @@ export function auditItemSummary(item: KnowledgeAuditItem): string {
   }
 }
 
-export function formatScore(value?: number | null, digits = 3): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return '-';
-  return Number(value).toFixed(digits);
-}

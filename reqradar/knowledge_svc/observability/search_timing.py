@@ -4,13 +4,12 @@
 毫秒保存；Prometheus 继续消费未舍入秒数。
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from reqradar.knowledge_svc.embedding.client import QUERY_TOKEN_BUDGET_EXCEEDED
 from reqradar.knowledge_svc.observability.metrics import SEARCH_PHASE_DURATION
 
 
@@ -110,40 +109,3 @@ _CURRENT_AUDIT: ContextVar[SearchAuditTelemetry | None] = ContextVar(
 )
 
 
-@contextmanager
-def search_audit_scope(tool_name: str) -> Iterator[SearchAuditTelemetry | None]:
-    """仅为主动检索工具创建审计上下文；其他工具保持原审计结构。"""
-    if tool_name not in OBSERVED_SEARCH_TOOLS:
-        yield None
-        return
-    telemetry = SearchAuditTelemetry()
-    token = _CURRENT_AUDIT.set(telemetry)
-    try:
-        yield telemetry
-    finally:
-        _CURRENT_AUDIT.reset(token)
-
-
-def record_search_audit(
-    result: Mapping[str, Any],
-    *,
-    candidates_total: int,
-    returned: int,
-    degraded: bool,
-) -> None:
-    """复制有限的内部遥测字段；无主动检索作用域时静默跳过。"""
-    telemetry = _CURRENT_AUDIT.get()
-    if telemetry is None:
-        return
-    timing = result.get("timing_ms")
-    if not isinstance(timing, Mapping):
-        return
-    telemetry.timing_ms = {key: timing.get(key) for key in _TIMING_FIELDS if key in timing}
-    telemetry.candidates_total = candidates_total
-    telemetry.returned = returned
-    rerank_status = result.get("rerank_status")
-    telemetry.rerank_status = rerank_status if isinstance(rerank_status, str) else None
-    # Rerank 因 query token 预算明确降级时，后台审计必须标记 degraded；
-    # 不改变 MCP 出参，也不把普通 rerank fallback 混入 degraded 语义。
-    telemetry.degraded = degraded or rerank_status == QUERY_TOKEN_BUDGET_EXCEEDED
-    telemetry.recorded = True

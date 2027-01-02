@@ -1,7 +1,5 @@
 import type { SessionStatus } from '@/types/session';
-import type { DimensionStatus } from '@/types/dimension';
 import type { FreshnessStatus, KnowledgeType } from '@/types/knowledge';
-import type { CheckpointType } from '@/types/checkpoint';
 
 export type StatusTone = 'success' | 'warning' | 'error' | 'info' | 'neutral' | 'accent';
 
@@ -54,13 +52,6 @@ export const sessionStatusConfig: Record<SessionStatus, StatusConfig> = {
   TIMEOUT: toneStatus('超时', 'error'),
   ABORTED: toneStatus('已终止', 'error'),
   WAITING_INPUT: toneStatus('等待输入', 'warning'),
-};
-
-export const dimensionStatusConfig: Record<DimensionStatus, StatusConfig> = {
-  pending: toneStatus('待评估', 'neutral'),
-  in_progress: toneStatus('评估中', 'accent'),
-  sufficient: toneStatus('充分', 'success'),
-  insufficient: toneStatus('不足', 'error'),
 };
 
 export const freshnessConfig: Record<FreshnessStatus, StatusConfig> = {
@@ -129,76 +120,6 @@ export const batchTypeConfig: Record<string, { color: string; label: string }> =
   profile_rebuild: { color: 'var(--rr-accent)', label: '画像重建' },
 };
 
-export const checkpointTypeConfig: Record<CheckpointType, { color: string; label: string }> = {
-  STEP_COMPLETE: { color: 'var(--state-success)', label: '步骤完成' },
-  TOOL_PRE: { color: 'var(--state-info)', label: '工具调用前' },
-  TOOL_POST: { color: 'var(--state-info)', label: '工具调用后' },
-  MANUAL: { color: 'var(--color-text-secondary)', label: '手动' },
-  PERIODIC: { color: 'var(--state-warning)', label: '定期' },
-  CHATBACK_SNAPSHOT: { color: 'var(--rr-accent)', label: '对话快照' },
-};
-
-export const releaseStatusConfig: Record<string, StatusConfig> = {
-  published: toneStatus('已发布', 'success'),
-  draft: toneStatus('草稿', 'neutral'),
-  archived: toneStatus('已归档', 'info'),
-  superseded: toneStatus('已替代', 'warning'),
-};
-
-export const reportStatusConfig: Record<string, StatusConfig> = {
-  pending: toneStatus('等待中', 'neutral'),
-  running: toneStatus('生成中', 'accent'),
-  completed: toneStatus('已完成', 'success'),
-  failed: toneStatus('失败', 'error'),
-  not_generated: toneStatus('未生成', 'neutral'),
-};
-
-export const eventTypeConfig: Record<string, { color: string; label: string }> = {
-  SESSION_CREATED: { color: 'var(--color-text-secondary)', label: '会话创建' },
-  SESSION_STARTED: { color: 'var(--state-info)', label: '会话启动' },
-  SESSION_COMPLETED: { color: 'var(--state-success)', label: '会话完成' },
-  SESSION_FAILED: { color: 'var(--state-error)', label: '会话失败' },
-  SESSION_CANCELLED: { color: 'var(--color-text-secondary)', label: '会话取消' },
-  SESSION_ABORTED: { color: 'var(--state-error)', label: '会话终止' },
-  SESSION_TIMEOUT: { color: 'var(--state-error)', label: '会话超时' },
-  STEP_STARTED: { color: 'var(--rr-accent)', label: '步骤开始' },
-  STEP_COMPLETED: { color: 'var(--state-success)', label: '步骤完成' },
-  STEP_FAILED: { color: 'var(--state-error)', label: '步骤失败' },
-  TOOL_INVOKED: { color: 'var(--state-info)', label: '工具调用' },
-  TOOL_RETURNED: { color: 'var(--state-success)', label: '工具返回' },
-  TOOL_RETRY: { color: 'var(--state-warning)', label: '工具重试' },
-  TOOL_TIMEOUT: { color: 'var(--state-error)', label: '工具超时' },
-  EVIDENCE_ADDED: { color: 'var(--state-info)', label: '证据添加' },
-  DIMENSION_CHANGED: { color: 'var(--rr-accent)', label: '维度变更' },
-  CONTEXT_COLLECTED: { color: 'var(--color-text-secondary)', label: '上下文收集' },
-  CONTEXT_SCORED: { color: 'var(--color-text-secondary)', label: '上下文评分' },
-  CHECKPOINT_CREATED: { color: 'var(--state-warning)', label: '创建检查点' },
-  CHECKPOINT_RESTORED: { color: 'var(--state-info)', label: '恢复检查点' },
-  REPORT_GENERATED: { color: 'var(--state-success)', label: '报告生成' },
-} as Record<string, { color: string; label: string }>;
-
-export const eventLevelLabels: Record<string, string> = {
-  session: '会话',
-  reasoning: '推理',
-  cognitive: '认知',
-  tool: '工具',
-  evidence: '证据',
-  system: '系统',
-  error: '错误',
-  warning: '警告',
-  info: '信息',
-};
-
-export const eventSourceLabels: Record<string, string> = {
-  session: '会话引擎',
-  reasoning: '推理引擎',
-  cognitive: '认知服务',
-  system: '系统',
-  tool: '工具执行器',
-  user: '用户',
-  agent: '智能体',
-};
-
 export const dimensionDefs = [
   { id: 'understanding', name: '需求理解', description: '需求是否清晰、完整、无歧义' },
   { id: 'impact', name: '影响分析', description: '对现有代码和模块的影响范围' },
@@ -208,8 +129,6 @@ export const dimensionDefs = [
   { id: 'evidence', name: '证据充分性', description: '支撑结论的证据是否充分' },
   { id: 'verification', name: '验证覆盖', description: '测试覆盖和验证方案完整性' },
 ] as const;
-
-export type DimensionDef = (typeof dimensionDefs)[number];
 
 /* ===================== 扩展枚举（B 方案统一映射） ===================== */
 export const projectStatusConfig: Record<string, ToneConfig> = {
@@ -241,16 +160,6 @@ export const sourceTypeConfig: Record<string, ToneConfig> = {
   empty: { label: '暂不接入', tone: 'neutral' },
 };
 
-export const cognitionStatusConfig: Record<string, ToneConfig> = {
-  ready: { label: '就绪', tone: 'success' },
-  partial: { label: '部分就绪', tone: 'warning' },
-  empty: { label: '空', tone: 'neutral' },
-  stale: { label: '已过期', tone: 'warning' },
-  conflict: { label: '冲突', tone: 'error' },
-  attention: { label: '需要关注', tone: 'warning' },
-  no_cognition: { label: '尚未建立认知', tone: 'neutral' },
-};
-
 export const dimensionToneMap: Record<string, ToneConfig> = {
   ready: { label: '就绪', tone: 'success' },
   partial: { label: '部分就绪', tone: 'warning' },
@@ -269,15 +178,6 @@ export const dimensionLabels: Record<string, string> = {
   runtime_evolution: '运行与演进',
 };
 
-export const freshnessLabels: Record<string, string> = {
-  active: '活跃',
-  superseded: '已替代',
-  deprecated: '已废弃',
-  stale: '过期',
-  conflicted: '冲突',
-  historical: '历史',
-};
-
 export const knowledgeStatusLabels: Record<string, string> = {
   approved: '已生效',
   archived: '已归档',
@@ -286,13 +186,6 @@ export const knowledgeStatusLabels: Record<string, string> = {
   rejected: '已拒绝',
   stale: '已过期',
   superseded: '已替代',
-};
-
-export const trustConfig: Record<string, ToneConfig> = {
-  verified: { label: '已验证', tone: 'success' },
-  sourced: { label: '有来源', tone: 'info' },
-  candidate: { label: '候选', tone: 'warning' },
-  needs_review: { label: '待复核', tone: 'error' },
 };
 
 export const provenanceLabels: Record<string, string> = {
@@ -363,17 +256,3 @@ export const evaluationStatusLabels: Record<string, string> = {
   error: '失败',
 };
 
-export const outboxStatusConfig: Record<string, ToneConfig> = {
-  pending: { label: '待处理', tone: 'warning' },
-  processing: { label: '处理中', tone: 'accent' },
-  delivered: { label: '已投递', tone: 'success' },
-  failed: { label: '失败', tone: 'error' },
-  dead_letter: { label: '死信', tone: 'error' },
-  completed: { label: '已完成', tone: 'success' },
-};
-
-export const releaseCodeConfig: Record<string, string> = {
-  draft: '草稿',
-  published: '已发布',
-  archived: '已归档',
-};

@@ -8,14 +8,6 @@ export function formatDateTime(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function formatDate(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
 export function formatTimeAgo(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -76,12 +68,6 @@ export function formatConfidence(confidence: number | null | undefined): string 
   if (confidence == null || !Number.isFinite(confidence)) return '—';
   const value = confidence <= 1 ? confidence * 100 : confidence;
   return `${Math.round(value)}%`;
-}
-
-export function getConfidenceColor(value: number): string {
-  if (value >= 0.8) return 'var(--state-success)';
-  if (value >= 0.5) return 'var(--state-warning)';
-  return 'var(--state-error)';
 }
 
 /** 0–100 百分比刻度（如 MCP success_rate）。 */
@@ -181,9 +167,3 @@ export function summarizeValue(value: unknown, maxLength = 120): string {
   }
 }
 
-export function fileBaseName(path: string | null | undefined): string {
-  if (!path) return '—';
-  const clean = path.split(/[?#]/)[0];
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? clean;
-}

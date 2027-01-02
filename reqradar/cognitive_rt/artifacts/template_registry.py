@@ -103,10 +103,6 @@ RUN_TYPE_TEMPLATE_MAP = {
 }
 
 
-def list_templates() -> list[dict[str, Any]]:
-    return [copy.deepcopy(v) for v in _REGISTRY.values()]
-
-
 def get_template(template_key: str, version: str | None = None) -> dict[str, Any]:
     version = version or CURRENT_TEMPLATE_VERSIONS.get(template_key)
     if not version:
@@ -145,9 +141,3 @@ def resolve_template_for_run(run_type: str, input_snapshot: dict[str, Any] | Non
     return get_template(key, CURRENT_TEMPLATE_VERSIONS.get(key))
 
 
-def template_prompt_fragment(template: dict[str, Any]) -> str:
-    return (
-        f"模板 {template['template_key']}/{template['template_version']}；"
-        f"必需章节：{'、'.join(template['required_sections'])}；"
-        f"必需 Frontmatter：{'、'.join(template['required_frontmatter'])}"
-    )

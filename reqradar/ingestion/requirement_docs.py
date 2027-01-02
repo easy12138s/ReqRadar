@@ -8,11 +8,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import mimetypes
 import os
 import re
-import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -229,10 +227,6 @@ def public_asset(asset: dict[str, Any]) -> dict[str, Any]:
         for key, value in asset.items()
         if key not in {"storage_path", "origin_path"}
     }
-
-
-def _asset_id_for(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()[:24]
 
 
 def _write_asset(
@@ -570,38 +564,3 @@ def convert_requirement_document(
     )
 
 
-def asset_public_from_raw_metadata(raw_metadata: dict[str, Any]) -> list[dict[str, Any]]:
-    assets = raw_metadata.get("assets") if isinstance(raw_metadata, dict) else None
-    if not isinstance(assets, list):
-        return []
-    return [public_asset(item) for item in assets if isinstance(item, dict)]
-
-
-def dump_metadata_json(metadata: dict[str, Any]) -> str:
-    return json.dumps(metadata, ensure_ascii=False, default=str)
-
-
-def new_asset_id() -> str:
-    return uuid.uuid4().hex[:24]
-
-
-def build_asset_payload_from_path(
-    path: Path,
-    *,
-    l0_root: Path,
-    storage_path: str,
-    asset_id: str | None = None,
-) -> dict[str, Any]:
-    """测试/工具辅助：按文件生成资产元数据。"""
-    del path
-    resolved = safe_storage_path(l0_root, storage_path)
-    data = resolved.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    return {
-        "asset_id": asset_id or digest[:24],
-        "filename": resolved.name,
-        "sha256": digest,
-        "mime": mimetypes.guess_type(resolved.name)[0] or "application/octet-stream",
-        "size_bytes": len(data),
-        "storage_path": storage_path,
-    }

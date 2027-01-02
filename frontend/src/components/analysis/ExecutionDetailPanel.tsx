@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { ChevronDown, ChevronRight, Clock, Square, Wrench } from 'lucide-react';
 import type { ExecutionSummary, Run } from '@/api/analysis';
 import { runStatusMeta, runTypeLabel, terminationReasonLabel } from '@/constants/analysisLabels';
@@ -204,6 +204,3 @@ export default function ExecutionDetailPanel({
 }
 
 /** 供列表/左栏复用的最新 Run 摘要计算 */
-export function useLatestRunMap(_runs: Run[]) {
-  return useMemo(() => new Map(_runs.map((r) => [r.id, r])), [_runs]);
-}

@@ -69,4 +69,3 @@ export const tokens = {
   motion: { fast: '120ms ease', normal: '180ms ease' },
 } as const;
 
-export type DesignTokens = typeof tokens;

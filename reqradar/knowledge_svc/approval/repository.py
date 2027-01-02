@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -314,47 +314,6 @@ async def list_pending_batches(
     return list(result.scalars().all())
 
 
-async def get_batch_statuses(
-    session: AsyncSession, batch_ids: list[uuid.UUID]
-) -> dict[uuid.UUID, tuple[str, uuid.UUID | None]]:
-    """按批次 ID 批量查询 (status, submission_id)，用于显式 batch_ids 处置回执。"""
-    if not batch_ids:
-        return {}
-    result = await session.execute(
-        select(
-            ApprovalBatch.id,
-            ApprovalBatch.status,
-            ApprovalBatch.submission_id,
-        ).where(ApprovalBatch.id.in_(batch_ids))
-    )
-    return {row[0]: (row[1], row[2]) for row in result.all()}
-
-
-async def count_pending_batches(
-    session: AsyncSession,
-    *,
-    project_id: uuid.UUID | None = None,
-    submission_id: uuid.UUID | None = None,
-    batch_ids: list[uuid.UUID] | None = None,
-    batch_type: str | None = None,
-) -> int:
-    """待审批批次总数（可选 project/submission/batch_ids/batch_type 过滤）。"""
-    stmt = (
-        select(func.count())
-        .select_from(ApprovalBatch)
-        .where(ApprovalBatch.status == STATUS_PENDING_REVIEW)
-    )
-    stmt = _apply_pending_filters(
-        stmt,
-        project_id=project_id,
-        submission_id=submission_id,
-        batch_ids=batch_ids,
-        batch_type=batch_type,
-    )
-    result = await session.execute(stmt)
-    return int(result.scalar() or 0)
-
-
 async def list_batches_by_submission(
     session: AsyncSession,
     *,
@@ -376,24 +335,6 @@ async def list_batches_by_submission(
         stmt = stmt.where(ApprovalBatch.submitted_by == submitted_by)
     result = await session.execute(stmt)
     return list(result.scalars().all())
-
-
-async def count_batches_by_submission(
-    session: AsyncSession,
-    *,
-    submission_id: uuid.UUID,
-    submitted_by: str | None = None,
-) -> int:
-    """按 submission_id 统计批次总数（可选提交者过滤）。"""
-    stmt = (
-        select(func.count())
-        .select_from(ApprovalBatch)
-        .where(ApprovalBatch.submission_id == submission_id)
-    )
-    if submitted_by is not None:
-        stmt = stmt.where(ApprovalBatch.submitted_by == submitted_by)
-    result = await session.execute(stmt)
-    return int(result.scalar() or 0)
 
 
 async def get_batch_detail(

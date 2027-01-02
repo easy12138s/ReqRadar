@@ -47,17 +47,6 @@ def resolve_profile_signature(settings: Any, health: dict[str, Any]) -> str:
     return compute_profile_signature(profile, health, version)
 
 
-def compute_signature(health: dict) -> str:
-    """从 embedding 服务 /health 响应构造签名。
-
-    health 形如 {"provider": "local", "model": "/models/Qwen3-Embedding-0.6B", ...}。
-    缺 provider 时退回 "local"（兼容旧版 health 无该字段）；缺 model 返回空串作为占位。
-    """
-    provider = health.get("provider") or "local"
-    model = health.get("model") or ""
-    return f"{provider}:{model}"
-
-
 def compute_profile_signature(profile_id: str, health: dict, profile_version: str = "") -> str:
     """按 Profile 契约构造签名：profile:provider:model:dimension[@version]。"""
     provider = health.get("provider") or "local"

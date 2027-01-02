@@ -32,10 +32,6 @@ def list_tool_names() -> list[str]:
     return sorted(load_tool_manifest().keys())
 
 
-def get_tool_metadata(name: str) -> dict[str, Any] | None:
-    return load_tool_manifest().get(name)
-
-
 def validate_tool_whitelist(tools: list[str] | None) -> list[str]:
     """校验工具白名单只引用内部注册表；未知工具拒绝。"""
     if not tools:
@@ -55,5 +51,3 @@ def validate_tool_whitelist(tools: list[str] | None) -> list[str]:
     return result
 
 
-def reload_manifest() -> None:
-    load_tool_manifest.cache_clear()

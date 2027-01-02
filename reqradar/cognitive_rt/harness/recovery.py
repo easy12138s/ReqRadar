@@ -10,8 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognitive_rt.domain.enums import RunStatus
 from reqradar.cognitive_rt.domain.models import Run
-from reqradar.cognitive_rt.domain.state_machines import RUN_TRANSITIONS, StateTransitionError, assert_transition
-from reqradar.cognitive_rt.prompts.assembler import ASSEMBLER_VERSIONS, FrozenVersionUnavailableError
+from reqradar.cognitive_rt.prompts.assembler import (
+    ASSEMBLER_VERSIONS,
+    FrozenVersionUnavailableError,
+)
 
 
 async def recover_expired_runs(db: AsyncSession, *, now: datetime | None = None, max_age_seconds: int = 0) -> dict[str, Any]:
@@ -54,13 +56,3 @@ def validate_frozen_versions(frozen: dict[str, Any]) -> None:
                 raise FrozenVersionUnavailableError("agent", str(key))
 
 
-async def resume_checkpoint_versions(db: AsyncSession, run_id: Any) -> dict[str, Any]:
-    from reqradar.cognitive_rt.domain.run import get_run_row, latest_checkpoint
-
-    run = await get_run_row(db, run_id)
-    cp = await latest_checkpoint(db, run_id)
-    if cp is None:
-        return {"run_id": str(run_id), "checkpoint": None, "frozen_versions": dict(run.profile_snapshot or {})}
-    frozen = dict(cp.get("frozen_versions") or {})
-    validate_frozen_versions(frozen)
-    return {"run_id": str(run_id), "checkpoint": cp, "frozen_versions": frozen}

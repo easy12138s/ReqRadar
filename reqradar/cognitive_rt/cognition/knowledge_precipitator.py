@@ -34,14 +34,9 @@ def _evidence_entry(evidence: dict[str, Any], *, project_id: str, session_id: st
     }
 
 
-def build_candidate_outbox_entries(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return list(candidates)
-
-
 async def enqueue_candidate_outbox(
     session, candidates: list[dict[str, Any]], *, project_id: str, session_id: str | None = None
 ):
-    import uuid
 
     operation_id = "analysis-candidates:" + hashlib.sha256(
         f"{project_id}:{session_id}:{len(candidates)}".encode()

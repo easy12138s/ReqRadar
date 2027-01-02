@@ -221,29 +221,6 @@ export async function listNodeRevisions(
   return data;
 }
 
-export async function getNodeRevision(
-  projectId: string,
-  nodeId: string,
-  version: number,
-): Promise<RevisionItem> {
-  const { data } = await client.get(
-    `/projects/${projectId}/knowledge/nodes/${nodeId}/revisions/${version}`,
-  );
-  return data;
-}
-
-export async function restoreNodeRevision(
-  projectId: string,
-  nodeId: string,
-  body: { version: number; operation_id?: string },
-): Promise<Record<string, unknown>> {
-  const { data } = await client.post(
-    `/projects/${projectId}/knowledge/nodes/${nodeId}/restore`,
-    body,
-  );
-  return data;
-}
-
 export async function submitNodeCreate(
   projectId: string,
   body: {

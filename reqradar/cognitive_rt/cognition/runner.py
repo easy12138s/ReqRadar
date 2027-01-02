@@ -37,11 +37,11 @@ from reqradar.cognitive_rt.cognition.prompts.analysis_phase import (
     build_step_user_prompt,
     build_termination_prompt,
 )
-from reqradar.cognitive_rt.prompts.assembler import PromptAssembler
 from reqradar.cognitive_rt.cognition.prompts.report_phase import build_report_generation_prompt
 from reqradar.cognitive_rt.cognition.schemas import REPORT_DATA_SCHEMA, STEP_OUTPUT_SCHEMA
 from reqradar.cognitive_rt.cognition.tool_call_tracker import ToolCallTracker
 from reqradar.cognitive_rt.cognition.tools import ToolRegistry
+from reqradar.cognitive_rt.prompts.assembler import PromptAssembler
 
 logger = logging.getLogger("reqradar.cognitive_rt.cognition.runner")
 
@@ -935,51 +935,6 @@ class HarnessRunContext:
     effective_tools: list[str] | None = None
     assembler_version: str = "a1"
     agent_snapshot: dict = field(default_factory=dict)
-
-
-async def run_harness(
-    context: HarnessRunContext,
-    *,
-    agent: AnalysisAgent,
-    llm_client,
-    tool_registry: ToolRegistry,
-    **kwargs,
-) -> dict:
-    """Harness 统一入口：按 Run 类型应用策略并复用 ReAct/ContextPipeline/ToolRegistry/事件发布。"""
-    from reqradar.cognitive_rt.harness.budgets import resolve_budget
-    from reqradar.cognitive_rt.harness.tools import resolve_effective_tools
-
-    if context.run_type not in ("FULL_ANALYSIS", "INCREMENTAL_EXPLORATION", "LOCAL_VALIDATION", "PLAN_GENERATION"):
-        raise ValueError(f"未知 Run 类型: {context.run_type}")
-    agent.run_type = context.run_type
-    agent.prompt_assembler = PromptAssembler()
-    agent.task_agent_config = dict(context.agent_config or {"system_prompt": ""})
-    agent.template_frozen = context.template
-    agent.assembler_version = context.assembler_version
-    budget = resolve_budget(context.run_type)
-    agent.token_budget = int(budget.get("max_rounds", 30)) * 1000
-    if getattr(agent, "max_steps", None) in (None, 0, 30):
-        agent.max_steps = int(budget["max_rounds"])
-    effective = context.effective_tools
-    if effective is None:
-        effective = list(tool_registry.list_names())
-    effective = resolve_effective_tools(
-        task_role="primary_analysis",
-        run_type=context.run_type,
-        agent_tools=list(effective),
-        strict_primary=False,
-    )
-    agent.effective_tools = effective
-    tool_registry.set_allowed_tools(effective)
-    return await run_react_analysis(
-        agent=agent,
-        llm_client=llm_client,
-        tool_registry=tool_registry,
-        config={**dict(context.config or {}), "run_type": context.run_type},
-        requirement_text=context.requirement_text,
-        session_id=context.session_id,
-        **kwargs,
-    )
 
 
 async def run_react_analysis(

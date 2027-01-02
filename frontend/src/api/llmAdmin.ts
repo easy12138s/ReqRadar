@@ -138,18 +138,8 @@ export async function testLlmModelCapability(id: string): Promise<LlmTestResultR
   return data;
 }
 
-export async function listLlmPricing(modelId: string): Promise<{ items: LlmPricingSnapshotRecord[]; total: number }> {
-  const { data } = await client.get(`/llm/models/${modelId}/pricing`);
-  return data;
-}
-
 export async function createLlmPricing(modelId: string, payload: Record<string, unknown>): Promise<LlmPricingSnapshotRecord> {
   const { data } = await client.post(`/llm/models/${modelId}/pricing`, payload);
-  return data;
-}
-
-export async function rotateLlmCredentials(dryRun = false): Promise<{ rotated_providers: number; dry_run: boolean }> {
-  const { data } = await client.post('/llm/credentials/rotate', { dry_run: dryRun });
   return data;
 }
 

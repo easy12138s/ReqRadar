@@ -143,27 +143,6 @@ export async function listEvaluationRuns(
   return data;
 }
 
-export async function createEvaluationRun(
-  projectId: string,
-  req: {
-    task_id: string;
-    arm: 'A' | 'B' | 'C';
-    repeat_index?: number;
-    status?: string;
-    model?: string;
-    harness_version?: string;
-    config?: Record<string, unknown>;
-    output?: Record<string, unknown>;
-    trace?: Record<string, unknown>;
-    tokens?: number;
-    duration_ms?: number;
-    score?: Record<string, unknown>;
-  },
-): Promise<EvaluationRun> {
-  const { data } = await client.post(`/projects/${projectId}/evaluation/runs`, req);
-  return data;
-}
-
 export async function getEvaluationReport(
   projectId: string,
   includeHoldout = false,

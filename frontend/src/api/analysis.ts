@@ -337,18 +337,8 @@ export async function createNomination(
   return data;
 }
 
-export async function submitNomination(projectId: string, nominationId: string): Promise<Nomination> {
-  const { data } = await client.post(`/projects/${projectId}/knowledge/nominations/${nominationId}/submit`);
-  return data;
-}
-
 export async function listNotifications(unreadOnly = false): Promise<{ notifications: NotificationItem[] }> {
   const { data } = await client.get('/analysis/notifications', { params: { unread_only: unreadOnly } });
-  return data;
-}
-
-export async function markNotificationRead(notificationId: string): Promise<{ read_at: string }> {
-  const { data } = await client.post(`/analysis/notifications/${notificationId}/read`);
   return data;
 }
 

@@ -15,17 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from reqradar.cognitive_rt.domain.audit import idempotent, write_audit
 from reqradar.cognitive_rt.domain.enums import (
     ACTIVE_RUN_STATUSES,
-    AnalysisSessionStatus as SS,
     Intent,
     RunStatus,
     RunType,
 )
+from reqradar.cognitive_rt.domain.enums import AnalysisSessionStatus as SS
 from reqradar.cognitive_rt.domain.models import (
     Run,
     RunCheckpoint,
-    RunInputSnapshot,
     RunResult,
-    SessionInput,
 )
 from reqradar.cognitive_rt.domain.session import (
     ensure_session_writable,
@@ -34,7 +32,6 @@ from reqradar.cognitive_rt.domain.session import (
 )
 from reqradar.cognitive_rt.domain.state_machines import RUN_TRANSITIONS, assert_transition
 from reqradar.cognitive_rt.harness.budgets import resolve_budget
-from reqradar.kernel.models import CognitiveSession
 
 RUN_TYPE_INTENTS = {
     Intent.INCREMENTAL_EXPLORATION.value: RunType.INCREMENTAL_EXPLORATION.value,
@@ -449,38 +446,3 @@ async def save_run_result(
     return run_result_to_dict(result)
 
 
-async def create_input_snapshot(
-    db: AsyncSession,
-    *,
-    run_id: Any,
-    session_id: Any,
-    cognition_version: int = 0,
-    project_wiki_snapshot: dict[str, Any] | None = None,
-    session_wiki_snapshot: dict[str, Any] | None = None,
-    evidence_refs: list[Any] | None = None,
-    artifact_revision_refs: list[Any] | None = None,
-) -> dict[str, Any]:
-    run_row = await get_run_row(db, run_id)
-    row = RunInputSnapshot(
-        id=uuid4(),
-        run_id=run_row.id,
-        session_id=_uuid(session_id),
-        cognition_version=int(cognition_version or 0),
-        project_wiki_snapshot=dict(project_wiki_snapshot or {}),
-        session_wiki_snapshot=dict(session_wiki_snapshot or {}),
-        evidence_refs=list(evidence_refs or []),
-        artifact_revision_refs=list(artifact_revision_refs or []),
-    )
-    db.add(row)
-    run_row.input_snapshot_id = row.id
-    await db.flush()
-    return {
-        "id": str(row.id),
-        "run_id": str(row.run_id),
-        "session_id": str(row.session_id),
-        "cognition_version": row.cognition_version,
-        "project_wiki_snapshot": row.project_wiki_snapshot,
-        "session_wiki_snapshot": row.session_wiki_snapshot,
-        "evidence_refs": row.evidence_refs,
-        "artifact_revision_refs": row.artifact_revision_refs,
-    }

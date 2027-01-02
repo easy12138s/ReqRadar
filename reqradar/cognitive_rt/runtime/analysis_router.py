@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import json
 import logging
-import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -14,31 +13,33 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from reqradar.cognitive_rt.artifacts import service as artifact_service
 from reqradar.cognitive_rt.artifacts import quality as quality_service
+from reqradar.cognitive_rt.artifacts import service as artifact_service
 from reqradar.cognitive_rt.artifacts import template_registry
 from reqradar.cognitive_rt.conversation.dispatcher import ActionDispatcher, DispatcherError
 from reqradar.cognitive_rt.conversation.runtime import ConversationRuntime
 from reqradar.cognitive_rt.domain import conversation as conv_service
 from reqradar.cognitive_rt.domain import run as run_service
 from reqradar.cognitive_rt.domain import session as session_service
-from reqradar.cognitive_rt.domain.principal import Principal, PrincipalError
-from reqradar.cognitive_rt.domain.principal import require_principal_from_headers
-from reqradar.cognitive_rt.domain.state_machines import StateTransitionError
-from reqradar.cognitive_rt.finalization import service as finalization_service
-from reqradar.cognitive_rt.harness import recovery as recovery_service
-from reqradar.cognitive_rt.harness.run_executor import RunExecutor
 from reqradar.cognitive_rt.domain.models import (
     Artifact,
     ArtifactRevision,
     Finalization,
-    Message,
     Notification,
     Run,
     RunCheckpoint,
     ToolExecution,
 )
-from reqradar.kernel.models import AnalysisRunRecord, EvidenceRecord, LLMCallRecord
+from reqradar.cognitive_rt.domain.principal import (
+    Principal,
+    PrincipalError,
+    require_principal_from_headers,
+)
+from reqradar.cognitive_rt.domain.state_machines import StateTransitionError
+from reqradar.cognitive_rt.finalization import service as finalization_service
+from reqradar.cognitive_rt.harness import recovery as recovery_service
+from reqradar.cognitive_rt.harness.run_executor import RunExecutor
+from reqradar.kernel.models import EvidenceRecord, LLMCallRecord
 from reqradar.llm.records import aggregate_run_calls
 
 logger = logging.getLogger("reqradar.cognitive_rt.runtime.analysis_router")
@@ -153,10 +154,6 @@ def _http_error(exc: Exception) -> HTTPException:
         status_code=400,
         detail={"error": {"code": "DOMAIN_ERROR", "message": "请求无法处理"}},
     )
-
-
-def _default_tools_provider():
-    return None
 
 
 @router.post("/sessions", status_code=201)

@@ -155,24 +155,6 @@ async def _find_legacy_releases_for_document(
     return matched
 
 
-async def get_latest_release(
-    session: AsyncSession,
-    project_id: uuid.UUID,
-    release_code: str,
-) -> RequirementRelease | None:
-    return (
-        await session.execute(
-            select(RequirementRelease)
-            .where(
-                RequirementRelease.project_id == project_id,
-                RequirementRelease.release_code == release_code,
-            )
-            .order_by(RequirementRelease.version.desc(), RequirementRelease.id.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-
-
 async def get_latest_published_release(
     session: AsyncSession,
     project_id: uuid.UUID,

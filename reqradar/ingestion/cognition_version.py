@@ -18,10 +18,6 @@ from reqradar.kernel.models import (
 )
 
 
-class CognitionReconcileError(RuntimeError):
-    code = "COGNITION_RECONCILE_FAILED"
-
-
 def _uuid(v: Any) -> UUID:
     if isinstance(v, UUID):
         return v
@@ -258,19 +254,6 @@ async def execute_reconcile_task(
                 )
                 await db.commit()
             return {"task_id": str(tid), "status": "failed", "error": str(exc)}
-
-
-async def retry_reconcile_task(
-    db_factory, task_id: Any, *, knowledge_client: Any | None = None, reconcile_fn: Any | None = None
-) -> dict[str, Any]:
-    async with db_factory() as db:
-        task = await db.get(CognitionBuildTask, _uuid(task_id))
-        if task is None:
-            raise ValueError("任务不存在")
-        if task.status == "failed":
-            task.status = "pending"
-            await db.commit()
-    return await execute_reconcile_task(db_factory, task_id, knowledge_client=knowledge_client, reconcile_fn=reconcile_fn)
 
 
 async def consume_approval_event(

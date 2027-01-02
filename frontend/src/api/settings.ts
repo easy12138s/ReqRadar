@@ -78,11 +78,6 @@ export async function updateSettings(payload: UpdateSettingsRequest): Promise<Se
   return data;
 }
 
-export async function restartMcpServer(): Promise<{ restarted: boolean; mcp_running: boolean }> {
-  const { data } = await client.post('/mcp/restart');
-  return data;
-}
-
 /**
  * 测试 LLM 服务连通性
  * @param config LLM 接入配置（api_key 留空时后端回退环境变量密钥）
