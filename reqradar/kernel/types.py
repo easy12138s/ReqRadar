@@ -74,5 +74,3 @@ class ScoredContextItem:
     item: ContextItem
     score: float = 0.0
     token_count: int = 0
-
-

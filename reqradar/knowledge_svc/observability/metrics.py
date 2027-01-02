@@ -114,5 +114,3 @@ COGNITION_WATERMARKS_CREATED = Counter(
     "reqradar_cognition_watermarks_created_total",
     "认知水位创建次数",
 )
-
-

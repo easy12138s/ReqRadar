@@ -74,5 +74,3 @@ class ConflictError(KnowledgeError):
 
     code = "CONFLICT"
     http_status = 409
-
-

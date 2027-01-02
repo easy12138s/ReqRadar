@@ -94,5 +94,3 @@ class ActorUsageStats:
     total_calls: int
     error_calls: int
     last_used_at: datetime | None
-
-

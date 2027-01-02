@@ -292,7 +292,6 @@ class GitHistorySource(_KnowledgeSearchSource):
     default_node_types = ("Incident", "Pitfall", "Decision")
 
 
-
 async def collect_knowledge_group(
     sources: list[_KnowledgeSearchSource],
     *,

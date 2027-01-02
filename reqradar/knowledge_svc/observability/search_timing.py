@@ -107,5 +107,3 @@ class SearchAuditTelemetry:
 _CURRENT_AUDIT: ContextVar[SearchAuditTelemetry | None] = ContextVar(
     "memlake_search_audit", default=None
 )
-
-
