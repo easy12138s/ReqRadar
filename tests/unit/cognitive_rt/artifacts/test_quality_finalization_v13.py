@@ -144,6 +144,38 @@ async def test_deterministic_gate_failures_and_evidence_project(runtime_pg, seed
         await db.commit()
 
 
+async def test_deterministic_gate_rejects_incomplete_or_empty_evidence(runtime_pg, seed_project):
+    project_id, s = await _session(runtime_pg, seed_project)
+    factory = runtime_pg["async_factory"]
+    template = registry.get_template("REQUIREMENT_ANALYSIS", "v1")
+    async with factory() as db:
+        art = await artifact_service.get_or_create_artifact(db, await session_service.get_session_row(db, s["session_id"]), "REPORT")
+        no_evidence = VALID_FM.replace("evidence_ids: [ev-0001]", "evidence_ids: []").replace(" {{evidence:ev-0001}}", "")
+        rev = await artifact_service.create_revision(
+            db, artifact_id=art.id, content=no_evidence,
+            template_key="REQUIREMENT_ANALYSIS", template_version="v1",
+        )
+        res = await quality.run_deterministic_gate(
+            db, rev["id"], template,
+            evidence_resolver=lambda _d, eid: {"id": eid, "project_id": project_id},
+        )
+        assert res["status"] == "FAIL"
+        assert any(f["code"] == "EVIDENCE_IDS_EMPTY" for f in res["findings"])
+
+        incomplete = VALID_FM.replace("status: draft", "status: incomplete")
+        rev2 = await artifact_service.create_revision(
+            db, artifact_id=art.id, content=incomplete,
+            template_key="REQUIREMENT_ANALYSIS", template_version="v1",
+        )
+        res2 = await quality.run_deterministic_gate(
+            db, rev2["id"], template,
+            evidence_resolver=lambda _d, eid: {"id": eid, "project_id": project_id},
+        )
+        assert res2["status"] == "FAIL"
+        assert any(f["code"] == "REPORT_INCOMPLETE" for f in res2["findings"])
+        await db.commit()
+
+
 async def test_semantic_gate_independent_prompt_and_override_audit(runtime_pg, seed_project):
     project_id, s = await _session(runtime_pg, seed_project)
     factory = runtime_pg["async_factory"]

@@ -71,6 +71,19 @@ async def deterministic_check(
         )
         warnings.extend(normalized["warnings"])
         findings.extend(validate_required_sections(normalized, template))
+        fm_status = str((normalized.get("frontmatter") or {}).get("status") or "").strip().lower()
+        if fm_status == "incomplete":
+            findings.append({
+                "code": "REPORT_INCOMPLETE",
+                "severity": "HARD",
+                "message": "报告状态为 incomplete，不能通过质量门禁",
+            })
+        if "evidence_ids" in (template.get("required_frontmatter") or []) and not normalized.get("evidence_ids"):
+            findings.append({
+                "code": "EVIDENCE_IDS_EMPTY",
+                "severity": "HARD",
+                "message": "报告未提供任何证据引用，不能通过质量门禁",
+            })
     except FrontmatterError as exc:
         findings.append({"code": "FRONTMATTER_INVALID", "severity": "HARD", "message": str(exc)})
     # Revision 合法性
