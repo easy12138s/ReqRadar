@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hmac
 import logging
 import os
@@ -14,9 +13,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 import httpx
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -292,6 +292,13 @@ class ProjectListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # 认证依赖
 # ---------------------------------------------------------------------------
+
+
+def _project_uuid(project_id: str) -> UUID:
+    try:
+        return UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
 
 
 async def get_current_user(request: Request) -> dict:
@@ -571,15 +578,11 @@ async def rebuild_project_knowledge(
     user: CurrentUser,
 ):
     """重建项目知识画像：基于项目运行画像/仓库扫描生成知识候选并提交审批。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="重建项目知识")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
 
     project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
     if project is None:
@@ -831,13 +834,9 @@ async def list_project_code_modules(
     offset: int = Query(default=0, ge=0),
 ):
     """查询项目代码模块列表（只读聚合，支持路径前缀与关键词过滤）。"""
-    from uuid import UUID
 
     authz.require_project_access(user, project_id, action="查看代码模块")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     return await code_links.list_code_modules(
         session, pid, path_prefix=path_prefix, q=q, limit=limit, offset=offset
     )
@@ -852,13 +851,9 @@ async def get_project_module_code(
     limit: int = Query(default=200, ge=1, le=500),
 ):
     """查看业务 ModuleProfile 关联的代码模块与依赖边摘要。"""
-    from uuid import UUID
 
     authz.require_project_access(user, project_id, action="查看模块代码")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     entry = await knowledge_proxy.get_knowledge_detail(user, project_id, node_id)
     if entry.get("node_type") != "ModuleProfile":
         raise HTTPException(
@@ -1037,15 +1032,11 @@ async def revalidate_knowledge_node(
     user: CurrentUser,
 ):
     """复核 stale 节点：仅返回代码版本差异提示，不自动改内容。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project, ProjectSource
 
     authz.require_project_access(user, project_id, action="复核知识节点")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (
         await session.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
@@ -2422,15 +2413,11 @@ async def get_project(
     user: CurrentUser,
 ):
     """获取项目详情。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, action="查看项目")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
@@ -2496,15 +2483,11 @@ async def update_project(
     user: CurrentUser,
 ):
     """更新项目。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="更新项目")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
@@ -2672,15 +2655,11 @@ async def list_project_sources(
     user: CurrentUser,
 ):
     """列出项目多仓库数据源配置。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project, ProjectSource
 
     authz.require_project_access(user, project_id, action="查看项目数据源")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     rows = list(
         (
             await session.execute(
@@ -2728,16 +2707,12 @@ async def create_project_source(
 ):
     """新增项目数据源（多仓库配置）。"""
     import re as _re
-    from uuid import UUID
 
     from reqradar.cognition.tasks import write_operation_audit
     from reqradar.kernel.models import Project, ProjectSource
 
     authz.require_project_access(user, project_id, manage=True, action="配置项目数据源")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (
         await session.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
@@ -3000,15 +2975,11 @@ async def create_cognition_build_task_api(
     user: CurrentUser,
 ):
     """创建认知构建任务（索引/依赖/Git/关联/治理异步执行）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="创建认知构建任务")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (
         await session.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
@@ -3040,16 +3011,12 @@ async def list_cognition_build_tasks_api(
     offset: int = 0,
 ):
     """列出项目认知构建任务。"""
-    from uuid import UUID
 
     from reqradar.cognition.tasks import task_to_dict
     from reqradar.kernel.models import CognitionBuildStep, CognitionBuildTask
 
     authz.require_project_access(user, project_id, action="查看认知构建任务")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
     tasks = list(
@@ -3201,7 +3168,6 @@ async def list_evaluation_tasks(
     offset: int = 0,
 ):
     """列出评测任务（默认隐藏 holdout，仅 manage 可显式包含）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import EvaluationTask
     from services.api.evaluation import task_to_dict
@@ -3210,10 +3176,7 @@ async def list_evaluation_tasks(
     can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
     if include_holdout and not can_manage:
         raise HTTPException(status_code=403, detail="仅项目管理者可查看 holdout 评测任务")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     clauses = [EvaluationTask.project_id == pid]
     if category:
         clauses.append(EvaluationTask.category == category)
@@ -3245,17 +3208,13 @@ async def create_evaluation_task(
     user: CurrentUser,
 ):
     """创建评测任务与金标定义（独立于知识库）。"""
-    from uuid import UUID
 
     from reqradar.cognition.tasks import write_operation_audit
     from reqradar.kernel.models import EvaluationTask, Project
     from services.api.evaluation import task_to_dict
 
     authz.require_project_access(user, project_id, manage=True, action="创建评测任务")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
@@ -3456,7 +3415,6 @@ async def export_evaluation_pack(
     include_holdout: bool = Query(default=False),
 ):
     """导出评测任务包（JSON，默认隐藏 holdout）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import EvaluationTask
     from services.api.evaluation import task_to_dict
@@ -3465,10 +3423,7 @@ async def export_evaluation_pack(
     can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
     if include_holdout and not can_manage:
         raise HTTPException(status_code=403, detail="仅项目管理者可导出 holdout 评测任务")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     clauses = [EvaluationTask.project_id == pid]
     if not (can_manage and include_holdout):
         clauses.append(EvaluationTask.split == "dev")
@@ -3492,16 +3447,12 @@ async def import_evaluation_pack(
     user: CurrentUser,
 ):
     """导入评测任务包：锁定任务跳过，其余按 task_key 新增或更新。"""
-    from uuid import UUID
 
     from reqradar.cognition.tasks import write_operation_audit
     from reqradar.kernel.models import EvaluationTask, Project
 
     authz.require_project_access(user, project_id, manage=True, action="导入评测任务包")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (await session.execute(select(Project).where(Project.id == pid))).scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=404, detail=f"项目不存在: {project_id}")
@@ -3701,10 +3652,7 @@ async def list_evaluation_runs(
 
     authz.require_project_access(user, project_id, action="查看评测运行")
     can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     clauses = [EvaluationRun.project_id == pid]
     if not can_manage:
         clauses.append(EvaluationTask.split != "holdout")
@@ -3742,7 +3690,6 @@ async def get_evaluation_report(
     ),
 ):
     """按组别聚合评测报告（默认排除 holdout，可按运行批次过滤）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import EvaluationRun, EvaluationTask
     from services.api.evaluation import aggregate_report, filter_report_rows
@@ -3751,10 +3698,7 @@ async def get_evaluation_report(
     can_manage = authz.is_admin_user(user) or authz.project_role(user, project_id) in authz.MANAGE_ROLES
     if include_holdout and not can_manage:
         raise HTTPException(status_code=403, detail="仅项目管理者可查看 holdout 报告")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     rows = (
         await session.execute(
             select(EvaluationRun, EvaluationTask)
@@ -3783,15 +3727,11 @@ async def delete_project(
     user: CurrentUser,
 ):
     """删除项目（软删除）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="删除项目")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
@@ -3909,15 +3849,11 @@ async def list_project_requirements(
     offset: int = Query(default=0, ge=0),
 ):
     """列出项目需求文档（草稿/已发布版本摘要）。"""
-    from uuid import UUID
 
     from services.api import requirement_workflow
 
     authz.require_project_access(user, project_id, action="查看需求列表")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     return await requirement_workflow.list_requirements(
         session, pid, limit=limit, offset=offset
     )
@@ -3931,15 +3867,11 @@ async def get_project_requirement(
     user: CurrentUser,
 ):
     """获取需求详情、工作草稿与已发布版本历史。"""
-    from uuid import UUID
 
     from services.api import requirement_workflow
 
     authz.require_project_access(user, project_id, action="查看需求详情")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     return await requirement_workflow.get_requirement_detail(
         session, pid, requirement_document_id
     )
@@ -3953,16 +3885,12 @@ async def create_requirement_document_draft(
     user: CurrentUser,
 ):
     """直接填写原始需求正文并创建/更新 RequirementDocument 草稿。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
     from services.api import requirement_workflow
 
     authz.require_project_access(user, project_id, write=True, action="创建需求草稿")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     if not await session.get(Project, pid):
         raise HTTPException(status_code=404, detail="项目不存在")
     doc = await requirement_workflow.create_text_requirement_draft(
@@ -3996,7 +3924,6 @@ async def parse_requirement_document(
     release_code: str | None = Form(default=None),
 ):
     """上传主需求文档/补充附件：markitdown 转换、图片资产保存、chunk/向量化并返回解析预览。"""
-    from uuid import UUID
 
     from reqradar.ingestion.requirement_docs import public_asset, requirement_document_max_bytes
     from reqradar.kernel.models import Project
@@ -4007,10 +3934,7 @@ async def parse_requirement_document(
         raise HTTPException(status_code=503, detail="需求发布新流程未启用")
     if file is None:
         raise HTTPException(status_code=400, detail="请上传需求文档")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     if not await session.get(Project, pid):
         raise HTTPException(status_code=404, detail="项目不存在")
     safe_filename = _sanitize_upload_filename(file.filename or "requirement")
@@ -4153,17 +4077,13 @@ async def get_requirement_release_chunks(
     user: CurrentUser,
 ):
     """获取需求发布版本的 RAG chunk 列表（基于版本正文即时生成）。"""
-    from uuid import UUID
 
     from reqradar.ingestion.chunking.chunker import MARKDOWN_CHUNKER_VERSION
     from reqradar.kernel.models import RequirementDocument, RequirementRelease
     from services.api.requirement_chunks import chunk_release_content
 
     authz.require_project_access(user, project_id, action="查看需求版本 chunk")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     doc = (
         await session.execute(
             select(RequirementDocument).where(
@@ -4212,17 +4132,13 @@ async def publish_requirement(
     user: CurrentUser,
 ):
     """发布原始需求为 RequirementRelease/Requirement 节点（不自动挂资产/代码）。"""
-    from uuid import UUID
 
     from services.api import requirement_workflow
 
     authz.require_project_access(user, project_id, write=True, action="发布需求")
     if not requirement_workflow.is_publish_v2_enabled():
         raise HTTPException(status_code=503, detail="需求发布新流程未启用")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     try:
         return await requirement_workflow.publish_requirement_for_project(
             session,
@@ -4246,7 +4162,6 @@ async def get_requirement_document_asset(
 ):
     """鉴权访问需求文档图片资产。"""
     import re as _re
-    from uuid import UUID
 
     from fastapi.responses import FileResponse
 
@@ -4256,10 +4171,7 @@ async def get_requirement_document_asset(
     authz.require_project_access(user, project_id, action="查看需求文档图片")
     if not _re.fullmatch(r"[a-f0-9]{24}", str(asset_id or "")):
         raise HTTPException(status_code=404, detail="图片资产不存在")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     rows = (
         await session.execute(
             select(RawContext.metadata_)
@@ -4307,15 +4219,11 @@ async def list_releases(
     user: CurrentUser,
 ):
     """列出项目的发布记录。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import RequirementRelease
 
     authz.require_project_access(user, project_id, action="查看发布记录")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
 
     result = await session.execute(
         select(RequirementRelease)
@@ -4504,15 +4412,11 @@ async def index_project(
     user: CurrentUser,
 ):
     """兼容入口：将代码索引委托给异步认知构建任务，不再同步等待 ingestion。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="索引项目")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     project = (
         await session.execute(select(Project).where(Project.id == pid))
     ).scalar_one_or_none()
@@ -4551,15 +4455,11 @@ async def preview_project_requirement_archive(
     file: UploadFile | None = None,
 ):
     """预览需求归档 zip（Markdown/PDF/Office/HTML/TXT，不写库，返回文档与版本计划）。"""
-    from uuid import UUID
 
     from services.api.requirement_archive import MAX_ARCHIVE_BYTES, preview_archive
 
     authz.require_project_access(user, project_id, manage=True, action="预览需求归档导入")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     if file is None:
         raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
     data = await file.read(MAX_ARCHIVE_BYTES + 1)
@@ -4580,7 +4480,6 @@ async def import_project_requirement_archive(
     publish: bool = Form(default=False),
 ):
     """导入需求归档 zip（经 L0 摄取/文档转换生成 RequirementDocument/Release，可立即发布投影）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import RawContext
     from services.api.requirement_archive import (
@@ -4590,10 +4489,7 @@ async def import_project_requirement_archive(
     )
 
     authz.require_project_access(user, project_id, manage=True, action="导入需求归档")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     if file is None:
         raise HTTPException(status_code=400, detail="请上传需求归档 zip 文件")
     data = await file.read(MAX_ARCHIVE_BYTES + 1)
@@ -4655,15 +4551,11 @@ async def ingest_document_to_project(
     file: UploadFile | None = None,
 ):
     """上传需求文档并触发摄取。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="摄取文档")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
@@ -4758,15 +4650,11 @@ async def get_project_profile(
     user: CurrentUser,
 ):
     """获取项目画像。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, action="查看项目画像")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     result = await session.execute(stmt)
     project = result.scalar_one_or_none()
@@ -4778,15 +4666,11 @@ async def get_project_profile(
 
 async def _scan_and_persist_profile(session, user, project_id: str):
     """扫描项目仓库并持久化扫描产物（profile_data 唯一写入路径）。"""
-    from uuid import UUID
 
     from reqradar.kernel.models import Project
 
     authz.require_project_access(user, project_id, manage=True, action="扫描项目画像")
-    try:
-        pid = UUID(project_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="无效的项目 ID") from exc
+    pid = _project_uuid(project_id)
     stmt = select(Project).where(Project.id == pid)
     project = (await session.execute(stmt)).scalar_one_or_none()
     if project is None:

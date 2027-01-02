@@ -1538,6 +1538,20 @@ def register_tools(
 ) -> None:
     """在 FastMCP 实例上注册所有 MCP 工具。"""
 
+    # L2: 审计样板收敛（等价于内联调用 _success/_failure）
+    def _ok(tool_name, args, started, result, key, project_id, **extra):
+        return _success(
+            audit_log, tool_name, args, started,
+            result=result, key=key, project_id=project_id, **extra,
+        )
+
+    def _fail(tool_name, args, started, exc, key, effective):
+        return _failure(
+            audit_log, tool_name, args, started, exc,
+            key=key or get_current_access_key(),
+            project_id=effective or (key.project_id if key else ""),
+        )
+
     # ── 项目认知 ─────────────────────────────────────────────
     @_register_tool(mcp_server, "get_project_info")
     async def get_project_info(
@@ -1724,14 +1738,7 @@ def register_tools(
             if warnings:
                 payload["warnings"] = warnings
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={
                     "index_status": payload.get("index_status"),
                     "repository_revision": payload.get("repository_revision"),
@@ -1739,15 +1746,7 @@ def register_tools(
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_project_cognition")
     async def get_project_cognition(
@@ -1844,14 +1843,7 @@ def register_tools(
                     "key_items": key_items[:12],
                 }
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={
                     "level": level_value,
                     "dimension": dim_filter,
@@ -1859,15 +1851,7 @@ def register_tools(
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_module_context")
     async def get_module_context(
@@ -1922,28 +1906,13 @@ def register_tools(
                     "response_budget_truncated: 模块上下文超出预算已截断"
                 ),
             )
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={"found": bool(payload.get("found"))},
                 returned_count=len(payload.get("code_modules") or [])
                 + len(payload.get("related_knowledge") or []),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_task_context")
     async def get_task_context(
@@ -2732,14 +2701,7 @@ def register_tools(
                     if progressed:
                         continue
                     break
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={
                     "unknown_count": len(payload.get("unknown") or []),
                     "retrieval_timing_ms": payload.get("retrieval_timing_ms") or timings,
@@ -2755,15 +2717,7 @@ def register_tools(
                 + len(payload.get("code_modules") or []),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 检索 ─────────────────────────────────────────────────
     @_register_tool(mcp_server, "search_knowledge")
@@ -2819,29 +2773,14 @@ def register_tools(
                 expand_links=expand_links,
                 link_limit=link_limit,
             )
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 outcome=meta["outcome"],
                 degraded_reason=meta["degraded_reason"],
                 detail=meta["detail"],
                 returned_count=meta["returned_count"],
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "list_knowledge")
     async def list_knowledge(
@@ -2938,26 +2877,11 @@ def register_tools(
                     "response_budget_truncated: 响应超出预算已截断，请减小 limit 或使用 next_offset 继续分页"
                 )
                 payload["warnings"] = merged_warnings
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 returned_count=len(payload.get("items") or []),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # 兼容检索别名 ─────────────────────────────────────────────
     @_register_tool(mcp_server, "search_requirements")
@@ -2983,29 +2907,14 @@ def register_tools(
                 top_k=clamp_top_k(limit, default=5, maximum=MAX_TOP_K),
                 detail_level="summary",
             )
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 outcome=meta["outcome"],
                 degraded_reason=meta["degraded_reason"],
                 detail=meta["detail"],
                 returned_count=meta["returned_count"],
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "search_project_knowledge")
     async def search_project_knowledge(
@@ -3037,29 +2946,14 @@ def register_tools(
                 top_k=top_k,
                 detail_level="summary",
             )
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 outcome=meta["outcome"],
                 degraded_reason=meta["degraded_reason"],
                 detail=meta["detail"],
                 returned_count=meta["returned_count"],
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_project_knowledge")
     async def get_project_knowledge(
@@ -3089,29 +2983,14 @@ def register_tools(
                 top_k=MAX_TOP_K,
                 detail_level="summary",
             )
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 outcome=meta["outcome"],
                 degraded_reason=meta["degraded_reason"],
                 detail=meta["detail"],
                 returned_count=meta["returned_count"],
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 上下文 ───────────────────────────────────────────────
     def _build_context_payload(
@@ -3288,14 +3167,7 @@ def register_tools(
                         "detail_level": level,
                     }
                     empty = await _decorate_early(empty)
-                    return _success(
-                        audit_log,
-                        tool_name,
-                        args,
-                        started,
-                        result=empty,
-                        key=key,
-                        project_id=effective,
+                    return _ok(tool_name, args, started, empty, key, effective,
                         detail=detail,
                     )
                 if policy != "top" and len(candidates) > 1:
@@ -3313,14 +3185,7 @@ def register_tools(
                     ambiguous = await _decorate_early(ambiguous)
                     detail["seed_selection"] = "needs_disambiguation"
                     detail["candidate_count"] = len(ambiguous.get("candidates") or [])
-                    return _success(
-                        audit_log,
-                        tool_name,
-                        args,
-                        started,
-                        result=ambiguous,
-                        key=key,
-                        project_id=effective,
+                    return _ok(tool_name, args, started, ambiguous, key, effective,
                         detail=detail,
                         returned_count=len(ambiguous.get("candidates") or []),
                     )
@@ -3499,27 +3364,12 @@ def register_tools(
             detail["returned"] = len(payload.get("items") or [])
             detail["code_links"] = len(payload.get("code_links") or {})
             detail["truncated"] = bool(payload.get("truncated"))
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail=detail,
                 returned_count=len(payload.get("items") or []),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 影响面分析 ────────────────────────────────────────────
     async def _resolve_impact_seed(
@@ -4570,14 +4420,7 @@ def register_tools(
                 "partial": payload.get("partial"),
                 "budget_truncated": bool(payload.get("budget_truncated")),
             }
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail=detail,
                 returned_count=sum(
                     len(payload.get(k) or [])
@@ -4587,15 +4430,7 @@ def register_tools(
                 ),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 写入与更新 ────────────────────────────────────────────
     @_register_tool(mcp_server, "propose_knowledge")
@@ -4869,14 +4704,7 @@ def register_tools(
             if hint:
                 payload["conflict_hint"] = hint
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={
                     "submission_id": payload.get("submission_id"),
                     "batch_id": payload.get("batch_id"),
@@ -4890,15 +4718,7 @@ def register_tools(
                 returned_count=len(created),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "update_knowledge")
     async def update_knowledge(
@@ -5008,14 +4828,7 @@ def register_tools(
                 if hint:
                     replay_payload["conflict_hint"] = hint
                 replay_payload = enforce_budget(replay_payload)
-                return _success(
-                    audit_log,
-                    tool_name,
-                    args,
-                    started,
-                    result=replay_payload,
-                    key=key,
-                    project_id=effective,
+                return _ok(tool_name, args, started, replay_payload, key, effective,
                     detail={
                         "submission_id": replay_payload.get("submission_id"),
                         "batch_id": replay_payload.get("batch_id"),
@@ -5096,14 +4909,7 @@ def register_tools(
             if hint:
                 payload["conflict_hint"] = hint
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={
                     "submission_id": payload.get("submission_id"),
                     "batch_id": payload.get("batch_id"),
@@ -5113,15 +4919,7 @@ def register_tools(
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 提交与审批查询 ────────────────────────────────────────
     @_register_tool(mcp_server, "get_knowledge_batch")
@@ -5152,26 +4950,11 @@ def register_tools(
                 )
             payload = compact_batch(batch, level)
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={"batch_id": batch_id, "status": payload.get("status")},
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_submission")
     async def get_submission(
@@ -5302,14 +5085,7 @@ def register_tools(
                 "detail_level": level,
             }
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 returned_count=len(batches),
                 detail={
                     "submission_id": resolved_submission,
@@ -5318,15 +5094,7 @@ def register_tools(
                 },
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "verify_knowledge_node")
     async def verify_knowledge_node(
@@ -5357,26 +5125,11 @@ def register_tools(
                 "version": node.get("version"),
                 "quality": node.get("quality") or {},
             }
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={"node_id": node_id, "confidence_score": node.get("confidence_score")},
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "review_knowledge_batch")
     async def review_knowledge_batch(
@@ -5424,26 +5177,11 @@ def register_tools(
             hint = compact_conflict_hint(batch.get("conflict_hint"))
             if hint:
                 payload["conflict_hint"] = hint
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={"batch_id": batch_id, "action": action, "status": payload.get("status")},
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 分析运行时 ────────────────────────────────────────────
     @_register_tool(mcp_server, "list_sessions")
@@ -5492,26 +5230,11 @@ def register_tools(
                 "truncated": len(sessions) > len(items),
             }
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 returned_count=len(items),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "get_session_detail")
     async def get_session_detail(
@@ -5575,26 +5298,11 @@ def register_tools(
             if level == "full":
                 payload["raw"] = result
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=effective,
+            return _ok(tool_name, args, started, payload, key, effective,
                 detail={"session_id": session_id, "status": payload.get("status")},
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     async def _assert_session_owned(
         service_client: Any, key: Any, session_id: str, principal: Any = None
@@ -5675,26 +5383,11 @@ def register_tools(
                 "detail_level": level,
             }
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=key.project_id,
+            return _ok(tool_name, args, started, payload, key, key.project_id,
                 returned_count=len(items),
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     @_register_tool(mcp_server, "read_report")
     async def read_report(
@@ -5755,26 +5448,11 @@ def register_tools(
             elif level == "standard" and content:
                 payload["content_preview"] = content[:1200]
             payload = enforce_budget(payload)
-            return _success(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                result=payload,
-                key=key,
-                project_id=key.project_id,
+            return _ok(tool_name, args, started, payload, key, key.project_id,
                 detail={"session_id": session_id, "has_report": payload["has_report"]},
             )
         except Exception as exc:  # noqa: BLE001
-            return _failure(
-                audit_log,
-                tool_name,
-                args,
-                started,
-                exc,
-                key=key or get_current_access_key(),
-                project_id=effective or (key.project_id if key else ""),
-            )
+            return _fail(tool_name, args, started, exc, key, effective)
 
     # ── 轻量 Dev Guide Resource（客户端支持时）────────────────
     if hasattr(mcp_server, "resource"):
@@ -5786,3 +5464,5 @@ def register_tools(
                 return _DEV_GUIDE
         except Exception as exc:  # noqa: BLE001 - 资源能力随 FastMCP 版本差异可选
             logger.warning("注册 MCP dev-guide resource 失败: %s", exc)
+
+
