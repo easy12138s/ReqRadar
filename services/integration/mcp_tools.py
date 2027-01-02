@@ -216,6 +216,38 @@ def _item_source(item: dict[str, Any]) -> dict[str, Any]:
     return source if source else _as_dict(item.get("node_source"))
 
 
+def _clip_readable(text: Any, limit: int) -> str:
+    """按可读边界截断文本，避免从单词中间截断；保留完整句子/词组。"""
+    value = str(text or "").strip()
+    if limit <= 0 or len(value) <= limit:
+        return value
+    window = value[:limit]
+    for sep in ("\n", "。", "；", ";", ".", "，", ",", " "):
+        idx = window.rfind(sep)
+        if idx >= max(1, int(limit * 0.6)):
+            return window[:idx].rstrip() + "…"
+    return window.rstrip() + "…"
+
+
+def _looks_like_uuid(value: Any) -> bool:
+    try:
+        from uuid import UUID as _UUID
+
+        _UUID(str(value))
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _readable_source_uri(ev: dict[str, Any], *, fallback: str = "") -> str:
+    """证据展示优先给可读文件路径/来源，不把内部 UUID 直接暴露给 Agent。"""
+    for key in ("file_path", "source_path", "source_uri", "section_path", "url"):
+        value = str(ev.get(key) or "").strip()
+        if value and not _looks_like_uuid(value):
+            return value
+    return fallback or ""
+
+
 def _merge_item_source(
     shared_source: dict[str, Any], item_source: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -261,14 +293,25 @@ def _compact_evidence(
                 {
                     "evidence_id": ev.get("evidence_id"),
                     "kind": ev.get("kind"),
-                    "source_uri": ev.get("source_uri"),
-                    "excerpt": str(ev.get("excerpt") or "")[:160],
+                    "source_uri": _readable_source_uri(
+                        ev, fallback=str(source.get("file_path") or source.get("source_ref") or "")
+                    )
+                    or ev.get("source_uri"),
+                    "excerpt": _clip_readable(ev.get("excerpt") or source.get("evidence") or "", 160),
                     "observed_at": ev.get("observed_at"),
                     "session_id": ev.get("session_id"),
                     "content_hash": ev.get("content_hash"),
                     "raw_context_id": ev.get("raw_context_id"),
                 }
             )
+    if isinstance(source.get("evidence"), str) and source.get("evidence").strip():
+        out.append(
+            {
+                "kind": "note",
+                "source_uri": str(source.get("file_path") or source.get("source_ref") or ""),
+                "excerpt": _clip_readable(source.get("evidence"), 160),
+            }
+        )
     doc_refs: list[dict[str, Any]] = []
     doc_ref = source.get("doc_ref")
     if isinstance(doc_ref, dict):
@@ -795,7 +838,7 @@ def _slim_context_code_link(item: dict[str, Any]) -> dict[str, Any]:
             out[key] = value
     evidence = str(item.get("evidence") or "")
     if evidence:
-        out["evidence"] = evidence[:100]
+        out["evidence"] = _clip_readable(evidence, 100)
     return out
 
 
@@ -1475,6 +1518,17 @@ def _collect_evidence_refs(
             node_id = str(item.get("id") or item.get("node_id") or "")
             node_type = str(item.get("node_type") or item.get("type") or "")
             title = str(item.get("title") or "")
+            default_excerpt = _clip_readable(
+                item.get("summary") or item.get("content") or item.get("evidence") or "", 120
+            )
+            default_uri = str(
+                item.get("file_path")
+                or item.get("path")
+                or item.get("source_ref")
+                or ""
+            ).strip()
+            if not default_uri or _looks_like_uuid(default_uri):
+                default_uri = ""
             raw_evidence = item.get("evidence")
             if isinstance(raw_evidence, list):
                 for ev in raw_evidence:
@@ -1487,12 +1541,26 @@ def _collect_evidence_refs(
                             "title": title[:80],
                             "kind": ev.get("kind") or "evidence",
                             "evidence_id": ev.get("evidence_id"),
-                            "source_uri": ev.get("source_uri"),
+                            "source_uri": _readable_source_uri(ev, fallback=default_uri)
+                            or ev.get("source_uri"),
                             "content_hash": ev.get("content_hash"),
                             "raw_context_id": ev.get("raw_context_id"),
-                            "excerpt": str(ev.get("excerpt") or "")[:120],
+                            "excerpt": _clip_readable(
+                                ev.get("excerpt") or default_excerpt, 120
+                            ),
                         }
                     )
+            elif isinstance(raw_evidence, str) and raw_evidence.strip():
+                add(
+                    {
+                        "node_id": node_id,
+                        "node_type": node_type,
+                        "title": title[:80],
+                        "kind": "evidence",
+                        "source_uri": default_uri or None,
+                        "excerpt": _clip_readable(raw_evidence, 120),
+                    }
+                )
             if item.get("link_type") and item.get("code_module_id"):
                 add(
                     {
@@ -1505,9 +1573,10 @@ def _collect_evidence_refs(
                         "link_type": item.get("link_type"),
                         "confidence": item.get("confidence"),
                         "legacy": bool(item.get("legacy")),
-                        "excerpt": str(item.get("evidence") or "")[:120]
-                        if isinstance(item.get("evidence"), str)
-                        else "",
+                        "excerpt": _clip_readable(
+                            item.get("evidence") if isinstance(item.get("evidence"), str) else default_excerpt,
+                            120,
+                        ),
                     }
                 )
             for code_ref in item.get("code_refs") or []:
@@ -1523,6 +1592,23 @@ def _collect_evidence_refs(
                         "repo_revision": code_ref.get("repo_revision"),
                         "file_path": code_ref.get("file_path"),
                         "qualified_name": code_ref.get("qualified_name"),
+                    }
+                )
+            # 节点本身没有 evidence/code_ref 时，给出一条可读摘要引用，避免 excerpt 为空。
+            if (
+                not raw_evidence
+                and not (item.get("code_refs") or [])
+                and not (item.get("link_type") and item.get("code_module_id"))
+                and (title or default_excerpt)
+            ):
+                add(
+                    {
+                        "node_id": node_id,
+                        "node_type": node_type,
+                        "title": title[:80],
+                        "kind": "node",
+                        "source_uri": default_uri or None,
+                        "excerpt": default_excerpt,
                     }
                 )
             for link in item.get("code_links") or []:
@@ -3035,8 +3121,40 @@ def register_tools(
         warnings: list[str],
     ) -> dict[str, Any]:
         raw_items = graph.get("items") or []
+
+        def _compact_context_graph_item(raw: dict[str, Any]) -> dict[str, Any]:
+            formatted = _format_node_item(raw, detail_level)
+            if detail_level != "summary":
+                return formatted
+            keep = (
+                "id",
+                "node_type",
+                "title",
+                "summary",
+                "status",
+                "freshness",
+                "confidence_score",
+                "provenance_type",
+                "module",
+                "file_path",
+                "requirement_key",
+                "name",
+                "type",
+                "priority",
+            )
+            out = {
+                key: formatted[key]
+                for key in keep
+                if key in formatted and formatted[key] not in (None, "", [])
+            }
+            if formatted.get("evidence"):
+                out["evidence"] = list(formatted["evidence"])[:1]
+            if formatted.get("code_refs"):
+                out["code_refs"] = list(formatted["code_refs"])[:1]
+            return out
+
         graph_items = [
-            _format_node_item(item, detail_level) for item in raw_items if isinstance(item, dict)
+            _compact_context_graph_item(item) for item in raw_items if isinstance(item, dict)
         ]
         code_links_raw = [
             item for item in (code_result.get("items") or []) if isinstance(item, dict)
@@ -5380,6 +5498,7 @@ def register_tools(
             artifacts = result.get("artifacts") or []
             runs = result.get("runs") or []
             finalization = result.get("finalization")
+            raw_requirement = str(snapshot.get("requirement_text") or "")
             payload: dict[str, Any] = {
                 "session_id": result.get("session_id", session_id),
                 "project_id": result.get("project_id"),
@@ -5390,7 +5509,9 @@ def register_tools(
                 "started_at": result.get("started_at"),
                 "finished_at": result.get("finished_at"),
                 "completed_at": result.get("completed_at"),
-                "requirement_text": str(snapshot.get("requirement_text") or "")[:1000],
+                "requirement_text": raw_requirement
+                if level == "full"
+                else raw_requirement[:1000],
                 "has_report": any(
                     isinstance(a, dict) and a.get("artifact_type") == "REPORT" for a in artifacts
                 )
@@ -5407,7 +5528,16 @@ def register_tools(
                 payload["finalization"] = finalization
                 payload["input_snapshot"] = snapshot
             if level == "full":
-                payload["raw"] = result
+                # 不返回原始 system prompt；仅保留非系统角色的对话消息供排查。
+                conversation = result.get("conversation")
+                if isinstance(conversation, list):
+                    payload["conversation"] = [
+                        msg
+                        for msg in conversation
+                        if isinstance(msg, dict)
+                        and str(msg.get("role") or "").lower() != "system"
+                        and "system_prompt" not in msg
+                    ]
             payload = enforce_budget(payload)
             return _ok(tool_name, args, started, payload, key, effective,
                 detail={"session_id": session_id, "status": payload.get("status")},
@@ -5478,7 +5608,7 @@ def register_tools(
                     "source": item.get("source_uri") or item.get("source"),
                 }
                 if level == "summary":
-                    evidence["summary"] = str(item.get("content") or "")[:240]
+                    evidence["summary"] = _clip_readable(item.get("content") or "", 240)
                 else:
                     evidence["content"] = str(item.get("content") or "")
                     if level == "full":

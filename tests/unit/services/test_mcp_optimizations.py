@@ -1565,6 +1565,49 @@ async def test_propose_knowledge_normalizes_code_snippet_fields_and_string_evide
 
 
 @pytest.mark.asyncio
+async def test_get_session_detail_full_keeps_requirement_and_strips_system_prompt():
+    class FullDetailClient(FakeServiceClient):
+        async def get_session_detail(self, session_id, project_id=None, *, principal=None):
+            return {
+                "session_id": "s-full",
+                "project_id": PROJECT_A,
+                "status": "REVIEWABLE",
+                "title": "详情测试",
+                "input_snapshot": {"requirement_text": "R" * 1500},
+                "artifacts": [],
+                "runs": [],
+                "conversation": [
+                    {"role": "system", "content": "SECRET SYSTEM PROMPT"},
+                    {"role": "user", "content": "用户消息"},
+                ],
+            }
+
+    tools, _, _ = _register(FullDetailClient())
+    tokens = _context()
+    try:
+        detail = await tools["get_session_detail"](session_id="s-full", detail_level="full")
+    finally:
+        reset_mcp_context(tokens)
+    payload = detail.get("data") or detail.get("result") or detail
+    text = str(payload)
+    assert "SECRET SYSTEM PROMPT" not in text
+    assert "system_prompt" not in text
+    assert len(payload["requirement_text"]) == 1500
+    assert payload["conversation"] == [{"role": "user", "content": "用户消息"}]
+    assert "raw" not in payload
+
+
+def test_clip_readable_does_not_cut_word_midway():
+    from services.integration.mcp_tools import _clip_readable
+
+    text = " ".join(["source_document_id"] * 30)
+    clipped = _clip_readable(text, 100)
+    assert clipped.endswith("…")
+    assert "source_do…" not in clipped
+    assert "source_document_id" in clipped
+
+
+@pytest.mark.asyncio
 async def test_get_knowledge_batch_full_includes_payload_diff_and_created():
     class BatchClient(FakeServiceClient):
         async def get_knowledge_batch(self, principal, batch_id):
