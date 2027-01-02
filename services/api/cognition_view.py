@@ -483,7 +483,7 @@ def _build_attention(
             "profile_missing",
             1,
             "尚未生成项目整体画像",
-            f"/projects/{project_id}/cognition/profile",
+            f"/projects/{project_id}/cognition",
             "查看画像",
         )
     elif dimensions:
@@ -493,7 +493,7 @@ def _build_attention(
                 "dimensions_incomplete",
                 max(1, len(dimensions) - ready_count),
                 f"认知维度覆盖不足（{ready_count}/{len(dimensions)} 就绪）",
-                f"/projects/{project_id}/cognition/profile",
+                f"/projects/{project_id}/cognition",
                 "完善画像",
             )
     if index_status in {"stale", "failed"}:
@@ -509,7 +509,7 @@ def _build_attention(
             "pending_reviews",
             pending_total,
             f"{pending_total} 个知识候选等待审批",
-            f"/projects/{project_id}/knowledge/pending",
+            f"/projects/{project_id}/cognition/knowledge?section=pending",
             "去待审",
         )
     if stale_total > 0:
@@ -517,7 +517,7 @@ def _build_attention(
             "stale_knowledge",
             stale_total,
             f"{stale_total} 条知识引用的数据源版本已变化",
-            f"/projects/{project_id}/cognition/profile",
+            f"/projects/{project_id}/cognition/knowledge?freshness=stale",
             "查看",
         )
     if conflicted_total > 0:
@@ -525,7 +525,7 @@ def _build_attention(
             "conflicts",
             conflicted_total,
             f"{conflicted_total} 条知识处于冲突状态",
-            f"/projects/{project_id}/knowledge/pending",
+            f"/projects/{project_id}/cognition/knowledge?section=pending",
             "去处理",
         )
     if module_without_code_ref > 0:
@@ -533,7 +533,7 @@ def _build_attention(
             "module_without_code_ref",
             module_without_code_ref,
             f"{module_without_code_ref} 个业务模块尚未关联代码引用",
-            f"/projects/{project_id}/cognition/modules",
+            f"/projects/{project_id}/cognition/structure",
             "查看模块",
         )
     scan_meta = scan.get("scan_meta") if isinstance(scan, dict) else None

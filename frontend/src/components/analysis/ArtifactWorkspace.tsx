@@ -116,7 +116,7 @@ export default function ArtifactWorkspace({
     return map;
   }, [evidenceLabels]);
 
-  if (!artifact) {
+  if (!artifact && section !== 'evidence') {
     return (
       <div style={{ padding: 40, textAlign: 'center', color: 'var(--color-text-secondary)' }} data-testid="artifact-workspace">
         <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--color-text-primary)', marginBottom: 6 }}>当前会话还没有报告产物</div>
@@ -148,7 +148,7 @@ export default function ArtifactWorkspace({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${artifact.artifact_type.toLowerCase()}-v${selected.revision_no}.md`;
+    a.download = `${(artifact?.artifact_type ?? 'REPORT').toLowerCase()}-v${selected.revision_no}.md`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -284,10 +284,10 @@ export default function ArtifactWorkspace({
         <div className="ws-doc-scroll">
           <div className="ws-doc-canvas" data-testid="artifact-viewer">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingBottom: 12, marginBottom: 14, borderBottom: '1px solid #F3F4F6' }}>
-              <strong style={{ fontSize: 15 }}>{artifact.artifact_type === 'PLAN' ? 'Plan 方案' : '分析报告'}</strong>
+              <strong style={{ fontSize: 15 }}>{artifact?.artifact_type === 'PLAN' ? 'Plan 方案' : '分析报告'}</strong>
               <span className="rr-muted" style={{ fontSize: 12 }}>v{selected?.revision_no ?? '—'}</span>
               <StatusBadge label={qMeta.label} tone={qMeta.tone} dot size="small" />
-              {artifact.status === 'FROZEN' && <StatusBadge label="已冻结" tone="neutral" size="small" />}
+              {artifact?.status === 'FROZEN' && <StatusBadge label="已冻结" tone="neutral" size="small" />}
               {templateLabel && <span className="rr-muted" style={{ fontSize: 12 }}>· {templateLabel}</span>}
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
                 {hideTabs && (

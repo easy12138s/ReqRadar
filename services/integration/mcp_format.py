@@ -679,9 +679,11 @@ def enforce_budget(
                     minimal[key] = minimal[key][:min_value]
         if omitted_keys:
             minimal["budget_omitted_keys"] = sorted(omitted_keys)
-        for limit in (60, 30, 10, 1):
+        # 只做有限度的字符串截断（最低保留 10 字符的可读片段），绝不允许把
+        # 非保护字段截成单个 "…"；仍超预算时继续走下面的区段收缩/降级。
+        for limit in (60, 30, 10):
             if json_size(minimal) <= budget:
-                break
+                return minimal
             minimal = _truncate_strings(minimal, limit)
             minimal["truncated"] = True
             minimal["budget_truncated"] = True

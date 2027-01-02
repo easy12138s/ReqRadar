@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Modal, Select, Table, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { FileArchive, FileText, Plus, Save, Upload } from 'lucide-react';
+import { FileArchive, FileText, Play, Plus, Save, Upload } from 'lucide-react';
 import {
   createRequirementTextDraft,
   getProjectRequirement,
@@ -298,7 +298,12 @@ export default function RequirementsPage() {
           back
           backTo={`/requirements?projectId=${projectId}`}
           backLabel="返回需求列表"
-          actions={projectSelect}
+          actions={
+            <>
+              <Button variant="secondary" icon={<Play size={14} />} onClick={() => navigate(`/analysis/new?projectId=${projectId}`)}>发起分析</Button>
+              {projectSelect}
+            </>
+          }
         />
         {detailError && <div className="rr-banner error" role="alert" style={{ marginBottom: 12 }}>{detailError}</div>}
         {detailQuery.isLoading ? (

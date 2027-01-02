@@ -1797,6 +1797,18 @@ def register_tools(
             attention = [
                 a for a in (cognition.get("attention") or []) if isinstance(a, dict)
             ]
+            # 前端部署在 /app/v2 下，MCP 返回的是给 Agent 直接打开的 URL，
+            # 需要补上部署 base 前缀，否则浏览器打开会落到 /dashboard。
+            _web_base = "/app/v2"
+            normalized_attention: list[dict[str, Any]] = []
+            for _item in attention:
+                _action = _item.get("action")
+                if isinstance(_action, dict) and isinstance(_action.get("route"), str):
+                    _route = _action["route"]
+                    if _route.startswith("/") and not _route.startswith(f"{_web_base}/"):
+                        _item = {**_item, "action": {**_action, "route": f"{_web_base}{_route}"}}
+                normalized_attention.append(_item)
+            attention = normalized_attention
             dimensions_ready_raw = cognition.get("dimensions_ready")
             dimensions_ready = (
                 int(dimensions_ready_raw)
@@ -5217,7 +5229,11 @@ def register_tools(
                         "created_at": session.get("created_at"),
                         "updated_at": session.get("updated_at"),
                         "requirement_text": str(snapshot.get("requirement_text") or "")[:200],
-                        "has_report": bool(session.get("artifacts") or session.get("has_report")),
+                        "has_report": bool(
+                            session.get("report_summary")
+                            or session.get("artifacts")
+                            or session.get("has_report")
+                        ),
                         "finalization_started_at": session.get("finalization_started_at"),
                         "completed_at": session.get("completed_at"),
                     }

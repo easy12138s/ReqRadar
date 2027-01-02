@@ -133,14 +133,33 @@ async def run_deterministic_gate(
         db, revision, template, evidence_resolver=evidence_resolver,
         required_artifact_types=required_artifact_types,
     )
+    new_validation_status = "VALID" if result["status"] == "PASS" else "INVALID"
     if result["normalized"] is not None:
-        revision.content = result["normalized"]["normalized_content"]
+        normalized_content = result["normalized"]["normalized_content"]
+        frontmatter_data = result["normalized"]["frontmatter"]
+        stats_data = result["normalized"]["stats"]
+        try:
+            refreshed = normalize_revision(
+                normalized_content,
+                template,
+                server_fields={
+                    "revision_no": int(revision.revision_no),
+                    "source_run_id": str(revision.source_run_id) if revision.source_run_id else None,
+                    "validation_status": new_validation_status,
+                },
+            )
+            normalized_content = refreshed["normalized_content"]
+            frontmatter_data = refreshed["frontmatter"]
+            stats_data = refreshed["stats"]
+        except FrontmatterError:
+            pass
+        revision.content = normalized_content
         revision.metadata_ = {
             **dict(revision.metadata_ or {}),
-            "frontmatter": result["normalized"]["frontmatter"],
-            "stats": result["normalized"]["stats"],
+            "frontmatter": frontmatter_data,
+            "stats": stats_data,
         }
-    revision.validation_status = "VALID" if result["status"] == "PASS" else "INVALID"
+    revision.validation_status = new_validation_status
     if result["status"] == "FAIL":
         revision.quality_status = QualityStatus.NEEDS_REVISION.value
     else:
