@@ -17,7 +17,8 @@ OUTPUT_PROTOCOLS: dict[str, str] = {
     "primary_analysis": """输出协议（primary_analysis）：
 - 只输出一个 JSON 对象，不要输出 Markdown 报告或代码块围栏。
 - 字段：schema_version, summary, conclusions[], evidence_ids[], impact_scope{modules, requirements, risks}, risks[], assumptions[], open_questions[], verification_points[]。
-- 结论只写入 run_result，由 report 任务生成最终 Markdown。""",
+- 结论只写入 run_result，由 report 任务生成最终 Markdown。
+- 收敛规则：同一工具同一参数不要重复调用；证据足够或剩余工具调用不足 5 次时，必须停止调用工具并直接输出最终 JSON 结论，不要耗尽预算。""",
     "report_generation": """输出协议（report_generation）：
 - 基于冻结 run_result 与给定模板版本输出 Markdown 文档（包含 YAML Frontmatter）。
 - Frontmatter 必须包含模板要求的必需字段；章节必须覆盖模板必需章节；不得伪造证据。""",

@@ -145,8 +145,11 @@ class RunExecutor:
         if cp_state:
             rounds = max(rounds, int(cp_state.get("rounds") or 0))
             tool_calls_used = max(tool_calls_used, int(cp_state.get("tool_calls") or 0))
-        no_progress = 0
+        no_progress = int(cp_state.get("no_progress") or 0)
         consecutive_failures = 0
+        seen_tool_signatures: set[str] = {
+            str(sig) for sig in (cp_state.get("tool_signatures") or []) if sig
+        }
         budget = dict(claimed.get("budget") or {})
         started_at = datetime.now(UTC)
         frozen = dict(frozen)
@@ -222,6 +225,11 @@ class RunExecutor:
                     "last_summary": last_summary,
                     "tool_results": list(tool_results),
                     "external_context": {},
+                    "budget_notice": (
+                        f"剩余轮次 {max(0, int(budget.get('max_rounds', 30)) - rounds)}，"
+                        f"剩余工具调用 {max(0, int(budget.get('max_tool_calls', 60)) - tool_calls_used)}；"
+                        "证据足够时请停止调用工具并直接输出最终 JSON 结论，不要耗尽预算。"
+                    ),
                 }
                 assembled = self._assembler.assemble(
                     task_role="primary_analysis",
@@ -272,6 +280,7 @@ class RunExecutor:
                     return await self._get_run(run_uuid)
 
                 if tool_calls:
+                    round_has_new_progress = False
                     for call in tool_calls:
                         tool_calls_used += 1
                         if tool_calls_used > int(budget.get("max_tool_calls", 60)):
@@ -284,6 +293,13 @@ class RunExecutor:
                                 args = json.loads(args)
                             except json.JSONDecodeError:
                                 args = {}
+                        try:
+                            tool_signature = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)}"
+                        except Exception:  # noqa: BLE001
+                            tool_signature = f"{name}:{args!r}"
+                        if tool_signature not in seen_tool_signatures:
+                            round_has_new_progress = True
+                            seen_tool_signatures.add(tool_signature)
                         output = None
                         status = "skipped"
                         error = None
@@ -352,6 +368,8 @@ class RunExecutor:
                                     "tool_calls": tool_calls_used,
                                     "last_tool": name,
                                     "last_summary": serialized[:500],
+                                    "no_progress": no_progress,
+                                    "tool_signatures": sorted(seen_tool_signatures)[-200:],
                                     "tool_results": (tool_results + [{"tool_call_id": call_id, "name": name, "status": status, "evidence_id": evidence_id, "output": serialized[:4000]}])[-20:],
                                 },
                                 frozen_versions=frozen,
@@ -369,9 +387,14 @@ class RunExecutor:
                         )
                         del tool_results[:-20]
                     last_summary = f"tool calls executed: {len(tool_calls)}"
-                    if rounds > 0 and no_progress + 1 >= int(budget.get("max_no_progress_rounds", 6)) and not _extract_json(content):
+                    # 只有连续多轮都在重复完全相同的工具调用时才视为“无进展”，
+                    # 避免正常的多轮检索/阅读在几轮后就被防死循环保护误杀。
+                    if round_has_new_progress:
+                        no_progress = 0
+                    else:
+                        no_progress += 1
+                    if no_progress >= int(budget.get("max_no_progress_rounds", 6)) and not _extract_json(content):
                         return await self._finish(db_factory=self._db_factory, run_id=run_uuid, status="PARTIAL", reason="MAX_NO_PROGRESS_ROUNDS", session_row_id=session_row.session_id)
-                    no_progress += 1
                     continue
 
                 result = _extract_json(content)

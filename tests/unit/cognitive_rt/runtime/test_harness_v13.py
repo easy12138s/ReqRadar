@@ -257,6 +257,39 @@ async def test_harness_budget_exhausted_partial_and_keeps_checkpoint(runtime_pg,
         assert all(t.summary_meta.get("raw_length") is not None for t in tools)
 
 
+async def test_no_progress_guard_allows_distinct_tool_rounds(runtime_pg, seed_project):
+    """连续多轮调用不同工具/参数属于正常探索，不应被防死循环保护提前终止。"""
+    project_id, s = await _make_session(runtime_pg, seed_project)
+    factory = runtime_pg["async_factory"]
+    async with factory() as db:
+        run = await run_service.create_run(
+            db, session_id=s["session_id"], run_type="FULL_ANALYSIS",
+            profile_snapshot=_profile_snapshot(),
+            budget={**resolve_budget("FULL_ANALYSIS"), "max_rounds": 5, "max_no_progress_rounds": 2},
+        )
+        await db.commit()
+
+    counter = {"n": 0}
+
+    async def fake_llm(**kwargs):
+        if kwargs.get("task_role") != "primary_analysis":
+            return {"content": "{}"}
+        counter["n"] += 1
+        return {
+            "content": "",
+            "tool_calls": [{"name": "read_file", "arguments": {"path": f"file_{counter['n']}.py"}}],
+        }
+
+    async def fake_tool(name, args, effective, **kw):
+        return {"ok": True, "path": args.get("path")}
+
+    executor = RunExecutor(factory, llm_call=fake_llm, tool_executor=fake_tool)
+    result = await executor.execute(run["id"])
+    assert result["status"] == "PARTIAL"
+    assert result["termination_reason"] == "MAX_ROUNDS_REACHED"
+    assert counter["n"] == 5
+
+
 async def test_harness_cancel_stops_further_artifacts(runtime_pg, seed_project):
     project_id, s = await _make_session(runtime_pg, seed_project)
     factory = runtime_pg["async_factory"]
