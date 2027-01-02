@@ -2586,13 +2586,13 @@ def register_tools(
                 "evidence_refs",
                 "evidence",
                 "code_snippets",
-                "modules",
-                "pitfalls",
                 "solutions",
                 "design_intents",
+                "pitfalls",
+                "modules",
                 "requirements",
-                "rules",
                 "code_modules",
+                "rules",
             )
             payload = budget_with_sections(
                 payload,
@@ -2603,14 +2603,8 @@ def register_tools(
                     if requirements
                     else 0,
                     "rules": 1 if rules else 0,
-                    "code_modules": min(3, len(code_modules)) if code_modules else 0,
+                    "code_modules": 1 if code_modules else 0,
                     "modules": 1 if module_contexts else 0,
-                    "design_intents": 1 if design_intents else 0,
-                    "solutions": 1 if solutions else 0,
-                    "pitfalls": 1 if pitfalls else 0,
-                    "code_snippets": 1 if snippets else 0,
-                    "evidence": 1 if evidence else 0,
-                    "evidence_refs": 1 if evidence_refs else 0,
                 },
                 section_keys=(
                     "modules",
@@ -2624,7 +2618,7 @@ def register_tools(
                     "evidence",
                     "evidence_refs",
                 ),
-                truncation_warning="response_budget_truncated",
+                truncation_warning="response_budget_truncated: 超过预算已收缩低优先级区段；可提高 budget_tokens 或减少范围",
                 initial_counts={
                     "requirements": len(raw_requirements),
                     "code_modules": code_modules_total,
