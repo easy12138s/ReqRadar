@@ -468,6 +468,8 @@ async def _build_module_context(
     prefixes = [str(ref.get("file_path")) for ref in refs if ref.get("file_path")]
     if not prefixes:
         prefixes = [str(p) for p in _as_list(props.get("paths")) if p]
+    if not refs and prefixes:
+        refs = [{"file_path": prefix, "symbol_kind": "path"} for prefix in prefixes]
 
     async def _load_code_modules() -> tuple[list[dict[str, Any]], int, bool]:
         if not prefixes or db_session_factory is None:

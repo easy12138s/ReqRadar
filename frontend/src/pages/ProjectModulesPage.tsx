@@ -45,6 +45,7 @@ function nodeIdOf(entry: KnowledgeEntry): string {
 
 function DependencyRow({ projectId, entry }: { projectId: string; entry: KnowledgeEntry }) {
   const [open, setOpen] = useState(false);
+  const [showAllEdges, setShowAllEdges] = useState(false);
   const id = nodeIdOf(entry);
   const props = entry.properties ?? {};
   const { data: code, isLoading, isError, refetch } = useQuery({
@@ -57,7 +58,7 @@ function DependencyRow({ projectId, entry }: { projectId: string; entry: Knowled
     <div className="rr-panel" style={{ padding: '10px 12px' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         <strong style={{ flex: 1, fontSize: 'var(--text-sm)' }}>{String(props.module_name ?? entry.title ?? '模块')}</strong>
-        <span className="rr-muted">代码模块 {code?.items.length ?? '—'} · 依赖边 {code?.edges.length ?? '—'}</span>
+        <span className="rr-muted">代码模块 {code?.total ?? code?.items.length ?? '—'} · 依赖边 {code?.edges.length ?? '—'}</span>
         <Button variant="secondary" size="sm" onClick={() => setOpen((v) => !v)}>{open ? '收起' : '查看依赖'}</Button>
       </div>
       {open && (
@@ -66,14 +67,18 @@ function DependencyRow({ projectId, entry }: { projectId: string; entry: Knowled
             <div className="rr-muted">该模块暂无已识别依赖边。</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {(code?.edges ?? []).slice(0, 20).map((edge, idx) => (
+              {(showAllEdges ? code?.edges ?? [] : (code?.edges ?? []).slice(0, 20)).map((edge, idx) => (
                 <div key={`${edge.from_id}-${edge.to_id}-${idx}`} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', flexWrap: 'wrap' }}>
-                  <code>{edge.from_id.slice(0, 8)}</code>
+                  <code title={edge.from_path || edge.from_name || edge.from_id}>{edge.from_name || edge.from_id.slice(0, 8)}</code>
                   <span style={{ color: 'var(--rr-accent)' }}>→ {edge.dep_type} →</span>
-                  <code>{edge.to_id.slice(0, 8)}</code>
+                  <code title={edge.to_path || edge.to_name || edge.to_id}>{edge.to_name || edge.to_id.slice(0, 8)}</code>
                 </div>
               ))}
-              {(code?.edges.length ?? 0) > 20 && <span className="rr-muted">仅展示前 20 条依赖边，共 {code?.edges.length} 条。</span>}
+              {(code?.edges.length ?? 0) > 20 && (
+                <button type="button" className="knowledge-link-btn" style={{ alignSelf: 'flex-start' }} onClick={() => setShowAllEdges((v) => !v)}>
+                  {showAllEdges ? '收起依赖边' : `查看全部 ${code?.edges.length ?? 0} 条依赖边`}
+                </button>
+              )}
             </div>
           )}
         </div>

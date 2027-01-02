@@ -28,6 +28,7 @@ export default function ProjectModuleDetailPage() {
   const perm = usePermission(projectId);
   const navigate = useNavigate();
   const [codeKeyword, setCodeKeyword] = useState('');
+  const [showAllEdges, setShowAllEdges] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState({ name: '', responsibility: '', boundary: '', domain: '' });
   const [editError, setEditError] = useState('');
@@ -199,7 +200,13 @@ export default function ProjectModuleDetailPage() {
       <div className="rr-two-col">
         <div className="rr-panel rr-panel--flush">
           <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--color-border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><FileCode2 size={16} /><h3 className="rr-card-title">代码实现位置</h3><span className="rr-muted">{codeRefs.length} 个引用 · {codeItems.length} 个代码模块</span></div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <FileCode2 size={16} /><h3 className="rr-card-title">代码实现位置</h3>
+              <span className="rr-muted">
+                {codeRefs.length} 条代码引用 · {codeQuery.data?.total ?? codeItems.length} 个代码模块
+                {codeQuery.data && codeQuery.data.total > codeItems.length ? `（展示前 ${codeItems.length} 个）` : ''}
+              </span>
+            </div>
             <div style={{ position: 'relative' }}>
               <Search size={13} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-tertiary)' }} />
               <input className="knowledge-input" style={{ height: 30, paddingLeft: 26, width: 200 }} placeholder="搜索代码路径或符号…" value={codeKeyword} onChange={(e) => setCodeKeyword(e.target.value)} aria-label="搜索代码模块" />
@@ -242,16 +249,26 @@ export default function ProjectModuleDetailPage() {
           {codeQuery.data && codeQuery.data.edges.length > 0 && (
             <div style={{ padding: '10px 16px', borderTop: '1px solid var(--color-border)' }}>
               <div className="rr-field-label" style={{ marginBottom: 6 }}>依赖边（{codeQuery.data.edges.length}）</div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 180, overflowY: 'auto' }}>
-                {codeQuery.data.edges.slice(0, 30).map((edge, idx) => {
-                  const from = codeNameById.get(edge.from_id)?.qualified_name ?? edge.from_id;
-                  const to = codeNameById.get(edge.to_id)?.qualified_name ?? edge.to_id;
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: showAllEdges ? 420 : 180, overflowY: 'auto' }}>
+                {(showAllEdges ? codeQuery.data.edges : codeQuery.data.edges.slice(0, 30)).map((edge, idx) => {
+                  const from = edge.from_name || codeNameById.get(edge.from_id)?.qualified_name || codeNameById.get(edge.from_id)?.short_name || edge.from_id.slice(0, 8);
+                  const to = edge.to_name || codeNameById.get(edge.to_id)?.qualified_name || codeNameById.get(edge.to_id)?.short_name || edge.to_id.slice(0, 8);
                   return (
                     <div key={`${edge.from_id}-${edge.to_id}-${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', flexWrap: 'wrap' }}>
-                      <code title={from}>{summarizeValue(from, 32)}</code><ArrowRight size={11} /><StatusBadge label={edge.dep_type} tone="info" size="small" /><code title={to}>{summarizeValue(to, 32)}</code>
+                      <code title={edge.from_path || from}>{summarizeValue(from, 32)}</code><ArrowRight size={11} /><StatusBadge label={edge.dep_type} tone="info" size="small" /><code title={edge.to_path || to}>{summarizeValue(to, 32)}</code>
                     </div>
                   );
                 })}
+                {codeQuery.data.edges.length > 30 && (
+                  <button
+                    type="button"
+                    className="knowledge-link-btn"
+                    style={{ alignSelf: 'flex-start', marginTop: 4 }}
+                    onClick={() => setShowAllEdges((v) => !v)}
+                  >
+                    {showAllEdges ? '收起依赖边' : `查看全部 ${codeQuery.data.edges.length} 条依赖边`}
+                  </button>
+                )}
               </div>
             </div>
           )}

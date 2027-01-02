@@ -775,7 +775,7 @@ export default function NodeDetailPanel({
                         <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                           {value.map((item, i) => (
                             <span key={i} style={{ fontSize: 'var(--text-xs)', padding: '1px 7px', borderRadius: 999, background: 'var(--color-bg)', border: '1px solid var(--color-border-light)', color: 'var(--color-text-secondary)' }}>
-                              {typeof item === 'object' ? '复杂属性已省略' : typeof item === 'string' && isLikelyUuid(item) ? shortId(item, 12) : String(item)}
+                              {typeof item === 'object' && item !== null ? <span className="mono" style={{ wordBreak: 'break-all' }}>{JSON.stringify(item)}</span> : typeof item === 'string' && isLikelyUuid(item) ? shortId(item, 12) : String(item)}
                             </span>
                           ))}
                         </span>

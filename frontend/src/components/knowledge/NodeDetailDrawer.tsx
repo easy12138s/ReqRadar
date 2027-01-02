@@ -122,7 +122,13 @@ export default function NodeDetailDrawer({
                 {properties.map(([key, value]) => (
                   <div key={key} style={{ display: 'contents' }}>
                     <dt>{key}</dt>
-                    <dd>{typeof value === 'object' ? '复杂属性' : String(value)}</dd>
+                    <dd>
+                      {typeof value === 'object' && value !== null ? (
+                        <span className="mono" style={{ fontSize: 'var(--text-xs)', wordBreak: 'break-all' }}>
+                          {JSON.stringify(value)}
+                        </span>
+                      ) : String(value)}
+                    </dd>
                   </div>
                 ))}
               </div>

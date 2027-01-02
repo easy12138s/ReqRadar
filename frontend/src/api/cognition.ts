@@ -168,11 +168,21 @@ export interface CodeModuleItem {
   signature?: string | null;
 }
 
+export interface ModuleCodeEdge {
+  from_id: string;
+  to_id: string;
+  dep_type: string;
+  from_name?: string | null;
+  to_name?: string | null;
+  from_path?: string | null;
+  to_path?: string | null;
+}
+
 export interface ModuleCodeView {
   items: CodeModuleItem[];
   code_modules?: CodeModuleItem[];
   total: number;
-  edges: { from_id: string; to_id: string; dep_type: string }[];
+  edges: ModuleCodeEdge[];
   prefixes?: string[];
 }
 

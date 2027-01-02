@@ -217,11 +217,38 @@ async def module_code_view(
             .scalars()
             .all()
         )
+        neighbor_ids = {dep.source_module_id for dep in dep_rows} | {
+            dep.target_module_id for dep in dep_rows
+        }
+        neighbor_rows = list(
+            (
+                await session.execute(
+                    select(CodeModule).where(
+                        CodeModule.project_id == pid,
+                        CodeModule.id.in_(neighbor_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        names = {
+            m.id: {
+                "name": m.short_name or m.qualified_name or m.file_path,
+                "qualified_name": m.qualified_name,
+                "file_path": m.file_path,
+            }
+            for m in neighbor_rows
+        }
         edges = [
             {
                 "from_id": str(dep.source_module_id),
                 "to_id": str(dep.target_module_id),
                 "dep_type": dep.dep_type,
+                "from_name": (names.get(dep.source_module_id) or {}).get("name"),
+                "to_name": (names.get(dep.target_module_id) or {}).get("name"),
+                "from_path": (names.get(dep.source_module_id) or {}).get("file_path"),
+                "to_path": (names.get(dep.target_module_id) or {}).get("file_path"),
             }
             for dep in dep_rows
         ]
