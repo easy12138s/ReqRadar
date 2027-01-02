@@ -87,14 +87,16 @@ describe('LoginPage', () => {
     });
   });
 
-  it('用户名或密码为空时展示警告且不发起登录请求', () => {
+  it('用户名或密码为空时只展示内联提示且不发起登录请求', () => {
     renderLogin();
     fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    expect(message.warning).toHaveBeenCalledWith('请输入用户名');
+    expect(screen.getByRole('alert')).toHaveTextContent('请输入用户名');
+    expect(message.warning).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText('用户名'), { target: { value: 'admin' } });
     fireEvent.click(screen.getByRole('button', { name: '登录' }));
-    expect(message.warning).toHaveBeenCalledWith('请输入密码');
+    expect(screen.getByRole('alert')).toHaveTextContent('请输入密码');
+    expect(message.warning).not.toHaveBeenCalled();
     expect(mockLogin).not.toHaveBeenCalled();
   });
 
@@ -120,8 +122,9 @@ describe('LoginPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '登录' }));
 
     await waitFor(() => {
-      expect(message.error).toHaveBeenCalledWith('用户名或密码错误');
+      expect(screen.getByRole('alert')).toHaveTextContent('用户名或密码错误');
     });
+    expect(message.error).not.toHaveBeenCalled();
     expect(localStorage.getItem('remembered_username')).toBeNull();
     expect(screen.queryByText('项目工作台')).not.toBeInTheDocument();
   });

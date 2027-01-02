@@ -70,14 +70,24 @@ function matchesQuery(text: string, query: string): boolean {
 }
 
 function recentRows(visits: RecentVisit[]): ResultRow[] {
-  return visits.map((visit, idx) => ({
-    key: `recent-${visit.path}-${idx}`,
-    groupKey: 'recent',
-    groupLabel: '最近访问',
-    label: visit.label,
-    sub: visit.path,
-    to: visit.path,
-  }));
+  const labelCounts = new Map<string, number>();
+  for (const visit of visits) labelCounts.set(visit.label, (labelCounts.get(visit.label) ?? 0) + 1);
+  return visits.map((visit, idx) => {
+    let label = visit.label;
+    if ((labelCounts.get(label) ?? 0) > 1) {
+      const lastSegment = visit.path.split(/[?#]/)[0].split('/').filter(Boolean).pop() ?? '';
+      const suffix = lastSegment.slice(0, 8) || String(idx + 1);
+      label = `${label} · ${suffix}`;
+    }
+    return {
+      key: `recent-${visit.path}-${idx}`,
+      groupKey: 'recent',
+      groupLabel: '最近访问',
+      label,
+      sub: visit.path,
+      to: visit.path,
+    };
+  });
 }
 
 function pageRows(entries: PageEntry[], groupLabel: string): ResultRow[] {

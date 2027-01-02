@@ -16,6 +16,7 @@ import {
 import { useAuth } from '@/context/AuthContext';
 import { isGlobalAdmin } from '@/hooks/usePermission';
 import { listSessions } from '@/api/sessions';
+import { listNotifications } from '@/api/analysis';
 import { buildBreadcrumbItems } from '@/utils/routes';
 import { formatDateTime, formatTimeAgo, sanitizeDisplayText } from '@/utils/format';
 import { recordRecentVisit } from '@/utils/recentVisits';
@@ -95,9 +96,13 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (location.pathname === '/search') return;
-    const label = mainRef.current?.querySelector('h1')?.textContent?.trim()
+    let label = mainRef.current?.querySelector('h1')?.textContent?.trim()
       || buildBreadcrumbItems(location.pathname).slice(-1)[0]?.label
       || location.pathname;
+    const sessionMatch = location.pathname.match(/^\/(?:analysis\/)?sessions\/([^/]+)/);
+    if (sessionMatch && (!label || label === '会话详情' || label === '分析详情')) {
+      label = `会话 ${sessionMatch[1].slice(0, 8)}`;
+    }
     recordRecentVisit(`${location.pathname}${location.search}`, label);
   }, [location.pathname, location.search]);
 
@@ -222,6 +227,13 @@ function TopbarActions({
   const bellRef = useRef<HTMLDivElement>(null);
   const userRef = useRef<HTMLDivElement>(null);
 
+  const { data: notificationsData } = useQuery({
+    queryKey: ['notifications', 'unread'],
+    queryFn: () => listNotifications(true),
+    refetchInterval: 60_000,
+    retry: false,
+  });
+  const unreadCount = (notificationsData?.notifications ?? []).length;
   const { data: sessionsData } = useQuery({
     queryKey: ['notifications', 'recent-sessions'],
     queryFn: () => listSessions({ limit: 10 }),
@@ -283,13 +295,15 @@ function TopbarActions({
           <button
             type="button"
             style={iconStyle}
-            aria-label={`通知（最近会话动态）${notifications.length ? `，${notifications.length} 条` : ''}`}
+            aria-label={`通知（最近会话动态）${unreadCount > 0 ? `，${unreadCount} 条未读` : ''}`}
             aria-expanded={bellOpen}
             onClick={() => { setBellOpen((v) => !v); setUserOpen(false); }}
           >
             <Bell size={17} />
-            {notifications.length > 0 && (
-              <span style={{ position: 'absolute', top: 6, right: 7, width: 6, height: 6, borderRadius: '50%', background: 'var(--rr-accent)' }} aria-hidden />
+            {unreadCount > 0 && (
+              <span style={{ position: 'absolute', top: 4, right: 3, minWidth: 15, height: 15, padding: '0 3px', borderRadius: 999, background: 'var(--state-error)', color: '#fff', fontSize: 10, lineHeight: '15px', textAlign: 'center' }} aria-hidden>
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
             )}
           </button>
           {bellOpen && (

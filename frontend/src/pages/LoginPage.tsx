@@ -37,12 +37,10 @@ export default function LoginPage() {
     if (loading) return;
     if (!username.trim()) {
       setFormError('请输入用户名');
-      message.warning('请输入用户名');
       return;
     }
     if (!password.trim()) {
       setFormError('请输入密码');
-      message.warning('请输入密码');
       return;
     }
     setFormError(null);
@@ -58,7 +56,6 @@ export default function LoginPage() {
     } catch (err) {
       const msg = getLoginErrorMessage(err);
       setFormError(msg);
-      message.error(msg);
     } finally {
       setLoading(false);
     }
