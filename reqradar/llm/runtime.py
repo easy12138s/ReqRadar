@@ -1041,12 +1041,12 @@ class LLMRuntime:
         if any(modality not in cap.input_modalities for modality in modalities):
             return False, "input_modalities"
         requested_output = int(params.get("max_output_tokens") or 0)
-        if cap.max_output_tokens and requested_output > int(cap.max_output_tokens):
-            return False, "max_output_tokens"
         if cap.context_window:
             estimated_input = len(self._messages_text(request.messages)) // 4
             if estimated_input + requested_output > int(cap.context_window):
                 return False, "context_window"
+        if cap.max_output_tokens and requested_output > int(cap.max_output_tokens):
+            return False, "max_output_tokens"
         return True, ""
 
     def _build_model_request(

@@ -39,9 +39,9 @@ export function toneStatus(label: string, tone: StatusTone): StatusConfig {
 /* ===================== 会话状态 ===================== */
 export const sessionStatusConfig: Record<SessionStatus, StatusConfig> = {
   CREATED: toneStatus('已创建', 'neutral'),
-  ACTIVE: toneStatus('分析中', 'accent'),
+  ACTIVE: toneStatus('开放中', 'accent'),
   REVIEWABLE: toneStatus('可审阅', 'info'),
-  NEEDS_ATTENTION: toneStatus('需要处理', 'warning'),
+  NEEDS_ATTENTION: toneStatus('需关注', 'warning'),
   FINALIZING: toneStatus('固化中', 'warning'),
   FINALIZATION_FAILED: toneStatus('固化失败', 'error'),
   READY: toneStatus('就绪', 'info'),

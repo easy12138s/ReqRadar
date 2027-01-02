@@ -47,7 +47,7 @@ export function ProjectSettingsIndexRedirect() {
 export function LegacySessionRedirect() {
   const { sessionId } = useParams<{ sessionId: string }>();
   const location = useLocation();
-  const isExecution = location.pathname.endsWith('/events') || location.pathname.endsWith('/checkpoints');
+  const isExecution = location.pathname.endsWith('/events') || location.pathname.endsWith('/checkpoints') || location.pathname.endsWith('/process');
   const search = new URLSearchParams(location.search);
   search.set('view', isExecution ? 'execution' : 'artifact');
   if (location.pathname.endsWith('/checkpoints')) search.set('tab', 'checkpoints');

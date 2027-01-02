@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.knowledge_svc.application.principal import AuthorizationPolicy, PrincipalContext
+from reqradar.knowledge_svc.errors import ForbiddenError, NotFoundError
 from reqradar.knowledge_svc.wiki import service as wiki_service
+from reqradar.knowledge_svc.wiki.models import KnowledgeNomination, ProjectWikiEntry
 from services.knowledge.dependencies import get_policy, get_principal, get_session
 
 router = APIRouter(tags=["analysis-knowledge-v13"])
@@ -130,6 +132,14 @@ async def wiki_revisions(
 ) -> dict[str, Any]:
     pid = _pid(project_id)
     policy.require_project_view(principal, pid)
+    try:
+        entry = await db.get(ProjectWikiEntry, _pid(entry_id))
+    except Exception:  # noqa: BLE001 - 非法 UUID 按不存在处理
+        entry = None
+    if entry is None:
+        raise NotFoundError("Project Wiki 条目不存在", code="WIKI_ENTRY_NOT_FOUND")
+    if entry.project_id != pid:
+        raise ForbiddenError("Project Wiki 条目不属于该项目", code="PROJECT_FORBIDDEN")
     return {"items": await wiki_service.list_project_wiki_revisions(db, entry_id)}
 
 
@@ -157,8 +167,16 @@ async def submit_nomination(
     nomination_id: str,
     body: NominationSubmitRequest,
     principal: PrincipalContext = Depends(get_principal),
+    policy: AuthorizationPolicy = Depends(get_policy),
     db: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    try:
+        row = await db.get(KnowledgeNomination, _pid(nomination_id))
+    except Exception:  # noqa: BLE001
+        row = None
+    if row is None:
+        raise NotFoundError("提名不存在", code="NOMINATION_NOT_FOUND")
+    policy.require_write(principal, row.project_id)
     try:
         result = await wiki_service.submit_nomination(
             db, nomination_id, approval_batch_id=body.approval_batch_id,
@@ -179,8 +197,16 @@ async def update_nomination_processing(
     nomination_id: str,
     body: NominationProcessingRequest,
     principal: PrincipalContext = Depends(get_principal),
+    policy: AuthorizationPolicy = Depends(get_policy),
     db: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    try:
+        row = await db.get(KnowledgeNomination, _pid(nomination_id))
+    except Exception:  # noqa: BLE001
+        row = None
+    if row is None:
+        raise NotFoundError("提名不存在", code="NOMINATION_NOT_FOUND")
+    policy.require_write(principal, row.project_id)
     result = await wiki_service.update_nomination_processing(
         db, nomination_id, stage=body.stage, status=body.status,
         error=body.error, approval_batch_id=body.approval_batch_id,

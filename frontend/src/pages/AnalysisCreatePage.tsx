@@ -39,7 +39,7 @@ type SourceMode = 'upload' | 'text';
 
 const DEPTH_OPTIONS: Array<{ value: AnalysisDepth; label: string; desc: string; recommended?: boolean }> = [
   { value: 'quick', label: '快速扫描', desc: '快速识别主要影响面，适合确认方向与初步排查。' },
-  { value: 'standard', label: '标准分析', desc: '约 3–8 分钟，覆盖 7 个维度并检索项目知识与代码关联。', recommended: true },
+  { value: 'standard', label: '标准分析', desc: '检索项目知识与代码关联，生成完整报告并执行质量门禁。', recommended: true },
   { value: 'deep', label: '深度分析', desc: '更充分的多轮推理与证据验证，耗时更长。' },
 ];
 
@@ -511,10 +511,11 @@ export default function AnalysisCreatePage() {
     <div className="rr-page rr-page--workspace">
       <PageHeader
         title="新建分析"
-        subtitle="选择项目后，选择已发布需求版本与 RAG chunk，或录入新需求草稿并发起分析；需求发布请前往需求库。"
+        subtitle="选择项目与输入来源，创建独立的分析会话并自动生成报告与证据链。"
         back
         backTo={backTo}
         backLabel="返回分析中心"
+        showTitle
       />
 
       {sourceSessionId && (
@@ -577,6 +578,14 @@ export default function AnalysisCreatePage() {
             {errors.inputs && <div className="rr-field-error" role="alert">{errors.inputs}</div>}
             {publishedInputs.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '6px 8px', background: 'var(--rr-accent-bg)', borderRadius: 6, fontSize: 12, color: 'var(--rr-accent)' }}>
+                  <span>已选 {publishedInputs.length} 个需求 / {publishedInputs.reduce((sum, i) => sum + i.selectedPositions.length, 0)} 个 chunk</span>
+                  {publishedInputs.map((i) => (
+                    <span key={i.documentId} className="ws-tag" style={{ padding: '1px 7px' }}>
+                      {i.title.slice(0, 16)}（{i.selectedPositions.length} chunk）
+                    </span>
+                  ))}
+                </div>
                 {publishedInputs.map((input) => {
                   const allSelected = input.chunks.length > 0 && input.chunks.every((chunk) => input.selectedPositions.includes(chunk.position));
                   return (
@@ -819,11 +828,18 @@ export default function AnalysisCreatePage() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px solid var(--color-divider)' }}>
-            <Button variant="ghost" onClick={() => (dirty ? setLeaveOpen(true) : navigate(backTo))}>取消</Button>
-            <Button variant="primary" icon={<Sparkles size={15} />} loading={submitting} disabled={!canSubmit} onClick={() => void handleSubmit()}>
-              {submitting ? '提交中…' : '提交并开始分析'}
-            </Button>
+          <div className="create-sticky-footer">
+            <div style={{ fontSize: 13, color: !projectId ? '#B45309' : canSubmit ? '#15803D' : '#71717A' }}>
+              {!projectId
+                ? '○ 还差：请选择分析项目（右侧或上方下拉框）'
+                : `✓ 项目已选${publishedInputs.length ? ` · ${publishedInputs.length} 个已发布需求` : ''}${(requirementText.trim() || savedDraftId) ? ' · 已含需求正文' : ''}`}
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Button variant="ghost" onClick={() => (dirty ? setLeaveOpen(true) : navigate(backTo))}>取消</Button>
+              <Button variant="primary" icon={<Sparkles size={15} />} loading={submitting} disabled={!canSubmit} onClick={() => void handleSubmit()}>
+                {submitting ? '提交中…' : '提交并开始分析'}
+              </Button>
+            </div>
           </div>
         </div>
 
@@ -831,20 +847,19 @@ export default function AnalysisCreatePage() {
           <div className="rr-panel">
             <h2 className="rr-card-title" style={{ marginBottom: 10 }}>项目上下文</h2>
             {!projectId ? (
-              <div className="rr-muted">选择项目后，这里会展示项目认知覆盖、数据源与待审批知识摘要。</div>
+              <div className="rr-muted">选择项目后，这里会展示项目数据源、知识资产与待审批知识摘要。</div>
             ) : (
               <>
                 <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 8 }}>{selectedProject?.name ?? '当前项目'}</div>
                 {cognitionQuery.isLoading || overviewQuery.isLoading ? <Skeleton rows={3} /> : (
                   <div className="rr-definition" style={{ gridTemplateColumns: 'minmax(0,1fr) auto' }}>
-                    <dt>认知覆盖</dt><dd>{cognitionQuery.data ? `${(cognitionQuery.data.dimensions ?? []).filter((d) => d.status === 'ready').length}/${cognitionQuery.data.dimensions?.length || 7}` : '—'}</dd>
-                    <dt>数据源</dt><dd>{cognitionQuery.data ? `${cognitionQuery.data.sources.length} 个` : '—'}</dd>
+                    <dt>代码/文档数据源</dt><dd>{cognitionQuery.data ? `${cognitionQuery.data.sources.length} 个` : '—'}</dd>
                     <dt>知识资产</dt><dd>{overviewQuery.data ? `${overviewQuery.data.nodes.total} 条` : '—'}</dd>
-                    <dt>待审批</dt><dd>{overviewQuery.data ? `${overviewQuery.data.pending.batches} 批次` : '—'}</dd>
+                    <dt>待审批知识</dt><dd>{overviewQuery.data ? `${overviewQuery.data.pending.batches} 批次` : '—'}</dd>
                   </div>
                 )}
-                {cognitionQuery.data && (cognitionQuery.data.dimensions ?? []).filter((d) => d.status === 'ready').length === 0 && (
-                  <div className="rr-banner warning" style={{ marginTop: 10 }}>该项目尚未建立完整认知，分析可能缺少项目上下文。</div>
+                {cognitionQuery.data && (cognitionQuery.data.sources ?? []).length === 0 && (
+                  <div className="rr-banner warning" style={{ marginTop: 10 }}>该项目尚未接入代码/文档数据源，分析将主要基于你输入的需求正文与项目知识进行。</div>
                 )}
                 <div style={{ marginTop: 10 }}>
                   <Link to={`/projects/${projectId}/cognition`} style={{ fontSize: 'var(--text-sm)' }}>查看认知概览 →</Link>
@@ -862,7 +877,11 @@ export default function AnalysisCreatePage() {
                   <div key={`${s.type}-${idx}`} style={{ border: '1px solid var(--color-border-light)', borderRadius: 'var(--radius-md)', padding: '8px 10px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--color-text-tertiary)' }}>
                       {s.icon} <span>{s.type}</span><span>·</span><span>{s.source}</span>
-                      <button type="button" className="knowledge-link-btn" style={{ marginLeft: 'auto' }} onClick={() => setAnalysisFocus((prev) => (prev.trim() ? `${prev.trim()}\n${s.fill}` : s.fill))}>填入</button>
+                      {analysisFocus.includes(s.fill) ? (
+                        <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--state-success)', fontWeight: 600 }}>✓ 已加入</span>
+                      ) : (
+                        <Button variant="text" size="sm" style={{ marginLeft: 'auto', height: 22, padding: '0 6px', fontSize: 12 }} onClick={() => setAnalysisFocus((prev) => (prev.trim() ? `${prev.trim()}\n${s.fill}` : s.fill))}>填入</Button>
+                      )}
                     </div>
                     <div className="rr-clamp-2" style={{ marginTop: 4, fontSize: 'var(--text-sm)', color: 'var(--color-text-primary)' }}>{s.title}</div>
                   </div>

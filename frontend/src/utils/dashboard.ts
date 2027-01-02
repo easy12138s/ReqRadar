@@ -1,4 +1,5 @@
 import type { SessionResponse, SessionStatus } from '@/types';
+import { sessionTitleText } from '@/constants/analysisLabels';
 import { formatDuration, humanizeFailureMessage, sanitizeDisplayText } from '@/utils/format';
 
 export type SessionFilterKey = 'all' | 'active' | 'pending' | 'completed' | 'error';
@@ -12,6 +13,7 @@ export const SESSION_FILTER_LABELS: Record<SessionFilterKey, string> = {
 };
 
 export const ACTIVE_SESSION_STATUSES = new Set<SessionStatus>([
+  'ACTIVE',
   'RUNNING',
   'CHECKPOINTING',
   'CANCELLING',
@@ -19,11 +21,14 @@ export const ACTIVE_SESSION_STATUSES = new Set<SessionStatus>([
 
 export const PENDING_SESSION_STATUSES = new Set<SessionStatus>([
   'CREATED',
+  'REVIEWABLE',
   'READY',
   'WAITING_INPUT',
 ]);
 
 export const ERROR_SESSION_STATUSES = new Set<SessionStatus>([
+  'NEEDS_ATTENTION',
+  'FINALIZATION_FAILED',
   'FAILED',
   'TIMEOUT',
   'ABORTED',
@@ -75,7 +80,8 @@ export function getSessionTitle(session: SessionResponse): string {
       ? report.requirement_title.trim()
       : '';
   if (reportTitle) return reportTitle;
-  return sanitizeDisplayText(session.requirement_text) || '未命名分析任务';
+  const resolved = sessionTitleText({ title: session.title, requirement_text: session.requirement_text, config: session.config });
+  return resolved === '未命名分析会话' ? '未命名分析任务' : resolved;
 }
 
 export function getSessionDurationSeconds(session: SessionResponse): number | null {

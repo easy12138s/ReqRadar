@@ -15,6 +15,17 @@ from services.api import authz
 from services.api.analysis_proxy import _proxy_error, _base_url, _headers
 
 
+def _ws_jwt_secret() -> str:
+    """与 auth-service 的 JWT 密钥解析保持一致：开发环境允许本地默认密钥，生产缺失不回退弱密钥。"""
+    secret = os.environ.get("JWT_SECRET", "").strip()
+    if secret:
+        return secret
+    env = (os.environ.get("REQRADAR_ENV") or os.environ.get("APP_ENV") or "development").strip().lower()
+    if env in ("prod", "production"):
+        return ""
+    return "dev-secret-not-for-production"
+
+
 def build_notification_router(*, current_user_dep) -> APIRouter:
     router = APIRouter(tags=["analysis-notifications"])
     CurrentUser = Depends(current_user_dep)
@@ -26,28 +37,18 @@ def build_notification_router(*, current_user_dep) -> APIRouter:
             project_id = sorted(allowed)[0] if allowed else None
         except Exception:  # noqa: BLE001
             project_id = None
+        is_admin = authz.is_admin_user(user)
+        actual_role = authz.project_role(user, str(project_id)) if project_id else None
         headers = sign_principal(
             user_id=str(user.get("user_id") or "anonymous"),
             project_id=str(project_id or "global"),
-            roles=["owner"] if authz.is_admin_user(user) else ["viewer"],
+            roles=["admin"] if is_admin else [actual_role or "viewer"],
             request_id="bff-notifications",
             method=method,
             path=path,
-            is_admin=authz.is_admin_user(user),
+            is_admin=is_admin,
         )
         headers["X-Internal-API-Key"] = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
-        if project_id:
-            headers["X-Principal-Project-Id"] = str(project_id)
-            headers = {**headers, **sign_principal(
-                user_id=str(user.get("user_id") or "anonymous"),
-                project_id=str(project_id),
-                roles=["admin"] if authz.is_admin_user(user) else ["owner"],
-                request_id="bff-notifications",
-                method=method,
-                path=path,
-                is_admin=authz.is_admin_user(user),
-            )}
-            headers["X-Internal-API-Key"] = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.request(method, f"{_base_url()}{path}", params=params, json=json_body, headers=headers)
         if resp.status_code >= 400:
@@ -98,13 +99,76 @@ def build_notification_router(*, current_user_dep) -> APIRouter:
 
     @router.websocket("/api/v2/ws/notifications")
     async def notifications_ws(websocket: WebSocket):
-        """全局通知 WS：客户端可发送 ping/订阅；服务端推送后端通知快照。"""
-        expected = os.environ.get("JWT_SECRET", "")
+        """全局通知 WS：校验 JWT，并按接收人轮询 cognitive-rt 持久化通知推送。"""
+        from reqradar.infrastructure.auth import decode_jwt_token
+
+        expected = _ws_jwt_secret()
         token = websocket.query_params.get("token")
-        if expected and not token:
-            await websocket.close(code=4401)
+        if not token:
+            await websocket.close(code=4401, reason="缺少认证 token")
+            return
+        try:
+            claims = decode_jwt_token(token, expected)
+        except Exception:  # noqa: BLE001
+            await websocket.close(code=4401, reason="无效或过期 token")
+            return
+        user_id = str(claims.get("sub") or "")
+        if not user_id:
+            await websocket.close(code=4401, reason="token 缺少用户身份")
             return
         await websocket.accept()
+
+        internal_path = "/internal/v2/analysis/notifications"
+
+        async def _fetch_notifications() -> list[dict[str, Any]]:
+            headers = sign_principal(
+                user_id=user_id,
+                project_id="global",
+                roles=["viewer"],
+                request_id="bff-notifications-ws",
+                method="GET",
+                path=internal_path,
+            )
+            headers["X-Internal-API-Key"] = os.environ.get("INTERNAL_API_KEY", "dev-internal-key")
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(f"{_base_url()}{internal_path}", params={"limit": 50}, headers=headers)
+            if resp.status_code >= 400:
+                return []
+            return list((resp.json() or {}).get("notifications") or [])
+
+        seen_ids: dict[str, None] = {}
+
+        def _remember(nid: str) -> None:
+            seen_ids[nid] = None
+            while len(seen_ids) > 500:
+                seen_ids.pop(next(iter(seen_ids)))
+
+        async def _poll_notifications() -> None:
+            initialized = False
+            while True:
+                try:
+                    items = await _fetch_notifications()
+                    if not initialized:
+                        # 首次拉取只建立基线，不把历史存量通知当新事件推送
+                        for item in items:
+                            nid = str(item.get("notification_id") or "")
+                            if nid:
+                                _remember(nid)
+                        initialized = True
+                    else:
+                        for item in reversed(items):
+                            nid = str(item.get("notification_id") or "")
+                            if not nid or nid in seen_ids:
+                                continue
+                            _remember(nid)
+                            await websocket.send_text(json.dumps({"type": "notification", "notification": item}, ensure_ascii=False))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - 轮询失败保持连接，等待下次重试
+                    pass
+                await asyncio.sleep(2)
+
+        poll_task = asyncio.create_task(_poll_notifications())
         try:
             while True:
                 try:
@@ -115,5 +179,11 @@ def build_notification_router(*, current_user_dep) -> APIRouter:
                     await websocket.send_text(json.dumps({"type": "heartbeat"}))
         except WebSocketDisconnect:
             return
+        finally:
+            poll_task.cancel()
+            try:
+                await poll_task
+            except BaseException:  # noqa: BLE001
+                pass
 
     return router

@@ -91,6 +91,28 @@ async def get_conversation_by_session(db: AsyncSession, session_id: Any) -> Conv
     return row
 
 
+async def ensure_conversation_for_session(db: AsyncSession, session_row: CognitiveSession) -> Conversation:
+    """历史/外部路径创建的 Session 可能缺少 1:1 Conversation 行，读取或发消息前幂等补齐。"""
+    existing = (
+        await db.execute(select(Conversation).where(Conversation.session_id == session_row.session_id))
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    now = datetime.now(UTC)
+    closed = str(session_row.status or "") in ("COMPLETED", "CANCELLED")
+    row = Conversation(
+        id=uuid4(),
+        session_id=session_row.session_id,
+        project_id=session_row.project_id,
+        status=ConversationStatus.CLOSED.value if closed else ConversationStatus.OPEN.value,
+        created_at=now,
+        closed_at=now if closed else None,
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
 async def create_conversation(db: AsyncSession, session_id: Any, project_id: Any) -> dict[str, Any]:
     session_uuid = _uuid(session_id)
     existing = (
@@ -150,7 +172,8 @@ async def append_message(
     status: str = "DONE",
     created_by: str | None = None,
     idempotency_key: str | None = None,
-) -> dict[str, Any]:
+    return_replayed: bool = False,
+) -> Any:
     ensure_session_writable(session, action="发送消息")
     if conversation.status != ConversationStatus.OPEN.value:
         raise ConversationError(
@@ -171,6 +194,10 @@ async def append_message(
         raise ConversationError(str(exc), code="VALIDATION_ERROR", status_code=422) from exc
 
     async def _do() -> dict[str, Any]:
+        # 锁住 Conversation 行，串行化同一会话的 sequence 分配，避免并发插入撞唯一约束。
+        await db.execute(
+            select(Conversation.id).where(Conversation.id == conversation.id).with_for_update()
+        )
         max_seq = (
             await db.execute(
                 select(func.coalesce(func.max(Message.sequence), 0)).where(
@@ -210,7 +237,7 @@ async def append_message(
         )
         return message_to_dict(row)
 
-    result, _ = await idempotent(
+    result, replayed = await idempotent(
         db,
         scope="message.create",
         key=idempotency_key,
@@ -224,6 +251,8 @@ async def append_message(
         },
         action=_do,
     )
+    if return_replayed:
+        return result, replayed
     return result
 
 

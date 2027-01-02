@@ -8,6 +8,10 @@ interface MarkdownContentProps {
   onCitationClick?: (code: string) => void;
   className?: string;
   projectId?: string;
+  /** evidence_id -> 人类可读编号（如 S1），用于把 {{evidence:id}} 渲染成可点击证据胶囊 */
+  evidenceLabels?: Record<string, string>;
+  /** 标题层级偏移（如报告嵌入页面时传 1，使 Markdown # 渲染为 h2，保持页面唯一 h1） */
+  headingOffset?: number;
 }
 
 function AssetImage({ src, alt, projectId }: { src?: string; alt?: string; projectId?: string }) {
@@ -134,31 +138,54 @@ export function extractMarkdownHeadings(content: string): { id: string; text: st
   return headings;
 }
 
-function renderCitations(children: ReactNode, onCitationClick?: (code: string) => void): ReactNode {
+function renderCitations(
+  children: ReactNode,
+  onCitationClick?: (code: string) => void,
+  evidenceLabels?: Record<string, string>,
+): ReactNode {
   return Children.map(children, (child) => {
     if (typeof child === 'string') {
-      if (!onCitationClick || !/\[S\d+\]/.test(child)) return child;
-      const parts = child.split(/(\[S\d+\])/g);
+      if (!onCitationClick || (!/\[S\d+\]/.test(child) && !child.includes('{{evidence:'))) return child;
+      const parts = child.split(/(\[S\d+\]|\{\{evidence:[^}]+\}\})/g);
       return parts.map((part, idx) => {
         const m = /^\[(S\d+)\]$/.exec(part);
-        if (!m) return part;
-        return (
-          <button
-            key={`${part}-${idx}`}
-            type="button"
-            className="rr-citation"
-            onClick={() => onCitationClick(m[1])}
-            aria-label={`定位证据 ${m[1]}`}
-          >
-            {part}
-          </button>
-        );
+        if (m) {
+          return (
+            <button
+              key={`${part}-${idx}`}
+              type="button"
+              className="rr-citation"
+              onClick={() => onCitationClick(m[1])}
+              aria-label={`定位证据 ${m[1]}`}
+            >
+              {part}
+            </button>
+          );
+        }
+        const ev = /^\{\{evidence:([^}]+)\}\}$/.exec(part);
+        if (ev) {
+          const eid = ev[1].trim();
+          const label = evidenceLabels?.[eid] || `证据 ${eid.slice(-4)}`;
+          return (
+            <button
+              key={`${part}-${idx}`}
+              type="button"
+              className="rr-citation"
+              title={`证据引用：${eid}`}
+              onClick={() => onCitationClick(label)}
+              aria-label={`定位证据 ${label}`}
+            >
+              [{label}]
+            </button>
+          );
+        }
+        return part;
       });
     }
     if (isValidElement(child) && (child.props as { children?: ReactNode }).children) {
       const props = child.props as { children?: ReactNode };
       return cloneElement(child as React.ReactElement<{ children?: ReactNode }>, {
-        children: renderCitations(props.children, onCitationClick),
+        children: renderCitations(props.children, onCitationClick, evidenceLabels),
       });
     }
     return child;
@@ -166,7 +193,7 @@ function renderCitations(children: ReactNode, onCitationClick?: (code: string) =
 }
 
 /** 全站统一 Markdown 渲染器（报告/发布说明/知识正文）。 */
-export default function MarkdownContent({ content, onCitationClick, className, projectId }: MarkdownContentProps) {
+export default function MarkdownContent({ content, onCitationClick, className, projectId, evidenceLabels, headingOffset = 0 }: MarkdownContentProps) {
   const blocks = splitMarkdownBlocks(content);
   const headingMeta = extractMarkdownHeadings(content);
   // 标题 id 在父组件渲染阶段按文档顺序确定性分配，不在子组件渲染中累加，兼容 StrictMode。
@@ -187,10 +214,10 @@ export default function MarkdownContent({ content, onCitationClick, className, p
         <ReactMarkdown
           key={`md-${blockIdx}-${segment++}`}
           components={{
-            p: ({ children }) => <p>{renderCitations(children, onCitationClick)}</p>,
-            li: ({ children }) => <li>{renderCitations(children, onCitationClick)}</li>,
-            td: ({ children }) => <td>{renderCitations(children, onCitationClick)}</td>,
-            th: ({ children }) => <th>{renderCitations(children, onCitationClick)}</th>,
+            p: ({ children }) => <p>{renderCitations(children, onCitationClick, evidenceLabels)}</p>,
+            li: ({ children }) => <li>{renderCitations(children, onCitationClick, evidenceLabels)}</li>,
+            td: ({ children }) => <td>{renderCitations(children, onCitationClick, evidenceLabels)}</td>,
+            th: ({ children }) => <th>{renderCitations(children, onCitationClick, evidenceLabels)}</th>,
             a: ({ href, children }) => (
               <a href={href} target={href?.startsWith('http') ? '_blank' : undefined} rel="noreferrer">
                 {children}
@@ -216,10 +243,11 @@ export default function MarkdownContent({ content, onCitationClick, className, p
           const meta = headingMeta[headingCursor] ?? { id: `section-${headingCursor + 1}`, text: m[2], level: m[1].length };
           headingCursor += 1;
           const level = meta.level;
-          const HeadingTag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4';
+          const renderedLevel = Math.min(4, Math.max(1, level + headingOffset));
+          const HeadingTag = `h${renderedLevel}` as 'h1' | 'h2' | 'h3' | 'h4';
           nodes.push(
             <HeadingTag key={`hd-${blockIdx}-${segment++}`} id={meta.id}>
-              {renderCitations(meta.text, onCitationClick)}
+              {renderCitations(meta.text, onCitationClick, evidenceLabels)}
             </HeadingTag>,
           );
           continue;
@@ -232,18 +260,18 @@ export default function MarkdownContent({ content, onCitationClick, className, p
   };
 
   return (
-    <div className={`rr-markdown${className ? ` ${className}` : ''}`}>
+    <div className={`rr-markdown${headingOffset ? ' rr-markdown--offset' : ''}${className ? ` ${className}` : ''}`}>
       {blocks.map((block, idx) => {
         if (block.type === 'table') {
           return (
             <div key={idx} style={{ overflowX: 'auto', margin: '12px 0' }}>
               <table>
                 <thead>
-                  <tr>{block.header.map((cell, i) => <th key={i}>{renderCitations(cell || '\u00A0', onCitationClick)}</th>)}</tr>
+                  <tr>{block.header.map((cell, i) => <th key={i}>{renderCitations(cell || '\u00A0', onCitationClick, evidenceLabels)}</th>)}</tr>
                 </thead>
                 <tbody>
                   {block.rows.map((row, r) => (
-                    <tr key={r}>{row.map((cell, c) => <td key={c}>{renderCitations(cell || '\u00A0', onCitationClick)}</td>)}</tr>
+                    <tr key={r}>{row.map((cell, c) => <td key={c}>{renderCitations(cell || '\u00A0', onCitationClick, evidenceLabels)}</td>)}</tr>
                   ))}
                 </tbody>
               </table>

@@ -2586,3 +2586,34 @@ class TestKnowledgeRevisionRoutes:
         )
         assert resp.status_code == 404
         mock_knowledge.list_node_revisions.assert_not_awaited()
+
+
+class TestAnalysisUIRoutes:
+    """回归：/knowledge/nominations 不被 /knowledge/{kid} 遮蔽，且支持创建与送审。"""
+
+    def test_nominations_routes_not_shadowed_and_post_submits(self, admin_client: TestClient, monkeypatch):
+        from services.api import knowledge_proxy
+
+        list_mock = AsyncMock(return_value={"items": [{"id": "nom-1", "title": "编码规则", "status": "draft"}]})
+        create_mock = AsyncMock(return_value={"id": "nom-2", "title": "超时约束", "status": "draft"})
+        submit_mock = AsyncMock(return_value={"id": "nom-2", "title": "超时约束", "status": "submitted"})
+        detail_mock = AsyncMock(return_value={"node_id": "k-001", "title": "知识详情"})
+        monkeypatch.setattr(knowledge_proxy.knowledge_client, "list_nominations", list_mock)
+        monkeypatch.setattr(knowledge_proxy.knowledge_client, "create_nomination", create_mock)
+        monkeypatch.setattr(knowledge_proxy.knowledge_client, "submit_nomination", submit_mock)
+        monkeypatch.setattr(knowledge_proxy, "get_knowledge_detail", detail_mock)
+
+        pid = "11111111-1111-1111-1111-111111111111"
+        res = admin_client.get(f"/api/v2/projects/{pid}/knowledge/nominations")
+        assert res.status_code == 200, res.text
+        assert res.json()["items"][0]["id"] == "nom-1"
+        assert list_mock.called
+
+        cres = admin_client.post(f"/api/v2/projects/{pid}/knowledge/nominations", json={"title": "超时约束", "content": "接口超时不得超过 3 秒", "session_id": "s-1"})
+        assert cres.status_code == 201, cres.text
+        assert cres.json()["status"] == "submitted"
+        assert create_mock.called and submit_mock.called
+
+        # 普通节点详情路径不受影响
+        dres = admin_client.get(f"/api/v2/projects/{pid}/knowledge/k-001")
+        assert dres.status_code == 200 and dres.json()["node_id"] == "k-001"

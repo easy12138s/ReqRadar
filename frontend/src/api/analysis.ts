@@ -36,6 +36,8 @@ export interface AnalysisSession {
   user_id?: string | null;
   status: AnalysisSessionStatus;
   title?: string | null;
+  requirement_text?: string | null;
+  error_message?: string | null;
   config?: Record<string, unknown>;
   input_snapshot?: AnalysisInputSnapshot;
   source_session_id?: string | null;
@@ -47,6 +49,8 @@ export interface AnalysisSession {
   artifacts?: Artifact[];
   runs?: Run[];
   finalization?: Finalization | null;
+  latest_run?: { id: string; run_type: RunType; status: RunStatus; rounds_used?: number; tool_calls_used?: number; created_at?: string | null } | null;
+  report_summary?: { artifact_type?: string; revision_no?: number | null; quality_status?: string | null } | null;
 }
 
 export interface Message {
@@ -189,8 +193,57 @@ export function validateMessagePayload(messageType: string, payload: Record<stri
   return { valid: missing.length === 0, missing };
 }
 
-export async function listAnalysisSessions(params?: { project_id?: string; status?: string; limit?: number }): Promise<{ sessions: AnalysisSession[] }> {
+export interface ExecutionToolItem {
+  id: string;
+  run_id?: string | null;
+  tool_name: string;
+  tool_tier?: string;
+  status: string;
+  summary?: string;
+  arguments?: Record<string, unknown>;
+  duration_ms?: number;
+  error?: string | null;
+  created_at?: string;
+}
+
+export interface ExecutionCheckpointItem {
+  id: string;
+  run_id: string;
+  version: number;
+  stage: string;
+  created_at?: string;
+  summary?: { rounds?: number | null; tool_calls?: number | null; last_summary?: string };
+}
+
+export interface ExecutionUsageSummary {
+  call_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_total: Record<string, { estimated?: number; provider_reported?: number } | number>;
+  by_role?: Record<string, number>;
+  recorded: boolean;
+}
+
+export interface ExecutionSummary {
+  runs: Run[];
+  tools: ExecutionToolItem[];
+  checkpoints: ExecutionCheckpointItem[];
+  usage: ExecutionUsageSummary;
+}
+
+export async function listAnalysisSessions(params?: { project_id?: string; status?: string; q?: string; limit?: number; offset?: number }): Promise<{ sessions: AnalysisSession[]; total?: number; limit?: number; offset?: number }> {
   const { data } = await client.get('/analysis/sessions', { params });
+  return data;
+}
+
+export async function getSessionExecutionSummary(sessionId: string): Promise<ExecutionSummary> {
+  const { data } = await client.get(`/analysis/sessions/${sessionId}/execution-summary`);
+  return data;
+}
+
+export async function cancelAnalysisRun(sessionId: string, runId: string): Promise<Run> {
+  const { data } = await client.post(`/analysis/sessions/${sessionId}/runs/${runId}/cancel`);
   return data;
 }
 
@@ -237,12 +290,21 @@ export async function listAnalysisRuns(sessionId: string): Promise<{ runs: Run[]
   return data;
 }
 
+export async function createAnalysisRun(sessionId: string, runType: RunType = 'FULL_ANALYSIS', idempotencyKey?: string): Promise<Run> {
+  const { data } = await client.post(
+    `/analysis/sessions/${sessionId}/runs`,
+    { run_type: runType },
+    { headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined },
+  );
+  return data;
+}
+
 export async function listArtifactRevisions(artifactId: string): Promise<{ revisions: ArtifactRevision[] }> {
   const { data } = await client.get(`/artifacts/${artifactId}/revisions`);
   return data;
 }
 
-export async function createArtifactRevision(artifactId: string, body: { content: string; expected_parent_revision_id?: string; template_key?: string }): Promise<{ revision: ArtifactRevision }> {
+export async function createArtifactRevision(artifactId: string, body: { content: string; expected_parent_revision_id?: string; template_key?: string; template_version?: string }): Promise<{ revision: ArtifactRevision; quality?: { status?: string; quality_status?: string } }> {
   const { data } = await client.post(`/artifacts/${artifactId}/revisions`, body);
   return data;
 }
@@ -264,6 +326,19 @@ export async function getSessionEvidence(sessionId: string): Promise<{ items: Ev
 
 export async function listNominations(projectId: string): Promise<{ items: Nomination[] }> {
   const { data } = await client.get(`/projects/${projectId}/knowledge/nominations`);
+  return data;
+}
+
+export async function createNomination(
+  projectId: string,
+  body: { title: string; content: string; knowledge_type?: string; session_id?: string; source_refs?: string[] },
+): Promise<Nomination> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/nominations`, body);
+  return data;
+}
+
+export async function submitNomination(projectId: string, nominationId: string): Promise<Nomination> {
+  const { data } = await client.post(`/projects/${projectId}/knowledge/nominations/${nominationId}/submit`);
   return data;
 }
 

@@ -53,6 +53,7 @@ RUN_TRANSITIONS = {
     (RS.RUNNING, RS.CANCELLED): "取消",
     (RS.RUNNING, RS.WAITING_USER): "需要用户输入",
     (RS.WAITING_USER, RS.RUNNING): "收到 SessionInput",
+    (RS.WAITING_USER, RS.PENDING): "收到 SessionInput 重新排队",
     (RS.WAITING_USER, RS.CANCELLED): "取消",
 }
 

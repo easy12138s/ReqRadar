@@ -62,8 +62,22 @@ def _signing_key() -> bytes:
     return key.encode("utf-8")
 
 
-def _canonical(user_id: str, project_id: str, roles: str, request_id: str, ts: str, method: str, path: str) -> str:
-    return "|".join([user_id, project_id, roles, request_id, ts, method.upper(), path])
+def _canonical(
+    user_id: str,
+    project_id: str,
+    roles: str,
+    request_id: str,
+    ts: str,
+    method: str,
+    path: str,
+    is_admin: str = "0",
+    service: str = "",
+    idempotency_key: str = "",
+) -> str:
+    # 所有授权相关字段（含 admin 标志/服务身份/幂等键）都必须被签名覆盖，防止请求头篡改提权。
+    return "|".join(
+        [user_id, project_id, roles, request_id, ts, method.upper(), path, is_admin, service, idempotency_key]
+    )
 
 
 def sign_principal(
@@ -81,9 +95,14 @@ def sign_principal(
 ) -> dict[str, str]:
     roles_str = roles if isinstance(roles, str) else ",".join(roles)
     ts = str(int(timestamp if timestamp is not None else time.time()))
+    service_str = str(service or "")
+    idem_str = str(idempotency_key or "")
     sig = hmac.new(
         _signing_key(),
-        _canonical(user_id, project_id, roles_str, request_id, ts, method, path).encode("utf-8"),
+        _canonical(
+            user_id, project_id, roles_str, request_id, ts, method, path,
+            "1" if is_admin else "0", service_str, idem_str,
+        ).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
     headers = {
@@ -95,9 +114,9 @@ def sign_principal(
         "X-Principal-Signature": sig,
     }
     if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
+        headers["Idempotency-Key"] = idem_str
     if service:
-        headers["X-Principal-Service"] = service
+        headers["X-Principal-Service"] = service_str
     if is_admin:
         headers["X-Principal-Admin"] = "1"
     return headers
@@ -118,22 +137,29 @@ def verify_principal_headers(headers: dict[str, str], *, method: str = "GET", pa
         raise PrincipalError("principal 时间戳非法", code="PRINCIPAL_INVALID", status_code=401) from exc
     if abs(time.time() - ts_int) > MAX_SKEW_SECONDS:
         raise PrincipalError("principal 签名已过期", code="PRINCIPAL_EXPIRED", status_code=401)
+    admin_header = headers.get("x-principal-admin") or headers.get("X-Principal-Admin") or ""
+    admin_flag = "1" if admin_header == "1" else "0"
+    service = headers.get("x-principal-service") or headers.get("X-Principal-Service") or ""
+    idem = headers.get("idempotency-key") or headers.get("Idempotency-Key") or ""
     expected = hmac.new(
         _signing_key(),
-        _canonical(user_id, project_id, roles, request_id, ts, method, path).encode("utf-8"),
+        _canonical(
+            user_id, project_id, roles, request_id, ts, method, path,
+            admin_flag, str(service or ""), str(idem or ""),
+        ).encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected, sig):
         raise PrincipalError("principal 签名无效", code="PRINCIPAL_INVALID", status_code=401)
     role_list = [r.strip() for r in roles.split(",") if r.strip()]
-    is_admin = (headers.get("x-principal-admin") or headers.get("X-Principal-Admin")) == "1"
+    is_admin = admin_flag == "1"
     return Principal(
         user_id=user_id,
         project_id=project_id or None,
         roles=role_list,
         request_id=request_id or None,
-        idempotency_key=headers.get("idempotency-key") or headers.get("Idempotency-Key"),
-        service=headers.get("x-principal-service") or headers.get("X-Principal-Service"),
+        idempotency_key=idem or None,
+        service=service or None,
         is_admin=is_admin,
     )
 

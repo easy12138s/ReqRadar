@@ -124,7 +124,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, [mobileNavOpen]);
 
   const isProjectContext = /^\/projects\/[^/]+/.test(location.pathname) && !location.pathname.startsWith('/projects/new');
-  const contentClass = isProjectContext ? 'app-content rr-project-content' : 'app-content rr-content';
+  const isSessionDetailContext = /^(\/sessions\/[^/]+|\/analysis\/sessions\/[^/]+)$/.test(location.pathname);
+  const contentClass = isProjectContext || isSessionDetailContext
+    ? 'app-content rr-project-content'
+    : 'app-content rr-content';
 
   return (
     <div className="app-shell">
@@ -190,7 +193,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
         <main id="main-content" ref={mainRef} className={contentClass} tabIndex={-1}>
           <div className="sr-only" aria-live="polite">{announcement}</div>
-          {!isProjectContext && <AppBreadcrumb className="app-breadcrumb-content" />}
+          {!isProjectContext && !isSessionDetailContext && <AppBreadcrumb className="app-breadcrumb-content" />}
           {children}
         </main>
       </div>

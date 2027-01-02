@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognitive_rt.domain.models import AnalysisAuditLog, IdempotencyKey
@@ -26,6 +30,47 @@ def request_hash(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _dialect_name(db: AsyncSession) -> str:
+    try:
+        return str(getattr(db.get_bind().dialect, "name", "") or "")
+    except Exception:  # noqa: BLE001 - mock/离线 session 按 PostgreSQL 主路径处理
+        return ""
+
+
+async def _reserve_idempotency_key(db: AsyncSession, *, scope: str, key: str, rhash: str) -> bool:
+    """在当前事务中原子预占 (scope, key)；返回 True 表示首次占位成功。"""
+    values = {
+        "id": uuid4(),
+        "scope": scope,
+        "key": key,
+        "request_hash": rhash,
+        "response_ref": {},
+        "status": "processing",
+        "created_at": datetime.now(UTC),
+    }
+    dialect = _dialect_name(db)
+    if dialect == "sqlite":
+        stmt = sqlite_insert(IdempotencyKey).values(**values).on_conflict_do_nothing(
+            index_elements=["scope", "key"]
+        )
+        result = await db.execute(stmt)
+        return bool(result.rowcount)
+    if dialect in ("postgresql", "postgres"):
+        stmt = pg_insert(IdempotencyKey).values(**values).on_conflict_do_nothing(
+            index_elements=["scope", "key"]
+        )
+        result = await db.execute(stmt)
+        return bool(result.rowcount)
+    # 未知方言：依赖唯一约束的普通插入，冲突时回退到查询
+    try:
+        db.add(IdempotencyKey(**values))
+        await db.flush()
+        return True
+    except IntegrityError:
+        await db.rollback()
+        return False
+
+
 async def idempotent(
     db: AsyncSession,
     *,
@@ -34,29 +79,32 @@ async def idempotent(
     payload: Any,
     action,
 ) -> tuple[Any, bool]:
-    """按 (scope, key) 返回首次结果；重复请求同一 key+hash 返回首次 response_ref。"""
+    """按 (scope, key) 返回首次结果；先原子占位再执行副作用，并发同键返回同一结果。"""
     if not key:
         return await action(), False
     rhash = request_hash(payload)
-    row = (
-        await db.execute(
-            select(IdempotencyKey).where(IdempotencyKey.scope == scope, IdempotencyKey.key == key)
-        )
-    ).scalar_one_or_none()
-    if row is not None:
+    reserved = await _reserve_idempotency_key(db, scope=scope, key=key, rhash=rhash)
+    if not reserved:
+        row = (
+            await db.execute(
+                select(IdempotencyKey)
+                .where(IdempotencyKey.scope == scope, IdempotencyKey.key == key)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise IdempotencyConflictError("幂等键正在处理中，请稍后重试")
         if row.request_hash != rhash:
             raise IdempotencyConflictError()
+        if row.status != "completed":
+            raise IdempotencyConflictError("幂等键正在处理中，请稍后重试")
         return dict(row.response_ref or {}), True
     result = await action()
     response_ref = result if isinstance(result, dict) else {"value": result}
-    db.add(
-        IdempotencyKey(
-            scope=scope,
-            key=key,
-            request_hash=rhash,
-            response_ref=response_ref,
-            status="completed",
-        )
+    await db.execute(
+        update(IdempotencyKey)
+        .where(IdempotencyKey.scope == scope, IdempotencyKey.key == key)
+        .values(response_ref=response_ref, status="completed")
     )
     await db.flush()
     return result, False

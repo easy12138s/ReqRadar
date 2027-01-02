@@ -132,16 +132,33 @@ async def test_bff_sse_proxy_reconnect_and_client_disconnect_does_not_cancel(int
     monkeypatch.setattr(analysis_proxy, "_session_project", fake_session_project)
     monkeypatch.setattr(analysis_sse, "_session_project", fake_session_project)
 
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    seen_upstream: dict = {}
+    upstream = FastAPI()
+
+    @upstream.get("/internal/v2/analysis/sessions/{sid}/stream")
+    async def _fake_upstream_stream(sid: str, last_event_id: int = 0, follow: bool = False):
+        seen_upstream.update(last_event_id=last_event_id, follow=follow)
+
+        async def _frames():
+            async with factory() as fdb:
+                msgs = await conv_service.list_messages(fdb, s["session_id"], after_sequence=last_event_id)
+            for m in msgs:
+                yield f"id: {m['sequence']}\nevent: TEXT\ndata: {{}}\n\n"
+            yield "event: RUN_STATE\ndata: {}\n\n"
+
+        return StreamingResponse(_frames(), media_type="text/event-stream")
+
     RealAsyncClient = httpx.AsyncClient
 
     def bff_httpx_client(**kwargs):
         kwargs.pop("transport", None)
-        return RealAsyncClient(transport=ASGITransport(app=app), **kwargs)
+        return RealAsyncClient(transport=ASGITransport(app=upstream), **kwargs)
 
     monkeypatch.setattr("services.api.analysis_sse.httpx.AsyncClient", bff_httpx_client)
     monkeypatch.setattr("services.api.analysis_proxy._base_url", lambda: "http://internal")
-
-    from fastapi import FastAPI
 
     bff = FastAPI()
     bff.include_router(analysis_sse.build_sse_router(current_user_dep=lambda: {"user_id": "u-1", "is_superuser": True, "role": "admin"}))
@@ -153,7 +170,8 @@ async def test_bff_sse_proxy_reconnect_and_client_disconnect_does_not_cancel(int
         assert resp.status_code == 200
         text = resp.text
         assert "id: 2" in text and "id: 3" in text and "id: 1\n" not in text
-        # 断线查询不改变 Run/Session 状态
+        assert seen_upstream == {"last_event_id": 1, "follow": True}
+        # 客户端提前断开不改变 Run/Session 状态
         async with factory() as db:
             row = await session_service.get_session_row(db, s["session_id"])
             assert row.status == "ACTIVE"
@@ -162,9 +180,10 @@ async def test_bff_sse_proxy_reconnect_and_client_disconnect_does_not_cancel(int
 def test_bff_notification_ws_ping_pong(monkeypatch):
     from fastapi.testclient import TestClient
 
+    from reqradar.infrastructure.auth import create_jwt_token
     from services.api import analysis_notifications
 
-    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setenv("JWT_SECRET", "test-jwt-secret-for-ws")
     app = FastAPI()
     app.include_router(
         analysis_notifications.build_notification_router(
@@ -172,6 +191,11 @@ def test_bff_notification_ws_ping_pong(monkeypatch):
         )
     )
     client = TestClient(app)
-    with client.websocket_connect("/api/v2/ws/notifications?token=x") as ws:
+    # 伪造/缺失 token 被拒绝
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/v2/ws/notifications?token=forged"):
+            pass
+    token = create_jwt_token("u-1", "u1", secret="test-jwt-secret-for-ws")
+    with client.websocket_connect(f"/api/v2/ws/notifications?token={token}") as ws:
         ws.send_text("ping")
         assert json.loads(ws.receive_text())["type"] == "pong"

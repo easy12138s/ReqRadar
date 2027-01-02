@@ -21,6 +21,7 @@ export interface SessionResponse {
   project_id: string;
   project_name?: string | null;
   user_id: string;
+  title?: string | null;
   requirement_text: string | null;
   status: SessionStatus;
   config: Record<string, unknown>;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 from typing import Any
 
@@ -34,9 +35,13 @@ from reqradar.cognitive_rt.domain.models import (
     Message,
     Notification,
     Run,
+    RunCheckpoint,
+    ToolExecution,
 )
-from reqradar.kernel.models import EvidenceRecord
+from reqradar.kernel.models import AnalysisRunRecord, EvidenceRecord, LLMCallRecord
+from reqradar.llm.records import aggregate_run_calls
 
+logger = logging.getLogger("reqradar.cognitive_rt.runtime.analysis_router")
 router = APIRouter(prefix="/internal/v2/analysis", tags=["analysis-v13"])
 
 
@@ -113,16 +118,41 @@ def _session_factory(request: Request):
 
 
 def _http_error(exc: Exception) -> HTTPException:
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+    if isinstance(exc, HTTPException):
+        return exc
     if isinstance(exc, PrincipalError):
         return HTTPException(status_code=exc.status_code, detail={"error": {"code": exc.code, "message": exc.message}})
     if isinstance(exc, DispatcherError):
         return HTTPException(status_code=exc.status_code, detail={"error": {"code": exc.code, "message": str(exc)}})
-    code = getattr(exc, "code", "DOMAIN_ERROR")
-    status_code = getattr(exc, "status_code", 400)
+    if isinstance(exc, (IntegrityError, SQLAlchemyError)):
+        logger.exception("分析领域数据库异常: %s", type(exc).__name__)
+        if isinstance(exc, IntegrityError):
+            return HTTPException(
+                status_code=409,
+                detail={"error": {"code": "CONFLICT", "message": "请求与现有数据冲突，请重试"}},
+            )
+        return HTTPException(
+            status_code=500,
+            detail={"error": {"code": "INTERNAL_ERROR", "message": "服务内部错误"}},
+        )
     if isinstance(exc, StateTransitionError):
-        status_code = 409
-        code = getattr(exc, "code", "STATE_CONFLICT")
-    return HTTPException(status_code=status_code, detail={"error": {"code": code, "message": str(exc)}})
+        return HTTPException(
+            status_code=409,
+            detail={"error": {"code": getattr(exc, "code", "STATE_CONFLICT"), "message": str(exc)}},
+        )
+    # 仅对明确声明为领域错误的异常返回其业务码/消息；其余异常脱敏，避免泄露内部实现细节。
+    if hasattr(exc, "status_code") and hasattr(exc, "code"):
+        return HTTPException(
+            status_code=int(getattr(exc, "status_code")),
+            detail={"error": {"code": str(getattr(exc, "code")), "message": str(exc)}},
+        )
+    logger.exception("分析领域未处理异常: %s", type(exc).__name__)
+    return HTTPException(
+        status_code=400,
+        detail={"error": {"code": "DOMAIN_ERROR", "message": "请求无法处理"}},
+    )
 
 
 def _default_tools_provider():
@@ -165,7 +195,9 @@ async def list_sessions_v13(
     request: Request,
     project_id: str | None = None,
     status: str | None = None,
+    q: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
 ):
     principal = _principal(request, write=False)
     effective_project = project_id or principal.project_id
@@ -175,8 +207,62 @@ async def list_sessions_v13(
         raise _http_error(exc) from exc
     factory = _session_factory(request)
     async with factory() as db:
-        items = await session_service.list_sessions(db, project_id=effective_project, status=status, limit=limit)
-        return {"sessions": items, "items": items}
+        items, total = await session_service.list_sessions_page(
+            db, project_id=effective_project, status=status, q=q, limit=limit, offset=offset
+        )
+        sids = [session_row_uuid(i["session_id"]) for i in items]
+        if sids:
+            run_rows = (
+                await db.execute(
+                    select(Run).where(Run.session_id.in_(sids)).order_by(Run.created_at.desc()).limit(max(200, len(sids) * 10))
+                )
+            ).scalars().all()
+            latest_run_by_sess: dict[str, Run] = {}
+            for r in run_rows:
+                key = str(r.session_id)
+                if key not in latest_run_by_sess:
+                    latest_run_by_sess[key] = r
+            art_rows = (
+                await db.execute(select(Artifact).where(Artifact.session_id.in_(sids)))
+            ).scalars().all()
+            art_by_sess: dict[str, Artifact] = {}
+            for a in art_rows:
+                key = str(a.session_id)
+                prev_art = art_by_sess.get(key)
+                if prev_art is None or (a.artifact_type == "REPORT" and prev_art.artifact_type != "REPORT"):
+                    art_by_sess[key] = a
+            rev_ids = [a.current_revision_id for a in art_by_sess.values() if a.current_revision_id]
+            revs = (
+                await db.execute(select(ArtifactRevision).where(ArtifactRevision.id.in_(rev_ids)))
+            ).scalars().all() if rev_ids else []
+            rev_map = {str(rv.id): rv for rv in revs}
+            for item in items:
+                sid = item["session_id"]
+                lr = latest_run_by_sess.get(sid)
+                item["latest_run"] = (
+                    {
+                        "id": str(lr.id),
+                        "run_type": lr.run_type,
+                        "status": lr.status,
+                        "rounds_used": int(lr.rounds_used or 0),
+                        "tool_calls_used": int(lr.tool_calls_used or 0),
+                        "created_at": lr.created_at.isoformat() if lr.created_at else None,
+                    }
+                    if lr is not None
+                    else None
+                )
+                art = art_by_sess.get(sid)
+                cur_rev = rev_map.get(str(art.current_revision_id)) if art and art.current_revision_id else None
+                item["report_summary"] = (
+                    {
+                        "artifact_type": art.artifact_type,
+                        "revision_no": int(cur_rev.revision_no) if cur_rev else None,
+                        "quality_status": cur_rev.quality_status if cur_rev else None,
+                    }
+                    if art
+                    else None
+                )
+        return {"sessions": items, "items": items, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/sessions/{session_id}")
@@ -185,9 +271,10 @@ async def get_session_v13(session_id: str, request: Request):
     factory = _session_factory(request)
     async with factory() as db:
         try:
-            data = await session_service.get_session(db, session_id)
-            principal.ensure_project(data["project_id"], write=False)
-            conv = await conv_service.get_conversation_by_session(db, session_id)
+            sess_row = await session_service.get_session_row(db, session_id)
+            principal.ensure_project(sess_row.project_id, write=False)
+            data = session_service.session_to_dict(sess_row)
+            conv = await conv_service.ensure_conversation_for_session(db, sess_row)
             data["conversation"] = conv_service.conversation_to_dict(conv)
             data["input_snapshot"] = dict((data.get("config") or {}).get("input_snapshot") or {})
             data["artifacts"] = await artifact_service.list_artifacts(db, session_id)
@@ -197,6 +284,7 @@ async def get_session_v13(session_id: str, request: Request):
                 await db.execute(select(Run).where(Run.session_id == session_row_uuid(session_id)).order_by(Run.created_at.desc()))
             ).scalars().all()
             data["runs"] = [run_service.run_to_dict(r) for r in runs]
+            await db.commit()
             return data
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
@@ -261,6 +349,7 @@ async def post_message_v13(session_id: str, body: CreateMessageRequest, request:
                 await db.commit()
                 return message
             dispatcher = getattr(request.app.state, "conversation_dispatcher", None) or ActionDispatcher(
+                project_wiki_search=getattr(request.app.state, "project_wiki_search", None),
                 finalize_trigger=lambda **kw: finalization_service.trigger_finalization(
                     kw["db"], kw["session_row"], actor=kw["principal"].user_id, idempotency_key=kw.get("idempotency_key")
                 )
@@ -297,6 +386,8 @@ async def list_messages_v13(
         try:
             sess = await session_service.get_session_row(db, session_id)
             principal.ensure_project(sess.project_id, write=False)
+            await conv_service.ensure_conversation_for_session(db, sess)
+            await db.commit()
             return {"messages": await conv_service.list_messages(db, session_id, after_sequence=after_sequence, limit=limit)}
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
@@ -305,6 +396,11 @@ async def list_messages_v13(
 @router.post("/sessions/{session_id}/runs", status_code=201)
 async def create_run_v13(session_id: str, body: CreateRunRequest, request: Request):
     principal = _principal(request, write=True)
+    if body.profile_snapshot is not None or body.budget_override is not None or body.agent_run_params is not None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": "CLIENT_OVERRIDE_FORBIDDEN", "message": "不允许客户端提交 profile_snapshot/budget_override/agent_run_params"}},
+        )
     factory = _session_factory(request)
     async with factory() as db:
         try:
@@ -361,6 +457,101 @@ async def list_runs_v13(session_id: str, request: Request):
                 await db.execute(select(Run).where(Run.session_id == sess.session_id).order_by(Run.created_at.desc()))
             ).scalars().all()
             return {"runs": [run_service.run_to_dict(r) for r in rows]}
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
+
+@router.get("/sessions/{session_id}/execution-summary")
+async def execution_summary_v13(session_id: str, request: Request):
+    """执行详情只读聚合：Run 轮次/预算、工具调用、Checkpoint 摘要与真实 Token/成本。"""
+    principal = _principal(request, write=False)
+    factory = _session_factory(request)
+    async with factory() as db:
+        try:
+            sess = await session_service.get_session_row(db, session_id)
+            principal.ensure_project(sess.project_id, write=False)
+            run_rows = (
+                await db.execute(select(Run).where(Run.session_id == sess.session_id).order_by(Run.created_at.desc()))
+            ).scalars().all()
+            run_ids = [r.id for r in run_rows]
+            tools = (
+                await db.execute(
+                    select(ToolExecution)
+                    .where(ToolExecution.session_id == sess.session_id)
+                    .order_by(ToolExecution.created_at.desc())
+                    .limit(200)
+                )
+            ).scalars().all()
+            checkpoints: list[RunCheckpoint] = []
+            if run_ids:
+                cp_result = await db.execute(
+                    select(RunCheckpoint)
+                    .where(RunCheckpoint.run_id.in_(run_ids))
+                    .order_by(RunCheckpoint.created_at.desc())
+                    .limit(100)
+                )
+                checkpoints = list(cp_result.scalars().all())
+            llm_calls = list(
+                (
+                    await db.execute(
+                        select(LLMCallRecord)
+                        .where(LLMCallRecord.session_id == sess.session_id)
+                        .order_by(LLMCallRecord.created_at.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            agg = aggregate_run_calls(llm_calls)
+            usage = dict(agg.get("usage") or {})
+            in_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tokens = int(usage.get("output_tokens") or 0)
+            total_tokens = int(usage.get("total_tokens") or 0) or in_tokens + out_tokens
+            by_role: dict[str, int] = {}
+            for c in llm_calls:
+                by_role[c.task_type] = by_role.get(c.task_type, 0) + 1
+            return {
+                "runs": [run_service.run_to_dict(r) for r in run_rows],
+                "tools": [
+                    {
+                        "id": str(t.id),
+                        "run_id": str(t.run_id) if t.run_id else None,
+                        "tool_name": t.tool_name,
+                        "tool_tier": t.tool_tier,
+                        "status": t.status,
+                        "summary": str(t.summary or "")[:300],
+                        "arguments": t.arguments or {},
+                        "duration_ms": int(t.duration_ms or 0),
+                        "error": t.error,
+                        "created_at": t.created_at.isoformat() if t.created_at else None,
+                    }
+                    for t in tools
+                ],
+                "checkpoints": [
+                    {
+                        "id": str(cp.id),
+                        "run_id": str(cp.run_id),
+                        "version": int(cp.version),
+                        "stage": cp.stage,
+                        "created_at": cp.created_at.isoformat() if cp.created_at else None,
+                        "summary": {
+                            "rounds": (cp.state or {}).get("rounds"),
+                            "tool_calls": (cp.state or {}).get("tool_calls"),
+                            "last_summary": str((cp.state or {}).get("last_summary") or "")[:200],
+                        },
+                    }
+                    for cp in checkpoints
+                ],
+                "usage": {
+                    "call_count": int(agg.get("call_count") or 0),
+                    "input_tokens": in_tokens,
+                    "output_tokens": out_tokens,
+                    "total_tokens": total_tokens,
+                    "cost_total": agg.get("cost_total") or {},
+                    "by_role": by_role,
+                    "recorded": len(llm_calls) > 0,
+                },
+            }
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
 
@@ -805,8 +996,8 @@ async def execute_run_v13(run_id: str, request: Request):
         raise HTTPException(status_code=503, detail={"error": {"code": "LLM_UNAVAILABLE", "message": "Run 执行模型未配置"}})
     executor = RunExecutor(
         factory, llm_call=llm_call,
+        review_llm_call=getattr(request.app.state, "semantic_review_llm_call", None),
         tool_executor=getattr(request.app.state, "tool_executor", None),
-        report_hook=getattr(request.app.state, "report_hook", None),
     )
     try:
         return await executor.execute(run_id, resume=True)
@@ -895,6 +1086,7 @@ async def stream_v13(
                 continue
             if not follow:
                 break
+            await asyncio.sleep(0.2)
 
     return StreamingResponse(
         event_gen(),
@@ -948,6 +1140,8 @@ async def read_notification_v13(notification_id: str, request: Request):
         row = await db.get(Notification, session_row_uuid(notification_id))
         if row is None:
             raise HTTPException(status_code=404, detail={"error": {"code": "NOTIFICATION_NOT_FOUND", "message": "不存在"}})
+        if row.recipient_user_id and str(row.recipient_user_id) != str(principal.user_id) and not principal.is_admin:
+            raise HTTPException(status_code=403, detail={"error": {"code": "FORBIDDEN", "message": "无权操作该通知"}})
         from datetime import UTC, datetime
 
         row.read_at = row.read_at or datetime.now(UTC)

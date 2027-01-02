@@ -1,14 +1,16 @@
 import type { SessionResponse, CreateSessionRequest, StartSessionRequest } from '@/types';
-import { cancelAnalysisSession, createAnalysisSession, getAnalysisSession, listAnalysisSessions } from './analysis';
+import { cancelAnalysisSession, createAnalysisRun, createAnalysisSession, getAnalysisSession, listAnalysisSessions } from './analysis';
 
 /** 旧页面（Dashboard/分析列表/面包屑）到 v1.3 分析 API 的薄适配层。 */
 
 function toLegacy(session: Record<string, unknown>): SessionResponse {
   const snapshot = (session.input_snapshot ?? ((session.config as Record<string, unknown> | undefined)?.input_snapshot ?? {})) as Record<string, unknown>;
+  const rawTitle = String(session.title ?? '').trim();
   return {
     session_id: String(session.session_id ?? ''),
     project_id: String(session.project_id ?? ''),
     user_id: String(session.user_id ?? ''),
+    title: rawTitle || null,
     requirement_text: String(snapshot.requirement_text ?? session.requirement_text ?? ''),
     status: String(session.status ?? 'CREATED') as SessionResponse['status'],
     config: (session.config as Record<string, unknown>) ?? {},
@@ -35,8 +37,10 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionR
     source_session_id: cfg.source_session_id ?? null,
     source_artifact_revision_id: cfg.source_artifact_revision_id ?? null,
   };
+  const fallbackTitle = String(cfg.title || req.requirement_text || '').trim().split('\n')[0]?.slice(0, 60) || undefined;
   const created = await createAnalysisSession({
     project_id: req.project_id,
+    title: fallbackTitle,
     requirement_text: req.requirement_text,
     config: cfg,
     input_snapshot: snapshot as never,
@@ -46,9 +50,10 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionR
   return toLegacy(created as unknown as Record<string, unknown>);
 }
 
-export async function startSession(_sessionId: string, _req?: StartSessionRequest): Promise<SessionResponse> {
-  // v1.3: 创建即 ACTIVE，不再有独立“启动”调用
-  return getSession(_sessionId);
+export async function startSession(sessionId: string, _req?: StartSessionRequest): Promise<SessionResponse> {
+  // v1.3: 创建即 ACTIVE；旧页面“启动分析”语义映射为创建 FULL_ANALYSIS Run，由后端生产 worker 消费执行
+  await createAnalysisRun(sessionId, 'FULL_ANALYSIS');
+  return getSession(sessionId);
 }
 
 export async function getSession(sessionId: string): Promise<SessionResponse> {

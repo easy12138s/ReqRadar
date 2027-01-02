@@ -33,6 +33,8 @@ export function useAnalysisStream(sessionId: string | undefined, options?: { ena
   const [runState, setRunState] = useState<Record<string, unknown> | null>(null);
   const lastIdRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectRef = useRef<() => Promise<void>>(async () => {});
   const enabled = options?.enabled !== false && !!sessionId;
 
   useEffect(() => {
@@ -49,6 +51,7 @@ export function useAnalysisStream(sessionId: string | undefined, options?: { ena
 
   const connect = useCallback(async () => {
     if (!enabled || !sessionId) return;
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -88,18 +91,30 @@ export function useAnalysisStream(sessionId: string | undefined, options?: { ena
         }
       }
       setConnected(false);
+      if (!controller.signal.aborted) {
+        setReconnecting(true);
+        timerRef.current = setTimeout(() => { void connectRef.current(); }, 2000);
+      }
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       setConnected(false);
       setReconnecting(true);
       setError((err as Error).message || '连接中断');
+      if (!controller.signal.aborted) {
+        timerRef.current = setTimeout(() => { void connectRef.current(); }, 2000);
+      }
     }
   }, [enabled, sessionId]);
+
+  useEffect(() => { connectRef.current = connect; }, [connect]);
 
   useEffect(() => {
     if (!enabled) return undefined;
     void connect();
-    return () => { abortRef.current?.abort(); };
+    return () => {
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+      abortRef.current?.abort();
+    };
   }, [connect, enabled]);
 
   return { messages, setMessages, connected, reconnecting, error, runState, reconnect: connect };

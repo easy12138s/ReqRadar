@@ -6,6 +6,7 @@ import inspect
 import json
 from typing import Any, Callable
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognitive_rt.conversation.context_builder import ConversationContextBuilder
@@ -16,7 +17,9 @@ from reqradar.cognitive_rt.conversation.intent_schema import (
     parse_intent_response,
 )
 from reqradar.cognitive_rt.domain import conversation as conv_service
+from reqradar.cognitive_rt.domain import session as session_service
 from reqradar.cognitive_rt.domain.audit import write_audit
+from reqradar.cognitive_rt.domain.models import IdempotencyKey, Message
 from reqradar.cognitive_rt.domain.enums import (
     Intent,
     MessageType,
@@ -31,6 +34,22 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+async def _find_assistant_reply(db: AsyncSession, conversation_id: Any, after_sequence: int) -> dict[str, Any] | None:
+    row = (
+        await db.execute(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.sequence > after_sequence,
+                Message.role == "assistant",
+            )
+            .order_by(Message.sequence.asc())
+            .limit(1)
+        )
+    ).scalars().first()
+    return conv_service.message_to_dict(row) if row is not None else None
 
 
 class ConversationRuntime:
@@ -73,10 +92,6 @@ class ConversationRuntime:
 
         conv = await conv_service.get_conversation_by_session(db, session_row.session_id)
         if idempotency_key:
-            from sqlalchemy import select
-
-            from reqradar.cognitive_rt.domain.models import IdempotencyKey, Message
-
             existing_key = (
                 await db.execute(
                     select(IdempotencyKey).where(
@@ -89,8 +104,9 @@ class ConversationRuntime:
                 existing_msg = await db.get(Message, conv_service._uuid(ref_id)) if ref_id else None
                 if existing_msg is not None and (existing_msg.payload or {}).get("_processed"):
                     replay_payload = conv_service.message_to_dict(existing_msg)
-                    return {"message": replay_payload, "replayed": True, "assistant_message": None, "intent": None, "dispatch": None}
-        user_msg = await conv_service.append_message(
+                    assistant_reply = await _find_assistant_reply(db, conv.id, existing_msg.sequence)
+                    return {"message": replay_payload, "replayed": True, "assistant_message": assistant_reply, "intent": None, "dispatch": None}
+        user_msg, replayed = await conv_service.append_message(
             db,
             session=session_row,
             conversation=conv,
@@ -101,23 +117,12 @@ class ConversationRuntime:
             operation_id=operation_id,
             created_by=principal.user_id,
             idempotency_key=idempotency_key,
+            return_replayed=True,
         )
-        # 若命中幂等键，返回已存在消息且不重复触发意图/写操作
-        if idempotency_key:
-            from sqlalchemy import select
-
-            from reqradar.cognitive_rt.domain.models import IdempotencyKey
-
-            row = (
-                await db.execute(
-                    select(IdempotencyKey).where(
-                        IdempotencyKey.scope == "message.create", IdempotencyKey.key == idempotency_key
-                    )
-                )
-            ).scalar_one_or_none()
-            # 首次创建时 response_ref 只保存消息；下面通过 message payload 标记是否已处理
-            if row is not None and (user_msg.get("payload") or {}).get("_processed"):
-                return {"message": user_msg, "replayed": True}
+        # 若命中已完成的幂等键，直接返回首次消息及对应 assistant 回复（若仍在处理中则回复稍后由 SSE 推送），不重复触发写操作
+        if replayed:
+            assistant_reply = await _find_assistant_reply(db, conv.id, int(user_msg.get("sequence") or 0))
+            return {"message": user_msg, "replayed": True, "assistant_message": assistant_reply, "intent": None, "dispatch": None}
 
         ctx = await self._context_builder.build(db, session_row)
         user_prompt_context = {
@@ -135,6 +140,8 @@ class ConversationRuntime:
         )
         classification_failure: str | None = None
         intent_result = None
+        # 释放数据库事务后再调用模型，避免慢 LLM 调用持有连接/行锁
+        await db.commit()
         try:
             raw = await _maybe_await(
                 self._llm_call(
@@ -192,17 +199,26 @@ class ConversationRuntime:
                     idempotency_key=idempotency_key,
                     reply_content=content,
                 )
-            except DispatcherError as exc:
+            except Exception as exc:  # noqa: BLE001 - 领域拒绝（RunError/工具预算等）转为受控拒绝结果并回滚部分写入
+                if not (isinstance(exc, DispatcherError) or getattr(exc, "status_code", None)):
+                    raise
+                sid_val = session_row.session_id
+                proj_val = session_row.project_id
+                await db.rollback()
+                session_row = await session_service.get_session_row(db, sid_val)
+                conv = await conv_service.get_conversation_by_session(db, sid_val)
+                code = getattr(exc, "code", None) or "DISPATCH_REJECTED"
+                message_text = str(exc)
                 await write_audit(
                     db,
                     actor=principal.user_id,
                     action="conversation.dispatch_rejected",
                     target_type="message",
                     target_id=user_msg["id"],
-                    project_id=session_row.project_id,
-                    session_id=session_row.session_id,
+                    project_id=proj_val,
+                    session_id=sid_val,
                     result="rejected",
-                    reason=f"{exc.code}:{exc}",
+                    reason=f"{code}:{message_text}",
                 )
                 dispatch_result = {
                     "intent": intent_result.intent,
@@ -210,7 +226,7 @@ class ConversationRuntime:
                     "executed": False,
                     "operation_id": None,
                     "run_id": None,
-                    "error": {"code": exc.code, "message": str(exc)},
+                    "error": {"code": code, "message": message_text},
                     "data": {},
                 }
 
@@ -229,6 +245,8 @@ class ConversationRuntime:
             token_budget=3000,
         )
         reply_text = ""
+        # 释放 dispatch 写入事务后再调用回复模型；后续写入使用新事务
+        await db.commit()
         try:
             raw_reply = await _maybe_await(
                 self._llm_call(
@@ -284,8 +302,6 @@ class ConversationRuntime:
             created_by=f"assistant:{principal.user_id}",
         )
         # 标记用户消息已处理（供幂等重放判断）
-        from reqradar.cognitive_rt.domain.models import Message
-
         user_row = await db.get(Message, conv_service._uuid(user_msg["id"]))
         if user_row is not None:
             user_row.payload = {**(user_row.payload or {}), "_processed": True}

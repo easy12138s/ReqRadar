@@ -129,8 +129,6 @@ docs/*
 !docs/getting-started.md
 !docs/mcp.md
 !docs/assets/
-!docs/analysis-refactor-p0-design.md
-!docs/analysis-refactor-acceptance.md
 !docs/llm-execution-platform-implementation.md
 
 # 临时测试/调试文件
@@ -143,3 +141,10 @@ docs/*
 
 # WorkBuddy 本地会话记忆（工具产物，不入库）
 .workbuddy/
+
+# OpenSpec 规划文档与本地 AI 工具配置（仅本地使用，不提交入库）
+/openspec/
+/.agents/
+/.claude/
+/AGENTS.md
+/CLAUDE.md

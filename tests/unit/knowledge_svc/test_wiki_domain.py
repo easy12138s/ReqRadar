@@ -110,3 +110,57 @@ async def test_consumption_count_does_not_touch_confidence(wiki_db):
         )
         await db.commit()
     assert r1["id"] == r2["id"] and r2["reference_count"] == 2
+
+
+async def test_v13_analysis_router_cross_project_and_readonly_policy(wiki_db, monkeypatch):
+    from uuid import UUID
+
+    import importlib
+
+    from reqradar.knowledge_svc.config import get_settings
+
+    monkeypatch.setenv(
+        "KNOWLEDGE_DATABASE_URL",
+        "postgresql+psycopg_async://reqradar:reqradar_dev@localhost:5432/reqradar",
+    )
+    get_settings.cache_clear()
+
+    from reqradar.knowledge_svc.application.principal import AuthorizationPolicy, PrincipalContext
+    from reqradar.knowledge_svc.errors import ForbiddenError
+
+    routes = importlib.import_module("services.knowledge.api.analysis_router")
+
+    project_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    project_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    async with wiki_db() as db:
+        entry_b = await wiki_service.upsert_project_wiki_entry(
+            db, project_id=project_b, section="s", key="k", content="B_SECRET",
+            memory_type="FACT", status="ACTIVE",
+        )
+        nom_b = await wiki_service.create_nomination(
+            db, project_id=project_b, title="B", content="B nomination",
+            knowledge_type="constraint", source_type="USER", actor="u-admin",
+        )
+        await db.commit()
+        viewer_a = PrincipalContext(
+            actor_id="viewer-a", role="viewer", project_scope=frozenset({UUID(project_a)}), read_only=True
+        )
+        policy = AuthorizationPolicy()
+        with pytest.raises(ForbiddenError):
+            await routes.wiki_revisions(
+                entry_id=entry_b["id"], project_id=project_a, principal=viewer_a, policy=policy, db=db
+            )
+        with pytest.raises(ForbiddenError):
+            await routes.submit_nomination(
+                nomination_id=nom_b["id"],
+                body=routes.NominationSubmitRequest(), principal=viewer_a, policy=policy, db=db,
+            )
+        with pytest.raises(ForbiddenError):
+            await routes.update_nomination_processing(
+                nomination_id=nom_b["id"],
+                body=routes.NominationProcessingRequest(stage="approval", status="succeeded"),
+                principal=viewer_a, policy=policy, db=db,
+            )
+        # 项目 B 数据未被修改
+        row = await db.get(wiki_service.KnowledgeNomination, UUID(nom_b["id"]))
+        assert row.status == "pending"

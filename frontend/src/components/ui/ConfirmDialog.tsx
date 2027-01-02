@@ -37,7 +37,7 @@ export default function ConfirmDialog({
       cancelText={cancelText}
       okButtonProps={{ danger, loading, disabled: loading }}
       cancelButtonProps={{ disabled: loading }}
-      maskClosable={!danger && !loading}
+      mask={{ closable: !danger && !loading }}
       closable={!loading}
       destroyOnHidden
     >

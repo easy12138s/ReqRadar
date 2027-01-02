@@ -21,8 +21,12 @@ const apiMocks = vi.hoisted(() => ({
   sendAnalysisMessage: vi.fn(),
   finalizeAnalysisSession: vi.fn(),
   cancelAnalysisSession: vi.fn(),
+  createAnalysisRun: vi.fn(),
   createArtifactRevision: vi.fn(),
   listNominations: vi.fn(),
+  getSessionExecutionSummary: vi.fn(),
+  createNomination: vi.fn(),
+  cancelAnalysisRun: vi.fn(),
   validateMessagePayload: vi.fn((type: string, payload: Record<string, unknown> | undefined) => {
     const required: Record<string, string[]> = {
       TEXT: [], RUN_STATUS: ['status'], TOOL_CALL: ['tool_name', 'input'], TOOL_RESULT: ['tool_name', 'result'],
@@ -103,6 +107,12 @@ describe('Analysis v1.3 frontend contracts', () => {
     apiMocks.getSessionEvidence.mockResolvedValue({ items: [{ evidence_id: 'ev-1', evidence_type: 'code_evidence', content: '证据内容' }] });
     apiMocks.getRevisionQuality.mockResolvedValue({ checks: [{ id: 'q1', layer: 'DETERMINISTIC', status: 'PASS', findings: [] }], quality_status: 'PASS' });
     apiMocks.listNominations.mockResolvedValue({ items: [{ id: 'n1', project_id: 'p1', title: '规则提名', content: 'x', status: 'submitted' }] });
+    apiMocks.getSessionExecutionSummary.mockResolvedValue({
+      runs: baseSession.runs, tools: [], checkpoints: [],
+      usage: { call_count: 2, input_tokens: 100, output_tokens: 50, total_tokens: 150, cost_total: { CNY: { estimated: 0.01 } }, recorded: true },
+    });
+    apiMocks.createNomination.mockResolvedValue({ id: 'nom-new', title: '提名', content: '内容', status: 'submitted' });
+    apiMocks.finalizeAnalysisSession.mockResolvedValue({ id: 'f2', status: 'PENDING' });
     streamMock.messages = [];
   });
 
@@ -118,21 +128,27 @@ describe('Analysis v1.3 frontend contracts', () => {
     expect(diff.map((d) => d.type)).toEqual(['same', 'removed', 'added']);
   });
 
-  it('renders message cards with payload schema and degraded card; action cards require operation_id', () => {
+  it('renders LCS diff, message cards and executable action cards using message.id fallback', () => {
+    expect(diffLines('a\nb\nc', 'a\nX\nb\nc').map((d) => d.type)).toEqual(['same', 'added', 'same', 'same']);
     expect(validateMessagePayload('TOOL_CALL', { tool_name: 'read_file' }).valid).toBe(false);
     wrap(<MessageCard message={{ id: 'm1', sequence: 1, role: 'assistant', message_type: 'TOOL_CALL', content: '', payload: { tool_name: 'read_file', input: { path: 'a.py' } } }} />);
-    expect(screen.getByTestId('message-card-TOOL_CALL')).toHaveTextContent('read_file');
+    expect(screen.getAllByTestId('message-card-TOOL_CALL')[0]).toHaveTextContent('read_file');
     const onAction = vi.fn();
     wrap(<MessageCard message={{ id: 'm2', sequence: 2, role: 'assistant', message_type: 'ACTION_REQUEST', content: '需要确认', payload: { action: 'ARTIFACT_EDIT' }, operation_id: 'op-9' }} onAction={onAction} />);
-    fireEvent.click(screen.getByRole('button', { name: '查看操作' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认处理' }));
     expect(onAction).toHaveBeenCalledWith('op-9', 'ARTIFACT_EDIT');
-    wrap(<MessageCard message={{ id: 'm3', sequence: 3, role: 'assistant', message_type: 'ACTION_REQUEST', content: '缺少标识', payload: { action: 'ARTIFACT_EDIT' } }} onAction={onAction} />);
-    expect(screen.getByText(/缺少后端操作标识/)).toBeInTheDocument();
+    onAction.mockClear();
+    // 后端 action_required 卡片 operation_id 为 null：回退用 message.id 仍可执行，不再误报缺标识
+    wrap(<MessageCard message={{ id: 'm3', sequence: 3, role: 'assistant', message_type: 'ACTION_REQUEST', content: '是否固化', payload: { action: 'FINALIZE_SESSION' } }} onAction={onAction} />);
+    fireEvent.click(screen.getAllByRole('button', { name: '确认处理' }).at(-1)!);
+    expect(onAction).toHaveBeenCalledWith('m3', 'FINALIZE_SESSION');
+    wrap(<MessageCard message={{ id: 'm5', sequence: 5, role: 'assistant', message_type: 'ACTION_REQUEST', content: '只读卡片', payload: { action: 'ARTIFACT_EDIT' } }} />);
+    expect(screen.getByText('只读模式下不可执行写操作')).toBeInTheDocument();
     wrap(<MessageCard message={{ id: 'm4', sequence: 4, role: 'assistant', message_type: 'TOOL_CALL', content: '缺少字段', payload: { tool_name: 'read_file' } }} />);
     expect(screen.getByTestId('message-card-degraded-TOOL_CALL')).toHaveTextContent(/降级/);
   });
 
-  it('renders three-column active workspace with collapse controls and evidence_id resolution', async () => {
+  it('renders three-column active workspace with collapse controls and clickable evidence capsule resolution', async () => {
     streamMock.messages = [{ id: 'm1', sequence: 1, role: 'assistant', message_type: 'TOOL_CALL', content: '', payload: { tool_name: 'search_code', input: { q: '登录' } } }];
     wrap(<AnalysisWorkspaceView session={baseSession as never} />);
     expect(screen.getByTestId('analysis-workspace')).toBeInTheDocument();
@@ -145,32 +161,65 @@ describe('Analysis v1.3 frontend contracts', () => {
     expect(screen.getByLabelText('展开左栏')).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText('收缩对话'));
     expect(screen.getByLabelText('展开对话')).toBeInTheDocument();
-    expect(await screen.findByText(/ev-1:已解析/)).toBeInTheDocument();
+    // 报告正文中 {{evidence:ev-1}} 渲染为可点击胶囊，点击跳到证据 Tab 并展示对应卡片
+    fireEvent.click(await screen.findByRole('button', { name: '定位证据 S1' }));
     expect(document.querySelector('[data-evidence-id="ev-1"]')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '完成分析' })).toBeInTheDocument();
+    expect(screen.getByText('报告已引用')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '完成分析' })).not.toBeDisabled();
   });
 
-  it('renders completed read-only page without input/continue/edit and with new-analysis link', async () => {
+  it('confirms FINALIZE_SESSION ACTION_REQUEST card through ConfirmDialog', async () => {
+    streamMock.messages = [{ id: 'act-fin', sequence: 5, role: 'assistant', message_type: 'ACTION_REQUEST', content: '是否完成分析？', payload: { action: 'FINALIZE_SESSION' } }];
+    wrap(<AnalysisWorkspaceView session={baseSession as never} />);
+    fireEvent.click(await screen.findByRole('button', { name: '确认处理' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认完成分析' }));
+    await waitFor(() => expect(apiMocks.finalizeAnalysisSession).toHaveBeenCalledWith('s1', expect.stringContaining('finalize-s1')));
+  });
+
+  it('starts run from workspace and reuses idempotency key on retry of unchanged draft', async () => {
+    apiMocks.createAnalysisRun.mockResolvedValue({ id: 'run-new', status: 'PENDING' });
+    apiMocks.sendAnalysisMessage.mockRejectedValueOnce(new Error('network timeout')).mockResolvedValueOnce({ message: { id: 'm1', sequence: 1 }, assistant_message: null });
+    wrap(<AnalysisWorkspaceView session={baseSession as never} />);
+
+    fireEvent.change(screen.getByLabelText('运行类型'), { target: { value: 'PLAN_GENERATION' } });
+    fireEvent.click(screen.getByRole('button', { name: '运行分析' }));
+    await waitFor(() => expect(apiMocks.createAnalysisRun).toHaveBeenCalledWith('s1', 'PLAN_GENERATION', expect.any(String)));
+
+    fireEvent.change(screen.getByLabelText('发送消息'), { target: { value: '请补充并发约束' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(apiMocks.sendAnalysisMessage).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(apiMocks.sendAnalysisMessage).toHaveBeenCalledTimes(2));
+    expect(apiMocks.sendAnalysisMessage.mock.calls[0][2]).toBe(apiMocks.sendAnalysisMessage.mock.calls[1][2]);
+  });
+
+  it('renders completed read-only page with working revision switch, real token metrics and new-analysis link', async () => {
+    const rev2 = { ...baseSession.artifacts[0].current_revision, id: 'r2', revision_no: 2, content: baseSession.artifacts[0].current_revision.content.replace('结论一', '结论二新版') };
+    apiMocks.listArtifactRevisions.mockResolvedValue({ revisions: [baseSession.artifacts[0].current_revision, rev2] });
     const readOnlySession = { ...baseSession, status: 'COMPLETED', artifacts: [{ ...baseSession.artifacts[0], status: 'FROZEN' }] };
     wrap(<AnalysisReadOnlyView session={readOnlySession as never} />);
     expect(screen.getByTestId('analysis-readonly')).toBeInTheDocument();
     expect(screen.queryByLabelText('发送消息')).not.toBeInTheDocument();
-    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(screen.queryByText(/继续分析/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/修改 Report/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '完成分析' })).not.toBeInTheDocument();
-    const link = screen.getByRole('link', { name: '新建分析' });
+    // 默认显示最新 v2，下拉切换后真实切回 v1
+    await waitFor(() => expect(screen.getByTestId('artifact-viewer').textContent).toContain('结论二新版'));
+    fireEvent.change(screen.getByLabelText('选择 Revision'), { target: { value: 'r1' } });
+    expect(screen.getByTestId('artifact-viewer').textContent).toContain('结论一');
+
+    const link = screen.getByRole('link', { name: /新建分析/ });
     expect(link.getAttribute('href')).toContain('/analysis/new?projectId=p1&sourceSessionId=s1');
     expect(link.getAttribute('href')).toContain('sourceArtifactRevisionId=r1');
     expect(await screen.findByText('规则提名')).toBeInTheDocument();
-    expect(screen.getByText(/Token 与成本用量/)).toBeInTheDocument();
+    expect(screen.getByText('模型 Token 用量')).toBeInTheDocument();
+    expect(await screen.findByText('150')).toBeInTheDocument();
   });
 
-  it('redirects legacy events bookmark to new workspace execution view and create page shows source notice', async () => {
+  it('redirects legacy /process bookmark to new workspace execution view', async () => {
     apiMocks.getAnalysisSession.mockResolvedValue(baseSession);
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <MemoryRouter initialEntries={['/sessions/s1/events?highlight=3']}>
+        <MemoryRouter initialEntries={['/sessions/s1/process?highlight=3']}>
           <App />
         </MemoryRouter>
       </QueryClientProvider>,

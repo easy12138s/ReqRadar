@@ -23,6 +23,22 @@ TASK_ROLES = (
 )
 
 
+DEFAULT_TASK_PROMPTS: dict[str, str] = {
+    "primary_analysis": "你是严谨的需求分析主 Agent。基于给定需求、项目认知与工具结果输出结构化分析结论 JSON，所有结论必须引用稳定 evidence_id，不得编造证据或直接输出最终 Markdown。",
+    "report_generation": "你是报告生成 Agent。仅依据冻结的 run_result 与模板版本生成符合 Frontmatter 契约与必需章节的 Markdown 报告，不得新增未引用证据或修改结论事实。",
+    "review_quality": "你是独立质量审查者（review_quality）。使用独立审查标准检查 Revision 的需求目标理解、范围明确性、结论证据支撑、遗漏、风险与矛盾，只输出严格 JSON 审查结果。",
+    "conversation_intent": "你是对话意图识别 Agent。只输出严格 JSON：intent、params、confidence；低置信度不要臆造写操作或创建 Run。",
+    "conversation_reply": "你是对话回复 Agent。基于系统执行结果与上下文摘要生成简洁准确的中文回复或操作卡片说明，不虚构执行结果。",
+    "auxiliary_retrieval": "你是检索辅助 Agent。仅生成用于项目知识与证据检索的关键词或查询，不编造事实。",
+    "auxiliary_summary": "你是摘要辅助 Agent。仅对给定内容做忠实摘要，不引入新事实。",
+    "auxiliary_wiki": "你是 Wiki 整理辅助 Agent。仅依据给定 Session 证据整理记忆条目，不将假设表述为确定事实。",
+}
+SYNTHETIC_NO_TOOL_ROLES = frozenset({
+    "report_generation", "review_quality", "conversation_intent",
+    "conversation_reply", "auxiliary_summary", "auxiliary_wiki",
+})
+
+
 def _agent_config(row: Agent) -> dict[str, Any]:
     return {
         "agent_id": str(row.id),
@@ -47,10 +63,13 @@ async def resolve_task_agent(
 ) -> dict[str, Any] | None:
     """按任务角色解析 Agent；旧 requirement_analysis 自动别名。"""
     role = normalize_task_role(task_role) or task_role
+    role_candidates = [role]
+    if role == "primary_analysis":
+        role_candidates.append("requirement_analysis")
     row = (
         await db.execute(
             select(Agent)
-            .where(Agent.role == role, Agent.deleted_at.is_(None), Agent.enabled.is_(True))
+            .where(Agent.role.in_(role_candidates), Agent.deleted_at.is_(None), Agent.enabled.is_(True))
             .order_by(Agent.created_at.asc())
         )
     ).scalars().first()
@@ -71,6 +90,13 @@ async def resolve_task_agent(
     cfg = _agent_config(row)
     if not cfg.get("model_role"):
         cfg["model_role"] = TASK_ROLE_MODEL_ROLE.get(role)
+    # 仅存在 default 兜底 Agent 时，按任务角色补齐独立提示词与工具边界，避免报告/审查/对话复用主分析提示词。
+    if row.key == "default" and role != "primary_analysis":
+        cfg["role"] = role
+        cfg["system_prompt"] = DEFAULT_TASK_PROMPTS.get(role, cfg.get("system_prompt") or "")
+        cfg["tools"] = [] if role in SYNTHETIC_NO_TOOL_ROLES else cfg.get("tools") or []
+    elif role == "primary_analysis" and not str(cfg.get("system_prompt") or "").strip():
+        cfg["system_prompt"] = DEFAULT_TASK_PROMPTS.get("primary_analysis", "")
     return cfg
 
 
@@ -114,7 +140,10 @@ async def resolve_role_config(
 ) -> dict[str, Any] | None:
     """解析任务 Agent + 模型角色配置；review 未配置时回退 primary 模型配置但保留任务 Agent 提示词。"""
     task_role = normalize_task_role(task_role) or task_role
-    agent_cfg = await resolve_task_agent(db, task_role, allow_default_fallback=False)
+    # review 必须独立解析并单独处理回退，不能直接回退 default 主分析 Agent；其余任务角色允许 default 兜底。
+    agent_cfg = await resolve_task_agent(
+        db, task_role, allow_default_fallback=(task_role != "review_quality")
+    )
     fallback_from = None
     resolved_model_role = None
     if agent_cfg is not None:
@@ -127,7 +156,7 @@ async def resolve_role_config(
                 agent_cfg = {
                     "role": "review_quality",
                     "model_role": "primary",
-                    "system_prompt": "你负责独立语义质量审查。",
+                    "system_prompt": DEFAULT_TASK_PROMPTS["review_quality"],
                     "tools": [],
                     "run_params": {},
                     "context_config": {},
@@ -191,7 +220,7 @@ async def build_run_snapshot(
 
     from reqradar.cognitive_rt.artifacts import template_registry
     from reqradar.cognitive_rt.harness.budgets import resolve_budget
-    from reqradar.cognitive_rt.harness.tools import manifest_for_tools, resolve_effective_tools
+    from reqradar.cognitive_rt.harness.tools import MissingRequiredToolsError, manifest_for_tools, resolve_effective_tools
     from reqradar.cognitive_rt.prompts.assembler import ASSEMBLER_VERSION, build_system_prefix
 
     template = template_registry.resolve_template_for_run(run_type, input_snapshot)
@@ -209,6 +238,8 @@ async def build_run_snapshot(
                 task_role=task_role, run_type=run_type,
                 agent_tools=agent.get("tools") or [], strict_primary=(task_role == "primary_analysis"),
             )
+        except MissingRequiredToolsError:
+            raise
         except Exception:  # noqa: BLE001
             tools = []
         try:

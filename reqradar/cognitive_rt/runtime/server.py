@@ -197,7 +197,7 @@ async def lifespan(app: FastAPI):
     _event_bus = InMemoryEventBus(redis_url=redis_url)
     await _event_bus.connect()
 
-    from reqradar.infrastructure.knowledge import KnowledgeServiceClient
+    from reqradar.infrastructure.knowledge import KnowledgeServiceClient, build_service_principal
     from reqradar.infrastructure.knowledge_outbox import OutboxWorker
 
     knowledge_client = KnowledgeServiceClient(service_id="cognitive-rt")
@@ -238,6 +238,184 @@ async def lifespan(app: FastAPI):
     _service.set_llm_client(app.state.llm_client)
     _service.set_knowledge_client(knowledge_client)
 
+    # ── v1.3 生产运行依赖装配（Run/Conversation/Quality/Report/Wiki/Tool） ──
+    from sqlalchemy import select as sa_select
+
+    from reqradar.cognitive_rt.conversation.dispatcher import ActionDispatcher
+    from reqradar.cognitive_rt.finalization import service as finalization_service
+    from reqradar.cognitive_rt.finalization.candidates import detect_candidates_from_session
+    from reqradar.cognitive_rt.runtime.llm_callbacks import build_task_llm_callback
+    from reqradar.cognitive_rt.runtime.run_tools import build_project_wiki_search, build_tool_executor
+    from reqradar.cognitive_rt.runtime.run_worker import RunWorker
+    from reqradar.kernel.models import AnalysisRunRecord, LLMModel, LLMProvider, RuntimeWiki, RuntimeWikiEntry
+    from reqradar.llm import roles as v13_llm_roles
+
+    v13_llm_call = build_task_llm_callback(app.state.db_session_factory)
+    app.state.run_llm_call = v13_llm_call
+    app.state.conversation_llm_call = v13_llm_call
+    app.state.semantic_review_llm_call = v13_llm_call
+    app.state.report_llm_call = v13_llm_call
+    app.state.tool_executor = build_tool_executor(
+        app.state.db_session_factory,
+        knowledge_client=knowledge_client,
+        wiki_service_provider=_service.get_wiki_service,
+    )
+    app.state.project_wiki_search = build_project_wiki_search(knowledge_client)
+
+    async with app.state.db_session_factory() as v13_db:
+        intent_resolved = await v13_llm_roles.resolve_role_config(v13_db, "conversation_intent")
+        reply_resolved = await v13_llm_roles.resolve_role_config(v13_db, "conversation_reply")
+        app.state.conversation_intent_agent = (
+            (intent_resolved or {}).get("agent")
+            or {"system_prompt": v13_llm_roles.DEFAULT_TASK_PROMPTS["conversation_intent"]}
+        )
+        app.state.conversation_reply_agent = (
+            (reply_resolved or {}).get("agent")
+            or {"system_prompt": v13_llm_roles.DEFAULT_TASK_PROMPTS["conversation_reply"]}
+        )
+        app.state.conversation_confidence_threshold = 0.7
+        app.state.conversation_dispatcher = ActionDispatcher(
+            project_wiki_search=app.state.project_wiki_search,
+            finalize_trigger=lambda **kw: finalization_service.trigger_finalization(
+                kw["db"], kw["session_row"], actor=kw["principal"].user_id,
+                idempotency_key=kw.get("idempotency_key"),
+            )
+        )
+
+    async def _project_wiki_processor(*, db, session_row):
+        wiki = (
+            await db.execute(
+                sa_select(RuntimeWiki).where(RuntimeWiki.session_id == session_row.session_id)
+            )
+        ).scalar_one_or_none()
+        if wiki is None:
+            return {"processed": 0}
+        entries = (
+            await db.execute(sa_select(RuntimeWikiEntry).where(RuntimeWikiEntry.wiki_id == wiki.id))
+        ).scalars().all()
+        # 先物化只读数据并释放 DB 事务/连接，再逐条调用 knowledge-service，避免外呼期间持有事务
+        payloads = [
+            {
+                "section": e.section,
+                "key": e.key,
+                "content": e.content,
+                "memory_type": str(getattr(e, "memory_type", None) or "FACT"),
+                "confidence": float(e.confidence or 0.5),
+                "source_refs": list(e.source_refs or []),
+            }
+            for e in entries
+            if str(e.status or "").upper() == "ACTIVE"
+        ]
+        await db.commit()
+        principal = build_service_principal(
+            actor_id="system:finalization-wiki",
+            project_id=str(session_row.project_id),
+            caller_service="cognitive-rt",
+        )
+        processed = 0
+        failures: list[str] = []
+        for item in payloads:
+            try:
+                await knowledge_client.project_wiki_upsert(
+                    principal,
+                    project_id=str(session_row.project_id),
+                    status="ACTIVE",
+                    created_by="finalization",
+                    **item,
+                )
+                processed += 1
+            except Exception as exc:  # noqa: BLE001 - 单条失败不阻塞其余条目，但汇总上抛供阶段重试
+                failures.append(f"{item['key']}: {type(exc).__name__}")
+                logger.warning("Project Wiki 写入失败: key=%s error=%s", item["key"], exc)
+        if failures:
+            raise RuntimeError(f"Project Wiki 写入失败 {len(failures)} 条（已写入 {processed} 条）: {failures[0]}")
+        return {"processed": processed}
+
+    async def _candidate_detector(*, db, session_row):
+        # 先在本地只读检测候选并释放事务，再调用 knowledge-service 创建 Knowledge Nomination
+        candidates = await detect_candidates_from_session(db, session_row)
+        await db.commit()
+        created = []
+        principal = build_service_principal(
+            actor_id="system:finalization-candidates",
+            project_id=str(session_row.project_id),
+            caller_service="cognitive-rt",
+        )
+        for cand in candidates:
+            created.append(
+                await knowledge_client.create_nomination(
+                    principal,
+                    project_id=str(session_row.project_id),
+                    title=cand["title"],
+                    content=cand["content"],
+                    knowledge_type=cand["knowledge_type"],
+                    source_type=cand["source_type"],
+                    session_id=str(session_row.session_id),
+                    source_refs=cand["source_refs"],
+                )
+            )
+        return {
+            "candidates": len(candidates),
+            "created_nominations": len(created),
+            "items": candidates,
+            "formal_knowledge_written": False,
+        }
+
+    async def _usage_aggregator(*, db, session_row):
+        rows = (
+            await db.execute(
+                sa_select(AnalysisRunRecord).where(
+                    AnalysisRunRecord.session_id == session_row.session_id
+                )
+            )
+        ).scalars().all()
+        return {
+            "runs": len(rows),
+            "calls": sum(int(r.call_count or 0) for r in rows),
+            "usage": {"runs": len(rows)},
+            "cost_total": {},
+        }
+
+    app.state.project_wiki_processor = _project_wiki_processor
+    app.state.candidate_detector = _candidate_detector
+    app.state.usage_aggregator = _usage_aggregator
+
+    # 就绪检查：必需 hook 已装配且至少存在可用 LLM Provider/Model 配置
+    missing_v13_hooks = [
+        name for name in (
+            "run_llm_call", "tool_executor", "report_llm_call", "conversation_llm_call",
+            "semantic_review_llm_call", "conversation_dispatcher", "conversation_intent_agent",
+            "conversation_reply_agent", "project_wiki_search", "project_wiki_processor",
+            "candidate_detector", "usage_aggregator",
+        )
+        if getattr(app.state, name, None) is None
+    ]
+    async with app.state.db_session_factory() as ready_db:
+        providers = (
+            await ready_db.execute(
+                sa_select(LLMProvider).where(
+                    LLMProvider.enabled.is_(True),
+                    LLMProvider.delete_state == "active",
+                )
+            )
+        ).scalars().all()
+        models = (
+            await ready_db.execute(
+                sa_select(LLMModel).where(
+                    LLMModel.enabled.is_(True),
+                    LLMModel.delete_state == "active",
+                )
+            )
+        ).scalars().all()
+    has_llm = bool(providers and models) and bool(
+        os.environ.get("LLM_API_KEY") or any(getattr(p, "api_key_last4", None) or p.credentials_encrypted for p in providers)
+    )
+    if not has_llm:
+        missing_v13_hooks.append("llm_config")
+    app.state.v13_readiness_missing = missing_v13_hooks
+    if missing_v13_hooks:
+        logger.warning("v1.3 运行依赖未就绪: %s", missing_v13_hooks)
+
     # 崩溃恢复：扫描超时 running run → failed；关联非终态 Session 统一 FAILED 并写事件。先于 load_active_sessions 执行，避免把矛盾状态载入内存或自动续跑。
     try:
         from reqradar.llm import records as llm_records
@@ -260,13 +438,28 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("启动崩溃恢复扫描失败: %s", exc)
 
-    # 从 PG 恢复活跃 Session
+    # 从 PG 恢复活跃 Session（仅旧运行时兼容层，不处理 v1.3 状态；见 session_api 过滤）
     loaded_count = await _service.load_active_sessions()
     if loaded_count > 0:
         logger.info("恢复 %d 个活跃 Session", loaded_count)
 
+    app.state.run_worker = None
+    if os.environ.get("ANALYSIS_RUN_WORKER_ENABLED", "1").strip().lower() not in ("0", "false", "no"):
+        app.state.run_worker = RunWorker(
+            app.state.db_session_factory,
+            llm_call=app.state.run_llm_call,
+            review_llm_call=app.state.semantic_review_llm_call,
+            tool_executor=app.state.tool_executor,
+            project_wiki_processor=app.state.project_wiki_processor,
+            candidate_detector=app.state.candidate_detector,
+            usage_aggregator=app.state.usage_aggregator,
+        )
+        app.state.run_worker.start()
+
     yield
 
+    if getattr(app.state, "run_worker", None) is not None:
+        await app.state.run_worker.stop()
     await outbox_worker.stop()
     await knowledge_client.close()
     await _event_bus.close()
@@ -292,7 +485,7 @@ app.include_router(analysis_router.router)
 @app.middleware("http")
 async def verify_internal_api_key(request: Request, call_next):
     """校验入站请求的 X-Internal-API-Key 头。"""
-    if request.url.path in ("/health", "/docs", "/openapi.json", "/redoc"):
+    if request.url.path in ("/health", "/ready", "/docs", "/openapi.json", "/redoc"):
         return await call_next(request)
     api_key = request.headers.get("X-Internal-API-Key", "")
     if api_key != INTERNAL_API_KEY:
@@ -328,6 +521,18 @@ _service = SessionService(
 async def health():
     """服务健康检查。"""
     return {"status": "ok", "service": "cognitive-rt"}
+
+
+@app.get("/ready")
+async def ready(request: Request):
+    """v1.3 运行依赖就绪检查；缺模型配置或关键 hook 时返回 503。"""
+    missing = list(getattr(request.app.state, "v13_readiness_missing", []))
+    if missing:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "service": "cognitive-rt", "missing": missing},
+        )
+    return {"status": "ready", "service": "cognitive-rt"}
 
 
 @app.post("/internal/v2/runtime/llm-config")

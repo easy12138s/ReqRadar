@@ -1948,7 +1948,7 @@ class SessionService:
             from reqradar.kernel.models import CognitiveSession
             from reqradar.kernel.models import Event as EventModel
 
-            # 查询非终态的 Session
+            # 仅恢复旧运行时兼容的 Session 状态；v1.3 状态（ACTIVE/REVIEWABLE 等）由新 Harness 管理，不在此加载
             terminal_statuses = {
                 SessionStatus.COMPLETED.value,
                 SessionStatus.FAILED.value,
@@ -1956,11 +1956,14 @@ class SessionService:
                 SessionStatus.TIMEOUT.value,
                 SessionStatus.ABORTED.value,
             }
+            legacy_active_statuses = sorted({
+                status.value for status in SessionStatus if status.value not in terminal_statuses
+            })
 
             async with self._db_session_factory() as db_session:
                 result = await db_session.execute(
                     select(CognitiveSession).where(
-                        CognitiveSession.status.notin_(terminal_statuses)
+                        CognitiveSession.status.in_(legacy_active_statuses)
                     )
                 )
                 rows = result.scalars().all()

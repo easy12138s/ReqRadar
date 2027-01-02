@@ -191,12 +191,23 @@ async def run_semantic_gate(
             "checks": ["目标理解", "范围明确", "结论清晰", "证据支撑", "遗漏", "风险", "可执行性", "矛盾", "不确定性"],
         },
     )
+    art_row = await db.get(Artifact, revision.artifact_id)
+    sess_row = await db.get(CognitiveSession, art_row.session_id) if art_row is not None else None
+    review_context = {
+        "session_id": str(art_row.session_id) if art_row is not None and art_row.session_id else None,
+        "project_id": str(sess_row.project_id) if sess_row is not None and sess_row.project_id else None,
+    }
     output: Any = None
     findings: list[dict[str, Any]] = []
     status = "FAIL"
+    # 释放当前事务/连接后再调用模型，避免慢 LLM 调用持有数据库事务。
+    await db.commit()
     try:
         raw = await _maybe_await(
-            llm_call(messages=assembled.messages, tools=[], task_role="review_quality", agent=agent_cfg)
+            llm_call(
+                messages=assembled.messages, tools=[], task_role="review_quality",
+                agent=agent_cfg, context=review_context,
+            )
         )
         if isinstance(raw, dict):
             output = raw.get("structured_output") or raw.get("content") or raw
@@ -220,6 +231,11 @@ async def run_semantic_gate(
     except Exception as exc:  # noqa: BLE001 - 语义审查失败按 FAIL 记录
         status = "FAIL"
         findings = [{"code": "SEMANTIC_REVIEW_ERROR", "severity": "HIGH", "message": str(exc)}]
+    revision = await db.get(
+        ArtifactRevision, artifact_service._uuid(revision_id), populate_existing=True
+    )
+    if revision is None:
+        raise artifact_service.ArtifactError("Revision 不存在", code="REVISION_NOT_FOUND", status_code=404)
     revision.quality_status = "PASS" if status in ("PASS", "WARN") else QualityStatus.NEEDS_REVISION.value
     await db.flush()
     check = await artifact_service.create_quality_check(
@@ -304,8 +320,15 @@ async def attempt_repair(
         return {"stopped": True, "reason": "REPAIR_BUDGET_EXHAUSTED", "repair_count": repair_count}
     try:
         new_content = await _maybe_await(repair_fn(revision))
-    except Exception as exc:  # noqa: BLE001
-        return {"stopped": True, "reason": "REPAIR_FAILED", "error": str(exc), "repair_count": repair_count}
+    except Exception as exc:  # noqa: BLE001 - 单次修复模型异常消耗一次调用机会但不伪造 Revision，交由外层剩余预算重试
+        return {
+            "stopped": False,
+            "reason": "REPAIR_FAILED",
+            "error": str(exc),
+            "repair_count": repair_count,
+            "evaluation": {"status": "FAIL"},
+            "exhausted": False,
+        }
     if not new_content:
         return {"stopped": True, "reason": "REPAIR_EMPTY", "repair_count": repair_count}
     new_rev = await artifact_service.create_revision(

@@ -66,11 +66,60 @@ class ActionDispatcher:
         *,
         nomination_creator: Callable[..., Any] | None = None,
         finalize_trigger: Callable[..., Any] | None = None,
+        project_wiki_search: Callable[..., Any] | None = None,
         default_confidence_threshold: float = 0.7,
     ) -> None:
         self._nomination_creator = nomination_creator
         self._finalize_trigger = finalize_trigger
+        self._project_wiki_search = project_wiki_search
         self.default_confidence_threshold = default_confidence_threshold
+
+    async def _create_frozen_run(
+        self,
+        db: AsyncSession,
+        *,
+        session_row: CognitiveSession,
+        run_type: str,
+        conversation_id: Any,
+        user_message_id: Any,
+        idempotency_key: str | None,
+        actor: str,
+    ) -> dict[str, Any]:
+        """对话触发的 Run 同样冻结多角色快照并生成 RunInputSnapshot；外部 HTTP 预取在写事务前完成。"""
+        from reqradar.cognitive_rt.harness import input_snapshot as input_snapshot_service
+        from reqradar.llm import roles as llm_roles
+
+        input_cfg = dict((session_row.config or {}).get("input_snapshot") or {})
+        frozen = await llm_roles.build_run_snapshot(db, run_type=run_type, input_snapshot=input_cfg)
+        cognition_version = (
+            await input_snapshot_service.fetch_cognition_version(session_row.project_id)
+            if session_row.project_id else 0
+        )
+        pw_items: list[Any] = []
+        if self._project_wiki_search is not None and session_row.project_id:
+            res = await _maybe_await(self._project_wiki_search(project_id=str(session_row.project_id)))
+            if isinstance(res, dict):
+                pw_items = list(res.get("items") or res.get("entries") or [])
+            elif isinstance(res, list):
+                pw_items = list(res)
+        run = await run_service.create_run(
+            db,
+            session_id=session_row.session_id,
+            run_type=run_type,
+            conversation_id=conversation_id,
+            triggered_by_message_id=user_message_id,
+            profile_snapshot=frozen,
+            budget=frozen.get("budget"),
+            idempotency_key=idempotency_key,
+            actor=actor,
+        )
+        snap = await input_snapshot_service.build_run_input_snapshot(
+            db, run_id=run["id"], session_row=session_row,
+            cognition_version=cognition_version,
+            project_wiki_search=lambda **kw: {"items": pw_items},
+        )
+        run["input_snapshot_id"] = snap["id"]
+        return run
 
     async def dispatch(
         self,
@@ -185,10 +234,10 @@ class ActionDispatcher:
             db, session=session_row, content=content, input_type="exploration_focus",
             message_id=user_message_id, created_by=principal.user_id,
         )
-        run = await run_service.create_run(
-            db, session_id=session_row.session_id, run_type="INCREMENTAL_EXPLORATION",
+        run = await self._create_frozen_run(
+            db, session_row=session_row, run_type="INCREMENTAL_EXPLORATION",
             conversation_id=conversation_row.id if conversation_row else None,
-            triggered_by_message_id=user_message_id,
+            user_message_id=user_message_id,
             idempotency_key=idempotency_key, actor=principal.user_id,
         )
         return self._run_result(Intent.INCREMENTAL_EXPLORATION.value, run, saved)
@@ -199,10 +248,10 @@ class ActionDispatcher:
             db, session=session_row, content=content, input_type="validation_scope",
             message_id=user_message_id, created_by=principal.user_id,
         )
-        run = await run_service.create_run(
-            db, session_id=session_row.session_id, run_type="LOCAL_VALIDATION",
+        run = await self._create_frozen_run(
+            db, session_row=session_row, run_type="LOCAL_VALIDATION",
             conversation_id=conversation_row.id if conversation_row else None,
-            triggered_by_message_id=user_message_id,
+            user_message_id=user_message_id,
             idempotency_key=idempotency_key, actor=principal.user_id,
         )
         return self._run_result(Intent.LOCAL_VALIDATION.value, run, saved)
@@ -213,10 +262,10 @@ class ActionDispatcher:
             db, session=session_row, content=content, input_type="plan_goal",
             message_id=user_message_id, created_by=principal.user_id,
         )
-        run = await run_service.create_run(
-            db, session_id=session_row.session_id, run_type="PLAN_GENERATION",
+        run = await self._create_frozen_run(
+            db, session_row=session_row, run_type="PLAN_GENERATION",
             conversation_id=conversation_row.id if conversation_row else None,
-            triggered_by_message_id=user_message_id,
+            user_message_id=user_message_id,
             idempotency_key=idempotency_key, actor=principal.user_id,
         )
         return self._run_result(Intent.PLAN_GENERATION.value, run, saved)

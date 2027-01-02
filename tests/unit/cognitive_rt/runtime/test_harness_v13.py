@@ -147,6 +147,43 @@ def _profile_snapshot(**overrides):
     return snap
 
 
+def _report_markdown(template_key: str = "REQUIREMENT_ANALYSIS", template_version: str = "v1") -> str:
+    sections = {
+        "REQUIREMENT_ANALYSIS": ["结论", "证据", "风险", "待确认问题"],
+        "PLAN": ["目标", "步骤", "风险", "验收"],
+    }.get(template_key, ["结论", "证据", "风险", "待确认问题"])
+    body = "\n\n".join(f"## {name}\n- 内容" for name in sections)
+    return (
+        "---\n"
+        f"template_key: {template_key}\n"
+        f"template_version: {template_version}\n"
+        "title: 测试报告\n"
+        "status: draft\n"
+        "evidence_ids: []\n"
+        "---\n\n"
+        f"# 测试报告\n\n{body}\n"
+    )
+
+
+def _template_from_messages(messages: list[dict]) -> tuple[str, str]:
+    import re
+
+    text = json.dumps(messages, ensure_ascii=False)
+    key = re.search(r'"template_key"\s*:\s*"([A-Z_]+)"', text)
+    version = re.search(r'"template_version"\s*:\s*"([^"]+)"', text)
+    return (key.group(1) if key else "REQUIREMENT_ANALYSIS", version.group(1) if version else "v1")
+
+
+async def _fake_task_llm(primary_payload: dict, **kwargs):
+    role = kwargs.get("task_role")
+    if role == "report_generation":
+        key, version = _template_from_messages(kwargs.get("messages") or [])
+        return {"content": _report_markdown(key, version)}
+    if role == "review_quality":
+        return {"content": json.dumps({"status": "PASS", "findings": []})}
+    return {"content": json.dumps(primary_payload)}
+
+
 async def test_harness_full_run_result_and_report_revision(runtime_pg, seed_project):
     project_id, s = await _make_session(runtime_pg, seed_project)
     factory = runtime_pg["async_factory"]
@@ -157,21 +194,21 @@ async def test_harness_full_run_result_and_report_revision(runtime_pg, seed_proj
         )
         await db.commit()
     calls = {"n": 0}
+    primary_payload = {
+        "schema_version": "v1", "summary": "完成",
+        "conclusions": [{"statement": "结论1", "evidence_ids": []}],
+        "evidence_ids": [], "impact_scope": {"modules": ["auth"]},
+        "risks": [{"description": "风险1"}], "assumptions": [], "open_questions": [], "verification_points": [],
+    }
 
     async def fake_llm(**kwargs):
         calls["n"] += 1
-        # system 在轮次间保持稳定
-        return {"content": json.dumps({
-            "schema_version": "v1", "summary": "完成",
-            "conclusions": [{"statement": "结论1", "evidence_ids": ["ev-1"]}],
-            "evidence_ids": ["ev-1"], "impact_scope": {"modules": ["auth"]},
-            "risks": [{"description": "风险1"}], "assumptions": [], "open_questions": [], "verification_points": [],
-        })}
+        return await _fake_task_llm(primary_payload, **kwargs)
 
     executor = RunExecutor(factory, llm_call=fake_llm)
     result = await executor.execute(run["id"])
     assert result["status"] == "SUCCESS"
-    assert calls["n"] == 1
+    assert calls["n"] == 3  # primary + report_generation + review_quality
     async with factory() as db:
         from uuid import UUID
 
@@ -183,7 +220,12 @@ async def test_harness_full_run_result_and_report_revision(runtime_pg, seed_proj
         assert len(revs) == 1
         assert revs[0].source_type == "report_generation"
         assert revs[0].template_key == "REQUIREMENT_ANALYSIS"
+        assert revs[0].quality_status == "PASS"
         assert "---" in revs[0].content and "# " in revs[0].content
+        from reqradar.cognitive_rt.domain.models import QualityCheck
+
+        checks = (await db.execute(select(QualityCheck))).scalars().all()
+        assert {c.layer for c in checks} == {"DETERMINISTIC", "SEMANTIC"}
         assert (await db.execute(select(RunCheckpoint))).scalars().all()
 
 
@@ -253,6 +295,11 @@ async def test_harness_waiting_user_resume_and_frozen_version_failure(runtime_pg
     state = {"phase": "wait"}
 
     async def fake_llm(**kwargs):
+        if kwargs.get("task_role") == "report_generation":
+            key, version = _template_from_messages(kwargs.get("messages") or [])
+            return {"content": _report_markdown(key, version)}
+        if kwargs.get("task_role") == "review_quality":
+            return {"content": json.dumps({"status": "PASS", "findings": []})}
         if state["phase"] == "wait":
             return {"content": "请补充业务规则", "waiting_user": True}
         return {"content": json.dumps({"summary": "ok", "conclusions": [], "evidence_ids": []})}
@@ -292,7 +339,9 @@ async def test_local_validation_and_plan_artifact_mapping(runtime_pg, seed_proje
         await db.commit()
 
     async def llm_factory(**kwargs):
-        return {"content": json.dumps({"summary": "ok", "conclusions": [], "evidence_ids": []})}
+        return await _fake_task_llm(
+            {"summary": "ok", "conclusions": [], "evidence_ids": []}, **kwargs
+        )
 
     ex = RunExecutor(factory, llm_call=llm_factory)
     await ex.execute(r1["id"])

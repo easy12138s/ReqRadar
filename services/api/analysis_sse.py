@@ -25,7 +25,7 @@ def build_sse_router(*, current_user_dep) -> APIRouter:
                 last_event_id = int(header_last)
             except ValueError:
                 last_event_id = None
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"follow": True}
         if last_event_id is not None:
             params["last_event_id"] = int(last_event_id)
         headers = _headers(

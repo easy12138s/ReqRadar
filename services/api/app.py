@@ -1141,6 +1141,45 @@ async def update_knowledge_node(
     )
 
 
+# 具体子路径必须早于 /knowledge/{kid} 注册，避免 nominations 被当成知识节点 kid
+@app.get("/api/v2/projects/{project_id}/knowledge/nominations")
+async def list_knowledge_nominations_api(
+    project_id: str,
+    user: CurrentUser,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    from services.api import analysis_proxy
+
+    return await analysis_proxy.list_project_nominations(project_id, user, status=status, limit=limit)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/nominations", status_code=201)
+async def create_knowledge_nomination_api(
+    project_id: str,
+    req: Request,
+    user: CurrentUser,
+):
+    from services.api import analysis_proxy
+
+    body = await req.json()
+    if not isinstance(body, dict):
+        body = {}
+    body["project_id"] = project_id
+    return await analysis_proxy.create_project_nomination(project_id, user, body)
+
+
+@app.post("/api/v2/projects/{project_id}/knowledge/nominations/{nomination_id}/submit")
+async def submit_knowledge_nomination_api(
+    project_id: str,
+    nomination_id: str,
+    user: CurrentUser,
+):
+    from services.api import analysis_proxy
+
+    return await analysis_proxy.submit_project_nomination(project_id, nomination_id, user)
+
+
 @app.get("/api/v2/projects/{project_id}/knowledge/{kid}")
 async def get_knowledge_detail(
     project_id: str,

@@ -59,6 +59,10 @@ def _iso(v: datetime | None) -> str | None:
     return v.isoformat()
 
 
+def _as_utc(v: datetime) -> datetime:
+    return v.replace(tzinfo=UTC) if v.tzinfo is None else v
+
+
 def finalization_to_dict(row: Finalization, stages: list[FinalizationStage] | None = None) -> dict[str, Any]:
     data = {
         "id": str(row.id),
@@ -119,6 +123,14 @@ async def trigger_finalization(
     idempotency_key: str | None = None,
     reason: str = "user",
 ) -> dict[str, Any]:
+    # 锁住 Session 行并读取最新状态，保证并发触发只有一个能进入创建流程
+    locked = await db.execute(
+        select(CognitiveSession)
+        .where(CognitiveSession.session_id == session_row.session_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    session_row = locked.scalar_one_or_none() or session_row
     # 同幂等键/已 FINALIZING/COMPLETED：返回同一操作，不启动第二套
     if idempotency_key:
         existing = (
@@ -167,7 +179,7 @@ async def trigger_finalization(
     current_rev = await db.get(ArtifactRevision, report.current_revision_id)
     if current_rev is None:
         raise FinalizationError("Report 当前 Revision 不存在", code="REPORT_MISSING", status_code=409)
-    if current_rev.quality_status in ("NEEDS_REVISION", "FAILED", "FAIL"):
+    if (current_rev.quality_status or "PENDING") not in ("PASS", "WARN", "OVERRIDDEN"):
         raise FinalizationError("Report 质量门禁未通过，无法完成", code="QUALITY_GATE_NOT_PASSED", status_code=409)
 
     now = datetime.now(UTC)
@@ -246,17 +258,31 @@ async def execute_finalization(
     """按阶段执行 Finalization；跳过已成功阶段，核心失败转 FINALIZATION_FAILED，非核心失败不阻塞。"""
     fin_id = _uuid(finalization_id)
     async with db_factory() as db:
-        fin = await db.get(Finalization, fin_id)
+        fin = (
+            await db.execute(
+                select(Finalization)
+                .where(Finalization.id == fin_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
         if fin is None:
             raise FinalizationError("Finalization 不存在", code="FINALIZATION_NOT_FOUND", status_code=404)
+        now = datetime.now(UTC)
         if fin.status == FinalizationStatus.SUCCEEDED.value:
-            return await get_finalization(db, fin.id)
-        if not resume and fin.status == FinalizationStatus.RUNNING.value:
-            raise FinalizationError("Finalization 正在执行", code="STATE_CONFLICT", status_code=409)
+            # SUCCEEDED 且 lease_expires_at 非空 = 存在非核心失败阶段待到期重试；其余情况直接返回
+            due_retry = fin.lease_expires_at is not None and _as_utc(fin.lease_expires_at) <= now
+            if not due_retry:
+                return await get_finalization(db, fin.id)
+        elif fin.status == FinalizationStatus.RUNNING.value:
+            if not resume or fin.lease_expires_at is None or _as_utc(fin.lease_expires_at) > now:
+                raise FinalizationError("Finalization 正在执行", code="STATE_CONFLICT", status_code=409)
+        elif fin.status == FinalizationStatus.PENDING.value and fin.lease_expires_at is not None and _as_utc(fin.lease_expires_at) > now:
+            raise FinalizationError("Finalization 重试退避中", code="STATE_CONFLICT", status_code=409)
         fin.status = FinalizationStatus.RUNNING.value
         fin.lease_owner = lease_owner
-        fin.lease_expires_at = datetime.now(UTC) + timedelta(seconds=lease_seconds)
-        fin.started_at = fin.started_at or datetime.now(UTC)
+        fin.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        fin.started_at = fin.started_at or now
         session_row = await db.get(CognitiveSession, fin.session_id)
         if session_row is not None and session_row.status == SS.FINALIZATION_FAILED.value:
             await session_service.transition_session(
@@ -285,6 +311,8 @@ async def execute_finalization(
             session_row = await db.get(CognitiveSession, fin.session_id)
             if session_row is None:
                 raise FinalizationError("Session 不存在", code="SESSION_NOT_FOUND", status_code=404)
+            fin.lease_owner = lease_owner
+            fin.lease_expires_at = datetime.now(UTC) + timedelta(seconds=lease_seconds)
             await _set_stage(db, stage_row, "RUNNING")
             await db.commit()
 
@@ -302,7 +330,7 @@ async def execute_finalization(
                     if report is None or report.current_revision_id is None:
                         raise FinalizationError("缺少核心 Report", code="REPORT_MISSING", status_code=409)
                     rev = await db.get(ArtifactRevision, report.current_revision_id)
-                    if rev is None or rev.quality_status in ("NEEDS_REVISION", "FAILED", "FAIL"):
+                    if rev is None or (rev.quality_status or "PENDING") not in ("PASS", "WARN", "OVERRIDDEN"):
                         raise FinalizationError("Report 质量门禁未通过", code="QUALITY_GATE_NOT_PASSED", status_code=409)
                     output = {"revision_id": str(rev.id), "revision_no": rev.revision_no, "quality_status": rev.quality_status}
                 elif stage_name == FinalizationStageName.ARTIFACT_FREEZE.value:
@@ -412,6 +440,8 @@ async def execute_finalization(
                     fin = await db.get(Finalization, fin_id)
                     fin.status = FinalizationStatus.FAILED.value
                     fin.finished_at = datetime.now(UTC)
+                    fin.lease_owner = None
+                    fin.lease_expires_at = None
                     session_row = await db.get(CognitiveSession, fin.session_id)
                     if session_row is not None and session_row.status == SS.FINALIZING.value:
                         await session_service.transition_session(
@@ -426,18 +456,25 @@ async def execute_finalization(
 
     async with db_factory() as db:
         fin = await db.get(Finalization, fin_id)
-        if fin.status != FinalizationStatus.SUCCEEDED.value:
-            # 若 SESSION_COMPLETION 未成功执行（理论上不会到这里）
-            stage_row = (
-                await db.execute(
-                    select(FinalizationStage).where(
-                        FinalizationStage.finalization_id == fin_id,
-                        FinalizationStage.stage == FinalizationStageName.SESSION_COMPLETION.value,
-                    )
+        incomplete = (
+            await db.execute(
+                select(FinalizationStage).where(
+                    FinalizationStage.finalization_id == fin_id,
+                    FinalizationStage.status != "SUCCEEDED",
                 )
-            ).scalar_one_or_none()
-            if stage_row is None or stage_row.status != "SUCCEEDED":
-                fin.status = FinalizationStatus.FAILED.value
-                fin.finished_at = datetime.now(UTC)
-                await db.commit()
+            )
+        ).scalars().all()
+        non_core_pending = [s for s in incomplete if s.stage not in CORE_FINALIZATION_STAGES]
+        if non_core_pending:
+            # 非核心失败：Session 保持已完成，记录下次重试时间供后台 worker 到期重跑（仅重跑未成功阶段）
+            fin.status = FinalizationStatus.SUCCEEDED.value
+            fin.lease_owner = None
+            fin.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            await db.commit()
+        else:
+            fin.status = FinalizationStatus.SUCCEEDED.value
+            fin.finished_at = fin.finished_at or datetime.now(UTC)
+            fin.lease_owner = None
+            fin.lease_expires_at = None
+            await db.commit()
         return await get_finalization(db, fin_id)

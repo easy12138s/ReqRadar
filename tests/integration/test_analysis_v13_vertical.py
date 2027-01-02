@@ -1,19 +1,19 @@
-"""端到端纵向集成：Session → FULL_ANALYSIS → REPORT Revision → 追问/增量探索 → Finalization → 只读。"""
+"""端到端纵向集成（P9）：使用生产 server.app lifespan 与统一 LLM 回调边界，不再手动注入 app.state。"""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import re
 import uuid
 
 import pytest
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from reqradar.cognitive_rt.domain.principal import sign_principal
-from reqradar.cognitive_rt.domain.models import Artifact, ArtifactRevision, Message, Run
-from reqradar.cognitive_rt.runtime import analysis_router
+from reqradar.cognitive_rt.domain.models import ArtifactRevision, QualityCheck, Run
 from reqradar.cognitive_rt.cognition.tools.registry import ToolRegistry
 from reqradar.cognitive_rt.cognition.tools.base import BaseTool, ToolResult
 
@@ -27,20 +27,88 @@ def _headers(project_id: str, *, method="GET", path="/", key=None, user="u-1"):
     return h
 
 
+def _report_markdown(template_key: str = "REQUIREMENT_ANALYSIS", template_version: str = "v1") -> str:
+    sections = {
+        "REQUIREMENT_ANALYSIS": ["结论", "证据", "风险", "待确认问题"],
+        "PLAN": ["目标", "步骤", "风险", "验收"],
+    }.get(template_key, ["结论", "证据", "风险", "待确认问题"])
+    body = "\n\n".join(f"## {name}\n- 内容" for name in sections)
+    return (
+        "---\n"
+        f"template_key: {template_key}\n"
+        f"template_version: {template_version}\n"
+        "title: 纵向测试报告\n"
+        "status: draft\n"
+        "evidence_ids: []\n"
+        "---\n\n"
+        f"# 纵向测试报告\n\n{body}\n"
+    )
+
+
+def _template_pair(messages: list[dict]) -> tuple[str, str]:
+    text = json.dumps(messages, ensure_ascii=False)
+    key = re.search(r'"template_key"\s*:\s*"([A-Z_]+)"', text)
+    version = re.search(r'"template_version"\s*:\s*"([^"]+)"', text)
+    return (key.group(1) if key else "REQUIREMENT_ANALYSIS", version.group(1) if version else "v1")
+
+
 @pytest.fixture
 async def stack(runtime_pg, seed_project, monkeypatch):
-    monkeypatch.setenv("PRINCIPAL_SIGNING_KEY", "dev-internal-key")
+    from reqradar.cognitive_rt.runtime import llm_callbacks, server as rt_server
+
     project_id = await seed_project(runtime_pg["async_factory"])
-    app = FastAPI()
-    app.include_router(analysis_router.router)
-    app.state.db_session_factory = runtime_pg["async_factory"]
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://internal") as client:
-        yield app, client, project_id, runtime_pg["async_factory"]
+    monkeypatch.setenv("INTERNAL_API_KEY", "dev-internal-key")
+    monkeypatch.setenv("PRINCIPAL_SIGNING_KEY", "dev-internal-key")
+    monkeypatch.setenv("JWT_SECRET", "vertical-test-jwt-secret-at-least-32-bytes")
+    monkeypatch.setenv("LLM_API_KEY", "sk-vertical-test")
+    monkeypatch.setenv("LLM_MODEL", "vertical-model")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("LLM_CREDENTIAL_MASTER_KEY", base64.b64encode(b"vertical-master-key-32-bytes-pad!!").decode())
+    monkeypatch.setenv("REDIS_URL", "")
+    monkeypatch.setenv("KNOWLEDGE_SERVICE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("INGESTION_SERVICE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ANALYSIS_RUN_WORKER_ENABLED", "0")
+    monkeypatch.setattr(rt_server, "DATABASE_URL", str(runtime_pg["engine"].url))
+    monkeypatch.setattr(rt_server, "INTERNAL_API_KEY", "dev-internal-key")
+
+    handlers: dict[str, object] = {
+        "primary": lambda kwargs: {
+            "content": json.dumps({
+                "schema_version": "v1", "summary": "登录改造结论",
+                "conclusions": [{"statement": "需要增加连续失败限制", "evidence_ids": []}],
+                "evidence_ids": [], "impact_scope": {"modules": ["auth"]},
+                "risks": [{"description": "暴力破解风险"}], "assumptions": [], "open_questions": [], "verification_points": [],
+            }, ensure_ascii=False)
+        },
+        "intent": lambda kwargs: {
+            "content": '{"intent":"INCREMENTAL_EXPLORATION","params":{"focus":"auth 模块"},"confidence":0.95}'
+        },
+        "reply": lambda kwargs: {"content": "已为您创建增量探索。"},
+    }
+
+    async def fake_invoke(session_factory, *, task_role, messages, tools=None, agent=None, run=None, **kwargs):
+        if task_role == "primary_analysis":
+            return handlers["primary"](kwargs)
+        if task_role == "report_generation":
+            key, version = _template_pair(messages)
+            return {"content": _report_markdown(key, version)}
+        if task_role == "review_quality":
+            return {"content": json.dumps({"status": "PASS", "findings": []})}
+        if task_role == "conversation_intent":
+            return handlers["intent"](kwargs)
+        if task_role == "conversation_reply":
+            return handlers["reply"](kwargs)
+        return {"content": "{}"}
+
+    monkeypatch.setattr(llm_callbacks, "invoke_task_llm", fake_invoke)
+    async with rt_server.lifespan(rt_server.app):
+        transport = ASGITransport(app=rt_server.app)
+        async with AsyncClient(transport=transport, base_url="http://internal") as client:
+            yield rt_server.app, client, project_id, runtime_pg["async_factory"], handlers
 
 
 async def test_vertical_full_analysis_finalization_and_security(stack):
-    app, client, project_id, factory = stack
+    app, client, project_id, factory, handlers = stack
     path = "/internal/v2/analysis/sessions"
     created = await client.post(
         path,
@@ -83,16 +151,7 @@ async def test_vertical_full_analysis_finalization_and_security(stack):
     assert r.json()["input_snapshot"]["cognition_version"] == 0
     assert "template" in r.json()["profile_snapshot"]
 
-    # 执行 FULL_ANALYSIS：primary 输出结构化结论 → run_result → REPORT Revision
-    async def fake_run_llm(**kwargs):
-        return {"content": json.dumps({
-            "schema_version": "v1", "summary": "登录改造结论",
-            "conclusions": [{"statement": "需要增加连续失败限制", "evidence_ids": []}],
-            "evidence_ids": [], "impact_scope": {"modules": ["auth"]},
-            "risks": [{"description": "暴力破解风险"}], "assumptions": [], "open_questions": [], "verification_points": [],
-        })}
-
-    app.state.run_llm_call = fake_run_llm
+    # 通过生产内部路由执行 FULL_ANALYSIS：primary → run_result → report_generation → 质量门禁 → REPORT Revision
     exec_path = f"/internal/v2/analysis/runs/{run_id}/execute"
     executed = await client.post(exec_path, headers=_headers(project_id, method="POST", path=exec_path))
     assert executed.status_code == 200, executed.text
@@ -101,7 +160,9 @@ async def test_vertical_full_analysis_finalization_and_security(stack):
     async with factory() as db:
         revs = (await db.execute(select(ArtifactRevision))).scalars().all()
         assert len(revs) == 1
-        assert revs[0].template_key == "REQUIREMENT_ANALYSIS" and revs[0].quality_status == "PENDING"
+        assert revs[0].template_key == "REQUIREMENT_ANALYSIS" and revs[0].quality_status == "PASS"
+        checks = (await db.execute(select(QualityCheck))).scalars().all()
+        assert {c.layer for c in checks} == {"DETERMINISTIC", "SEMANTIC"}
 
     detail_path = f"/internal/v2/analysis/sessions/{session_id}"
     detail = await client.get(detail_path, headers=_headers(project_id, path=detail_path))
@@ -110,12 +171,6 @@ async def test_vertical_full_analysis_finalization_and_security(stack):
     assert detail.json()["artifacts"] and detail.json()["artifacts"][0]["artifact_type"] == "REPORT"
 
     # 对话两步调用：增量探索创建 Run，关联 operation_id
-    async def fake_conversation_llm(**kwargs):
-        if kwargs["task_role"] == "conversation_intent":
-            return {"content": '{"intent":"INCREMENTAL_EXPLORATION","params":{"focus":"auth 模块"},"confidence":0.95}'}
-        return {"content": "已为您创建增量探索。"}
-
-    app.state.conversation_llm_call = fake_conversation_llm
     msg_path = f"/internal/v2/analysis/sessions/{session_id}/conversation/messages"
     conv = await client.post(
         msg_path, json={"content": "补充调查 auth 模块"},
@@ -168,7 +223,7 @@ async def test_vertical_full_analysis_finalization_and_security(stack):
 
 
 async def test_concurrent_create_run_single_active_constraint(stack):
-    _app, client, project_id, _factory = stack
+    _app, client, project_id, factory, _handlers = stack
     path = "/internal/v2/analysis/sessions"
     created = await client.post(path, json={"project_id": project_id}, headers=_headers(project_id, method="POST", path=path))
     session_id = created.json()["session_id"]
@@ -181,7 +236,7 @@ async def test_concurrent_create_run_single_active_constraint(stack):
     results = await asyncio.gather(create(), create())
     statuses = sorted(r.status_code for r in results)
     assert statuses == [201, 409]
-    async with stack[3]() as db:
+    async with factory() as db:
         runs = (await db.execute(select(Run).where(Run.session_id == uuid.UUID(session_id)))).scalars().all()
         assert len(runs) == 1
 

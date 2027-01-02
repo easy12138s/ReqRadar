@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any
 from uuid import uuid4
@@ -76,9 +77,10 @@ async def _call(
     json_body: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
+    timeout: float = 30.0,
 ) -> tuple[int, dict[str, Any]]:
     headers = _headers(user, project_id, method=method, path=internal_path, idempotency_key=idempotency_key)
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.request(
             method,
             f"{_base_url()}{internal_path}",
@@ -121,6 +123,69 @@ async def _resource_project(
         raise HTTPException(status_code=404, detail={"error": {"code": "RESOURCE_NOT_FOUND", "message": "资源不存在"}})
     authz.require_project_access(user, project_id, write=write, action=action)
     return project_id
+
+
+async def list_project_nominations(
+    project_id: str,
+    user: dict[str, Any],
+    status: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    authz.require_project_access(user, project_id, action="查看知识提名")
+    from services.api import knowledge_proxy
+
+    principal = knowledge_proxy.user_principal(user, project_id=project_id)
+    return await knowledge_proxy.knowledge_client.list_nominations(
+        principal, project_id, status=status, limit=limit
+    )
+
+
+async def create_project_nomination(
+    project_id: str,
+    user: dict[str, Any],
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    authz.require_project_access(user, project_id, write=True, action="创建知识提名")
+    title = str(body.get("title") or "").strip()
+    content = str(body.get("content") or "").strip()
+    if not title or not content:
+        raise HTTPException(status_code=422, detail={"error": {"code": "VALIDATION_ERROR", "message": "提名标题与内容不能为空"}})
+    from services.api import knowledge_proxy
+
+    principal = knowledge_proxy.user_principal(user, project_id=project_id)
+    created = await knowledge_proxy.knowledge_client.create_nomination(
+        principal,
+        project_id=project_id,
+        title=title,
+        content=content,
+        knowledge_type=str(body.get("knowledge_type") or "constraint"),
+        source_type="USER",
+        session_id=str(body["session_id"]) if body.get("session_id") else None,
+        run_id=str(body["run_id"]) if body.get("run_id") else None,
+        actor=str(user.get("user_id") or "user"),
+    )
+    if body.get("submit", True) and created.get("id"):
+        try:
+            created = await knowledge_proxy.knowledge_client.submit_nomination(
+                principal, str(created["id"]), actor=str(user.get("user_id") or "user")
+            )
+        except Exception:  # noqa: BLE001 - 草稿已创建时保留草稿返回，不因自动送审失败丢提名
+            pass
+    return created
+
+
+async def submit_project_nomination(
+    project_id: str,
+    nomination_id: str,
+    user: dict[str, Any],
+) -> dict[str, Any]:
+    authz.require_project_access(user, project_id, write=True, action="提交知识提名")
+    from services.api import knowledge_proxy
+
+    principal = knowledge_proxy.user_principal(user, project_id=project_id)
+    return await knowledge_proxy.knowledge_client.submit_nomination(
+        principal, nomination_id, actor=str(user.get("user_id") or "user")
+    )
 
 
 def build_analysis_router(
@@ -169,36 +234,54 @@ def build_analysis_router(
         user: dict = CurrentUser,
         project_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
-        limit: int = Query(default=50, ge=1, le=200),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        session=Depends(db_session_dep),
     ):
         if project_id:
             authz.require_project_access(user, project_id, action="查看分析列表")
-        allowed = authz.allowed_project_ids(user)
-        if project_id:
             project_ids = [project_id]
-        elif allowed is not None:
-            project_ids = sorted(allowed)
         else:
-            project_ids = []
-        if allowed is not None and not project_ids:
-            return {"sessions": [], "items": []}
-        if allowed is None and not project_id:
-            # admin 未指定项目：强制要求显式 project_id，避免跨项目隐式扫描
-            return {"sessions": [], "items": [], "requires_project_id": True}
-        sessions: list[dict] = []
-        for pid in project_ids:
+            allowed = authz.allowed_project_ids(user)
+            if allowed is not None:
+                project_ids = sorted(allowed)
+            else:
+                from sqlalchemy import select
+
+                from reqradar.kernel.models import Project
+
+                rows = (
+                    await session.execute(select(Project.id).where(Project.is_active.is_(True)))
+                ).scalars().all()
+                project_ids = sorted(str(r) for r in rows)
+        project_ids = project_ids[:100]
+        if not project_ids:
+            return {"sessions": [], "items": [], "total": 0, "limit": limit, "offset": offset}
+        # 多项目并行拉取（每项目取 offset+limit 头部候选），合并排序后切片，避免前端 N 次串行请求与假分页
+        fetch_limit = min(200, int(offset) + int(limit))
+
+        async def _fetch(pid: str) -> dict[str, Any]:
             _, data = await _call(
                 "GET",
-                f"/internal/v2/analysis/sessions?project_id={pid}",
+                "/internal/v2/analysis/sessions",
                 user=user,
                 project_id=pid,
                 internal_path="/internal/v2/analysis/sessions",
-                params={"project_id": pid, "status": status, "limit": limit},
+                params={k: v for k, v in {"project_id": pid, "status": status, "q": q, "limit": fetch_limit, "offset": offset if int(offset) > 0 and len(project_ids) == 1 else None}.items() if v is not None},
             )
-            sessions.extend(data.get("sessions") or [])
-        sessions.sort(key=lambda s: s.get("created_at") or "", reverse=True)
-        sessions = sessions[:limit]
-        return {"sessions": sessions, "items": sessions}
+            return data
+
+        results = await asyncio.gather(*[_fetch(pid) for pid in project_ids])
+        merged: list[dict[str, Any]] = []
+        total = 0
+        for data in results:
+            batch = data.get("sessions") or data.get("items") or []
+            merged.extend(batch)
+            total += int(data.get("total") if data.get("total") is not None else len(batch))
+        merged.sort(key=lambda s: s.get("updated_at") or s.get("created_at") or "", reverse=True)
+        page = merged[int(offset): int(offset) + int(limit)]
+        return {"sessions": page, "items": page, "total": total, "limit": limit, "offset": offset}
 
     @router.get("/api/v2/analysis/sessions/{session_id}")
     async def get_session(session_id: str, user: dict = CurrentUser):
@@ -341,7 +424,7 @@ def build_analysis_router(
             idempotency_key=idem,
         )
         path = f"/internal/v2/analysis/sessions/{session_id}/runs"
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             resp = await client.post(f"{_base_url()}{path}", json=body, headers=headers)
         if resp.status_code >= 400:
             raise await _proxy_error(resp)
@@ -385,6 +468,7 @@ def build_analysis_router(
             internal_path=f"/internal/v2/analysis/artifacts/{artifact_id}/revisions",
             json_body=body,
             idempotency_key=idem,
+            timeout=180.0,
         )
         return data
 
@@ -455,12 +539,46 @@ def build_analysis_router(
         status: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ):
-        authz.require_project_access(user, project_id, action="查看知识提名")
-        from services.api import knowledge_proxy
+        return await list_project_nominations(project_id, user, status=status, limit=limit)
 
-        principal = knowledge_proxy.user_principal(user, project_id=project_id)
-        return await knowledge_proxy.knowledge_client.list_nominations(
-            principal, project_id, status=status, limit=limit
+    @router.post("/api/v2/projects/{project_id}/knowledge/nominations", status_code=201)
+    async def create_nomination(
+        project_id: str,
+        body: dict[str, Any],
+        user: dict = CurrentUser,
+    ):
+        return await create_project_nomination(project_id, user, body)
+
+    @router.post("/api/v2/projects/{project_id}/knowledge/nominations/{nomination_id}/submit")
+    async def submit_nomination(
+        project_id: str,
+        nomination_id: str,
+        user: dict = CurrentUser,
+    ):
+        return await submit_project_nomination(project_id, nomination_id, user)
+
+    @router.get("/api/v2/analysis/sessions/{session_id}/execution-summary")
+    async def execution_summary(session_id: str, user: dict = CurrentUser):
+        project_id = await _session_project(user, session_id, write=False)
+        _, data = await _call(
+            "GET",
+            f"/internal/v2/analysis/sessions/{session_id}/execution-summary",
+            user=user,
+            project_id=project_id,
+            internal_path=f"/internal/v2/analysis/sessions/{session_id}/execution-summary",
         )
+        return data
+
+    @router.post("/api/v2/analysis/sessions/{session_id}/runs/{run_id}/cancel")
+    async def cancel_session_run(session_id: str, run_id: str, user: dict = CurrentUser):
+        project_id = await _session_project(user, session_id, write=True)
+        _, data = await _call(
+            "POST",
+            f"/internal/v2/analysis/runs/{run_id}/cancel",
+            user=user,
+            project_id=project_id,
+            internal_path=f"/internal/v2/analysis/runs/{run_id}/cancel",
+        )
+        return data
 
     return router

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -171,11 +171,16 @@ async def create_run(
     rt = run_type.value if hasattr(run_type, "value") else str(run_type)
     if rt not in {x.value for x in RunType}:
         raise RunError(f"未知 Run 类型: {rt}", code="VALIDATION_ERROR", status_code=422)
-    effective_budget = dict(budget) if budget is not None else resolve_budget(
-        rt,
-        run_params=agent_run_params,
-        server_override=server_budget_override,
-    )
+    if budget is not None:
+        effective_budget = dict(budget)
+    elif isinstance((profile_snapshot or {}).get("budget"), dict) and (profile_snapshot or {}).get("budget"):
+        effective_budget = dict(profile_snapshot["budget"])
+    else:
+        effective_budget = resolve_budget(
+            rt,
+            run_params=agent_run_params,
+            server_override=server_budget_override,
+        )
 
     async def _do() -> dict[str, Any]:
         active = await list_active_runs(db, session_row.session_id)
@@ -273,26 +278,43 @@ async def transition_run(
 
 
 async def claim_run(db: AsyncSession, run_id: Any, *, owner: str, lease_seconds: int = 120) -> dict[str, Any]:
-    row = await get_run_row(db, run_id)
-    if row.status not in (RunStatus.PENDING.value, RunStatus.RUNNING.value, RunStatus.WAITING_USER.value):
-        raise RunError(f"Run 状态 {row.status} 不可领取", code="STATE_CONFLICT", status_code=409)
-    if row.status == RunStatus.WAITING_USER.value:
-        raise RunError("Run 正在等待用户输入", code="STATE_CONFLICT", status_code=409)
+    """原子领取 Run：条件 UPDATE 保证并发执行器仅一个成功。"""
+    run_uuid = _uuid(run_id)
     now = datetime.now(UTC)
-    if row.status == RunStatus.RUNNING.value and row.lease_expires_at is not None:
-        expires = row.lease_expires_at
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
-        if expires > now and row.lease_owner not in (None, owner):
-            raise RunError("Run 已被其他执行器持有", code="RUN_LEASED", status_code=409)
-    row.status = RunStatus.RUNNING.value
-    row.lease_owner = owner
-    row.lease_expires_at = now + timedelta(seconds=int(lease_seconds))
-    if row.started_at is None:
-        row.started_at = now
-    row.updated_at = now
-    await db.flush()
-    return run_to_dict(row)
+    lease_until = now + timedelta(seconds=int(lease_seconds))
+    claimable = and_(
+        Run.id == run_uuid,
+        Run.status.in_([RunStatus.PENDING.value, RunStatus.RUNNING.value]),
+        or_(
+            Run.status == RunStatus.PENDING.value,
+            Run.lease_expires_at.is_(None),
+            Run.lease_expires_at <= now,
+            Run.lease_owner == owner,
+        ),
+    )
+    result = await db.execute(
+        update(Run)
+        .where(claimable)
+        .values(
+            status=RunStatus.RUNNING.value,
+            lease_owner=owner,
+            lease_expires_at=lease_until,
+            updated_at=now,
+            started_at=case((Run.started_at.is_(None), now), else_=Run.started_at),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if not result.rowcount:
+        row = await db.get(Run, run_uuid)
+        if row is None:
+            raise RunNotFoundError(run_id)
+        if row.status == RunStatus.WAITING_USER.value:
+            raise RunError("Run 正在等待用户输入", code="STATE_CONFLICT", status_code=409)
+        if row.status not in (RunStatus.PENDING.value, RunStatus.RUNNING.value):
+            raise RunError(f"Run 状态 {row.status} 不可领取", code="STATE_CONFLICT", status_code=409)
+        raise RunError("Run 已被其他执行器持有", code="RUN_LEASED", status_code=409)
+    row = await db.execute(select(Run).where(Run.id == run_uuid).execution_options(populate_existing=True))
+    return run_to_dict(row.scalar_one())
 
 
 async def cancel_run(db: AsyncSession, run_id: Any, *, actor: str | None = None) -> dict[str, Any]:
@@ -334,6 +356,8 @@ async def save_checkpoint(
     wiki_revision: int = 0,
 ) -> dict[str, Any]:
     row = await get_run_row(db, run_id)
+    # 串行化同一 Run 的版本分配，避免并发 save_checkpoint 生成相同 version。
+    await db.execute(select(Run.id).where(Run.id == row.id).with_for_update())
     max_ver = (
         await db.execute(select(func.coalesce(func.max(RunCheckpoint.version), 0)).where(RunCheckpoint.run_id == row.id))
     ).scalar_one()
@@ -379,9 +403,11 @@ async def resume_with_session_input(
 ) -> dict[str, Any]:
     row = await get_run_row(db, run_id)
     if row.status == RunStatus.WAITING_USER.value:
-        row.status = RunStatus.RUNNING.value
-        row.lease_expires_at = datetime.now(UTC) + timedelta(seconds=120)
-        row.lease_owner = row.lease_owner or "resume"
+        assert_transition(row.status, RunStatus.PENDING.value, RUN_TRANSITIONS, entity="Run")
+        row.status = RunStatus.PENDING.value
+        row.lease_owner = None
+        row.lease_expires_at = None
+        row.updated_at = datetime.now(UTC)
         await db.flush()
     return run_to_dict(row)
 

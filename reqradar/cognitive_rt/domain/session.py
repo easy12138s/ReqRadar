@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from reqradar.cognitive_rt.domain.audit import idempotent, write_audit
@@ -114,6 +114,23 @@ async def get_session(db: AsyncSession, session_id: Any) -> dict[str, Any]:
     return session_to_dict(await get_session_row(db, session_id))
 
 
+def default_session_title(snapshot: dict[str, Any], title: str | None) -> str:
+    if title and title.strip() and title.strip() not in ("未命名分析", "未命名会话"):
+        return title.strip()[:255]
+    for candidate in (snapshot.get("analysis_focus"), snapshot.get("requirement_text")):
+        text = str(candidate or "").strip()
+        if text:
+            first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), text)
+            return first_line[:60]
+    inputs = snapshot.get("requirement_inputs")
+    if isinstance(inputs, list) and inputs:
+        first = inputs[0]
+        label = str(first.get("title") or first.get("name") or "").strip() if isinstance(first, dict) else ""
+        if label:
+            return f"分析：{label}"[:60]
+    return title or "基于来源材料的分析"
+
+
 async def list_sessions(
     db: AsyncSession,
     *,
@@ -121,14 +138,46 @@ async def list_sessions(
     status: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
+    items, _ = await list_sessions_page(db, project_id=project_id, status=status, limit=limit)
+    return items
+
+
+async def list_sessions_page(
+    db: AsyncSession,
+    *,
+    project_id: Any | None = None,
+    status: str | None = None,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
     stmt = select(CognitiveSession)
     if project_id:
         stmt = stmt.where(CognitiveSession.project_id == _uuid(project_id))
-    if status:
-        stmt = stmt.where(CognitiveSession.status == str(status))
-    stmt = stmt.order_by(CognitiveSession.created_at.desc()).limit(int(limit))
+    statuses = [s.strip() for s in str(status or "").split(",") if s.strip()]
+    if statuses:
+        stmt = stmt.where(CognitiveSession.status.in_(statuses))
+    keyword = str(q or "").strip()
+    if keyword:
+        like = f"%{keyword}%"
+        stmt = stmt.where(
+            or_(
+                CognitiveSession.title.ilike(like),
+                CognitiveSession.config["input_snapshot"]["requirement_text"].as_string().ilike(like),
+                CognitiveSession.config["input_snapshot"]["analysis_focus"].as_string().ilike(like),
+            )
+        )
+    total = int((await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one() or 0)
+    stmt = stmt.order_by(CognitiveSession.updated_at.desc(), CognitiveSession.created_at.desc()).offset(max(0, int(offset))).limit(int(limit))
     rows = (await db.execute(stmt)).scalars().all()
-    return [session_to_dict(r) for r in rows]
+    items = []
+    for r in rows:
+        data = session_to_dict(r)
+        snapshot = dict((data.get("config") or {}).get("input_snapshot") or {})
+        data["input_snapshot"] = snapshot
+        data["requirement_text"] = str(snapshot.get("requirement_text") or "")
+        items.append(data)
+    return items, total
 
 
 async def create_session(
@@ -167,7 +216,7 @@ async def create_session(
             project_id=project_uuid,
             user_id=user_uuid,
             status=SS.CREATED.value,
-            title=title or str(snapshot.get("analysis_focus") or "")[:255] or "未命名分析",
+            title=default_session_title(snapshot, title),
             source_session_id=_uuid(source_session_id) if source_session_id else None,
             source_artifact_revision_id=(
                 _uuid(source_artifact_revision_id) if source_artifact_revision_id else None
