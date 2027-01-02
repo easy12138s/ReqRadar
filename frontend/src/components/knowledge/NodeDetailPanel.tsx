@@ -576,13 +576,13 @@ export default function NodeDetailPanel({
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '20px', alignItems: 'center' }}>
                 {canVerify && (
                   <Button
-                    variant="primary"
+                    variant={detail.trust_level === 'verified' || lastVerifiedAt ? 'secondary' : 'primary'}
                     size="small"
                     icon={<CheckCircle2 size={13} />}
                     loading={verifyMutation.isPending}
                     onClick={() => verifyMutation.mutate()}
                   >
-                    人工验证
+                    {detail.trust_level === 'verified' || lastVerifiedAt ? '重新验证' : '人工验证'}
                   </Button>
                 )}
                 {capabilities.canWrite && (

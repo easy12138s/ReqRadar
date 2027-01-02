@@ -128,10 +128,11 @@ export default function KnowledgeGraphPage() {
       if (freshness) next.set('freshness', freshness); else next.delete('freshness');
       if (selectedTypes.size === ALL_TYPES.length) next.delete('types');
       else next.set('types', Array.from(selectedTypes).join(','));
-      if (selectedNodeId) next.set('node', selectedNodeId); else next.delete('node');
+      const urlNode = selectedNodeId || drawerNodeId;
+      if (urlNode) next.set('node', urlNode); else next.delete('node');
       return next;
     }, { replace: !nodeChanged });
-  }, [mode, query, status, freshness, selectedTypes, selectedNodeId, setSearchParams]);
+  }, [mode, query, status, freshness, selectedTypes, selectedNodeId, drawerNodeId, setSearchParams]);
 
   useEffect(() => {
     const onResize = () => setCanvasHeight(Math.max(520, Math.min(760, window.innerHeight - 300)));
@@ -247,7 +248,6 @@ export default function KnowledgeGraphPage() {
     if (!explorerQuery.data) return;
     if (selectedNodeId && !filteredNodeSet.has(selectedNodeId)) {
       setSelectedNodeId(null);
-      if (drawerNodeId === selectedNodeId) setDrawerNodeId(null);
     }
     if (selectedEdgeKey && !visibleEdgeKeySet.has(selectedEdgeKey)) {
       setSelectedEdgeKey(null);
@@ -826,7 +826,7 @@ export default function KnowledgeGraphPage() {
                   hierarchy={hierarchy}
                   selectedNodeId={selectedNodeId}
                   onSelectNode={handleSelectNode}
-                  onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); }}
+                  onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); setSearchParams((prev) => { const next = new URLSearchParams(prev); next.set('node', id); return next; }, { replace: true }); }}
                 />
               )}
             </div>
@@ -852,7 +852,7 @@ export default function KnowledgeGraphPage() {
               onClearSelection={clearSelection}
               onEnterCommunity={handleEnterCommunity}
               onExitCommunity={handleExitCommunity}
-              onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); }}
+              onOpenFullDetail={(id) => { setDrawerNodeId(id); setSelectedNodeId(id); setSearchParams((prev) => { const next = new URLSearchParams(prev); next.set('node', id); return next; }, { replace: true }); }}
               onFocusNode={handleFocusNode}
               onStartPathPick={handleStartPathPick}
               onCancelPathPick={() => setPathPicking(false)}

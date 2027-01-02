@@ -272,6 +272,20 @@ const COMMUNITY_THEME_DEFS: Record<string, CommunityThemeDef> = {
   },
 };
 
+const TYPE_COMMUNITY_META: Record<string, { label: string; description: string; color: string }> = {
+  Requirement: { label: '需求', description: '需求条目', color: '#2563EB' },
+  Constraint: { label: '约束', description: '约束与规则', color: '#D97706' },
+  Decision: { label: '决策', description: '架构与技术决策', color: '#7C3AED' },
+  Risk: { label: '风险', description: '风险与注意事项', color: '#DC2626' },
+  Pitfall: { label: '踩坑', description: '历史踩坑记录', color: '#EA580C' },
+  Glossary: { label: '术语', description: '业务与技术术语', color: '#0891B2' },
+  ModuleProfile: { label: '模块', description: '业务模块画像', color: '#0D9488' },
+  ProjectProfile: { label: '项目画像', description: '项目整体画像', color: '#4F46E5' },
+  CodeSnippet: { label: '代码片段', description: '关键代码实现', color: '#475569' },
+  DesignIntent: { label: '设计意图', description: '设计目标与权衡', color: '#9333EA' },
+  Solution: { label: '方案', description: '候选与采纳方案', color: '#059669' },
+};
+
 const MERGE_INTO_OTHER_KEYS = new Set(['project1', 'phase2', 'phase1', 'phase34', 'other']);
 const MIN_COMMUNITY_SIZE = 13;
 
@@ -373,6 +387,16 @@ export function buildKnowledgeCommunities(
   for (const node of pending) {
     assignment.set(idOf(node), 'other');
   }
+  // 未命中任何业务主题规则的项目（如通用研发项目）退化为按知识类型分组，
+  // 避免全部节点都落到「其他知识」。
+  const hasDomainTheme = Array.from(assignment.values()).some(
+    (value) => value !== 'other' && !value.startsWith('type:'),
+  );
+  if (!hasDomainTheme) {
+    for (const node of nodes) {
+      assignment.set(idOf(node), `type:${node.knowledge_type || 'unknown'}`);
+    }
+  }
 
   const rawGroups = new Map<string, string[]>();
   for (const node of nodes) {
@@ -383,11 +407,14 @@ export function buildKnowledgeCommunities(
     rawGroups.set(key, arr);
   }
 
-  // 合并小社区/稀疏社区到「其他知识」
+  // 合并小社区/稀疏社区到「其他知识」（按类型分组的社区保留）
   const mergedGroups = new Map<string, string[]>();
   for (const [key, ids] of rawGroups.entries()) {
-    const target =
-      MERGE_INTO_OTHER_KEYS.has(key) || ids.length < MIN_COMMUNITY_SIZE ? 'other' : key;
+    const target = key.startsWith('type:')
+      ? key
+      : MERGE_INTO_OTHER_KEYS.has(key) || ids.length < MIN_COMMUNITY_SIZE
+        ? 'other'
+        : key;
     const arr = mergedGroups.get(target) ?? [];
     arr.push(...ids);
     mergedGroups.set(target, arr);
@@ -403,15 +430,28 @@ export function buildKnowledgeCommunities(
     const id = idOf(nodes[i]);
     const assigned = assignment.get(id) ?? 'other';
     const key =
-      MERGE_INTO_OTHER_KEYS.has(assigned) || (rawGroups.get(assigned)?.length ?? 0) < MIN_COMMUNITY_SIZE
-        ? 'other'
-        : assigned;
+      assigned.startsWith('type:')
+        ? assigned
+        : MERGE_INTO_OTHER_KEYS.has(assigned) || (rawGroups.get(assigned)?.length ?? 0) < MIN_COMMUNITY_SIZE
+          ? 'other'
+          : assigned;
     assignment.set(id, key);
   }
 
   const communities: GraphCommunity[] = Array.from(mergedGroups.entries())
     .filter(([, ids]) => ids.length > 0)
     .map(([key, ids]) => {
+      if (key.startsWith('type:')) {
+        const typeKey = key.slice(5);
+        const meta = TYPE_COMMUNITY_META[typeKey];
+        return {
+          id: key,
+          label: meta?.label ?? typeKey,
+          description: meta?.description ?? `按类型归类的 ${typeKey} 节点`,
+          color: meta?.color ?? '#64748B',
+          nodeIds: ids,
+        };
+      }
       const def = COMMUNITY_THEME_DEFS[key] ?? COMMUNITY_THEME_DEFS.other;
       return {
         id: def.id,
