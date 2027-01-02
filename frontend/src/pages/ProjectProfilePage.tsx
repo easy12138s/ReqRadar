@@ -54,11 +54,10 @@ function sectionForEntry(entry: KnowledgeEntry): string {
   return 'domain';
 }
 
+import { normalizeTechStack } from '@/utils/techStack';
+
 function flattenTechStack(raw: unknown): string[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map(String);
-  if (typeof raw === 'object') return Object.values(raw as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []));
-  return [];
+  return normalizeTechStack(raw, 10);
 }
 
 export default function ProjectProfilePage({ embedded = false }: { embedded?: boolean } = {}) {

@@ -26,11 +26,10 @@ const ENTITY_GROUPS: Array<{ type: string; title: string }> = [
   { type: 'Risk', title: '风险' },
 ];
 
+import { normalizeTechStack } from '@/utils/techStack';
+
 function flattenTechStack(raw: unknown): string[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map(String);
-  if (typeof raw === 'object') return Object.values(raw as Record<string, unknown>).flatMap((v) => (Array.isArray(v) ? v.map(String) : []));
-  return [];
+  return normalizeTechStack(raw, 10);
 }
 
 export default function CognitionOverviewPage() {
@@ -103,7 +102,13 @@ export default function CognitionOverviewPage() {
   const scan = cognition.scan ?? {};
   const techStack = flattenTechStack(props.tech_stack).length ? flattenTechStack(props.tech_stack) : flattenTechStack(scan.tech_stack);
   const description = String(props.description ?? cognition.project.description ?? '—');
-  const domain = String(props.business_domain ?? props.domain ?? '—');
+  const rawDomain = props.business_domain ?? props.domain;
+  const domainDimension = (cognition.dimensions ?? []).find((d) => d.key === 'domain');
+  const domain = rawDomain
+    ? String(rawDomain)
+    : domainDimension?.item_count
+      ? `已沉淀 ${domainDimension.item_count} 条领域知识`
+      : '—';
   const architecture = String(props.architecture ?? scan.architecture_style ?? '—');
   const dimensions = cognition.dimensions ?? [];
   const readyDimensions = dimensions.filter((d) => d.status === 'ready').length;

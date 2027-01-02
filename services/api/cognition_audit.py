@@ -133,8 +133,17 @@ async def build_cognition_audit(
         {
             "key": "requirement_code_links",
             "label": "需求—代码关联已生成",
-            "status": "pass" if counts["requirement_code_links"] >= min_links else "warn",
-            "detail": f"{counts['requirement_code_links']} 条有效关联",
+            "status": (
+                "pass"
+                if counts["requirement_code_links"] > 0
+                and counts["requirement_code_links"] >= min_links
+                else "warn"
+            ),
+            "detail": (
+                f"{counts['requirement_code_links']} 条有效关联"
+                if counts["requirement_code_links"] > 0
+                else "尚未生成需求与代码关联（0 条）"
+            ),
         },
         {
             "key": "knowledge_governance_evidence",

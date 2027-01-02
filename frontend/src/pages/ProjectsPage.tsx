@@ -14,17 +14,10 @@ import { formatTimeAgo } from '@/utils/format';
 import { dimensionLabels, dimensionToneMap, indexStatusConfig, projectStatusConfig, sourceTypeConfig } from '@/constants/statusMappings';
 import { hasAnyProjectWrite, getProjectCapabilities } from '@/utils/projectCapabilities';
 import { useAuth } from '@/context/AuthContext';
+import { normalizeTechStack } from '@/utils/techStack';
 
 function techTags(item: PortfolioItem): string[] {
-  const raw = item.tech_stack;
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw.map(String).slice(0, 6);
-  if (typeof raw === 'object') {
-    return Object.values(raw as Record<string, unknown>)
-      .flatMap((value) => (Array.isArray(value) ? value.map(String) : []))
-      .slice(0, 6);
-  }
-  return [];
+  return normalizeTechStack(item.tech_stack, 6);
 }
 
 function displayCount(value: unknown): string {
@@ -53,6 +46,11 @@ export default function ProjectsPage() {
   const filtered = attentionOnly ? items.filter((item) => (item.attention_count ?? item.cognition?.attention_count ?? 0) > 0) : items;
   const summary = data?.summary;
   const indexIssue = items.filter((it) => ['failed', 'stale'].includes(it.index_status)).length;
+  const establishedCount = items.filter((it) => {
+    const dims = it.dimensions ?? it.cognition?.dimensions ?? [];
+    const readyDims = it.dimensions_ready ?? it.cognition?.dimensions_ready ?? dims.filter((d) => d.status === 'ready').length;
+    return readyDims > 0;
+  }).length;
 
   return (
     <div className="rr-page rr-page--workspace">
@@ -70,7 +68,7 @@ export default function ProjectsPage() {
             <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
               共 <strong>{summary?.total ?? items.length}</strong> 个项目
               <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
-              已建立认知 <strong>{summary?.ready ?? 0}</strong>
+              已建立认知 <strong>{establishedCount}</strong>
               <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>
               <span style={{ color: (summary?.attention_required ?? 0) > 0 ? 'var(--state-warning)' : undefined }}>需要关注 <strong>{summary?.attention_required ?? 0}</strong></span>
               <span style={{ margin: '0 8px', color: 'var(--color-border)' }}>·</span>

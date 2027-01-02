@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -552,6 +553,24 @@ def _build_attention(
     return attention
 
 
+_ACTIVITY_ACTION_LABELS = {
+    "approve": "通过候选",
+    "approved": "通过候选",
+    "batch_approve": "批量通过候选",
+    "reject": "拒绝候选",
+    "rejected": "拒绝候选",
+    "batch_reject": "批量拒绝候选",
+    "submit": "提交候选",
+    "submitted": "提交候选",
+    "create": "新增知识",
+    "created": "新增知识",
+    "update": "更新知识",
+    "updated": "更新知识",
+    "delete": "删除知识",
+    "deleted": "删除知识",
+}
+
+
 def _activity_from_entry(item: dict[str, Any]) -> dict[str, Any]:
     action = str(item.get("action") or item.get("change_type") or "update")
     kind = "knowledge_update"
@@ -561,14 +580,29 @@ def _activity_from_entry(item: dict[str, Any]) -> dict[str, Any]:
         kind = "index"
     detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
     node_type = detail.get("node_type") or item.get("node_type") or item.get("target_type") or ""
-    title = (
+    raw_title = str(
         item.get("title")
         or detail.get("title")
         or (f"{node_type} {action}".strip() if node_type else action)
     )
+    action_label = _ACTIVITY_ACTION_LABELS.get(action.strip().lower())
+    uuid_pattern = re.compile(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    )
+    if action_label and (
+        not raw_title
+        or raw_title == action
+        or action.lower() in raw_title.lower()
+        or uuid_pattern.search(raw_title)
+        or raw_title.startswith(("batch", "item-"))
+    ):
+        title = f"{node_type} · {action_label}" if node_type else action_label
+    else:
+        title = raw_title
+    title = uuid_pattern.sub("", title).replace("batch reject", "批量拒绝候选").strip(" ·-")
     return {
         "kind": kind,
-        "title": str(title),
+        "title": title or action,
         "at": item.get("created_at") or item.get("updated_at") or item.get("timestamp"),
         "actor": item.get("actor"),
     }
@@ -646,9 +680,22 @@ async def build_cognition_view(
         )
         raw_items = changelog.get("items") if isinstance(changelog, dict) else []
         if isinstance(raw_items, list):
-            recent_activity = [
+            activities = [
                 _activity_from_entry(it) for it in raw_items if isinstance(it, dict)
-            ][:5]
+            ]
+            deduped: list[dict[str, Any]] = []
+            seen_activity: set[tuple[str, str, str]] = set()
+            for act in activities:
+                key = (
+                    str(act.get("title") or ""),
+                    str(act.get("at") or ""),
+                    str(act.get("actor") or ""),
+                )
+                if key in seen_activity:
+                    continue
+                seen_activity.add(key)
+                deduped.append(act)
+            recent_activity = deduped[:5]
     except Exception:  # noqa: BLE001
         pass
 
